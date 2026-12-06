@@ -18,8 +18,6 @@ import openai_server as o
 if o.media_mod is not None:
     import mm_qwen
 
-o.EOS[:] = [248046, 248044]                     # <|im_end|>, <|endoftext|>
-o.VERSION = "spark-engine qwen3.8 (openai-compatible front end)"
 _FN = re.compile(r"<function=([^>\n]+)>")
 _PARAM = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
 
@@ -165,10 +163,11 @@ class LoggedApp(QwenApp):
         return out, finish, usage, timing
 
 
-o.ToolCalls = QwenToolCalls
-o.App = LoggedApp
-
-if __name__ == "__main__":
+if __name__ == "__main__":      # patch openai_server only when run: qwen4_server imports QwenToolCalls from here
+    o.EOS[:] = [248046, 248044]                     # <|im_end|>, <|endoftext|>
+    o.VERSION = "spark-engine qwen3.8 (openai-compatible front end)"
+    o.ToolCalls = QwenToolCalls
+    o.App = LoggedApp
     defaults = {"--socket": "/tmp/qwen38-serve.sock", "--model-name": "Qwen3.8-Flash-Next", "--vision": "on",
                 "--max-model-len": "1048544", "--max-tokens": "8192", "--canvas-dir": "/dev/shm/qwen38-mm",
                 "--max-image-tokens": "16384", "--max-video-tokens": "12288", "--video-max-frames": "768"}

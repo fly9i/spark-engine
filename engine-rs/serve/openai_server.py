@@ -576,11 +576,13 @@ class ToolCalls:
 
 # ----------------------------------------------------------------------------- application
 class App:
+    jinja_extensions = ("jinja2.ext.loopcontrols",)      # a front end whose template needs more adds them here
+
     def __init__(self, args):
         self.engine = Engine(args.socket)
         d = Path(args.model_dir)
         self.tok = Tokenizer.from_file(str(d / "tokenizer.json"))
-        env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=list(self.jinja_extensions))
         env.filters["tojson"] = lambda v, ensure_ascii=True, indent=None, **_: json.dumps(v, ensure_ascii=ensure_ascii, indent=indent)
         env.globals["raise_exception"] = lambda msg: (_ for _ in ()).throw(jinja2.TemplateError(msg))
         tpl = Path(args.chat_template) if args.chat_template else d / "chat_template.jinja"
