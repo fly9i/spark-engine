@@ -5,16 +5,18 @@
 [English](README.md)
 
 一个为 **NVIDIA DGX Spark（GB10，aarch64，CUDA 13 / sm_121）** 从零写的推理引擎，用一套 OpenAI 兼容接口服务三个大型
-MoE 模型，带投机解码、支持 1M token 上下文：
+MoE 模型（带投机解码、支持 1M token 上下文）和一个较小的 MoE 模型：
 
 - **GLM-5.3-Flash**（EXL3 4-bit）：**两台或三台 DGX Spark**（经 ConnectX-7 RoCE 链路做张量并行），配 DFlash2 草稿器；
 - **DeepSeek-V4.1-Flash**（官方 MXFP4/FP8 检查点，`-1017`）：**三台 DGX Spark**，DSpark 投机解码、Engram 表从 NVMe
   流式读取、图片输入；
-- **Qwen3.8-Flash-Next**（EXL3 4-bit）：**单台 DGX Spark**，原生 MTP 草稿、图片/视频输入、完整混合架构。
+- **Qwen3.8-Flash-Next**（EXL3 4-bit）：**单台 DGX Spark**，原生 MTP 草稿、图片/视频输入、完整混合架构；
+- **Qwen4-35B-A3B**（RadixArk 的 NVFP4 检查点）：**单台 GB10 级机器**（DGX Spark 或 RTX Spark N1X），配 DFlash2 草稿器
+  （只处理文本，同一时间一个序列；只在 Linux 下的 RTX Spark N1X 上测试过，尚未在 DGX Spark / DGX OS 上运行）。
 
 所有影响性能的部分都是本项目自研代码——EXL3 的 GEMM/MoE 内核、GDN/KDA 线性注意力与稀疏注意力内核、投机解码状态机、
 RDMA all-reduce、FP8 KV、NVMe 前缀缓存、服务前端。只链接 PyTorch 的 libtorch（张量胶水、cuBLAS、NCCL）和 EXL3 反量化
-内核。一个二进制跑所有模型，`start.sh glm|glm3|ds41|qwen` 选一个。
+内核。一个二进制跑所有模型，`start.sh glm|glm3|ds41|qwen|qwen4` 选一个。
 
 ## 概览
 
@@ -39,6 +41,26 @@ DeepSeek 预填 2026-10-30，Qwen 预填 2026-10-29，启动 2026-10-28。更多
 | 投机解码 | DFlash2 草稿器，树/链验证 | DSpark（检查点自带的草稿级），每序列草稿数由代价模型决定 | 原生 MTP + prompt-lookup |
 
 "prose" = 长篇解释（草稿接受率低）；"structured" = 从 1 数到 200（接受率高）。因为有投机，解码速度和文本相关。
+
+### 单台 DGX Spark 上的 Qwen4-35B-A3B
+
+40 层（30 层门控 DeltaNet + 10 层 QSA 稀疏注意力），256 专家 top-8 MoE，4 流 hyper-connection，一个 n-gram 嵌入层；
+路由专家保持检查点的 NVFP4，稠密层 decode 时用加载时生成的 NVFP4 / FP8 副本、prefill 时用 BF16，DFlash2 草稿（k = 3）
+每轮在一个 CUDA 图里完成验证，temperature / top_k / top_p 采样都是精确的。同一时间一个序列，默认 KV 预算 262,144 token，
+只处理文本。详见 [docs/features.zh-CN.md](docs/features.zh-CN.md#qwen4-35b-a3b单节点)、
+[docs/qwen4-switches.zh-CN.md](docs/qwen4-switches.zh-CN.md)。
+
+2026-12-06 在 Linux 下的 NVIDIA RTX Spark N1X（GB10 级，sm_121）上用默认设置、单路测得，不是 DGX Spark
+（[docs/benchmarks.zh-CN.md](docs/benchmarks.zh-CN.md#qwen4-35b-a3b1-rtx-spark-n1xgb10-级)）。温度 1 下的解码速度取决于草稿被接受的多少，
+会随生成的文本变化：
+
+| Qwen4-35B-A3B | |
+| --- | --- |
+| **解码 — prose / structured，贪心、关思考** | 126.2 / 188.1 tok/s |
+| **解码 — prose / structured，T 1、开思考** | 103.8 / 188.0 tok/s |
+| **prefill** | ~4,400 tok/s（13K 提示）、~4,200 tok/s（77K）、~3,850 tok/s（131K） |
+| **TTFT**（短提示） | ~80 ms |
+| **启动**（加载→可服务） | ~23 s |
 
 ### DeepSeek-V4.1-Flash：v0.3.16（2026-11-28）
 
@@ -101,29 +123,30 @@ structured 127.1 / 180.0 / 219.4，code 112.3 / 150.4 / 176.5 tok/s；预填 8K 
 
 ### 量化与运行时精度
 
-| 部件 | GLM-5.3-Flash | DeepSeek-V4.1-Flash | Qwen3.8-Flash-Next |
-| --- | --- | --- | --- |
-| 路由专家（权重） | EXL3 **4 bpw**，mcg 码本 | 官方 **MXFP4**（E2M1 + 每 32 一个 E8M0） | EXL3 **4.05 bpw**（头 6、MTP 4），mul1 码本；专家和稠密层为 K = 2..6 的版本也可加载，专家还可为 K = 2.5（自校准版本） |
-| 稠密权重 — prefill | 原精度（FP16），cuBLAS | 官方 FP8（32×32 块 scale）/ BF16，块缩放张量核 MMA | 原精度 |
-| 稠密权重 — decode | **Q8**（int8 + 每 128 一个 FP32 scale，约 0.67% RMS；可选无损 12-bit C12） | 官方 FP8 / BF16，块缩放 GEMV | FP16（可选 int8 副本） |
-| 注意力计算 | MLA/DSA 用 FP32/TF32；DSA indexer 稀疏 | 稀疏注意力，FP32 累加；FP4 indexer，官方 KV 格式 | QSA FP32 累加；学习式稀疏选择 |
-| **KV cache** | **FP8**（e4m3） | 官方：FP8 窗口，FP4 压缩全局 KV | **FP8**（e4m3） |
-| 输出头 | FP16 | BF16（FP8 副本仅用于草稿） | 6 bpw |
+| 部件 | GLM-5.3-Flash | DeepSeek-V4.1-Flash | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
+| --- | --- | --- | --- | --- |
+| 路由专家（权重） | EXL3 **4 bpw**，mcg 码本 | 官方 **MXFP4**（E2M1 + 每 32 一个 E8M0） | EXL3 **4.05 bpw**（头 6、MTP 4），mul1 码本；专家和稠密层为 K = 2..6 的版本也可加载，专家还可为 K = 2.5（自校准版本） | 检查点 **NVFP4**（E2M1 + 每 16 一个 E4M3 + 每张量一个 FP32）；prefill 把激活量化为 NVFP4 供 FP4 张量核 MMA 使用 |
+| 稠密权重 — prefill | 原精度（FP16），cuBLAS | 官方 FP8（32×32 块 scale）/ BF16，块缩放张量核 MMA | 原精度 | 原精度（BF16），cuBLAS |
+| 稠密权重 — decode | **Q8**（int8 + 每 128 一个 FP32 scale，约 0.67% RMS；可选无损 12-bit C12） | 官方 FP8 / BF16，块缩放 GEMV | FP16（可选 int8 副本） | 加载时生成的 **NVFP4**（GDN 投影、共享专家）和逐行 **FP8**（注意力、hyper-connection、PLE 投影）副本；router 和各门控为 BF16（`QWEN4_DENSE_MODE`） |
+| 注意力计算 | MLA/DSA 用 FP32/TF32；DSA indexer 稀疏 | 稀疏注意力，FP32 累加；FP4 indexer，官方 KV 格式 | QSA FP32 累加；学习式稀疏选择 | QSA FP32 累加；学习式稀疏选择 |
+| **KV cache** | **FP8**（e4m3） | 官方：FP8 窗口，FP4 压缩全局 KV | **FP8**（e4m3） | **FP8**（e4m3） |
+| 输出头 | FP16 | BF16（FP8 副本仅用于草稿） | 6 bpw | 逐行 FP8（草稿用 NVFP4 副本） |
 
 全程用的精度分级：**L0** 逐位相同、**L1** 舍入级（不劣于 FP32 参考）、**L2** 仅草稿侧、**L3** 有意的有损。有损项（L3）
-是 FP8 KV cache 和 GLM 的 Q8 decode 稠密权重，二者都实测与参考等价；路由专家保留检查点自带的 EXL3 量化。DeepSeek 运行官方检查点
+是 FP8 KV cache、GLM 的 Q8 decode 稠密权重和 Qwen4 的 NVFP4 / FP8 decode 稠密副本；前两项实测与参考等价，Qwen4 的实测数据见
+[docs/qwen4-switches.zh-CN.md](docs/qwen4-switches.zh-CN.md)（`QWEN4_DENSE_MODE`）；路由专家保留检查点自带的 EXL3 量化。DeepSeek 运行官方检查点
 自带的格式：对官方参考的 prefill KL 为 0.0236，噪声地板为 0.0224。
 
 ### 上下文长度与并发
 
-| | GLM-5.3-Flash | DeepSeek-V4.1-Flash | Qwen3.8-Flash-Next |
-| --- | --- | --- | --- |
-| 最大上下文（KV 预算） | **1,048,576 token** | **1,048,576 token** | **1,048,576 token** |
-| 该预算下 KV 显存 | ~7.05 GiB / 节点（11 个 MLA 层，7,216 B/token） | ~3.3 GiB / 节点（1.1 M token 池） | ~14.0 GiB（12 个稀疏注意力 + MTP，14,364 B/token） |
-| 默认并发序列 | 4 | 4 | 8 |
-| 批量投机验证 | 是（多序列共用一次前向） | 是（最多 4 个序列，超过则普通批量解码） | 是（最多 8） |
-| 前缀复用 | 内存存储 + NVMe 持久缓存（`GLM53_PCACHE`） | 内存存储 + NVMe 缓存（`DS41_PCACHE`，每 512 token 一个检查点） | 多轮 prompt 检查点 + NVMe 缓存（`QWEN_PCACHE`） |
-| 超长上下文 > 262K | — | — | YaRN 缩放 |
+| | GLM-5.3-Flash | DeepSeek-V4.1-Flash | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
+| --- | --- | --- | --- | --- |
+| 最大上下文（KV 预算） | **1,048,576 token** | **1,048,576 token** | **1,048,576 token** | **262,144 token**（`QWEN4_KV_TOKENS`） |
+| 该预算下 KV 显存 | ~7.05 GiB / 节点（11 个 MLA 层，7,216 B/token） | ~3.3 GiB / 节点（1.1 M token 池） | ~14.0 GiB（12 个稀疏注意力 + MTP，14,364 B/token） | ~2.7 GiB（10 个稀疏注意力层，11,040 B/token） |
+| 默认并发序列 | 4 | 4 | 8 | 1（请求排队） |
+| 批量投机验证 | 是（多序列共用一次前向） | 是（最多 4 个序列，超过则普通批量解码） | 是（最多 8） | — |
+| 前缀复用 | 内存存储 + NVMe 持久缓存（`GLM53_PCACHE`） | 内存存储 + NVMe 缓存（`DS41_PCACHE`，每 512 token 一个检查点） | 多轮 prompt 检查点 + NVMe 缓存（`QWEN_PCACHE`） | 1–4 个内存存储中的多轮 prompt 检查点 |
+| 超长上下文 > 262K | — | — | YaRN 缩放 | — |
 
 GLM 与 Qwen 是混合架构：大多数层是线性/门控注意力，状态大小固定（不随上下文增长），所以 1M token 窗口只花 7–14 GiB KV。
 DeepSeek 压缩全局 KV（一个共享 KV 头，FP4），每层只保留 128 token 的 FP8 窗口。GB10 的 128 GB 统一内存其余部分放权重。
@@ -184,6 +207,14 @@ DeepSeek 压缩全局 KV（一个共享 KV 头，FP4），每层只保留 128 to
   （16K 对话的后续轮次 TTFT 约 0.3 s）；`max_tokens` 按需预留，而非预先全部预留。
 - 推理强度等级（`reasoning_effort`：none / low / medium / high）。
 
+**Qwen4-35B-A3B（单节点）**
+- RadixArk 的 NVFP4 检查点：路由专家保持 NVFP4（decode 用 GEMV，prefill 用 sm_121a 的块缩放 FP4 张量核 MMA），
+  稠密层 decode 时用加载时生成的 NVFP4 / FP8 副本、prefill 时用 BF16；prefill 是确定性的（专家按槽位顺序求和）。
+- DFlash2 草稿（k = 3）经输出头的 NVFP4 副本生成；完整的一轮投机（验证、temperature / top_k / top_p 精确采样、提交、
+  生成草稿）是一个 CUDA 图。
+- 同一时间一个序列，最多 4 个存储保留多轮 prompt 检查点；提示词由检查点自带的 `encoding_qwen4.py` 生成；推理强度
+  none / low / medium / high / xhigh。只处理文本：检查点中的 MTP 头和视觉塔不加载。
+
 ## 快速开始（发布版二进制）
 
 要求：DGX Spark（GB10），DGX OS / Ubuntu 24.04，支持 CUDA 13 的 NVIDIA 驱动，Python 3.12。
@@ -201,11 +232,11 @@ python3.12 -m venv .venv
 .venv/bin/pip install jinja2 tokenizers numpy pillow av "huggingface_hub[cli]"
 
 # 3. models (read their licenses first)
-PATH=$PWD/.venv/bin:$PATH scripts/download-models.sh qwen /models     # and/or: glm, ds41
+PATH=$PWD/.venv/bin:$PATH scripts/download-models.sh qwen /models     # and/or: glm, ds41, qwen4
 
 # 4. settings, then start
 cp spark.env.example spark.env && $EDITOR spark.env
-engine-rs/serve/start.sh qwen            # or: glm / glm3 / ds41 (run on the first node; ds41 needs the shard step of docs/ds41.md)
+engine-rs/serve/start.sh qwen            # or: glm / glm3 / ds41 / qwen4 (run on the first node; ds41 needs the shard step of docs/ds41.md)
 
 curl http://localhost:8888/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Hello!"}],"max_tokens":200}'
@@ -348,8 +379,9 @@ kdump 以便下次留下调用栈。卡在 ConnectX-7 上的 D 状态进程（�
 | [docs/deploy.zh-CN.md](docs/deploy.zh-CN.md) | 硬件、安装、模型下载、两节点与三节点配置、启动 / 停止、故障排查 |
 | [docs/ds41.zh-CN.md](docs/ds41.zh-CN.md) | 三节点运行 DeepSeek-V4.1-Flash-1017：网络、权重、分片、设置、API 说明、性能 |
 | [docs/build.zh-CN.md](docs/build.zh-CN.md) | 从源码构建、依赖、CI |
-| [docs/features.zh-CN.md](docs/features.zh-CN.md) | 引擎工作原理：GLM、DeepSeek 与 Qwen 路径、内核、投机解码、内存 |
+| [docs/features.zh-CN.md](docs/features.zh-CN.md) | 引擎工作原理：GLM、DeepSeek、Qwen 与 Qwen4 路径、内核、投机解码、内存 |
 | [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md) | `spark.env`、profile、最常用的引擎与前端开关 |
+| [docs/qwen4-switches.zh-CN.md](docs/qwen4-switches.zh-CN.md) | Qwen4-35B-A3B 的全部开关、默认值和精度等级 |
 | [docs/abliteration.zh-CN.md](docs/abliteration.zh-CN.md) | 可选的拒答移除（全部机制）：是什么、如何启用、风险 |
 | [docs/benchmarks.zh-CN.md](docs/benchmarks.zh-CN.md) | 如何测量速度、参考数据 |
 
@@ -364,6 +396,8 @@ kdump 以便下次留下调用栈。卡在 ConnectX-7 上的 D 状态进程（�
 | GLM 的 DFlash2 草稿模型 | [incoai/GLM-5.3-Flash-DFlash2](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2) | **CC BY-NC-ND 4.0（非商业）** |
 | DeepSeek-V4.1-Flash-1017 | [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)（`1bae0e10`） | MIT（见模型卡） |
 | Qwen3.8-Flash-Next EXL3 | [turboderp/Qwen3.8-Flash-Next-exl3](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3)（`4.05bpw_h6_ng6`） | Qwen 许可证（见模型卡） |
+| Qwen4-35B-A3B NVFP4 | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | Apache-2.0（见模型卡） |
+| Qwen4 的 DFlash2 草稿模型 | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | 见模型卡 |
 
 **GLM-5.3-Flash SPX1 V1.1**（[fly9i/GLM-5.3-Flash-SPX1-V1.1](https://huggingface.co/fly9i/GLM-5.3-Flash-SPX1-V1.1)，156 GB）是本项目为这个引擎做的 GLM-5.3-Flash 量化：路由专家用
 EXL3 trellis 编码、按专家混合位宽（3–6 bit，平均 4.0 bpw），其余线性层用 6 bit 的 SPX1 格式（INT6 + Hadamard 旋转，GPTQ）。

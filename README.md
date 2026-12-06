@@ -5,19 +5,22 @@
 [中文](README.zh-CN.md)
 
 A from-scratch inference engine for **NVIDIA DGX Spark (GB10, aarch64, CUDA 13 / sm_121)** that serves three large MoE
-models through one OpenAI-compatible API, with speculative decoding and 1M-token context:
+models through one OpenAI-compatible API, with speculative decoding and 1M-token context, plus a smaller one:
 
 - **GLM-5.3-Flash** (EXL3 4-bit) across **two or three DGX Sparks** (tensor parallel over the ConnectX-7 RoCE links),
   with the DFlash2 drafter;
 - **DeepSeek-V4.1-Flash** (the official MXFP4/FP8 checkpoint, `-1017`) across **three DGX Sparks**, with DSpark
   speculative decoding, Engram tables streamed from NVMe and image input;
 - **Qwen3.8-Flash-Next** (EXL3 4-bit) on **one DGX Spark**, with native MTP drafting, image/video input and the full
-  hybrid stack.
+  hybrid stack;
+- **Qwen4-35B-A3B** (RadixArk's NVFP4 checkpoint) on **one GB10-class machine** (DGX Spark or RTX Spark N1X), with
+  the DFlash2 drafter (text only, one sequence at a time; tested on an RTX Spark N1X under Linux, not yet on a DGX
+  Spark / DGX OS).
 
 Everything that matters for performance is the project's own code — the EXL3 GEMM/MoE kernels, the GDN/KDA linear-attention
 and sparse-attention kernels, the speculative-decoding state machine, the RDMA all-reduce, FP8 KV, the NVMe prefix cache
 and the serving front end. It links only PyTorch's libtorch (tensor plumbing, cuBLAS, NCCL) and the EXL3 dequant kernels.
-One binary runs every model; `start.sh glm|glm3|ds41|qwen` picks one.
+One binary runs every model; `start.sh glm|glm3|ds41|qwen|qwen4` picks one.
 
 ## At a glance
 
@@ -48,6 +51,26 @@ clock sampled every second, no throttling recorded); GLM's column is older (DGX 
 
 "Prose" = a long explanation (lower draft acceptance); "structured" = counting 1–200 (high acceptance). Decode speed depends on the text
 because of speculation.
+
+### Qwen4-35B-A3B on one GB10-class machine
+
+40 layers (30 gated DeltaNet + 10 QSA sparse attention), 256-expert top-8 MoE, 4-stream hyper-connections and one
+n-gram embedding layer; routed experts in the checkpoint's NVFP4, dense layers decoded from NVFP4 / FP8 copies made at
+load and prefilled in BF16, DFlash2 drafts (k = 3) verified in one CUDA graph per round with exact temperature / top_k
+/ top_p sampling. One sequence at a time, 262,144-token KV budget by default, text only. Details:
+[docs/features.md](docs/features.md#qwen4-35b-a3b-one-node), [docs/qwen4-switches.md](docs/qwen4-switches.md).
+
+Measured on 2026-12-06 on an NVIDIA RTX Spark N1X (GB10-class, sm_121) under Linux, not on a DGX Spark, default
+settings, one stream ([docs/benchmarks.md](docs/benchmarks.md#qwen4-35b-a3b-1-rtx-spark-n1x-gb10-class)). Decode at
+temperature 1 depends on how many drafts are accepted, so it varies with the text:
+
+| Qwen4-35B-A3B | |
+| --- | --- |
+| **Decode — prose / structured, greedy, thinking off** | 126.2 / 188.1 tok/s |
+| **Decode — prose / structured, T 1, thinking on** | 103.8 / 188.0 tok/s |
+| **Prefill** | ~4,400 tok/s (13K prompts), ~4,200 tok/s (77K), ~3,850 tok/s (131K) |
+| **TTFT** (short prompt) | ~80 ms |
+| **Startup** (load → serving) | ~23 s |
 
 ### DeepSeek-V4.1-Flash on v0.3.16 (2026-11-28)
 
@@ -124,30 +147,31 @@ streams prose 69.3 / 97.7 / 129.4, structured 127.1 / 180.0 / 219.4, code 112.3 
 
 ### Quantization & runtime precision
 
-| Component | GLM-5.3-Flash | DeepSeek-V4.1-Flash | Qwen3.8-Flash-Next |
-| --- | --- | --- | --- |
-| Routed experts (weights) | EXL3 **4 bpw**, mcg codebook | official **MXFP4** (E2M1 + E8M0 / 32) | EXL3 **4.05 bpw** (head 6, MTP 4), mul1 codebook; experts and dense layers at K = 2..6 also load, experts also at K = 2.5 (self-calibrated revisions) |
-| Dense weights — prefill | source precision (FP16), cuBLAS | official FP8 (32×32 block scales) / BF16, block-scaled tensor-core MMA | source precision |
-| Dense weights — decode | **Q8** (int8 + FP32 scale / 128, ~0.67% RMS; lossless 12-bit C12 optional) | official FP8 / BF16, block-scaled GEMV | FP16 (int8 copies optional) |
-| Attention compute | MLA/DSA in FP32/TF32; DSA indexer sparse | sparse attention, FP32 accumulate; FP4 indexer, official KV formats | QSA FP32 accumulate; learned sparse selection |
-| **KV cache** | **FP8** (e4m3) | official: FP8 window, FP4 compressed global KV | **FP8** (e4m3) |
-| Output head | FP16 | BF16 (FP8 copy for drafting only) | 6 bpw |
+| Component | GLM-5.3-Flash | DeepSeek-V4.1-Flash | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
+| --- | --- | --- | --- | --- |
+| Routed experts (weights) | EXL3 **4 bpw**, mcg codebook | official **MXFP4** (E2M1 + E8M0 / 32) | EXL3 **4.05 bpw** (head 6, MTP 4), mul1 codebook; experts and dense layers at K = 2..6 also load, experts also at K = 2.5 (self-calibrated revisions) | checkpoint **NVFP4** (E2M1 + E4M3 / 16 + FP32 per tensor); prefill quantizes the activations to NVFP4 for the FP4 tensor-core MMA |
+| Dense weights — prefill | source precision (FP16), cuBLAS | official FP8 (32×32 block scales) / BF16, block-scaled tensor-core MMA | source precision | source precision (BF16), cuBLAS |
+| Dense weights — decode | **Q8** (int8 + FP32 scale / 128, ~0.67% RMS; lossless 12-bit C12 optional) | official FP8 / BF16, block-scaled GEMV | FP16 (int8 copies optional) | **NVFP4** (GDN projections, shared expert) and per-row **FP8** (attention, hyper-connections, PLE projections) copies made at load; router and gates BF16 (`QWEN4_DENSE_MODE`) |
+| Attention compute | MLA/DSA in FP32/TF32; DSA indexer sparse | sparse attention, FP32 accumulate; FP4 indexer, official KV formats | QSA FP32 accumulate; learned sparse selection | QSA FP32 accumulate; learned sparse selection |
+| **KV cache** | **FP8** (e4m3) | official: FP8 window, FP4 compressed global KV | **FP8** (e4m3) | **FP8** (e4m3) |
+| Output head | FP16 | BF16 (FP8 copy for drafting only) | 6 bpw | per-row FP8 (NVFP4 copy for drafting) |
 
 Precision classes used throughout: **L0** bitwise-identical, **L1** rounding-level (not worse than FP32 ref), **L2**
-drafter-only, **L3** lossy by design. The lossy choices (L3) are the FP8 KV cache and GLM's Q8 dense-decode weights;
-both are measured equivalent to the reference. Routed experts keep the checkpoint's EXL3 quantization. DeepSeek runs the
+drafter-only, **L3** lossy by design. The lossy choices (L3) are the FP8 KV cache, GLM's Q8 dense-decode weights and Qwen4's NVFP4 / FP8 dense-decode
+copies; the first two are measured equivalent to the reference, Qwen4's are measured in
+[docs/qwen4-switches.md](docs/qwen4-switches.md) (`QWEN4_DENSE_MODE`). Routed experts keep the checkpoint's EXL3 quantization. DeepSeek runs the
 official checkpoint's own formats: prefill KL against the official reference 0.0236 vs. a noise floor of 0.0224.
 
 ### Context length & concurrency
 
-| | GLM-5.3-Flash | DeepSeek-V4.1-Flash | Qwen3.8-Flash-Next |
-| --- | --- | --- | --- |
-| Max context (KV budget) | **1,048,576 tokens** | **1,048,576 tokens** | **1,048,576 tokens** |
-| KV-cache memory at that budget | ~7.05 GiB / node (11 MLA layers, 7,216 B/token) | ~3.3 GiB / node (1.1 M-token pool) | ~14.0 GiB (12 sparse-attn + MTP, 14,364 B/token) |
-| Concurrent sequences (default) | 4 | 4 | 8 |
-| Batched speculative verify | yes (sequences share one forward) | yes (up to 4 sequences, then plain batched decode) | yes (up to 8) |
-| Prefix reuse | in-memory stores + NVMe persistent cache (`GLM53_PCACHE`) | in-memory stores + NVMe cache (`DS41_PCACHE`, checkpoints every 512 tokens) | multi-turn prompt checkpoints + NVMe cache (`QWEN_PCACHE`) |
-| Long context > 262K | — | — | YaRN scaling |
+| | GLM-5.3-Flash | DeepSeek-V4.1-Flash | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
+| --- | --- | --- | --- | --- |
+| Max context (KV budget) | **1,048,576 tokens** | **1,048,576 tokens** | **1,048,576 tokens** | **262,144 tokens** (`QWEN4_KV_TOKENS`) |
+| KV-cache memory at that budget | ~7.05 GiB / node (11 MLA layers, 7,216 B/token) | ~3.3 GiB / node (1.1 M-token pool) | ~14.0 GiB (12 sparse-attn + MTP, 14,364 B/token) | ~2.7 GiB (10 sparse-attn layers, 11,040 B/token) |
+| Concurrent sequences (default) | 4 | 4 | 8 | 1 (requests queue) |
+| Batched speculative verify | yes (sequences share one forward) | yes (up to 4 sequences, then plain batched decode) | yes (up to 8) | — |
+| Prefix reuse | in-memory stores + NVMe persistent cache (`GLM53_PCACHE`) | in-memory stores + NVMe cache (`DS41_PCACHE`, checkpoints every 512 tokens) | multi-turn prompt checkpoints + NVMe cache (`QWEN_PCACHE`) | multi-turn prompt checkpoints in 1–4 in-memory stores |
+| Long context > 262K | — | — | YaRN scaling | — |
 
 GLM and Qwen are hybrid: most layers are linear/gated attention whose state is fixed-size (does not grow with context),
 so a 1M-token window costs only 7–14 GiB of KV. DeepSeek compresses its global KV (one shared KV head, FP4) and keeps
@@ -219,6 +243,16 @@ only a 128-token window per layer in FP8. The rest of GB10's 128 GB unified memo
   boundary (follow-up TTFT about 0.3 s on a 16K conversation); `max_tokens` reserved on demand instead of up front.
 - Reasoning effort levels (`reasoning_effort`: none / low / medium / high).
 
+**Qwen4-35B-A3B (one node)**
+- RadixArk's NVFP4 checkpoint: routed experts stay NVFP4 (GEMVs for decode, the block-scaled FP4 tensor-core MMA of
+  sm_121a for prefill), dense layers decode from NVFP4 / FP8 copies made at load and prefill in BF16; prefill is
+  deterministic (experts summed in slot order).
+- DFlash2 drafts (k = 3) through an NVFP4 copy of the output head; a whole speculative round (verify, exact sampling with
+  temperature / top_k / top_p, commit, drafting) is one CUDA graph.
+- One sequence at a time with up to 4 stores that keep multi-turn prompt checkpoints; prompts from the checkpoint's
+  `encoding_qwen4.py`; reasoning levels none / low / medium / high / xhigh. Text only: the checkpoint's MTP head and
+  vision tower are not loaded.
+
 ## Quick start (release binary)
 
 Requirements: DGX Spark (GB10) with DGX OS / Ubuntu 24.04, NVIDIA driver with CUDA 13 support, Python 3.12.
@@ -236,11 +270,11 @@ python3.12 -m venv .venv
 .venv/bin/pip install jinja2 tokenizers numpy pillow av "huggingface_hub[cli]"
 
 # 3. models (read their licenses first)
-PATH=$PWD/.venv/bin:$PATH scripts/download-models.sh qwen /models     # and/or: glm, ds41
+PATH=$PWD/.venv/bin:$PATH scripts/download-models.sh qwen /models     # and/or: glm, ds41, qwen4
 
 # 4. settings, then start
 cp spark.env.example spark.env && $EDITOR spark.env
-engine-rs/serve/start.sh qwen            # or: glm / glm3 / ds41 (run on the first node; ds41 needs the shard step of docs/ds41.md)
+engine-rs/serve/start.sh qwen            # or: glm / glm3 / ds41 / qwen4 (run on the first node; ds41 needs the shard step of docs/ds41.md)
 
 curl http://localhost:8888/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Hello!"}],"max_tokens":200}'
@@ -400,8 +434,9 @@ example `mstflint` after a cable or module was re-plugged) only clear with a reb
 | [docs/deploy.md](docs/deploy.md) | Hardware, installation, model download, two- and three-node setup, start / stop, troubleshooting |
 | [docs/ds41.md](docs/ds41.md) | DeepSeek-V4.1-Flash-1017 on three nodes: network, weights, sharding, settings, API notes, performance |
 | [docs/build.md](docs/build.md) | Building from source, dependencies, CI |
-| [docs/features.md](docs/features.md) | How the engine works: GLM, DeepSeek and Qwen paths, kernels, speculative decoding, memory |
+| [docs/features.md](docs/features.md) | How the engine works: GLM, DeepSeek, Qwen and Qwen4 paths, kernels, speculative decoding, memory |
 | [docs/configuration.md](docs/configuration.md) | `spark.env`, profiles, the most useful engine and front-end switches |
+| [docs/qwen4-switches.md](docs/qwen4-switches.md) | Every Qwen4-35B-A3B switch with its default and precision class |
 | [docs/benchmarks.md](docs/benchmarks.md) | How to measure speed, reference numbers |
 | [docs/abliteration.md](docs/abliteration.md) | Optional refusal-removal (all mechanisms): what it is, how to enable, risks |
 
@@ -416,6 +451,8 @@ This repository contains code only. Models are downloaded separately and keep th
 | DFlash2 drafter for GLM | [incoai/GLM-5.3-Flash-DFlash2](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2) | **CC BY-NC-ND 4.0 (non-commercial)** |
 | DeepSeek-V4.1-Flash-1017 | [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) (`1bae0e10`) | MIT (see the model card) |
 | Qwen3.8-Flash-Next EXL3 | [turboderp/Qwen3.8-Flash-Next-exl3](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3) (`4.05bpw_h6_ng6`) | Qwen license (see the model card) |
+| Qwen4-35B-A3B NVFP4 | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | Apache-2.0 (see the model card) |
+| DFlash2 drafter for Qwen4 | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | see the model card |
 
 **GLM-5.3-Flash SPX1 V1.1** ([fly9i/GLM-5.3-Flash-SPX1-V1.1](https://huggingface.co/fly9i/GLM-5.3-Flash-SPX1-V1.1), 156 GB) is the project's own quantization of
 GLM-5.3-Flash for this engine: routed experts in EXL3 trellis codes with a per-expert bit width (3–6, 4.0 bpw on

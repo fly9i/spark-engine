@@ -92,10 +92,43 @@ TTFT grows with the number of streams because new requests are admitted between 
 Multi-turn follow-ups reuse the previous turn's state: on a 16K-token conversation the next turn's TTFT with Qwen is
 about 0.3 s instead of a full prefill (prompt checkpoints).
 
+### Qwen4-35B-A3B, 1× RTX Spark N1X (GB10-class)
+
+Measured on 2026-12-06 at commit `ba3797f` on an NVIDIA RTX Spark N1X (GB10-class Blackwell, sm_121, 128 GB unified
+memory; Linux, driver 620.73.04, CUDA 13.4), not on a DGX Spark, with the default settings (`QWEN4_DENSE_MODE=mixed`,
+DFlash2 k = 3, KV 262,144 tokens, one store). GPU clock under load: median 2,034 MHz, temperature up to 82 °C. Decode
+with the [method above](#decode-method-deepseek-and-qwen-2026-10-29-v038), median of 5; the T 1 columns send top-p 1
+and get the server's default top-k 20. The engine runs one sequence at a time (concurrent requests queue), so only one
+stream is listed.
+
+| Streams | Prose, greedy, thinking off | Structured, greedy, thinking off | Prose, T 1, thinking on | Structured, T 1, thinking on |
+| --- | --- | --- | --- | --- |
+| 1 | 126.2 tok/s (TTFT 80 ms) | 188.1 tok/s (TTFT 75 ms) | 103.8 tok/s (TTFT 78 ms) | 188.0 tok/s (TTFT 76 ms) |
+
+| Prompt | Prefill time | Prefill speed |
+| --- | --- | --- |
+| 13,460 tokens | 3.07 s | 4,387 tok/s |
+| 13,467 tokens | 3.06 s | 4,396 tok/s |
+| 77,215 tokens | 18.24 s | 4,233 tok/s |
+| 77,285 tokens | 18.32 s | 4,219 tok/s |
+
+Long context (a document of the given length behind a unique nonce, plus a summary request; T 1, top-p 0.95, top-k 20,
+thinking on, 256 output tokens; median of 3 requests per depth). Decode at T 1 depends on how many drafts are accepted
+for the text sampled, so single requests of one depth spread by up to about 15% around the median.
+
+| Prompt | Prefill speed | TTFT | Decode |
+| --- | --- | --- | --- |
+| 1,783 tokens | 4,155 tok/s | 0.43 s | 97.0 tok/s |
+| 16,145 tokens | 4,454 tok/s | 3.62 s | 85.2 tok/s |
+| 66,246 tokens | 4,242 tok/s | 15.62 s | 86.8 tok/s |
+| 131,639 tokens | 3,851 tok/s | 34.19 s | 78.8 tok/s |
+
+Startup (load to serving, model files in the page cache): 19 s for the engine, 23 s with the front end.
+
 ### Reproducing
 
 ```bash
-engine-rs/serve/start.sh qwen                # or ds41 / glm
+engine-rs/serve/start.sh qwen                # or ds41 / glm / qwen4
 for k in prose structured; do
   SPARK_URL=http://127.0.0.1:8888 bench/decode_bench.py $k 5 400                              # greedy, thinking off
   SPARK_URL=http://127.0.0.1:8888 bench/decode_bench.py $k 5 400 --temperature 1 --thinking   # T 1, thinking on

@@ -4,9 +4,10 @@
 
 1. **`spark.env`** – 部署相关：路径、节点、网络、端口（本页）。
 2. **引擎开关** – 引擎读取的环境变量。GLM 的调优取值位于
-   `engine-rs/profiles/glm.env`（[完整说明](glm-switches.zh-CN.md)）；Qwen 和 DeepSeek 的默认值编译在程序中
-   （[Qwen 说明](qwen-switches.zh-CN.md)、[DeepSeek 设置](ds41.zh-CN.md#5-设置)）。任何一项都可以在 `spark.env` 中覆盖。
-3. **前端选项** – `openai_server.py` / `qwen_server.py` / `ds41_server.py` 的命令行参数，由启动脚本设置。
+   `engine-rs/profiles/glm.env`（[完整说明](glm-switches.zh-CN.md)）；Qwen、Qwen4 和 DeepSeek 的默认值编译在程序中
+   （[Qwen 说明](qwen-switches.zh-CN.md)、[Qwen4 说明](qwen4-switches.zh-CN.md)、[DeepSeek 设置](ds41.zh-CN.md#5-设置)）。
+   任何一项都可以在 `spark.env` 中覆盖。
+3. **前端选项** – `openai_server.py` / `qwen_server.py` / `qwen4_server.py` / `ds41_server.py` 的命令行参数，由启动脚本设置。
 
 ## spark.env
 
@@ -43,6 +44,11 @@
 | `QWEN_PCACHE`、`QWEN_PCACHE_DIR` | 关、`/tmp/qwen38-prefix-cache` | Qwen NVMe 持久前缀缓存（镜像 `GLM53_PCACHE`）：prompt 命中盘上已缓存的边界检查点时从盘恢复，省去重新 prefill。 |
 | `QWEN_VISION` | `1` | 加载视觉塔（约 0.5 GB）并接受图像/视频；`0` = 仅文本。 |
 | `QWEN_MEMGUARD_GIB` | `8` | 当 `MemAvailable` 低于该 GiB 数时，Qwen 启动脚本会停止引擎。 |
+| `QWEN4_MODEL` | `/models/Qwen4-35B-A3B-NVFP4` | Qwen4-35B-A3B NVFP4 checkpoint 目录。 |
+| `QWEN4_DFLASH_MODEL` | `/models/Qwen4-35B-A3B-Dflash2` | DFlash2 草稿模型目录；`none` = 不做推测解码。 |
+| `QWEN4_SERVED_NAME` | `qwen4-35b-a3b` | API 返回的模型名。 |
+| `QWEN4_MEMGUARD_GIB` | `8` | 当 `MemAvailable` 低于该 GiB 数时，Qwen4 启动脚本会停止引擎（`0` = 关闭）。 |
+| `QWEN4_DEFAULT_TEMPERATURE`、`QWEN4_DEFAULT_TOP_P`、`QWEN4_DEFAULT_TOP_K` | `1.0`、`0.95`、`20` | 请求未给出时 Qwen4 使用的采样参数。 |
 | `SPARK_COMPACT` | `1` | GLM 或 DeepSeek 启动后执行一次主机内存规整（每个节点）（避免统一内存上的页迁移卡顿）。 |
 | `GLM53_HOST_REGISTER` | `1` | pinned 主机暂存缓冲使用匿名页 + `cudaHostRegister`（内核内存规整从不隔离）；`0` = `cudaHostAlloc`。两个模型通用。 |
 | `SPARK_MIN_FREE_GIB` | `100` | 切换模型时，`start.sh` 会等到空闲内存达到该值。 |
@@ -63,13 +69,20 @@
 | `QWEN_SERVE_RESERVE` | Qwen | `32768` | 每个请求预先预留的 token 数；区间在 decode 过程中增长。 |
 | `QWEN_SERVE_CKPT`、`QWEN_SERVE_CKPT_MIN` | Qwen | 开启、`1024` | 对至少达到该 token 数的提示词，在最后一条消息边界处保存提示词检查点（多轮后续请求更快）。 |
 | `QWEN_MTP` | Qwen | 开启 | 原生 MTP 草稿（`0` = 普通解码）。 |
+| `QWEN4_DFLASH_K` | Qwen4 | `3` | 每轮 DFlash2 草稿数（0–7；`0` = 普通解码）。 |
+| `QWEN4_DENSE_MODE` | Qwen4 | `mixed` | 稠密线性层的 decode 精度：`mixed`（NVFP4 + FP8）、`fp8` 或 `bf16`（checkpoint 原精度，更慢）。 |
+| `QWEN4_KV_TOKENS` | Qwen4 | `262144` | 以 token 计的 KV 池大小，平均分给各存储；只有一个存储时也就是最长上下文。 |
+| `QWEN4_SERVE_STORES` | Qwen4 | `1` | 保留对话以复用前缀的序列存储数（1–4）；请求仍然逐个运行。 |
+| `QWEN4_SERVE_CKPT`、`QWEN4_SERVE_CKPT_MIN` | Qwen4 | 开启、`256` | 对至少达到该 token 数的提示词，在最后一条消息边界处保存提示词检查点。 |
 
-全部开关及其取值和精度等级见 [glm-switches.zh-CN.md](glm-switches.zh-CN.md) 和 [qwen-switches.zh-CN.md](qwen-switches.zh-CN.md)。
+全部开关及其取值和精度等级见 [glm-switches.zh-CN.md](glm-switches.zh-CN.md)、[qwen-switches.zh-CN.md](qwen-switches.zh-CN.md) 和
+[qwen4-switches.zh-CN.md](qwen4-switches.zh-CN.md)。
 其中大多数用于在参考路径和优化内核之间切换，保留下来是为了做 A/B 测试；发布的取值是实测最优值。
 
 ## 前端选项
 
-由 `start-glm.sh` / `start-qwen.sh` 设置；如需修改请编辑这些脚本。
+由 `start-glm.sh` / `start-qwen.sh` / `start-qwen4.sh` 设置；如需修改请编辑这些脚本。Qwen4 前端只处理文本（`--vision off`），
+`--max-model-len` 取自引擎。
 
 | 选项 | 默认值 | 含义 |
 | --- | --- | --- |
@@ -89,5 +102,5 @@
 
 请求参数：`temperature`（0 = 贪心；采样为精确投机采样）、`seed`、`max_tokens` /
 `max_completion_tokens`、`stop`、`stop_token_ids`、`stream`、`stream_options.include_usage`、`tools` / `tool_choice`、
-`chat_template_kwargs`（例如 `{"enable_thinking": false}`）、`reasoning_effort`（Qwen）。`top_p`、`top_k` 和各类惩罚参数
-会被接受，但不生效。
+`chat_template_kwargs`（例如 `{"enable_thinking": false}`）、`reasoning_effort`（Qwen、Qwen4）。`top_p`、`top_k` 和各类惩罚参数
+会被接受，但不生效；Qwen4 例外，它精确地应用 `top_p` 和 `top_k`（惩罚参数仍然忽略）。

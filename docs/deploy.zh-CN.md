@@ -1,19 +1,19 @@
 # 部署
 
-本页介绍 GLM-5.3-Flash（两节点或三节点）和 Qwen3.8-Flash-Next（单节点）。三节点运行 DeepSeek-V4.1-Flash 有单独的部署方法
+本页介绍 GLM-5.3-Flash（两节点或三节点）、Qwen3.8-Flash-Next 和 Qwen4-35B-A3B（各为单节点）。三节点运行 DeepSeek-V4.1-Flash 有单独的部署方法
 [ds41.zh-CN.md](ds41.zh-CN.md)，它以本页第 1、3、5 节为基础。
 
 ## 1. 硬件与系统
 
-| | GLM-5.3-Flash | Qwen3.8-Flash-Next |
-| --- | --- | --- |
-| 机器 | 2× DGX Spark（GB10），每台 128 GB 统一内存；或 3×（TP3） | 1× DGX Spark |
-| 互连 | 两台 Spark 的两个 ConnectX-7 QSFP 端口直连（2 × 200 Gb/s RoCE） | — |
-| 磁盘 | 每个节点约 170 GB（checkpoint 164 GB + 草稿模型 2.2 GB），两个节点路径相同 | 约 101 GB（含一个运行时从 NVMe 读取的 39 GB n-gram 嵌入表） |
-| 软件 | DGX OS 7 / Ubuntu 24.04 aarch64，支持 CUDA 13 的 NVIDIA 驱动，Python 3.12 | 同左 |
+| | GLM-5.3-Flash | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
+| --- | --- | --- | --- |
+| 机器 | 2× DGX Spark（GB10），每台 128 GB 统一内存；或 3×（TP3） | 1× DGX Spark | 1× GB10 级机器（DGX Spark 或 RTX Spark N1X） |
+| 互连 | 两台 Spark 的两个 ConnectX-7 QSFP 端口直连（2 × 200 Gb/s RoCE） | — | — |
+| 磁盘 | 每个节点约 170 GB（checkpoint 164 GB + 草稿模型 2.2 GB），两个节点路径相同 | 约 101 GB（含一个运行时从 NVMe 读取的 39 GB n-gram 嵌入表） | 约 45 GB（checkpoint 44 GB，含运行时从 NVMe 读取的 FP8 n-gram 嵌入表，+ 草稿模型 0.75 GB） |
+| 软件 | DGX OS 7 / Ubuntu 24.04 aarch64，支持 CUDA 13 的 NVIDIA 驱动，Python 3.12 | 同左 | 同左；只在 Linux 下的 RTX Spark N1X 上测试过（驱动 620.73.04，CUDA 13.4），没有在 DGX OS 上跑过 |
 
 两个模型都会占用 128 GB 中的大部分：每台机器同一时间只运行一个模型，GPU 上不要运行其他任务。引擎在启动时根据空闲内存确定
-KV 缓存大小；服务期间请保持至少 8 GB `MemAvailable`（GB10 的内存与 CPU 共享，耗尽可能导致机器卡死）。Qwen 启动脚本内置内存保护（`QWEN_MEMGUARD_GIB`，默认 8）。
+KV 缓存大小；服务期间请保持至少 8 GB `MemAvailable`（GB10 的内存与 CPU 共享，耗尽可能导致机器卡死）。Qwen 和 Qwen4 的启动脚本内置内存保护（`QWEN_MEMGUARD_GIB` / `QWEN4_MEMGUARD_GIB`，默认 8）。
 
 推荐的主机设置（所有节点）：关闭主动内存规整（proactive compaction）和水位线提升（watermark boosting）。两者都会让
 `kcompactd` 在内存碎片化的节点上成批扫描内存，在统一内存上导致 decode 一次变慢数秒（开着 watermark boosting 时，一台运行了
@@ -74,9 +74,11 @@ python3.12 -m venv .venv
 ```bash
 PATH=/opt/spark-engine/.venv/bin:$PATH /opt/spark-engine/scripts/download-models.sh glm /models    # both nodes
 PATH=/opt/spark-engine/.venv/bin:$PATH /opt/spark-engine/scripts/download-models.sh qwen /models
+PATH=/opt/spark-engine/.venv/bin:$PATH /opt/spark-engine/scripts/download-models.sh qwen4 /models
 ```
 
-脚本固定了引擎测试时使用的版本（revision）。DFlash2 草稿模型的许可证为 CC BY-NC-ND 4.0（仅限非商业用途）。
+脚本固定了引擎测试时使用的版本（revision）。GLM 的 DFlash2 草稿模型的许可证为 CC BY-NC-ND 4.0（仅限非商业用途）；
+Qwen4 草稿模型的仓库没有声明许可证（见 [THIRD_PARTY.md](../THIRD_PARTY.md)）。
 
 ## 5. 设置
 
@@ -94,7 +96,8 @@ engine-rs/serve/start.sh glm      # on node A; about a minute (loading 82 GB per
 engine-rs/serve/start.sh glm3     # GLM over three nodes
 engine-rs/serve/start.sh ds41     # DeepSeek-V4.1-Flash over three nodes (ds41.md)
 engine-rs/serve/start.sh qwen     # one node; about 50 s
-engine-rs/serve/start.sh status   # glm | ds41 | qwen | none
+engine-rs/serve/start.sh qwen4    # one node; about 25 s
+engine-rs/serve/start.sh status   # glm | ds41 | qwen | qwen4 | none
 engine-rs/serve/start.sh stop
 ```
 
@@ -108,11 +111,13 @@ curl http://<node-A>:8888/v1/chat/completions -H 'Content-Type: application/json
 ```
 
 思考：两个模型默认都会思考。可在单个请求中用 `"chat_template_kwargs": {"enable_thinking": false}` 关闭；
-Qwen 还接受 `"reasoning_effort": "none" | "low" | "medium" | "high"`。图像：在消息内容中放入 `{"type": "image_url",
-"image_url": {"url": "https://... or data:image/png;base64,..."}}`；视频：`"type": "video_url"`。
+Qwen 还接受 `"reasoning_effort": "none" | "low" | "medium" | "high"`，Qwen4 接受 `"none" | "low" | "medium" | "high" |
+"xhigh"`。图像：在消息内容中放入 `{"type": "image_url", "image_url": {"url": "https://... or data:image/png;base64,..."}}`；
+视频：`"type": "video_url"`（Qwen4 只处理文本，不支持）。
 
 日志：`/tmp/spark-glm-rank0.log`、`/tmp/spark-glm-rank<r>.log`（在各工作节点上）、`/tmp/spark-glm-front.log`、
-`/tmp/spark-qwen-engine.log`、`/tmp/spark-qwen-front.log`。Prometheus 指标：`GET /metrics`。
+`/tmp/spark-qwen-engine.log`、`/tmp/spark-qwen-front.log`、`/tmp/spark-qwen4-engine.log`、`/tmp/spark-qwen4-front.log`。
+Prometheus 指标：`GET /metrics`。
 
 ## 7. 故障排查
 
@@ -123,7 +128,7 @@ Qwen 还接受 `"reasoning_effort": "none" | "low" | "medium" | "high"`。图像
 | TP3 下 rank 0 一直等待 | 检查 `SPARK_MASTER_ADDRS`（各 rank 经自己直连链路看到的 rank 0 地址），以及每对节点是否共享一个 RoCE 子网。 |
 | `QP ... transition to RTR failed` | 旧版本把 RDMA path MTU 写死为 4096；v0.3.11 起按端口 active MTU 协商。直连口设 MTU 9000 可获得完整速度（`ibv_devinfo` 的 `active_mtu` 为 4096）。 |
 | `rank 0 exited` 并伴有 NCCL 错误 | 检查互连网络地址、`NCCL_SOCKET_IFNAME`、`NCCL_IB_HCA`、`ibv_devinfo` 端口状态，以及 rank 1 是否已启动（节点 B 上的 `/tmp/spark-glm-rank1.log`）。 |
-| 启动时内存不足 | 有其他进程占用 GPU 内存，或另一个模型仍在释放内存：执行 `start.sh stop`，等待后再启动。调低 `GLM_KV_TOKENS`（或 `QWEN_KV_TOKENS`）以缩小 KV 池。 |
+| 启动时内存不足 | 有其他进程占用 GPU 内存，或另一个模型仍在释放内存：执行 `start.sh stop`，等待后再启动。调低 `GLM_KV_TOKENS`（或 `QWEN_KV_TOKENS`、`QWEN4_KV_TOKENS`）以缩小 KV 池。 |
 | 找不到 `libexllamav3_ext.so` / `libtorch_cuda.so` | 在 `SPARK_PYTHON` 指向装有 torch 2.13 cu130 的环境时 source `scripts/env.sh`。 |
 | 前端返回 503 | 引擎仍在加载；等待引擎日志中出现 `ready`。 |
 | 图像/视频请求失败 | Python 环境中缺少 `pillow` / `av`，或视觉功能已关闭（`QWEN_VISION=0`、`GLM53_VISION=0`）。 |

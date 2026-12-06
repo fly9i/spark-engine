@@ -1,7 +1,8 @@
 # 引擎工作原理
 
-spark-engine 是一个 Rust 程序（`spark-engine`），包含三条模型路径：`serve` 在两台或三台 DGX Spark 上运行 GLM-5.3-Flash，
-`ds41-serve` 在三台上运行 DeepSeek-V4.1-Flash，`qwen-serve` 在一台上运行 Qwen3.8-Flash-Next。运行哪个模型、用几个节点、
+spark-engine 是一个 Rust 程序（`spark-engine`），包含四条模型路径：`serve` 在两台或三台 DGX Spark 上运行 GLM-5.3-Flash，
+`ds41-serve` 在三台上运行 DeepSeek-V4.1-Flash，`qwen-serve` 和 `qwen4-serve` 分别在一台上运行 Qwen3.8-Flash-Next 和
+Qwen4-35B-A3B（Qwen4 面向任意 GB10 级机器，只在 RTX Spark N1X 上测试过，没有在 DGX Spark 上跑过）。运行哪个模型、用几个节点、
 开哪些开关都只由配置决定（启动脚本、profile、`spark.env`），从不分别构建。每条路径前面各有一个 Python 进程，负责提供 OpenAI API，处理分词、
 聊天模板、推理内容解析、工具调用解析和媒体解码，并通过 Unix socket 与引擎通信。
 
@@ -18,7 +19,8 @@ spark-engine 是一个 Rust 程序（`spark-engine`），包含三条模型路�
 
 默认配置中的有损选择：FP8 KV 缓存（GLM 和 Qwen）；GLM 的 decode 稠密权重使用 Q8（int8，每 128 个输入一个 FP32 scale，
 相对误差约 0.7 %）；checkpoint 自身的 EXL3 量化。DeepSeek 按规定运行官方 checkpoint 的格式（MXFP4 专家、FP8 权重和 KV、
-FP4 压缩 KV）。
+FP4 压缩 KV）。Qwen4 保留 checkpoint 的 NVFP4 专家和 FP8 n-gram 表，KV 用 FP8 存储，稠密层在 decode 时使用加载时生成的
+NVFP4 / FP8 副本（`QWEN4_DENSE_MODE`）；prefill 时稠密层用 BF16。
 
 ## 共享内核
 
@@ -106,6 +108,31 @@ top-10 MoE，4 流 hyper-connection，来自 39 GB 表的逐层 n-gram 嵌入（
   重新 prefill。`max_tokens` 预先最多预留 32K token；序列的 KV 区间在 decode 过程中原地增长或迁移。
 - **视觉。** 图像（每张最多 16,384 token）和视频（2 fps，最多 768 帧）由引擎内的 ViT 处理，使用交错的多模态 RoPE 位置。
 - **推理等级。** `reasoning_effort` 将 none / low / medium / high 映射到聊天模板的思考模式。
+
+## Qwen4-35B-A3B（单节点）
+
+支持的架构：40 层，其中 30 层门控 DeltaNet 线性注意力、10 层稀疏注意力（QSA，每 4 层一层：16 个 query 头和 2 个 KV 头，
+头维度 256，由学习得到的索引器从每 4 个 token 池化成的组中选出前 512 组），带门控共享专家的 256 专家 top-8 MoE，4 流
+hyper-connection，以及第 1 层的 n-gram 嵌入（PLE），其 FP8 表保持内存映射。checkpoint 为 RadixArk 的 NVFP4 版本（路由专家
+NVFP4，PLE 表 FP8，其余 BF16）。checkpoint 中的 MTP 头和视觉塔不加载：这条路径只处理文本。
+
+- **内核**（`shim/qwen4_*.cu`）。decode 和 verify 的行（最多 16 行）走确定性 GEMV，读取 NVFP4、FP8 或 BF16 权重，激活为
+  FP32，其中包括分组的 NVFP4 MoE GEMV。prefill 用 cuBLAS 以 BF16 计算稠密层，MoE 走 sm_121a 的块缩放 FP4 张量核 MMA
+  （`mxf4nvf4`，激活按行量化为 NVFP4）；每个 token 的专家按槽位顺序求和，所以 prefill 也是确定性的。prefill 按层优先，
+  以 8,192 token 为一个宏块（每个宏块把所有专家读一遍），子块 4,096 行。GDN 内核沿用 Qwen3.8 的实现（`qwen_gdn.cu`），
+  改为本模型的 32 个 value 头；QSA、hyper-connection 和 PLE 内核是本模型专用的。
+- **稠密层 decode 精度**（`QWEN4_DENSE_MODE=mixed`）：GDN 投影和共享专家用 NVFP4；注意力、索引器、hyper-connection 混合、
+  PLE 投影和 `lm_head` 用逐行 FP8；router 和各门控用 BF16。与 BF16 稠密层相比的 decode logits：KL 0.200，top-1 一致率
+  0.866（仅把 BF16 decode 的激活舍入到 BF16 就有 0.113 / 0.912）。
+- **投机解码。** DFlash2 草稿模型（5 层滑动窗口，块大小 8）以目标模型 5 个层的注意力混合输入为条件，每轮通过目标
+  `lm_head` 的 NVFP4 副本生成 `QWEN4_DFLASH_K` = 3 个草稿。一轮由一个 CUDA 图完成：验证锚点和草稿、在设备上采样和接受、
+  提交被接受的行（GDN 部分在下一次 verify 中应用）、把它们送入草稿模型并提出下一批草稿。temperature、`top_k` 和 `top_p`
+  采样都是精确的：草稿按过滤后的目标分布做拒绝采样来验证。
+- **服务。** 同一时间只运行一个序列；请求按到达顺序排队，长 prefill 按 8,192 token 分段进行，其间响应取消和统计请求。
+  KV 池默认 262,144 token（2.7 GiB，FP8）。最多 4 个存储让对话保持热状态；每个存储在其提示词的最后一条消息边界处保存
+  检查点，后续轮次只需 prefill 新消息。提示词由 checkpoint 自带的 `encoding_qwen4.py` 生成，消息文本中的控制 token
+  保持为普通文本；工具调用沿用 Qwen3.8 的格式；`reasoning_effort` 支持 none / low / medium / high / xhigh。开关说明：
+  [qwen4-switches.zh-CN.md](qwen4-switches.zh-CN.md)。
 
 ## GB10 上的内存
 

@@ -1,20 +1,20 @@
 # Deployment
 
-This page covers GLM-5.3-Flash (two or three nodes) and Qwen3.8-Flash-Next (one node). DeepSeek-V4.1-Flash on three
+This page covers GLM-5.3-Flash (two or three nodes), Qwen3.8-Flash-Next and Qwen4-35B-A3B (one node each). DeepSeek-V4.1-Flash on three
 nodes has its own recipe, [ds41.md](ds41.md), which builds on sections 1, 3 and 5 here.
 
 ## 1. Hardware and system
 
-| | GLM-5.3-Flash | Qwen3.8-Flash-Next |
-| --- | --- | --- |
-| Machines | 2× DGX Spark (GB10), each 128 GB unified memory; or 3× (TP3) | 1× DGX Spark |
-| Interconnect | the two ConnectX-7 QSFP ports cabled directly between the Sparks (2 × 200 Gb/s RoCE) | — |
-| Disk | ~170 GB per node (checkpoint 164 GB + drafter 2.2 GB), same path on both nodes | ~101 GB (includes a 39 GB n-gram embedding table read from NVMe at run time) |
-| Software | DGX OS 7 / Ubuntu 24.04 aarch64, NVIDIA driver with CUDA 13 support, Python 3.12 | same |
+| | GLM-5.3-Flash | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
+| --- | --- | --- | --- |
+| Machines | 2× DGX Spark (GB10), each 128 GB unified memory; or 3× (TP3) | 1× DGX Spark | 1× GB10-class machine (DGX Spark or RTX Spark N1X) |
+| Interconnect | the two ConnectX-7 QSFP ports cabled directly between the Sparks (2 × 200 Gb/s RoCE) | — | — |
+| Disk | ~170 GB per node (checkpoint 164 GB + drafter 2.2 GB), same path on both nodes | ~101 GB (includes a 39 GB n-gram embedding table read from NVMe at run time) | ~45 GB (checkpoint 44 GB, including the FP8 n-gram embedding table read from NVMe at run time, + drafter 0.75 GB) |
+| Software | DGX OS 7 / Ubuntu 24.04 aarch64, NVIDIA driver with CUDA 13 support, Python 3.12 | same | same; tested only on an RTX Spark N1X under Linux (driver 620.73.04, CUDA 13.4), not on DGX OS |
 
 Both models use most of the 128 GB: run one model at a time per machine, and nothing else on the GPU. The engine sizes its
 KV cache from free memory at start-up; keep at least 8 GB `MemAvailable` while serving (GB10 memory is shared with the
-CPU, and exhausting it can hang the machine). The Qwen launcher includes a memory guard (`QWEN_MEMGUARD_GIB`, default 8).
+CPU, and exhausting it can hang the machine). The Qwen and Qwen4 launchers include a memory guard (`QWEN_MEMGUARD_GIB` / `QWEN4_MEMGUARD_GIB`, default 8).
 
 Recommended host settings (all nodes): disable proactive compaction and watermark boosting. Both make `kcompactd`
 scan memory in bursts on a fragmented node; on unified memory that stalls decoding for seconds at a time (with
@@ -85,10 +85,11 @@ nothing.
 ```bash
 PATH=/opt/spark-engine/.venv/bin:$PATH /opt/spark-engine/scripts/download-models.sh glm /models    # both nodes
 PATH=/opt/spark-engine/.venv/bin:$PATH /opt/spark-engine/scripts/download-models.sh qwen /models
+PATH=/opt/spark-engine/.venv/bin:$PATH /opt/spark-engine/scripts/download-models.sh qwen4 /models
 ```
 
-The script pins the revisions the engine was tested with. The DFlash2 drafter is licensed CC BY-NC-ND 4.0
-(non-commercial use only).
+The script pins the revisions the engine was tested with. GLM's DFlash2 drafter is licensed CC BY-NC-ND 4.0
+(non-commercial use only). The Qwen4 drafter's repository states no license (see [THIRD_PARTY.md](../THIRD_PARTY.md)).
 
 ## 5. Settings
 
@@ -107,7 +108,8 @@ engine-rs/serve/start.sh glm      # on node A; about a minute (loading 82 GB per
 engine-rs/serve/start.sh glm3     # GLM over three nodes
 engine-rs/serve/start.sh ds41     # DeepSeek-V4.1-Flash over three nodes (ds41.md)
 engine-rs/serve/start.sh qwen     # one node; about 50 s
-engine-rs/serve/start.sh status   # glm | ds41 | qwen | none
+engine-rs/serve/start.sh qwen4    # one node; about 25 s
+engine-rs/serve/start.sh status   # glm | ds41 | qwen | qwen4 | none
 engine-rs/serve/start.sh stop
 ```
 
@@ -122,11 +124,13 @@ curl http://<node-A>:8888/v1/chat/completions -H 'Content-Type: application/json
 ```
 
 Thinking: both models think by default. Turn it off per request with `"chat_template_kwargs": {"enable_thinking": false}`;
-Qwen also accepts `"reasoning_effort": "none" | "low" | "medium" | "high"`. Images: put `{"type": "image_url",
-"image_url": {"url": "https://... or data:image/png;base64,..."}}` in the message content; videos: `"type": "video_url"`.
+Qwen also accepts `"reasoning_effort": "none" | "low" | "medium" | "high"`, Qwen4 `"none" | "low" | "medium" | "high" |
+"xhigh"`. Images: put `{"type": "image_url", "image_url": {"url": "https://... or data:image/png;base64,..."}}` in the
+message content; videos: `"type": "video_url"` (not Qwen4, which serves text only).
 
 Logs: `/tmp/spark-glm-rank0.log`, `/tmp/spark-glm-rank<r>.log` (on the worker nodes), `/tmp/spark-glm-front.log`,
-`/tmp/spark-qwen-engine.log`, `/tmp/spark-qwen-front.log`. Prometheus metrics: `GET /metrics`.
+`/tmp/spark-qwen-engine.log`, `/tmp/spark-qwen-front.log`, `/tmp/spark-qwen4-engine.log`, `/tmp/spark-qwen4-front.log`.
+Prometheus metrics: `GET /metrics`.
 
 ## 7. Troubleshooting
 
@@ -137,7 +141,7 @@ Logs: `/tmp/spark-glm-rank0.log`, `/tmp/spark-glm-rank<r>.log` (on the worker no
 | rank 0 waits forever under TP3 | Check `SPARK_MASTER_ADDRS` (rank 0's address as seen from each rank over its direct link) and that every node pair shares a RoCE subnet. |
 | `QP ... transition to RTR failed` | Older releases fixed the RDMA path MTU at 4096; since v0.3.11 it follows the ports' active MTU. Use MTU 9000 on the direct links for full speed (`ibv_devinfo` `active_mtu` 4096). |
 | `rank 0 exited` with NCCL errors | Check the fabric addresses, `NCCL_SOCKET_IFNAME`, `NCCL_IB_HCA`, `ibv_devinfo` port state, and that rank 1 started (`/tmp/spark-glm-rank1.log` on node B). |
-| Out of memory at start | Another process holds GPU memory, or the other model is still releasing memory: `start.sh stop`, wait, start again. Lower `GLM_KV_TOKENS` (or `QWEN_KV_TOKENS`) to shrink the KV pool. |
+| Out of memory at start | Another process holds GPU memory, or the other model is still releasing memory: `start.sh stop`, wait, start again. Lower `GLM_KV_TOKENS` (or `QWEN_KV_TOKENS`, `QWEN4_KV_TOKENS`) to shrink the KV pool. |
 | `libexllamav3_ext.so` / `libtorch_cuda.so` not found | Source `scripts/env.sh` with `SPARK_PYTHON` pointing at the environment that has torch 2.13 cu130. |
 | Front end returns 503 | The engine is still loading; wait for `ready` in the engine log. |
 | Image/video requests fail | `pillow` / `av` missing in the Python environment, or vision disabled (`QWEN_VISION=0`, `GLM53_VISION=0`). |

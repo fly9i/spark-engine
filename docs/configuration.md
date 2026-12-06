@@ -4,9 +4,11 @@ Three layers of settings:
 
 1. **`spark.env`** – deployment: paths, nodes, network, port (this page).
 2. **Engine switches** – environment variables read by the engine. GLM's tuned values live in
-   `engine-rs/profiles/glm.env` ([full reference](glm-switches.md)); Qwen's and DeepSeek's defaults are compiled in
-   ([Qwen reference](qwen-switches.md), [DeepSeek settings](ds41.md#5-settings)). Any of them can be overridden in `spark.env`.
-3. **Front-end options** – command-line flags of `openai_server.py` / `qwen_server.py` / `ds41_server.py`, set by the start scripts.
+   `engine-rs/profiles/glm.env` ([full reference](glm-switches.md)); Qwen's, Qwen4's and DeepSeek's defaults are
+   compiled in ([Qwen reference](qwen-switches.md), [Qwen4 reference](qwen4-switches.md),
+   [DeepSeek settings](ds41.md#5-settings)). Any of them can be overridden in `spark.env`.
+3. **Front-end options** – command-line flags of `openai_server.py` / `qwen_server.py` / `qwen4_server.py` /
+   `ds41_server.py`, set by the start scripts.
 
 ## spark.env
 
@@ -43,6 +45,11 @@ Three layers of settings:
 | `QWEN_PCACHE`, `QWEN_PCACHE_DIR` | off, `/tmp/qwen38-prefix-cache` | Qwen persistent prefix cache on NVMe (mirrors `GLM53_PCACHE`): a prompt extending a cached boundary checkpoint restores it from disk instead of re-prefilling. |
 | `QWEN_VISION` | `1` | Load the vision tower (about 0.5 GB) and accept images/videos; `0` = text only. |
 | `QWEN_MEMGUARD_GIB` | `8` | The Qwen launcher stops the engine if `MemAvailable` drops below this many GiB. |
+| `QWEN4_MODEL` | `/models/Qwen4-35B-A3B-NVFP4` | Qwen4-35B-A3B NVFP4 checkpoint directory. |
+| `QWEN4_DFLASH_MODEL` | `/models/Qwen4-35B-A3B-Dflash2` | DFlash2 drafter directory; `none` = no speculative decoding. |
+| `QWEN4_SERVED_NAME` | `qwen4-35b-a3b` | Model name reported by the API. |
+| `QWEN4_MEMGUARD_GIB` | `8` | The Qwen4 launcher stops the engine if `MemAvailable` drops below this many GiB (`0` = off). |
+| `QWEN4_DEFAULT_TEMPERATURE`, `QWEN4_DEFAULT_TOP_P`, `QWEN4_DEFAULT_TOP_K` | `1.0`, `0.95`, `20` | Qwen4 sampling defaults for requests that omit them. |
 | `SPARK_COMPACT` | `1` | Compact host memory once after GLM or DeepSeek starts (every node) (avoids page-migration stalls on unified memory). |
 | `GLM53_HOST_REGISTER` | `1` | Pinned host staging buffers as anonymous pages + `cudaHostRegister` (kernel compaction never isolates them); `0` = `cudaHostAlloc`. Both models. |
 | `SPARK_MIN_FREE_GIB` | `100` | When switching models, `start.sh` waits until this much memory is free. |
@@ -63,14 +70,20 @@ Three layers of settings:
 | `QWEN_SERVE_RESERVE` | Qwen | `32768` | Tokens reserved per request up front; the range grows while decoding. |
 | `QWEN_SERVE_CKPT`, `QWEN_SERVE_CKPT_MIN` | Qwen | on, `1024` | Prompt checkpoint at the last message boundary (fast multi-turn follow-ups) for prompts of at least this many tokens. |
 | `QWEN_MTP` | Qwen | on | Native MTP drafting (`0` = plain decoding). |
+| `QWEN4_DFLASH_K` | Qwen4 | `3` | DFlash2 drafts per round (0–7; `0` = plain decoding). |
+| `QWEN4_DENSE_MODE` | Qwen4 | `mixed` | Decode precision of the dense linears: `mixed` (NVFP4 + FP8), `fp8` or `bf16` (the checkpoint's precision, slower). |
+| `QWEN4_KV_TOKENS` | Qwen4 | `262144` | KV pool size in tokens, split over the stores; also the longest context with one store. |
+| `QWEN4_SERVE_STORES` | Qwen4 | `1` | Sequence stores (1–4) that keep conversations for prefix reuse; requests still run one at a time. |
+| `QWEN4_SERVE_CKPT`, `QWEN4_SERVE_CKPT_MIN` | Qwen4 | on, `256` | Prompt checkpoint at the last message boundary for prompts of at least this many tokens. |
 
-See [glm-switches.md](glm-switches.md) and [qwen-switches.md](qwen-switches.md) for every switch with its value and
+See [glm-switches.md](glm-switches.md), [qwen-switches.md](qwen-switches.md) and [qwen4-switches.md](qwen4-switches.md) for every switch with its value and
 precision class. Most of them select between a reference path and an optimized kernel and are kept for A/B testing; the
 shipped values are the measured best.
 
 ## Front-end options
 
-Set by `start-glm.sh` / `start-qwen.sh`; edit the scripts to change them.
+Set by `start-glm.sh` / `start-qwen.sh` / `start-qwen4.sh`; edit the scripts to change them. The Qwen4 front end runs
+text only (`--vision off`) and gets `--max-model-len` from the engine.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -90,5 +103,6 @@ CPU on 8,000-token outputs. `GLM53_TEXTSTREAM_FULL=1` in `spark.env` restores th
 
 Request parameters: `temperature` (0 = greedy; sampling is exact speculative sampling), `seed`, `max_tokens` /
 `max_completion_tokens`, `stop`, `stop_token_ids`, `stream`, `stream_options.include_usage`, `tools` / `tool_choice`,
-`chat_template_kwargs` (e.g. `{"enable_thinking": false}`), `reasoning_effort` (Qwen). `top_p`, `top_k` and penalties are
-accepted but not applied.
+`chat_template_kwargs` (e.g. `{"enable_thinking": false}`), `reasoning_effort` (Qwen, Qwen4). `top_p`, `top_k` and
+penalties are accepted but not applied, except on Qwen4, which applies `top_p` and `top_k` exactly (penalties are
+still ignored).

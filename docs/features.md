@@ -1,7 +1,8 @@
 # How the engine works
 
-spark-engine is one Rust program (`spark-engine`) with three model paths: `serve` runs GLM-5.3-Flash on two or three
-DGX Sparks, `ds41-serve` runs DeepSeek-V4.1-Flash on three, `qwen-serve` runs Qwen3.8-Flash-Next on one. Which model,
+spark-engine is one Rust program (`spark-engine`) with four model paths: `serve` runs GLM-5.3-Flash on two or three
+DGX Sparks, `ds41-serve` runs DeepSeek-V4.1-Flash on three, `qwen-serve` runs Qwen3.8-Flash-Next and `qwen4-serve`
+Qwen4-35B-A3B on one (Qwen4: any GB10-class machine; tested on an RTX Spark N1X, not on a DGX Spark). Which model,
 how many nodes and which switches are configuration only (start scripts, profiles, `spark.env`), never separate builds. A Python process in front of each speaks the OpenAI API, owns tokenization,
 chat templates, reasoning parsing, tool-call parsing and media decoding, and talks to the engine over a Unix socket.
 
@@ -18,7 +19,9 @@ Every optimization is classified, and the classification decides how it is teste
 
 The lossy choices in the default configuration: FP8 KV cache (GLM and Qwen); Q8 dense decode weights for GLM (int8 with
 one FP32 scale per 128 inputs, about 0.7 % relative error); the checkpoints' own EXL3 quantization. DeepSeek runs the official checkpoint's formats
-(MXFP4 experts, FP8 weights and KV, FP4 compressed KV) as specified.
+(MXFP4 experts, FP8 weights and KV, FP4 compressed KV) as specified. Qwen4 keeps the checkpoint's NVFP4 experts and FP8
+n-gram table, stores its KV in FP8 and decodes the dense layers from NVFP4 / FP8 copies made at load
+(`QWEN4_DENSE_MODE`); its prefill runs the dense layers in BF16.
 
 ## Shared kernels
 
@@ -129,6 +132,37 @@ embeddings (PLE) from a 39 GB table, an MTP head, and a ViT vision tower.
 - **Vision.** Images (up to 16,384 tokens each) and video (2 fps, up to 768 frames) go through the ViT inside the engine,
   with interleaved multimodal RoPE positions.
 - **Reasoning levels.** `reasoning_effort` maps none / low / medium / high to the chat template's thinking modes.
+
+## Qwen4-35B-A3B (one node)
+
+Architecture handled: 40 layers, 30 gated DeltaNet linear-attention layers and 10 sparse-attention layers (QSA, every
+fourth layer: 16 query heads and 2 KV heads of 256, a learned indexer selecting the top 512 pooled groups of 4 tokens),
+a 256-expert top-8 MoE with a gated shared expert, 4-stream hyper-connections, and an n-gram embedding (PLE) in layer 1
+whose FP8 table stays memory-mapped. Checkpoint: RadixArk's NVFP4 release (routed experts NVFP4, PLE table FP8, the
+rest BF16). The checkpoint's MTP head and vision tower are not loaded: the path serves text.
+
+- **Kernels** (`shim/qwen4_*.cu`). Decode and verify rows (up to 16) run deterministic GEMVs that read NVFP4, FP8 or
+  BF16 weights with FP32 activations, including a grouped NVFP4 MoE GEMV. Prefill runs the dense layers with cuBLAS in
+  BF16 and the MoE on the block-scaled FP4 tensor-core MMA of sm_121a (`mxf4nvf4`, activations quantized to NVFP4 per
+  row); every token's experts are summed in slot order, so prefill is deterministic too. Prefill is layer-major in
+  macro chunks of 8,192 tokens (every chunk streams all experts once) with 4,096-row sub-chunks. The GDN kernels follow
+  the Qwen3.8 ones (`qwen_gdn.cu`) with this model's 32 value heads; QSA, hyper-connection and PLE kernels are its own.
+- **Dense decode precision** (`QWEN4_DENSE_MODE=mixed`): GDN projections and the shared expert in NVFP4; attention, the
+  indexer, the hyper-connection mixes, the PLE projections and `lm_head` in per-row FP8; router and gates in BF16.
+  Decode logits against the BF16 dense layers: KL 0.200, top-1 agreement 0.866 (rounding the activations of the BF16
+  decode to BF16 alone gives 0.113 / 0.912).
+- **Speculative decoding.** The DFlash2 drafter (5 sliding-window layers, block of 8) is conditioned on the mixed
+  attention inputs of five target layers and drafts `QWEN4_DFLASH_K` = 3 tokens per round through an NVFP4 copy of the
+  target's `lm_head`. One CUDA graph runs a round: verify the anchor and drafts, sample and accept on the device, commit
+  the accepted rows (the GDN part is applied inside the next verify), feed them to the drafter and propose the next
+  drafts. Sampling is exact for temperature, `top_k` and `top_p`: drafts are verified by rejection sampling against the
+  filtered target distribution.
+- **Serving.** One sequence at a time; requests queue in arrival order, and a long prefill runs in 8,192-token pieces
+  with cancel and stats requests answered in between. KV pool of 262,144 tokens by default (2.7 GiB, FP8). Up to 4
+  stores keep conversations warm; each keeps a checkpoint at the last message boundary of its prompt, so a follow-up
+  turn prefills only the new message. Prompts come from the checkpoint's own `encoding_qwen4.py`, which keeps control
+  tokens inside message text plain; tool calls use the Qwen3.8 format; `reasoning_effort` none / low / medium / high /
+  xhigh. Switches: [qwen4-switches.md](qwen4-switches.md).
 
 ## Memory on GB10
 
