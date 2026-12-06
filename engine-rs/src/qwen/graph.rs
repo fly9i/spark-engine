@@ -23,25 +23,31 @@ pub struct Decoder { pub k: usize, verify: Verify, commits: Vec<graph::Owned>, m
 
 /// Capture into the memory pool shared by all batch graphs (they replay one after another; every tensor read across
 /// graphs is kept alive by its owner), with one cuBLAS workspace for all graphs.
-fn capture_shared<T>(f: impl FnOnce() -> T) -> (graph::Owned, T) {
+fn capture_shared<T>(f: impl FnOnce() -> T) -> (graph::Owned, T) { capture_in_pool(1, f) }
+
+/// `capture_shared` into the shared pool `key` (qwen: 1, qwen4: 2).
+pub(crate) fn capture_in_pool<T>(key: i64, f: impl FnOnce() -> T) -> (graph::Owned, T) {
     extern "C" { fn rs_graph_begin_pool(key: i64) -> i32; }
-    fn cap<T>(f: impl FnOnce() -> T) -> (graph::Owned, T) {
+    fn cap<T>(key: i64, f: impl FnOnce() -> T) -> (graph::Owned, T) {
         tch::Cuda::synchronize(0);
-        assert_eq!(unsafe { rs_graph_begin_pool(1) }, 0, "graph begin");
+        assert_eq!(unsafe { rs_graph_begin_pool(key) }, 0, "graph begin (pool {key})");
         let out = f();
         graph::end().expect("graph end");
         (graph::Owned::take(), out)
     }
     std::env::set_var("GLM53_GRAPH_SHARED_WS", "1");
-    // a pool whose graphs are all gone cannot be captured into again: one small graph keeps it for the process
-    static KEEPER: std::sync::Once = std::sync::Once::new();
-    KEEPER.call_once(|| {
+    // a pool whose graphs are all gone cannot be captured into again: one small graph keeps each pool for the process
+    static KEPT: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+    let mut kept = KEPT.lock().unwrap();
+    if !kept.contains(&key) {
         let t = Tensor::zeros([1], (Kind::Float, dev()));
-        let (g, ()) = cap(|| { let _ = t.shallow_clone().fill_(1.0); });
+        let (g, ()) = cap(key, || { let _ = t.shallow_clone().fill_(1.0); });
         std::mem::forget(g);
         std::mem::forget(t);
-    });
-    cap(f)
+        kept.push(key);
+    }
+    drop(kept);
+    cap(key, f)
 }
 
 /// (allocated, reserved) bytes of the CUDA caching allocator

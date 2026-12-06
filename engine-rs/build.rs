@@ -80,16 +80,16 @@ fn main() {
     let nv: Vec<String> = ["-O3", "-std=c++17", "-Xcompiler", "-fPIC", "--fmad=false"].iter().map(|s| s.to_string())
         .chain([format!("-gencode=arch=compute_{arch},code=sm_{arch}")]).collect();
     let nvcc = format!("{cuda}/bin/nvcc");
-    let kernels = ["mhc","kda","gemv","latent","fp8","dataflow","kda_conv_chain","kda_correction","dsa_index","draft_selector","draft_conv","shared_gu","rdma_ar","rdma_arn","rdma_big","fp8_big","l2pf","c12","draft_head4","draft_q4","qwen_exl3","qwen_gdn","qwen_qsa","qwen_moe","qwen_hc","qwen_ple","qwen_f16","qwen_q8","glm_moe","ablate","spx","ds41","ds41_moe","ds41_hc","ds41_attn","ds41_ops","ds41_mx"];
+    let kernels = ["mhc","kda","gemv","latent","fp8","dataflow","kda_conv_chain","kda_correction","dsa_index","draft_selector","draft_conv","shared_gu","rdma_ar","rdma_arn","rdma_big","fp8_big","l2pf","c12","draft_head4","draft_q4","qwen_exl3","qwen_gdn","qwen_qsa","qwen_moe","qwen_hc","qwen_ple","qwen_f16","qwen_q8","qwen4_hc","qwen4_ple","qwen4_gdn","qwen4_qsa","qwen4_nvfp4","qwen4_dflash","glm_moe","ablate","spx","ds41","ds41_moe","ds41_hc","ds41_attn","ds41_ops","ds41_mx"];
     let mut jobs: Vec<(String, Vec<String>, String, String)> = Vec::new();
     for src in ["shim/shim.cpp", "shim/lt.cpp", "shim/host_pin.cpp", "shim/vmm.cpp"] {
         jobs.push(("c++".into(), cxx.clone(), src.into(), cached_object(src, &cxx, hh)));
     }
-    // ds41_mx*: the block-scaled tensor-core MMA (mma ... kind::mxf8f6f4.block_scale) needs the arch-specific target (sm_121a)
+    // ds41_mx* and qwen4_nvfp4: block-scaled tensor-core MMA & native fp4/fp8 decode need the arch-specific target (sm_121a)
     let nv_a: Vec<String> = nv.iter().map(|f| if f.starts_with("-gencode") { format!("-gencode=arch=compute_{arch}a,code=sm_{arch}a") } else { f.clone() }).collect();
     for k in kernels {
         let src = format!("shim/{k}.cu");
-        let flags = if k.starts_with("ds41_mx") { &nv_a } else { &nv };
+        let flags = if k.starts_with("ds41_mx") || k == "qwen4_nvfp4" { &nv_a } else { &nv };
         let obj = cached_object(&src, flags, hh);
         jobs.push((nvcc.clone(), flags.clone(), src, obj));
     }

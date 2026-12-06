@@ -6,6 +6,7 @@
 mod pcache_golden;
 mod host_memory;
 mod qwen;
+mod qwen4;
 mod ds41;
 mod pcache;
 mod pcache_core;
@@ -89,6 +90,15 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("census") => census(Path::new(&args[2])),
         Some("qwen-serve") => qwen::serve::serve(Path::new(&args[2]), Path::new(&args[3])),
+        Some("qwen4-serve") => qwen4::serve::serve(Path::new(&args[2]), Path::new(&args[3])),
+        Some("qwen4-gen") => qwen4::model::cli_gen(Path::new(&args[2]), &args[3],
+            args.get(4).and_then(|s| s.parse().ok()).unwrap_or(64)),
+        Some("qwen4-kl") => qwen4::model::cli_kl(Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]),
+            args.get(5).and_then(|s| s.parse().ok()).unwrap_or(384)),
+        Some("qwen4-spec") => qwen4::graph::cli_spec(Path::new(&args[2]), &args[3], &args[4],
+            args.get(5).and_then(|s| s.parse().ok()).unwrap_or(256),
+            args.get(6).and_then(|s| s.parse().ok()).unwrap_or(3),
+            args.get(7).and_then(|s| s.parse().ok()).unwrap_or(0.0)),
         Some("qwen-vision-probe") => qwen::vision::probe(Path::new(&args[2]), &args[3], args[4].parse().unwrap(), args[5].parse().unwrap(),
                                                          args[6].parse().unwrap(), &args[7]),
         Some("qwen-spec") => qwen::probe::spec(Path::new(&args[2]), Path::new(&args[3]),
