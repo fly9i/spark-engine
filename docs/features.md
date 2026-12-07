@@ -130,6 +130,30 @@ embeddings (PLE) from a 39 GB table, an MTP head, and a ViT vision tower.
   with interleaved multimodal RoPE positions.
 - **Reasoning levels.** `reasoning_effort` maps none / low / medium / high to the chat template's thinking modes.
 
+## Qwen4-35B-A3B (one node)
+
+Qwen4-35B-A3B is the same architecture as Qwen3.8-Flash-Next at another size, so it runs on the same forward pass: the
+Qwen kernels are templated over the model dimensions (`shim/qwen_dims.cuh`; the Qwen3.8 instantiation is the code from
+before). Setup and numbers: [qwen4.md](qwen4.md).
+
+- **Official FP8 weights.** Routed experts and n-gram tables stay FP8 with 128×128 block scales (`shim/fp8_b128.cu`);
+  the BF16 trunk decodes through lossless C12 copies in grouped GEMVs (several projections per launch, K-sliced), and
+  prefills layer-major through BF16 / FP8 grouped tensor-core GEMMs. CUDA graphs cover 1–64 rows.
+- **Output head.** Verify and decode rows that need only their top-k candidates use an FP8 coarse head plus exact
+  rescoring of 1024 candidates with a certificate; rows without a certificate fall back to the exact head (outputs
+  unchanged).
+- **Sampling** (`shim/sampling.cu`): penalties, temperature, top_k, top_p and min_p in the engine, the same tokens per
+  seed with and without speculation; MTP drafts over a Qwen4 draft sub-vocabulary, drafted at 0.7 × T.
+- **Vision.** The official BF16 tower, with fp32-accurate attention on fp16 tensor cores (`shim/vit_attn.cu`, three
+  hi/lo products); KV cache f16 by default.
+- **Quantized recipes.** EXL3 trellis tensors in the weight directory shadow the same-named BF16 / FP8 tensors: the
+  trunk overlays (hyper-connection down / up fused into the decode GEMVs, `shim/qwen_hcx.cu`) and the 6-bit routed
+  experts through the shared EXL3 MoE kernel (`shim/moe_exl3.cuh`: persistent GEMV decode, prefill grouped GEMM that
+  decodes the trellis on the fly; no FP8 or fp16 copy is kept).
+- **Load.** Per-layer read-ahead ranges are split at gaps (the official shards interleave the n-gram tables), JSON is
+  read whole, the draft head is gathered from the BF16 head; the front end loads while the engine does. Cold start to
+  ready about 10 s.
+
 ## Memory on GB10
 
 GPU and CPU share 128 GB. The engine sizes the KV pool from `MemAvailable` after loading, releases the page cache of

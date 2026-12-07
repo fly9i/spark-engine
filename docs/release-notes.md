@@ -1,3 +1,71 @@
+spark-engine v0.3.17 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
+
+Changes since v0.3.16: **Qwen4-35B-A3B** on one DGX Spark (the official FP8 checkpoint by default, plus two recommended
+quantized recipes, `E6AH-X6` and `E4AH-X6`), faster Qwen4 loading, and an engine-socket fix for the Qwen and
+DeepSeek serving loops. GLM and DeepSeek-V4.1-Flash outputs are unchanged (DeepSeek: golden suite, paired prefill and
+service outputs identical to v0.3.16).
+
+### Qwen4-35B-A3B (new; [docs/qwen4.md](docs/qwen4.md))
+
+- Runs `Qwen/Qwen4-35B-A3B-FP8` as published on one DGX Spark: `start.sh qwen4` (`QWEN4_MODEL` in `spark.env`). The
+  Qwen kernels are templated over the model dimensions (the Qwen3.8 instantiation is unchanged), with layer-major
+  BF16 / FP8 grouped-GEMM prefill, lossless C12 grouped-GEMV decode under 1–64-row CUDA graphs, an FP8 coarse output
+  head with exact rescoring and a certificate, full sampling in the engine (penalties, top_k, top_p, min_p), MTP
+  speculation with a Qwen4 draft sub-vocabulary (`assets/qwen4/`), and the official vision tower (fp32-accurate
+  tensor-core attention).
+- Front end `qwen4_server.py`: the checkpoint's own `encoding_qwen4.py` + `tiktoken.model` (loaded from the model
+  directory at run time, not shipped; `pip install tiktoken`), thinking effort xhigh / high / low / off, official
+  sampling defaults, tool calls, images and video, and a start-up self-check that refuses to start on a mismatched
+  configuration.
+- Measured (one DGX Spark, official FP8): served 54.8–68.4 tok/s on one stream and 124.8–181.0 tok/s on four
+  (T 0.7, thinking on), prefill about 2,500 tok/s up to 64K, 84.2 GiB resident with a 1M-token KV pool and vision,
+  9.8 s cold start to ready.
+- Defaults: KV cache f16 (`QWEN_KV`; same bytes as bf16, finer rounding); coupled drafting at 0.7 × T
+  (`QWEN_DRAFT_TEMP`, outputs per seed unchanged); the front end starts with the engine (`QWEN_FRONT_EARLY`) and its
+  media cache keeps no second copy of the pixels (`MM_CANVAS_DROP`).
+- Faster load (outputs unchanged): read-ahead ranges split where the official shards interleave the n-gram tables
+  (`QWEN_LOAD_GAP_MB`, 18.4 GB less read), whole-file JSON reads, the draft head gathered from the BF16 head
+  (`QWEN_DRAFT_GATHER`); cold start to ready about 13 s → under 10 s.
+
+### Recommended Qwen4 recipes (optional, lossy)
+
+`E6AH-X6` (6-bit trunk + 6-bit routed experts) and `E4AH-X6` (4-bit trunk + 6-bit routed experts) = the official FP8
+checkpoint + an EXL3 trunk overlay + 6-bit EXL3 routed experts quantized from the original BF16 weights, published at
+[fly9i/Qwen4-35B-A3B-FP8-EXL3-6bit-trunk](https://huggingface.co/fly9i/Qwen4-35B-A3B-FP8-EXL3-6bit-trunk) and
+[fly9i/Qwen4-35B-A3B-FP8-EXL3-4bit-trunk](https://huggingface.co/fly9i/Qwen4-35B-A3B-FP8-EXL3-4bit-trunk). Download with
+`scripts/download-models.sh qwen4-e6ah-x6|qwen4-e4ah-x6` and assemble with `scripts/qwen4_assemble_recipe.py`. The engine
+recognizes the formats per tensor (`.trellis` shadows the same-named BF16 / FP8 tensor; routed experts through the
+shared EXL3 MoE kernel).
+
+| vs official FP8 (same binary) | `E6AH-X6` | `E4AH-X6` |
+| --- | --- | --- |
+| Served tok/s, 1 / 4 streams | +42–46% / +33–41% | +56–68% / +42–47% |
+| Resident memory | 84.2 → 74.4 GiB | 84.2 → 73.9 GiB |
+| Perplexity wikitext-2 (BF16 6.5667; FP8 6.5655) | 6.5702 | 6.6077 |
+| Held-out KL vs BF16 (FP8 0.0277) | 0.0249 | 0.0526 |
+| Generation tasks, thinking off, pooled (95% CI) | −0.87 pp [−1.50, −0.25] | −0.83 pp [−1.55, −0.11] |
+| CMMLU | +0.49 pp | +0.57 pp |
+
+Costs: generation tasks with thinking off lose about 0.85 pp (statistically significant), CMMLU gains about 0.5 pp,
+cold start is about 1 s slower. The official FP8 directory remains the default.
+
+### Engine socket (Qwen and DeepSeek-V4.1-Flash)
+
+- Replies now go back to the connection each request came from (`src/serve_conns.rs`). Before, a second client on the
+  engine socket (for example a tool asking for `stats`) took over all replies and the front end stopped getting
+  answers until restarted. A closed connection's requests are cancelled; a client that stops reading is disconnected
+  after `SPARK_SOCK_WRITE_TIMEOUT_S` (60 s) or `SPARK_SOCK_MAX_PENDING_MB` (256 MB) of unsent replies. Engine `stats`
+  report `clients`. GLM's loop serves one client at a time and is unchanged.
+
+### Other
+
+- Qwen draft vocabulary lookup: `QWEN_DRAFT_VOCAB_DIR`, else `QWEN_ASSETS`, else next to the model directory.
+- Serve scripts: `start-qwen.sh [qwen|qwen4]`, `start-qwen4.sh` / `stop-qwen4.sh`, `start.sh qwen4`; `stop-qwen.sh`
+  matches only its own model's socket.
+- The engine reports its build commit in the Qwen `stats` (`config.build`).
+
+---
+
 spark-engine v0.3.16 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
 
 Changes since v0.3.15: native `sm_121a` MXFP4 DSpark draft head (L2, 100% L0 bit-exact main-model output), 6× lighter

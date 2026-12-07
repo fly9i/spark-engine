@@ -107,6 +107,24 @@ top-10 MoE，4 流 hyper-connection，来自 39 GB 表的逐层 n-gram 嵌入（
 - **视觉。** 图像（每张最多 16,384 token）和视频（2 fps，最多 768 帧）由引擎内的 ViT 处理，使用交错的多模态 RoPE 位置。
 - **推理等级。** `reasoning_effort` 将 none / low / medium / high 映射到聊天模板的思考模式。
 
+## Qwen4-35B-A3B(单节点)
+
+Qwen4-35B-A3B 与 Qwen3.8-Flash-Next 是同一架构的不同尺寸,因此共用同一个前向:Qwen 内核按模型维度模板化
+(`shim/qwen_dims.cuh`;Qwen3.8 的实例就是原来的代码)。部署与数据见 [qwen4.zh-CN.md](qwen4.zh-CN.md)。
+
+- **官方 FP8 权重。** 路由专家与 n-gram 表保持 FP8 128×128 块缩放(`shim/fp8_b128.cu`);BF16 主干解码时走无损 C12 副本的
+  分组 GEMV(一次启动多个投影,K 切片),预填按层优先走 BF16 / FP8 分组张量核 GEMM。CUDA 图覆盖 1–64 行。
+- **输出头。** 只需前 k 个候选的验证 / 解码行用 FP8 粗筛头 + 1024 候选精确重打分并给出证书;没有证书的行回退精确头
+  (输出不变)。
+- **采样**(`shim/sampling.cu`):penalty、温度、top_k、top_p、min_p 均在引擎内执行,同一种子开不开投机 token 相同;MTP 草稿
+  使用 Qwen4 草稿子词表,以 0.7 × T 起草。
+- **视觉。** 官方 BF16 视觉塔,注意力在 fp16 张量核上以 fp32 精度计算(`shim/vit_attn.cu`,hi/lo 三乘积);KV 默认 f16。
+- **量化配方。** 权重目录中的 EXL3 trellis 张量遮蔽同名的 BF16 / FP8 张量:主干覆盖(hyper-connection down / up 融合进解码
+  GEMV,`shim/qwen_hcx.cu`)与经共享 EXL3 MoE 内核的 6 bit 路由专家(`shim/moe_exl3.cuh`:解码持久 GEMV,预填即时解码 trellis
+  的分组 GEMM;不保留 FP8 或 fp16 副本)。
+- **加载。** 每层预读区段按空洞切分(官方分片中夹着 n-gram 表)、JSON 整文件读、草稿头从 BF16 输出头按行取;前端与引擎同时
+  加载。冷启动到就绪约 10 s。
+
 ## GB10 上的内存
 
 GPU 和 CPU 共享 128 GB。引擎在加载后根据 `MemAvailable` 确定 KV 池大小，释放 checkpoint 分片占用的页缓存，保持主机端

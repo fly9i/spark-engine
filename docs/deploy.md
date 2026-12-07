@@ -85,7 +85,10 @@ nothing.
 ```bash
 PATH=/opt/spark-engine/.venv/bin:$PATH /opt/spark-engine/scripts/download-models.sh glm /models    # both nodes
 PATH=/opt/spark-engine/.venv/bin:$PATH /opt/spark-engine/scripts/download-models.sh qwen /models
+PATH=/opt/spark-engine/.venv/bin:$PATH /opt/spark-engine/scripts/download-models.sh qwen4 /models   # Qwen4-35B-A3B (qwen4.md)
 ```
+
+Qwen4-35B-A3B (one node, official FP8 checkpoint or the `E6AH-X6` / `E4AH-X6` recipes) has its own page: [qwen4.md](qwen4.md).
 
 The script pins the revisions the engine was tested with. The DFlash2 drafter is licensed CC BY-NC-ND 4.0
 (non-commercial use only).
@@ -107,7 +110,8 @@ engine-rs/serve/start.sh glm      # on node A; about a minute (loading 82 GB per
 engine-rs/serve/start.sh glm3     # GLM over three nodes
 engine-rs/serve/start.sh ds41     # DeepSeek-V4.1-Flash over three nodes (ds41.md)
 engine-rs/serve/start.sh qwen     # one node; about 50 s
-engine-rs/serve/start.sh status   # glm | ds41 | qwen | none
+engine-rs/serve/start.sh qwen4    # Qwen4-35B-A3B, one node; about 10 s
+engine-rs/serve/start.sh status   # glm | ds41 | qwen | qwen4 | none
 engine-rs/serve/start.sh stop
 ```
 

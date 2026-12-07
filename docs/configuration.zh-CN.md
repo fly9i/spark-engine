@@ -37,6 +37,9 @@
 | `DS41_*` 服务设置、`DS41_EXTRA_ENV` | 见 [ds41.zh-CN.md](ds41.zh-CN.md#5-设置) | 并发、投机、前缀缓存、视觉、内存；对每个 rank 生效的额外设置。 |
 | `QWEN_MODEL` | `/models/Qwen3.8-Flash-Next-exl3` | Qwen3.8-Flash-Next EXL3 checkpoint 目录。 |
 | `QWEN_ASSETS` | `$SPARK_HOME/assets/qwen38` | 包含 `draft_vocab_65536.json`（MTP 草稿头词表）的目录。 |
+| `QWEN4_MODEL` | `/models/Qwen4-35B-A3B-FP8` | Qwen4-35B-A3B 目录:官方 FP8 检查点或拼装好的 `E6AH-X6` / `E4AH-X6` 配方([qwen4.zh-CN.md](qwen4.zh-CN.md))。 |
+| `QWEN4_ASSETS` | `$SPARK_HOME/assets/qwen4` | Qwen4 的 `draft_vocab_65536.json` 所在目录(以 `QWEN_ASSETS` 传给引擎)。 |
+| `QWEN4_SPEC`、`QWEN4_MODEL_NAME`、`QWEN4_MIN_AVAIL_GIB` | `1`、`Qwen4-35B-A3B`、`70` | Qwen4:MTP 投机开 / 关、对外模型名、启动所需的最低 `MemAvailable`([qwen4.zh-CN.md](qwen4.zh-CN.md))。 |
 | `GLM53_ABLIT`、`GLM53_ABLIT_DIR`、`GLM53_ABLIT_LAYERS` | 关、—、`15-44` | GLM o_proj 移植（[abliteration.zh-CN.md](abliteration.zh-CN.md)）。 |
 | `SPARK_ABLATE_CLAMP`、`SPARK_ABLATE_CLAMP_MIN`（DeepSeek：`DS41_ABLATE_CLAMP`、`DS41_ABLATE_MIN`） | 关 | 条件钳制消融（[abliteration.zh-CN.md](abliteration.zh-CN.md)）。 |
 | `SPARK_ABLATE`、`SPARK_ABLATE_MODE` | 关、`single` | 方向消融，两个模型通用（[abliteration.zh-CN.md](abliteration.zh-CN.md)）；`single` / `per-layer` / `subspace:a-b:k`。 |
@@ -63,6 +66,7 @@
 | `QWEN_SERVE_RESERVE` | Qwen | `32768` | 每个请求预先预留的 token 数；区间在 decode 过程中增长。 |
 | `QWEN_SERVE_CKPT`、`QWEN_SERVE_CKPT_MIN` | Qwen | 开启、`1024` | 对至少达到该 token 数的提示词，在最后一条消息边界处保存提示词检查点（多轮后续请求更快）。 |
 | `QWEN_MTP` | Qwen | 开启 | 原生 MTP 草稿（`0` = 普通解码）。 |
+| `SPARK_SOCK_WRITE_TIMEOUT_S`、`SPARK_SOCK_MAX_PENDING_MB` | Qwen、DeepSeek | `60`、`256` | 引擎 socket(v0.3.17 起):回复写回请求来源的连接,多个客户端(前端、查询 `stats` 的工具)可共用 socket;引擎 `stats` 上报 `clients` 数。某个客户端写阻塞超过该秒数、或未读数据超过该 MB 数时断开该连接并取消其请求。 |
 
 全部开关及其取值和精度等级见 [glm-switches.zh-CN.md](glm-switches.zh-CN.md) 和 [qwen-switches.zh-CN.md](qwen-switches.zh-CN.md)。
 其中大多数用于在参考路径和优化内核之间切换，保留下来是为了做 A/B 测试；发布的取值是实测最优值。
@@ -89,5 +93,6 @@
 
 请求参数：`temperature`（0 = 贪心；采样为精确投机采样）、`seed`、`max_tokens` /
 `max_completion_tokens`、`stop`、`stop_token_ids`、`stream`、`stream_options.include_usage`、`tools` / `tool_choice`、
-`chat_template_kwargs`（例如 `{"enable_thinking": false}`）、`reasoning_effort`（Qwen）。`top_p`、`top_k` 和各类惩罚参数
+`chat_template_kwargs`（例如 `{"enable_thinking": false}`）、`reasoning_effort`（Qwen）。Qwen4 在引擎内执行 `top_p`、`top_k`、`min_p`
+与各类惩罚参数([qwen4.zh-CN.md](qwen4.zh-CN.md));对其他模型,`top_p`、`top_k` 和各类惩罚参数
 会被接受，但不生效。

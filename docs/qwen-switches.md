@@ -1,5 +1,7 @@
 # Qwen3.8-Flash-Next: environment switches
 
+Qwen4-35B-A3B uses the same engine path; its own defaults and switches are in [qwen4.md](qwen4.md#5-switches).
+
 The Qwen path has no profile file: every default is compiled in and is the tuned setting. To change one, set the
 variable in `spark.env` or in the environment of `engine-rs/serve/start-qwen.sh`. Unless noted, the engine reads a
 variable once at load or once per call; "per call" switches that affect decode take effect when the CUDA graphs are
@@ -21,7 +23,7 @@ on; "set" means any value (presence) counts.
 | Variable | Default | Meaning | Class |
 | --- | --- | --- | --- |
 | `QWEN_MODEL` | none (set in `spark.env`) | Model directory (EXL3 checkpoint), passed by `start-qwen.sh` to the engine (`qwen-serve`) and to the front end (`--model-dir`). | — |
-| `QWEN_ASSETS` | the model directory (`start-qwen.sh` sets `$SPARK_HOME/assets/qwen38`) | Directory with `draft_vocab_<N>.json`. The release ships `assets/qwen38/draft_vocab_65536.json`. | — |
+| `QWEN_ASSETS` | the model directory (`start-qwen.sh` sets `$SPARK_HOME/assets/qwen38`, or `assets/qwen4` for Qwen4) | Directory with `draft_vocab_<N>.json` (`QWEN_DRAFT_VOCAB_DIR` takes precedence; without either, the files next to the model are searched). The release ships `assets/qwen38/` and `assets/qwen4/draft_vocab_65536.json`. | — |
 | `QWEN_VISION` | engine: off (`=1`); `start-qwen.sh`: `1` | `1` loads the vision tower (about 0.5 GB) and accepts image / video requests; also starts the front end with `--vision on`. `0` = text only; media requests then get an error. `start-qwen.sh` falls back to `0` when the model directory has no `vision_k6.safetensors` (only the 4.05 bpw revision ships it). | — |
 | `QWEN_MEMGUARD_GIB` | `8` | `start-qwen.sh` watchdog: polls `MemAvailable` every 0.5 s and kills the engine if it falls below this many GiB (unified-memory exhaustion can hang the GB10). | — |
 | `QWEN_SERVE_MAX_SEQS` | `8` (clamped to 1..8) | Sequences decoded concurrently (one batched speculative round per turn). | L0 |

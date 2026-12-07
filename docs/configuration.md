@@ -37,6 +37,9 @@ Three layers of settings:
 | `DS41_*` serving settings, `DS41_EXTRA_ENV` | see [ds41.md](ds41.md#5-settings) | Concurrency, speculation, prefix cache, vision, memory; extra settings for every rank. |
 | `QWEN_MODEL` | `/models/Qwen3.8-Flash-Next-exl3` | Qwen3.8-Flash-Next EXL3 checkpoint directory. |
 | `QWEN_ASSETS` | `$SPARK_HOME/assets/qwen38` | Directory with `draft_vocab_65536.json` (MTP draft head vocabulary). |
+| `QWEN4_MODEL` | `/models/Qwen4-35B-A3B-FP8` | Qwen4-35B-A3B directory: the official FP8 checkpoint or an assembled `E6AH-X6` / `E4AH-X6` recipe ([qwen4.md](qwen4.md)). |
+| `QWEN4_ASSETS` | `$SPARK_HOME/assets/qwen4` | Qwen4's `draft_vocab_65536.json` directory (passed to the engine as `QWEN_ASSETS`). |
+| `QWEN4_SPEC`, `QWEN4_MODEL_NAME`, `QWEN4_MIN_AVAIL_GIB` | `1`, `Qwen4-35B-A3B`, `70` | Qwen4: MTP speculation on / off, served model name, minimum `MemAvailable` to start ([qwen4.md](qwen4.md#5-switches)). |
 | `GLM53_ABLIT`, `GLM53_ABLIT_DIR`, `GLM53_ABLIT_LAYERS` | off, —, `15-44` | GLM o_proj transplant ([abliteration.md](abliteration.md)). |
 | `SPARK_ABLATE_CLAMP`, `SPARK_ABLATE_CLAMP_MIN` (DeepSeek: `DS41_ABLATE_CLAMP`, `DS41_ABLATE_MIN`) | off | Conditional clamp ablation ([abliteration.md](abliteration.md)). |
 | `SPARK_ABLATE`, `SPARK_ABLATE_MODE` | off, `single` | Direction ablation for either model ([abliteration.md](abliteration.md)); `single` / `per-layer` / `subspace:a-b:k`. |
@@ -63,6 +66,7 @@ Three layers of settings:
 | `QWEN_SERVE_RESERVE` | Qwen | `32768` | Tokens reserved per request up front; the range grows while decoding. |
 | `QWEN_SERVE_CKPT`, `QWEN_SERVE_CKPT_MIN` | Qwen | on, `1024` | Prompt checkpoint at the last message boundary (fast multi-turn follow-ups) for prompts of at least this many tokens. |
 | `QWEN_MTP` | Qwen | on | Native MTP drafting (`0` = plain decoding). |
+| `SPARK_SOCK_WRITE_TIMEOUT_S`, `SPARK_SOCK_MAX_PENDING_MB` | Qwen, DeepSeek | `60`, `256` | Engine socket (since v0.3.17): replies go back to the connection each request came from, so several clients (the front end, a tool asking for `stats`) can share the socket; the engine `stats` report the number of `clients`. A client whose write blocks this long, or that leaves this many MB unread, is disconnected and its requests are cancelled. |
 
 See [glm-switches.md](glm-switches.md) and [qwen-switches.md](qwen-switches.md) for every switch with its value and
 precision class. Most of them select between a reference path and an optimized kernel and are kept for A/B testing; the
@@ -90,5 +94,6 @@ CPU on 8,000-token outputs. `GLM53_TEXTSTREAM_FULL=1` in `spark.env` restores th
 
 Request parameters: `temperature` (0 = greedy; sampling is exact speculative sampling), `seed`, `max_tokens` /
 `max_completion_tokens`, `stop`, `stop_token_ids`, `stream`, `stream_options.include_usage`, `tools` / `tool_choice`,
-`chat_template_kwargs` (e.g. `{"enable_thinking": false}`), `reasoning_effort` (Qwen). `top_p`, `top_k` and penalties are
+`chat_template_kwargs` (e.g. `{"enable_thinking": false}`), `reasoning_effort` (Qwen). Qwen4 applies `top_p`, `top_k`, `min_p` and the
+penalties in the engine ([qwen4.md](qwen4.md#api-behavior)); for the other models `top_p`, `top_k` and penalties are
 accepted but not applied.

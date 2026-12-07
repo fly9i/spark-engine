@@ -74,7 +74,10 @@ python3.12 -m venv .venv
 ```bash
 PATH=/opt/spark-engine/.venv/bin:$PATH /opt/spark-engine/scripts/download-models.sh glm /models    # both nodes
 PATH=/opt/spark-engine/.venv/bin:$PATH /opt/spark-engine/scripts/download-models.sh qwen /models
+PATH=/opt/spark-engine/.venv/bin:$PATH /opt/spark-engine/scripts/download-models.sh qwen4 /models   # Qwen4-35B-A3B (qwen4.zh-CN.md)
 ```
+
+Qwen4-35B-A3B(单节点,官方 FP8 检查点或 `E6AH-X6` / `E4AH-X6` 配方)见单独页面:[qwen4.zh-CN.md](qwen4.zh-CN.md)。
 
 脚本固定了引擎测试时使用的版本（revision）。DFlash2 草稿模型的许可证为 CC BY-NC-ND 4.0（仅限非商业用途）。
 
@@ -94,7 +97,8 @@ engine-rs/serve/start.sh glm      # on node A; about a minute (loading 82 GB per
 engine-rs/serve/start.sh glm3     # GLM over three nodes
 engine-rs/serve/start.sh ds41     # DeepSeek-V4.1-Flash over three nodes (ds41.md)
 engine-rs/serve/start.sh qwen     # one node; about 50 s
-engine-rs/serve/start.sh status   # glm | ds41 | qwen | none
+engine-rs/serve/start.sh qwen4    # Qwen4-35B-A3B, one node; about 10 s
+engine-rs/serve/start.sh status   # glm | ds41 | qwen | qwen4 | none
 engine-rs/serve/start.sh stop
 ```
 

@@ -14,6 +14,7 @@ cp "$root/third_party/exllamav3/LICENSE" "$out/lib/LICENSE.exllamav3"
 cp -r "$root/engine-rs/serve" "$root/engine-rs/profiles" "$out/engine-rs/"
 find "$out/engine-rs/serve" -name __pycache__ -prune -exec rm -rf {} +
 cp "$root/scripts/env.sh" "$root/scripts/fetch_ablit_transplant.py" "$root/scripts/download-models.sh" "$out/scripts/"
+cp "$root/scripts/qwen4_assemble_recipe.py" "$root/scripts/qwen4_build_x6.py" "$out/scripts/"   # Qwen4 recipe directories
 cp -r "$root/assets" "$root/bench" "$root/docs" "$out/"
 mkdir -p "$out/reference" && cp -r "$root/reference/ds41" "$out/reference/"   # DeepSeek Engram hash export (deployment step)
 cp "$root/README.md" "$root/README.zh-CN.md" "$root/LICENSE" "$root/THIRD_PARTY.md" "$root/spark.env.example" "$out/"

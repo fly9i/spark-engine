@@ -12,12 +12,14 @@ models through one OpenAI-compatible API, with speculative decoding and 1M-token
 - **DeepSeek-V4.1-Flash** (the official MXFP4/FP8 checkpoint, `-1017`) across **three DGX Sparks**, with DSpark
   speculative decoding, Engram tables streamed from NVMe and image input;
 - **Qwen3.8-Flash-Next** (EXL3 4-bit) on **one DGX Spark**, with native MTP drafting, image/video input and the full
-  hybrid stack.
+  hybrid stack;
+- **Qwen4-35B-A3B** (the official FP8 checkpoint, or the 6-bit / 4-bit EXL3 recipes `E6AH-X6` / `E4AH-X6`) on **one DGX
+  Spark**, with MTP drafting, image/video input and the official prompt encoding ([docs/qwen4.md](docs/qwen4.md)).
 
 Everything that matters for performance is the project's own code — the EXL3 GEMM/MoE kernels, the GDN/KDA linear-attention
 and sparse-attention kernels, the speculative-decoding state machine, the RDMA all-reduce, FP8 KV, the NVMe prefix cache
 and the serving front end. It links only PyTorch's libtorch (tensor plumbing, cuBLAS, NCCL) and the EXL3 dequant kernels.
-One binary runs every model; `start.sh glm|glm3|ds41|qwen` picks one.
+One binary runs every model; `start.sh glm|glm3|ds41|qwen|qwen4` picks one.
 
 ## At a glance
 
@@ -48,6 +50,27 @@ clock sampled every second, no throttling recorded); GLM's column is older (DGX 
 
 "Prose" = a long explanation (lower draft acceptance); "structured" = counting 1–200 (high acceptance). Decode speed depends on the text
 because of speculation.
+
+### Qwen4-35B-A3B on v0.3.17 (2026-12-07)
+
+New in v0.3.17: **Qwen4-35B-A3B** on one DGX Spark — the official FP8 checkpoint by default, or one of two recommended
+quantized recipes, **`E6AH-X6`** (6-bit trunk + 6-bit routed experts) and **`E4AH-X6`** (4-bit trunk + 6-bit routed
+experts), assembled from the official checkpoint plus overlay files on Hugging Face. Same binary, one DGX Spark, the
+official FP8 directory as the baseline (full tables, method and costs: [docs/qwen4.md](docs/qwen4.md)):
+
+| | official FP8 (default) | `E6AH-X6` | `E4AH-X6` |
+| --- | ---: | ---: | ---: |
+| Served tok/s, 1 stream: prose / structured / code / greedy | 54.8 / 68.4 / 61.3 / 58.9 | 78.8 / 97.4 / 87.4 / 86.1 | 91.3 / 106.8 / 97.6 / 99.1 |
+| Served tok/s, 4 streams: prose / structured / code / greedy | 124.8 / 181.0 / 128.8 / 127.4 | 168.0 / 242.0 / 170.8 / 180.0 | 178.1 / 256.9 / 183.1 / 186.8 |
+| Prefill tok/s at 4K / 16K / 64K | 2534 / 2551 / 2464 | 2822 / 2734 / 2628 | 2864 / 2812 / 2631 |
+| Resident memory (1M-token KV, vision on) | 84.2 GiB | 74.4 GiB | 73.9 GiB |
+| Perplexity wikitext-2 / Chinese Wikipedia (original BF16: 6.5667 / 12.9297) | 6.5655 / 12.968 | 6.5702 / 12.986 | 6.6077 / 13.077 |
+| Held-out KL vs original BF16 | 0.0277 | 0.0249 | 0.0526 |
+| Pooled task difference vs FP8, generation tasks with thinking off (95% CI) | — | −0.87 pp [−1.50, −0.25] | −0.83 pp [−1.55, −0.11] |
+
+Served tok/s: sampled at T 0.7 with thinking on, plus the prose prompt greedy. The recipes are lossy: generation tasks
+with thinking off lose about 0.85 pp (statistically significant), CMMLU gains about 0.5 pp, and they start about 1 s
+slower; the official FP8 directory stays the default.
 
 ### DeepSeek-V4.1-Flash on v0.3.16 (2026-11-28)
 
@@ -219,6 +242,16 @@ only a 128-token window per layer in FP8. The rest of GB10's 128 GB unified memo
   boundary (follow-up TTFT about 0.3 s on a 16K conversation); `max_tokens` reserved on demand instead of up front.
 - Reasoning effort levels (`reasoning_effort`: none / low / medium / high).
 
+**Qwen4-35B-A3B (one node)** — recipe: [docs/qwen4.md](docs/qwen4.md)
+- The official FP8 checkpoint as published (FP8 128×128 block-scaled routed experts, BF16 trunk), on the shared Qwen
+  kernels templated over the model dimensions: layer-major prefill with BF16 / FP8 grouped GEMMs, lossless C12 grouped
+  GEMV decode with CUDA graphs for 1–64 rows, an FP8 coarse output head with exact rescoring and a certificate.
+- Optional lossy recipes: EXL3 trunk overlays (6 or 4 bit, fused hyper-connection kernels) and 6-bit EXL3 routed
+  experts through the shared EXL3 MoE kernel; formats are recognized per tensor.
+- Full sampling (penalties, top_k, top_p, min_p) executed in the engine, MTP speculation with a Qwen4 draft
+  sub-vocabulary, the official vision tower with fp32-accurate tensor-core attention, f16 KV cache, official
+  `encoding_qwen4.py` prompt encoding, thinking effort xhigh / high / low / off, tool calls, a start-up self-check.
+
 ## Quick start (release binary)
 
 Requirements: DGX Spark (GB10) with DGX OS / Ubuntu 24.04, NVIDIA driver with CUDA 13 support, Python 3.12.
@@ -233,14 +266,14 @@ curl -L https://github.com/fly9i/spark-engine/releases/latest/download/spark-eng
 # 2. Python environment: PyTorch 2.13 (CUDA 13.0) for the engine, plus the front end's packages
 python3.12 -m venv .venv
 .venv/bin/pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cu130
-.venv/bin/pip install jinja2 tokenizers numpy pillow av "huggingface_hub[cli]"
+.venv/bin/pip install jinja2 tokenizers numpy pillow av tiktoken "huggingface_hub[cli]"
 
 # 3. models (read their licenses first)
-PATH=$PWD/.venv/bin:$PATH scripts/download-models.sh qwen /models     # and/or: glm, ds41
+PATH=$PWD/.venv/bin:$PATH scripts/download-models.sh qwen /models     # and/or: glm, ds41, qwen4
 
 # 4. settings, then start
 cp spark.env.example spark.env && $EDITOR spark.env
-engine-rs/serve/start.sh qwen            # or: glm / glm3 / ds41 (run on the first node; ds41 needs the shard step of docs/ds41.md)
+engine-rs/serve/start.sh qwen            # or: qwen4 / glm / glm3 / ds41 (run on the first node; ds41 needs the shard step of docs/ds41.md)
 
 curl http://localhost:8888/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Hello!"}],"max_tokens":200}'
@@ -399,6 +432,7 @@ example `mstflint` after a cable or module was re-plugged) only clear with a reb
 | --- | --- |
 | [docs/deploy.md](docs/deploy.md) | Hardware, installation, model download, two- and three-node setup, start / stop, troubleshooting |
 | [docs/ds41.md](docs/ds41.md) | DeepSeek-V4.1-Flash-1017 on three nodes: network, weights, sharding, settings, API notes, performance |
+| [docs/qwen4.md](docs/qwen4.md) | Qwen4-35B-A3B on one node: download, the `E6AH-X6` / `E4AH-X6` recipes and how to assemble them, start, API, switches, measurements, limitations |
 | [docs/build.md](docs/build.md) | Building from source, dependencies, CI |
 | [docs/features.md](docs/features.md) | How the engine works: GLM, DeepSeek and Qwen paths, kernels, speculative decoding, memory |
 | [docs/configuration.md](docs/configuration.md) | `spark.env`, profiles, the most useful engine and front-end switches |
@@ -416,6 +450,8 @@ This repository contains code only. Models are downloaded separately and keep th
 | DFlash2 drafter for GLM | [incoai/GLM-5.3-Flash-DFlash2](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2) | **CC BY-NC-ND 4.0 (non-commercial)** |
 | DeepSeek-V4.1-Flash-1017 | [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) (`1bae0e10`) | MIT (see the model card) |
 | Qwen3.8-Flash-Next EXL3 | [turboderp/Qwen3.8-Flash-Next-exl3](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3) (`4.05bpw_h6_ng6`) | Qwen license (see the model card) |
+| Qwen4-35B-A3B FP8 | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | Apache-2.0 |
+| Qwen4-35B-A3B recipes `E6AH-X6`, `E4AH-X6` (this project's own quantization, overlays on the FP8 checkpoint) | [fly9i/Qwen4-35B-A3B-FP8-EXL3-6bit-trunk](https://huggingface.co/fly9i/Qwen4-35B-A3B-FP8-EXL3-6bit-trunk), [fly9i/Qwen4-35B-A3B-FP8-EXL3-4bit-trunk](https://huggingface.co/fly9i/Qwen4-35B-A3B-FP8-EXL3-4bit-trunk) | Apache-2.0 |
 
 **GLM-5.3-Flash SPX1 V1.1** ([fly9i/GLM-5.3-Flash-SPX1-V1.1](https://huggingface.co/fly9i/GLM-5.3-Flash-SPX1-V1.1), 156 GB) is the project's own quantization of
 GLM-5.3-Flash for this engine: routed experts in EXL3 trellis codes with a per-expert bit width (3–6, 4.0 bpw on

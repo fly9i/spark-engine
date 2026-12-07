@@ -1,5 +1,7 @@
 # Qwen3.8-Flash-Next：环境变量开关
 
+Qwen4-35B-A3B 走同一条引擎路径;它自己的默认值与开关见 [qwen4.zh-CN.md](qwen4.zh-CN.md)。
+
 Qwen 路径没有 profile 文件：所有默认值都编译在代码里，并且就是调好的设置。要改某一项，在 `spark.env` 或
 `engine-rs/serve/start-qwen.sh` 的环境里设置对应变量。除非另有说明，引擎在加载时或每次调用时读取变量；影响 decode 的
 "每次调用"开关在捕获 CUDA 图时生效。
@@ -19,7 +21,7 @@ Qwen 路径没有 profile 文件：所有默认值都编译在代码里，并且
 | 变量 | 默认值 | 含义 | 等级 |
 | --- | --- | --- | --- |
 | `QWEN_MODEL` | 无（在 `spark.env` 中设置） | 模型目录（EXL3 检查点），由 `start-qwen.sh` 传给引擎（`qwen-serve`）和前端（`--model-dir`）。 | — |
-| `QWEN_ASSETS` | 模型目录（`start-qwen.sh` 设为 `$SPARK_HOME/assets/qwen38`） | 存放 `draft_vocab_<N>.json` 的目录。发布包自带 `assets/qwen38/draft_vocab_65536.json`。 | — |
+| `QWEN_ASSETS` | 模型目录（`start-qwen.sh` 设为 `$SPARK_HOME/assets/qwen38`,Qwen4 为 `assets/qwen4`） | 存放 `draft_vocab_<N>.json` 的目录(`QWEN_DRAFT_VOCAB_DIR` 优先;两者都没设时在模型目录旁查找)。发布包自带 `assets/qwen38/` 与 `assets/qwen4/draft_vocab_65536.json`。 | — |
 | `QWEN_VISION` | 引擎：关（`=1`）；`start-qwen.sh`：`1` | `1` 加载视觉塔（约 0.5 GB），接受图片 / 视频请求，同时以 `--vision on` 启动前端。`0` 只处理文本，带媒体的请求返回错误。模型目录里没有 `vision_k6.safetensors` 时（只有 4.05 bpw 版本带），`start-qwen.sh` 自动按 `0` 启动。 | — |
 | `QWEN_MEMGUARD_GIB` | `8` | `start-qwen.sh` 的看门狗：每 0.5 s 检查 `MemAvailable`，低于这个 GiB 数就杀掉引擎（统一内存耗尽可能让 GB10 卡死）。 | — |
 | `QWEN_SERVE_MAX_SEQS` | `8`（限制在 1..8） | 同时 decode 的序列数（每轮一次批量推测解码）。 | L0 |
