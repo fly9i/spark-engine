@@ -96,7 +96,7 @@ fi
 # the Qwen4 front end prints its start-up check ([qwen4] lines: engine, weights, KV, speculation, tokenizer, sampling)
 report() { [[ $kind == qwen4 ]] && grep -E '^\[qwen4\]' "$flog" || true; }
 for _ in $(seq 300); do
-  curl -sf "http://127.0.0.1:$SPARK_PORT/health" > /dev/null 2>&1 && { rm -f "$ready"; report; echo "$label ready: http://$(hostname -I | awk '{print $1}'):$SPARK_PORT/v1 ($(grep -o 'loaded in [0-9.]*s' "$elog" || true))"; exit 0; }
+  curl -sf "http://127.0.0.1:$SPARK_PORT/health" > /dev/null 2>&1 && { rm -f "$ready"; report; echo "$label ready: http://$(hostname -I | awk '{print $1}'):$SPARK_PORT/v1 ($(grep -o 'loaded in [0-9.]*s' "$elog" | head -1 || true))"; exit 0; }
   kill -0 "$fpid" 2> /dev/null || break
   sleep 0.1
 done
