@@ -136,9 +136,14 @@ Qwen4-35B-A3B is the same architecture as Qwen3.8-Flash-Next at another size, so
 Qwen kernels are templated over the model dimensions (`shim/qwen_dims.cuh`; the Qwen3.8 instantiation is the code from
 before). Setup and numbers: [qwen4.md](qwen4.md).
 
-- **Official FP8 weights.** Routed experts and n-gram tables stay FP8 with 128×128 block scales (`shim/fp8_b128.cu`);
-  the BF16 trunk decodes through lossless C12 copies in grouped GEMVs (several projections per launch, K-sliced), and
-  prefills layer-major through BF16 / FP8 grouped tensor-core GEMMs. CUDA graphs cover 1–64 rows.
+- **Official FP8 weights and lossless prefill.** Routed experts and n-gram tables stay FP8 with 128×128 block scales
+  (`shim/fp8_b128.cu`); the BF16 trunk decodes through lossless C12 copies in grouped GEMVs (several projections per
+  launch, K-sliced), and prefills layer-major through 2-blocks/SM swizzled FP8 MoE GEMMs, multi-warp GDN recurrence,
+  fused BF16 `conv + prep`, and producer-fused BF16 plane splits (bitwise identical; CUDA graphs cover 1–64 decode
+  rows).
+- **Optional NVMe n-gram table (`QWEN4_PLE_NVME=1`).** Keeps the 20.48 GB FP8 PLE n-gram table on NVMe with `O_DIRECT`
+  on-demand reads and asynchronous macro-chunk prefetch (bitwise identical outputs, −19.1 GiB resident, −2.3 s start,
+  zero page-cache growth).
 - **Output head.** Verify and decode rows that need only their top-k candidates use an FP8 coarse head plus exact
   rescoring of 1024 candidates with a certificate; rows without a certificate fall back to the exact head (outputs
   unchanged).

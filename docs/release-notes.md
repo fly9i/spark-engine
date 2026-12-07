@@ -18,8 +18,22 @@ service outputs identical to v0.3.16).
   sampling defaults, tool calls, images and video, and a start-up self-check that refuses to start on a mismatched
   configuration.
 - Measured (one DGX Spark, official FP8): served 54.8–68.4 tok/s on one stream and 124.8–181.0 tok/s on four
-  (T 0.7, thinking on), prefill about 2,500 tok/s up to 64K, 84.2 GiB resident with a 1M-token KV pool and vision,
-  9.8 s cold start to ready.
+  (T 0.7, thinking on), prefill 2723 / 2790 / 2659 tok/s at 4K / 16K / 64K, 84.2 GiB resident with a 1M-token KV pool
+  and vision, 9.7 s cold start to ready.
+- Bitwise-identical (L0) prefill optimizations (v2 2-blocks/SM swizzled FP8 MoE GEMMs + vectorized combine, multi-warp
+  2-vhead GDN recurrence + fused BF16 `conv + prep`, producer-fused BF16 plane splits and zero-copy `layer_attn`):
+  4K / 16K / 64K served prefill rises from 2550 / 2654 / 2586 → **2723 / 2790 / 2659 tok/s** (official FP8),
+  2815 / 2747 / 2612 → **2964 / 2873 / 2750 tok/s** (`E6AH-X6`), and 2837 / 2876 / 2740 → **2994 / 3050 / 2892 tok/s**
+  (`E4AH-X6`) with 100% bitwise-identical outputs (individual rollback switches: `QWEN4_FP8_MOE_V1`,
+  `QWEN4_GDN_ROWS_V1`, `QWEN4_GDN_CONV_PREP`, `QWEN4_PF_FUSE_SPLIT`).
+- Optional rounding-level (L1, default off) prefill switches: `QWEN4_FP8_MOE_NOTOT=1` (+2.7% at 12K prefill on
+  official FP8, direct KL vs. default 0.0017) and `QWEN4_QSA_DB32=1` (+3–4 pp on `E6AH-X6` 16K / 64K prefill, direct
+  KL vs. default 0.0048).
+- Optional NVMe n-gram mode (`QWEN4_PLE_NVME=1`, default off): keeps the 20.48 GB FP8 PLE n-gram table on NVMe with
+  `O_DIRECT` on-demand reads (`QWEN4_PLE_NVME_IO=direct`) and asynchronous macro-chunk prefetch. Outputs are bitwise
+  identical; saves **19.1 GiB** resident (lowers default `QWEN4_MIN_AVAIL_GIB` from 70 to 50), cuts cold/warm start by
+  about **2.3 s**, keeps prefill flat, and trades 1.4–3.1% decode speed (official FP8) or 3.7–5.8% (`E6AH-X6`); a
+  10-minute soak measured P50 34.5 / P99 44.8 ms step latency with no disk-read spikes and zero page-cache growth.
 - Defaults: KV cache f16 (`QWEN_KV`; same bytes as bf16, finer rounding); coupled drafting at 0.7 × T
   (`QWEN_DRAFT_TEMP`, outputs per seed unchanged); the front end starts with the engine (`QWEN_FRONT_EARLY`) and its
   media cache keeps no second copy of the pixels (`MM_CANVAS_DROP`).
@@ -47,7 +61,8 @@ shared EXL3 MoE kernel).
 | CMMLU | +0.49 pp | +0.57 pp |
 
 Costs: generation tasks with thinking off lose about 0.85 pp (statistically significant), CMMLU gains about 0.5 pp,
-cold start is about 1 s slower. The official FP8 directory remains the default.
+cold start is about 1 s slower. The official FP8 directory remains the default (see
+[Quality stance](qwen4.md#6-quality-stance)).
 
 ### Engine socket (Qwen and DeepSeek-V4.1-Flash)
 

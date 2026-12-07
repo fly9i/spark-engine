@@ -39,7 +39,7 @@ Three layers of settings:
 | `QWEN_ASSETS` | `$SPARK_HOME/assets/qwen38` | Directory with `draft_vocab_65536.json` (MTP draft head vocabulary). |
 | `QWEN4_MODEL` | `/models/Qwen4-35B-A3B-FP8` | Qwen4-35B-A3B directory: the official FP8 checkpoint or an assembled `E6AH-X6` / `E4AH-X6` recipe ([qwen4.md](qwen4.md)). |
 | `QWEN4_ASSETS` | `$SPARK_HOME/assets/qwen4` | Qwen4's `draft_vocab_65536.json` directory (passed to the engine as `QWEN_ASSETS`). |
-| `QWEN4_SPEC`, `QWEN4_MODEL_NAME`, `QWEN4_MIN_AVAIL_GIB` | `1`, `Qwen4-35B-A3B`, `70` | Qwen4: MTP speculation on / off, served model name, minimum `MemAvailable` to start ([qwen4.md](qwen4.md#5-switches)). |
+| `QWEN4_SPEC`, `QWEN4_PLE_NVME`, `QWEN4_MODEL_NAME`, `QWEN4_MIN_AVAIL_GIB` | `1`, `0`, `Qwen4-35B-A3B`, `70` (`50` with `QWEN4_PLE_NVME=1`) | Qwen4: MTP speculation on / off, keep the 20.48 GB FP8 n-gram table on NVMe via `O_DIRECT` (−19.1 GiB RAM, bitwise identical), served model name, minimum `MemAvailable` to start ([qwen4.md](qwen4.md#5-switches)). |
 | `GLM53_ABLIT`, `GLM53_ABLIT_DIR`, `GLM53_ABLIT_LAYERS` | off, —, `15-44` | GLM o_proj transplant ([abliteration.md](abliteration.md)). |
 | `SPARK_ABLATE_CLAMP`, `SPARK_ABLATE_CLAMP_MIN` (DeepSeek: `DS41_ABLATE_CLAMP`, `DS41_ABLATE_MIN`) | off | Conditional clamp ablation ([abliteration.md](abliteration.md)). |
 | `SPARK_ABLATE`, `SPARK_ABLATE_MODE` | off, `single` | Direction ablation for either model ([abliteration.md](abliteration.md)); `single` / `per-layer` / `subspace:a-b:k`. |

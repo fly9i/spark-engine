@@ -57,7 +57,7 @@ speed depend on the text, so other prompts give other numbers.
 
 ### DeepSeek-V4.1-Flash, 3× DGX Spark (TP3)
 
-Decode (aggregate tok/s; per request in parentheses; 2026-10-30, v0.3.9). The service decodes 4 requests at once (`DS41_SERVE_STORES=4`). More numbers (code prompt, prefill): [ds41.md](ds41.md#7-performance).
+Decode (aggregate tok/s; per request in parentheses; 2026-10-30, v0.3.9). The service decodes 4 requests at once (`DS41_SERVE_STORES=4`). More numbers (code prompt, prefill): [ds41.md](ds41.md#7-performance). When comparing decode speed across DeepSeek-V4.1 versions, warm up both builds first (cold vs. warm OS page cache for the mmap-backed Engram / n-gram tables can introduce a ~2–3% apparent difference), or alternate runs.
 
 | Streams | Prose, greedy, thinking off | Structured, greedy, thinking off | Prose, T 1, thinking on | Structured, T 1, thinking on |
 | --- | --- | --- | --- | --- |

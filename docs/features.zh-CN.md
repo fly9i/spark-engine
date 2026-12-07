@@ -112,8 +112,11 @@ top-10 MoE，4 流 hyper-connection，来自 39 GB 表的逐层 n-gram 嵌入（
 Qwen4-35B-A3B 与 Qwen3.8-Flash-Next 是同一架构的不同尺寸,因此共用同一个前向:Qwen 内核按模型维度模板化
 (`shim/qwen_dims.cuh`;Qwen3.8 的实例就是原来的代码)。部署与数据见 [qwen4.zh-CN.md](qwen4.zh-CN.md)。
 
-- **官方 FP8 权重。** 路由专家与 n-gram 表保持 FP8 128×128 块缩放(`shim/fp8_b128.cu`);BF16 主干解码时走无损 C12 副本的
-  分组 GEMV(一次启动多个投影,K 切片),预填按层优先走 BF16 / FP8 分组张量核 GEMM。CUDA 图覆盖 1–64 行。
+- **官方 FP8 权重与无损预填。** 路由专家与 n-gram 表保持 FP8 128×128 块缩放(`shim/fp8_b128.cu`);BF16 主干解码走无损 C12
+  副本的分组 GEMV(一次启动多个投影,K 切片),预填按层优先走 2 block/SM 交错共享内存 FP8 MoE GEMM、多 warp GDN 递推、融合
+  BF16 `conv + prep` 与上游直写 BF16 平面拆分(输出逐位不变;CUDA 图覆盖 1–64 解码行)。
+- **可选 NVMe n-gram 表(`QWEN4_PLE_NVME=1`)。** 将 20.48 GB FP8 PLE n-gram 表留在 NVMe 上以 `O_DIRECT` 按需读并异步预取下一
+  预填宏块(输出逐位不变,省 19.1 GiB 常驻内存、启动快约 2.3 s、页缓存零增长)。
 - **输出头。** 只需前 k 个候选的验证 / 解码行用 FP8 粗筛头 + 1024 候选精确重打分并给出证书;没有证书的行回退精确头
   (输出不变)。
 - **采样**(`shim/sampling.cu`):penalty、温度、top_k、top_p、min_p 均在引擎内执行,同一种子开不开投机 token 相同;MTP 草稿

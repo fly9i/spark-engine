@@ -20,8 +20,10 @@ directory as the baseline.
 - One DGX Spark (GB10, 128 GB unified memory), DGX OS / Ubuntu 24.04, the release of
   [Quick start](../README.md#quick-start-release-binary) (v0.3.17 or later) or a source build.
 - Memory: with the default 1M-token KV pool and vision on, the engine holds **84.2 GiB** with the official checkpoint
-  (**74.4 / 73.9 GiB** with `E6AH-X6` / `E4AH-X6`). `start-qwen4.sh` refuses to start when `MemAvailable` is below
-  `QWEN4_MIN_AVAIL_GIB` (default 70). Stop any other model first (`start.sh qwen4` does that).
+  (**74.4 / 73.9 GiB** with `E6AH-X6` / `E4AH-X6`). With `QWEN4_PLE_NVME=1`, the 20.48 GB FP8 n-gram table stays on
+  NVMe (`O_DIRECT` on-demand reads), saving **19.1 GiB** (about **65.1 GiB** official, **55.3 GiB** `E6AH-X6`).
+  `start-qwen4.sh` refuses to start when `MemAvailable` is below `QWEN4_MIN_AVAIL_GIB` (default 70; 50 when
+  `QWEN4_PLE_NVME=1`). Stop any other model first (`start.sh qwen4` does that).
 - Disk: the official checkpoint is about 57 GB; a recipe adds 1.6 GiB (6-bit trunk) or 1.1 GiB (4-bit trunk) plus
   24.3 GB of 6-bit experts. Hard links keep the assembled directory free (same file system).
 - The front end's Python environment needs **`tiktoken`** in addition to the packages of the quick start:
@@ -69,9 +71,9 @@ else `Fp8`), the KV cache is not f16 (`QWEN4_EXPECT_KV`), speculation does not m
 front end's vision settings differ. During serving, a draft acceptance below `QWEN4_MIN_ACCEPT` (default 0.3 per round,
 checked every 200 rounds) is logged as a warning.
 
-Start-up time to `/health`: official directory 9.8 s cold (page cache dropped) / 8.5 s warm; recipe directories
-11.0 / 9.5 s. The front end loads while the engine does (`QWEN_FRONT_EARLY=1`, default for Qwen4) and listens once the
-engine is ready.
+Start-up time to `/health`: official directory 9.7 s cold (page cache dropped) / 8.5 s warm (7.5 / 6.1 s with
+`QWEN4_PLE_NVME=1`, about 2.3 s faster); recipe directories 10.9 / 9.5 s (8.6 / 7.3 s with `QWEN4_PLE_NVME=1`). The
+front end loads while the engine does (`QWEN_FRONT_EARLY=1`, default for Qwen4) and listens once the engine is ready.
 
 ### API behavior
 
@@ -144,7 +146,7 @@ Same binary, one DGX Spark, official FP8 directory as the baseline.
 | Decode step, no speculation, 1 row / 4 rows | 27.8 / 35.9 ms | 18.0 / 24.2 ms (−35% / −33%) |
 | Served tok/s, 1 stream: prose / structured / code / greedy | 54.8 / 68.4 / 61.3 / 58.9 | 78.8 / 97.4 / 87.4 / 86.1 (+42–46%) |
 | Served tok/s, 4 streams: prose / structured / code / greedy | 124.8 / 181.0 / 128.8 / 127.4 | 168.0 / 242.0 / 170.8 / 180.0 (+33–41%) |
-| Prefill tok/s at 4K / 16K / 64K | 2534 / 2551 / 2464 | 2822 / 2734 / 2628 |
+| Prefill tok/s at 4K / 16K / 64K | 2723 / 2790 / 2659 | 2964 / 2873 / 2750 |
 | Resident memory (1M-token KV pool, vision on) | 84.2 GiB | 74.4 GiB |
 | Cold / warm start to ready | 9.8 / 8.5 s | 11.0 / 9.5 s |
 | Perplexity, wikitext-2 test (original BF16: 6.5667) | 6.5655 | 6.5702 (+0.05% vs BF16, +0.07% vs FP8) |
@@ -160,7 +162,7 @@ Same binary, one DGX Spark, official FP8 directory as the baseline.
 | Decode step, no speculation, 1 row / 4 rows | 27.8 / 35.9 ms | 15.1 / 21.3 ms (−46% / −41%) |
 | Served tok/s, 1 stream: prose / structured / code / greedy | 54.8 / 68.4 / 61.3 / 58.9 | 91.3 / 106.8 / 97.6 / 99.1 (+56–68%) |
 | Served tok/s, 4 streams: prose / structured / code / greedy | 124.8 / 181.0 / 128.8 / 127.4 | 178.1 / 256.9 / 183.1 / 186.8 (+42–47%) |
-| Prefill tok/s at 4K / 16K / 64K | 2534 / 2551 / 2464 | 2864 / 2812 / 2631 |
+| Prefill tok/s at 4K / 16K / 64K | 2723 / 2790 / 2659 | 2994 / 3050 / 2892 |
 | Resident memory (1M-token KV pool, vision on) | 84.2 GiB | 73.9 GiB |
 | Cold / warm start to ready | 9.8 / 8.5 s | 11.0 / 9.5 s |
 | Perplexity, wikitext-2 test (original BF16: 6.5667) | 6.5655 | 6.6077 (+0.62% vs BF16, +0.64% vs FP8) |
@@ -196,12 +198,56 @@ Harder tasks, long-form writing and contexts above 128K were not measured.
 - Decode step: one engine step without speculation (`qwen-step`), 1 or 4 rows, mean of two passes.
 - Served tok/s: the running server, sampled at T 0.7 with thinking on (prose / structured / code prompts), and the
   prose prompt greedy; 1 or 4 concurrent requests; arms run in order and then in reverse, mean of the two passes.
-- Prefill: the running server, a new text per request, median of 3. Memory: the engine process with the 1M-token KV
-  pool and vision on. Start: to `/health`, cold = page cache dropped.
+- Prefill: the running server (1M-token KV pool), a new text per request, mean of 3. Memory: the engine process with
+  the 1M-token KV pool and vision on. Start: to `/health`, cold = page cache dropped.
 - Perplexity is measured on human-written text only (window 4096, stride 2048, every token scored once). The held-out
   KL set (54,566 scored rows, teacher forcing) is model-generated text and is reported as KL, not perplexity;
   exp(KL)−1 is the equivalent perplexity increase on text sampled from the BF16 model. BF16 numbers come from a
   reference implementation; the engine's FP8 perplexity agrees with the reference's FP8 within 0.05%.
+
+### Prefill optimizations and optional L1 switches
+
+Default-on L0 prefill optimizations (v2 2-blocks/SM XOR-swizzled FP8 MoE prefill GEMMs and vectorized combine,
+multi-warp 2-vhead GDN recurrence, fused BF16 GDN `conv + prep`, producer-fused BF16 plane splits and zero-copy
+`layer_attn` slices) keep logits and greedy tokens **bitwise identical** to the unoptimized path while raising served
+prefill throughput across all three directories (4K / 16K / 64K, mean of 3 new texts):
+
+| Directory | Before (tok/s) | Default L0 (tok/s) | Gain |
+| --- | ---: | ---: | ---: |
+| Official FP8 | 2550 / 2654 / 2586 | **2723 / 2790 / 2659** | +6.8% / +5.1% / +2.8% |
+| `E6AH-X6` | 2815 / 2747 / 2612 | **2964 / 2873 / 2750** | +5.3% / +4.6% / +5.3% |
+| `E4AH-X6` | 2837 / 2876 / 2740 | **2994 / 3050 / 2892** | +5.5% / +6.1% / +5.5% |
+
+Two additional rounding-level (L1) prefill switches are **off by default**:
+
+- **`QWEN4_FP8_MOE_NOTOT=1`** (official FP8): skips the 512-k `tot` slice reduction in the FP8 MoE up GEMM (only
+  changes the FP32 reduction tree across k-blocks). Measured **+2.7%** faster at 12K engine prefill (4.130 → 4.023 s);
+  direct held-out KL vs. default is **0.0017** (median 0.00000, top-1 agreement 99.26%).
+- **`QWEN4_QSA_DB32=1`**: double-buffered `FT=32` QSA prefill attention (3 blocks/SM, overlaps V and next-K loads with
+  MMA). On `E6AH-X6`, adds another **3–4 percentage points** at 16K / 64K (2873 → 2995 tok/s, +9.0% vs. baseline;
+  2750 → 2831 tok/s, +8.4% vs. baseline); direct held-out KL vs. default is **0.0048**.
+
+### Keeping the n-gram table on NVMe (`QWEN4_PLE_NVME=1`)
+
+By default, Qwen4's 20.48 GB FP8 per-layer n-gram (PLE) table stays resident in unified memory. Setting
+`QWEN4_PLE_NVME=1` (off by default) keeps the table on NVMe and reads only the rows needed per step via **`O_DIRECT`**
+(`QWEN4_PLE_NVME_IO=direct`, with a persistent 32-thread pool for decode and 128-thread coalesced asynchronous
+prefetch for prefill macro-chunks). Outputs remain **bitwise identical** (17/17 logits including 20K cross-chunk
+prefetch + 64 greedy tokens).
+
+- **Memory**: saves **19.1 GiB** resident (official FP8: 86,268 → 66,736 MiB GPU allocated, `MemAvailable` +19.5 GiB;
+  `E6AH-X6`: 76,199 → 56,667 MiB) with **zero OS page-cache growth** (`O_DIRECT` bypasses the page cache; `mmap`
+  grew `Cached` by ~2 GiB in one prefill sweep). `start-qwen4.sh` lowers the default `QWEN4_MIN_AVAIL_GIB` from 70 to
+  50.
+- **Start-up**: about **2.3 s faster** cold and warm (official FP8: 9.73 → 7.48 s cold, 8.45 → 6.08 s warm;
+  `E6AH-X6`: 10.93 → 8.62 s cold, 9.48 → 7.31 s warm).
+- **Prefill**: no regression; cold and warm TTFT match the resident path (official FP8 4K/16K/64K: 2697 / 2810 / 2816
+  tok/s cold, 2691 / 2804 / 2791 tok/s warm).
+- **Decode**: **1.4–3.1% slower** on official FP8 (prose C1 −1.8%, C4 −1.4%; structured C4 −3.1%; code C4 −1.4%) and
+  **3.7–5.8% slower** on `E6AH-X6` (prose C1 −3.8%, C4 −3.7%; structured C4 −4.3%; code C4 −5.8%).
+- **Stability**: 10-minute mixed soak (602.3 s, 158 requests, 13,225 decode chunks, 0 errors): decode step latency
+  **P50 34.5 ms / P99 44.8 ms** (max 53.5 ms) with no disk-read spikes; `Cached` moved by only +4 MiB across 6.6M
+  gathered rows. Coexists with `QWEN_PCACHE=1` and vision.
 
 ## 5. Switches
 
@@ -214,7 +260,12 @@ Set them in `spark.env` (exported to the engine and the front end). Precision cl
 | `QWEN4_ASSETS` | `$SPARK_HOME/assets/qwen4` | Directory with `draft_vocab_65536.json` (passed to the engine as `QWEN_ASSETS`). | — |
 | `QWEN4_MODEL_NAME` | `Qwen4-35B-A3B` | Served model name. | — |
 | `QWEN4_SPEC` | `1` | `1`: MTP speculative decoding (`QWEN_MTP=1`); `0`: plain batched decode. Outputs are the same either way (per seed). | L0 |
-| `QWEN4_MIN_AVAIL_GIB` | `70` | Do not start below this `MemAvailable`. | — |
+| `QWEN4_MIN_AVAIL_GIB` | `70` (`50` when `QWEN4_PLE_NVME=1`) | Do not start below this `MemAvailable`. | — |
+| `QWEN4_PLE_NVME` | `0` | `1`: keep the 20.48 GB FP8 PLE n-gram table on NVMe (`O_DIRECT` on-demand reads, async macro-chunk prefetch). Saves 19.1 GiB, −2.3 s start, no prefill loss, −1.4–3.1% (official) / −3.7–5.8% (`E6AH-X6`) decode. | L0 |
+| `QWEN4_PLE_NVME_IO` | `direct` | I/O mode when `QWEN4_PLE_NVME=1`: `direct` (`O_DIRECT`, zero page-cache growth; default), or diagnostic `mmap` / `mmap_dontneed`. Tuning: `QWEN4_PLE_NVME_THREADS` (decode pool, default 32), `QWEN4_PLE_NVME_PF_THREADS` (prefill pool, default 128). | L0 |
+| `QWEN4_FP8_MOE_NOTOT` | `0` | `1`: FP8 MoE prefill up GEMM without 512-k `tot` slice reduction (+2.7% 12K prefill; direct KL vs. default 0.0017). | L1 |
+| `QWEN4_QSA_DB32` | `0` | `1`: double-buffered `FT=32` QSA prefill attention (+3–4 pp on `E6AH-X6` 16K/64K prefill; direct KL vs. default 0.0048). | L1 |
+| `QWEN4_FP8_MOE_V1` / `QWEN4_GDN_ROWS_V1` / `QWEN4_GDN_CONV_PREP` / `QWEN4_PF_FUSE_SPLIT` | `0` / `0` / `1` / `1` | Individual rollback switches for the default-on L0 prefill optimizations (set `1` / `1` / `0` / `0` to revert to the previous kernels). | L0 |
 | `QWEN_VISION` | `1` | Official BF16 vision tower (+0.84 GiB resident) and image / video requests; `0` = text only (media requests get 400). Text outputs are the same either way. | — |
 | `QWEN_KV` | `f16` | KV cache precision for Qwen4: `f16` (same bytes as bf16, 8× finer rounding, prefill attention 3% faster), `bf16`, `f32` (most accurate, twice the memory). The KV precision matters most for image prompts. | L1 |
 | `QWEN_KV_TOKENS` | `1048576` | KV pool in tokens (about 21 GB at f16); the front end's maximum length follows it. | — |
@@ -234,7 +285,28 @@ Set them in `spark.env` (exported to the engine and the front end). Precision cl
 The Qwen3.8 switches of [qwen-switches.md](qwen-switches.md) apply to Qwen4 too unless the table above gives a Qwen4
 default.
 
-## 6. Known limitations
+## 6. Quality stance
+
+A DGX Spark's 128 GB of unified memory holds the official FP8 weights comfortably alongside a 1M-token KV pool, so
+spark-engine's default path puts **fidelity first**:
+
+- **Official FP8 by default.** The default configuration loads `Qwen/Qwen4-35B-A3B-FP8` as published (FP8 routed
+  experts and n-gram tables, BF16 trunk, f16 KV cache, fp32-accurate vision attention).
+- **Default-on optimizations must be bitwise identical (L0).** Any kernel or data-flow optimization turned on by
+  default—including the prefill GEMM/GDN/plane-split optimizations and optional `QWEN4_PLE_NVME=1` on-demand reads—is
+  required to match the reference path bit for bit on logits and greedy decoding.
+- **Rounding-order changes are opt-in (L1) with measured KL.** Optimizations that only change floating-point summation
+  or rounding order stay off by default and ship with their measured held-out KL against the default path
+  (`QWEN4_FP8_MOE_NOTOT=1`: KL 0.0017; `QWEN4_QSA_DB32=1`: KL 0.0048).
+- **Quantized recipes are optional, with published trade-offs.** `E6AH-X6` and `E4AH-X6` are opt-in directories, and
+  each is documented with its held-out KL against original BF16, public-corpus perplexity on human-written text only
+  (wikitext-2 and Chinese Wikipedia; the held-out set reports KL vs. BF16, not perplexity), paired task-suite scores,
+  and measured costs (about −0.85 pp on generation tasks with thinking off and about +1 s cold start). Users decide
+  whether the speed and memory gains are worth those costs.
+- **Aggressive lossy shortcuts stay out of the default path.** Routes that drop both weights and activations to 4-bit
+  (or lower dense accumulation precision) to chase higher prefill or decode throughput are not enabled by default.
+
+## 7. Known limitations
 
 - One node only (no tensor parallelism for Qwen4).
 - No audio input (400). `response_format` and `tool_choice: required` are not applied; `n` must be 1.
@@ -251,7 +323,7 @@ default.
   (0.5 s).
 - The recipes are lossy; see "What the recipes cost" above.
 
-## 7. Licenses
+## 8. Licenses
 
 Qwen4-35B-A3B and its FP8 checkpoint: Apache-2.0 (Qwen). The overlay repositories `fly9i/Qwen4-35B-A3B-FP8-EXL3-6bit-trunk`
 and `fly9i/Qwen4-35B-A3B-FP8-EXL3-4bit-trunk`: Apache-2.0, derived from the base model. spark-engine ships none of

@@ -39,7 +39,7 @@
 | `QWEN_ASSETS` | `$SPARK_HOME/assets/qwen38` | 包含 `draft_vocab_65536.json`（MTP 草稿头词表）的目录。 |
 | `QWEN4_MODEL` | `/models/Qwen4-35B-A3B-FP8` | Qwen4-35B-A3B 目录:官方 FP8 检查点或拼装好的 `E6AH-X6` / `E4AH-X6` 配方([qwen4.zh-CN.md](qwen4.zh-CN.md))。 |
 | `QWEN4_ASSETS` | `$SPARK_HOME/assets/qwen4` | Qwen4 的 `draft_vocab_65536.json` 所在目录(以 `QWEN_ASSETS` 传给引擎)。 |
-| `QWEN4_SPEC`、`QWEN4_MODEL_NAME`、`QWEN4_MIN_AVAIL_GIB` | `1`、`Qwen4-35B-A3B`、`70` | Qwen4:MTP 投机开 / 关、对外模型名、启动所需的最低 `MemAvailable`([qwen4.zh-CN.md](qwen4.zh-CN.md))。 |
+| `QWEN4_SPEC`、`QWEN4_PLE_NVME`、`QWEN4_MODEL_NAME`、`QWEN4_MIN_AVAIL_GIB` | `1`、`0`、`Qwen4-35B-A3B`、`70`(`QWEN4_PLE_NVME=1` 时为 `50`) | Qwen4:MTP 投机开 / 关、将 20.48 GB FP8 n-gram 表留在 NVMe 上以 `O_DIRECT` 按需读(省 19.1 GiB,逐位不变)、对外模型名、启动所需的最低 `MemAvailable`([qwen4.zh-CN.md](qwen4.zh-CN.md#5-开关))。 |
 | `GLM53_ABLIT`、`GLM53_ABLIT_DIR`、`GLM53_ABLIT_LAYERS` | 关、—、`15-44` | GLM o_proj 移植（[abliteration.zh-CN.md](abliteration.zh-CN.md)）。 |
 | `SPARK_ABLATE_CLAMP`、`SPARK_ABLATE_CLAMP_MIN`（DeepSeek：`DS41_ABLATE_CLAMP`、`DS41_ABLATE_MIN`） | 关 | 条件钳制消融（[abliteration.zh-CN.md](abliteration.zh-CN.md)）。 |
 | `SPARK_ABLATE`、`SPARK_ABLATE_MODE` | 关、`single` | 方向消融，两个模型通用（[abliteration.zh-CN.md](abliteration.zh-CN.md)）；`single` / `per-layer` / `subspace:a-b:k`。 |

@@ -62,15 +62,17 @@ official FP8 directory as the baseline (full tables, method and costs: [docs/qwe
 | --- | ---: | ---: | ---: |
 | Served tok/s, 1 stream: prose / structured / code / greedy | 54.8 / 68.4 / 61.3 / 58.9 | 78.8 / 97.4 / 87.4 / 86.1 | 91.3 / 106.8 / 97.6 / 99.1 |
 | Served tok/s, 4 streams: prose / structured / code / greedy | 124.8 / 181.0 / 128.8 / 127.4 | 168.0 / 242.0 / 170.8 / 180.0 | 178.1 / 256.9 / 183.1 / 186.8 |
-| Prefill tok/s at 4K / 16K / 64K | 2534 / 2551 / 2464 | 2822 / 2734 / 2628 | 2864 / 2812 / 2631 |
+| Prefill tok/s at 4K / 16K / 64K | 2723 / 2790 / 2659 | 2964 / 2873 / 2750 | 2994 / 3050 / 2892 |
 | Resident memory (1M-token KV, vision on) | 84.2 GiB | 74.4 GiB | 73.9 GiB |
 | Perplexity wikitext-2 / Chinese Wikipedia (original BF16: 6.5667 / 12.9297) | 6.5655 / 12.968 | 6.5702 / 12.986 | 6.6077 / 13.077 |
 | Held-out KL vs original BF16 | 0.0277 | 0.0249 | 0.0526 |
 | Pooled task difference vs FP8, generation tasks with thinking off (95% CI) | — | −0.87 pp [−1.50, −0.25] | −0.83 pp [−1.55, −0.11] |
 
-Served tok/s: sampled at T 0.7 with thinking on, plus the prose prompt greedy. The recipes are lossy: generation tasks
-with thinking off lose about 0.85 pp (statistically significant), CMMLU gains about 0.5 pp, and they start about 1 s
-slower; the official FP8 directory stays the default.
+Served tok/s: sampled at T 0.7 with thinking on, plus the prose prompt greedy. Setting `QWEN4_PLE_NVME=1` keeps the
+20.48 GB FP8 n-gram table on NVMe via `O_DIRECT` (bitwise identical outputs, −19.1 GiB resident, −2.3 s start, no
+prefill regression, −1.4–3.1% decode on official FP8). Because 128 GB unified memory fits the official FP8 weights, the
+default path puts fidelity first (bitwise-exact L0 optimizations on by default, rounding-order L1 tweaks opt-in with KL,
+and lossy recipes opt-in with published costs; see [Quality stance](docs/qwen4.md#6-quality-stance)).
 
 ### DeepSeek-V4.1-Flash on v0.3.16 (2026-11-28)
 

@@ -50,7 +50,7 @@ GLM-5.3-Flash（decode 与 prefill）：2026-10-08 在 DGX OS 7.5.0、GPU 时钟
 
 ### DeepSeek-V4.1-Flash，3× DGX Spark（TP3）
 
-解码（聚合 tok/s；括号内为每路；2026-10-30，v0.3.9）。服务同时解码 4 个请求（`DS41_SERVE_STORES=4`）。更多数据（代码提示、预填）见 [ds41.zh-CN.md](ds41.zh-CN.md#7-性能)。
+解码（聚合 tok/s；括号内为每路；2026-10-30，v0.3.9）。服务同时解码 4 个请求（`DS41_SERVE_STORES=4`）。更多数据（代码提示、预填）见 [ds41.zh-CN.md](ds41.zh-CN.md#7-性能)。 跨版本对比 DeepSeek-V4.1 解码速度时，两版都要先预热（mmap 的 Engram / n-gram 表页缓存冷热会造成约 2–3% 的假差异），或交替测。
 
 | 流数 | Prose，贪心、关思考 | Structured，贪心、关思考 | Prose，T 1、开思考 | Structured，T 1、开思考 |
 | --- | --- | --- | --- | --- |
