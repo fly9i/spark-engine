@@ -19,7 +19,7 @@ pub struct Checkpoint {
     cache: std::cell::RefCell<HashMap<String, Tensor>>,
     staging: std::cell::RefCell<Option<Tensor>>,
     /// read-ahead of the `preload` prefixes (`read_ahead`): the reader and, per prefix, its regions (index, file, start)
-    ahead: std::cell::RefCell<Option<(crate::readahead::Readahead, HashMap<String, Vec<(usize, usize, usize)>>)>>,
+    ahead: std::cell::RefCell<Option<(crate::readahead::Readahead, HashMap<String, Vec<(usize, usize, usize, usize)>>)>>,
 }
 
 fn header(path: &Path) -> (usize, serde_json::Map<String, Value>) {
@@ -38,14 +38,18 @@ pub fn kind_of(dtype: &str) -> Kind {
     match dtype {
         "F32" => Kind::Float, "F16" => Kind::Half, "BF16" => Kind::BFloat16, "I16" => Kind::Int16,
         "I32" => Kind::Int, "I64" => Kind::Int64, "U8" => Kind::Uint8, "I8" => Kind::Int8,
+        // FP8 E4M3 (official FP8 checkpoints: routed experts, n-gram table) as its raw bytes; the kernels decode them
+        "F8_E4M3" => Kind::Uint8,
         d => panic!("unsupported dtype {d}"),
     }
 }
 
 impl Checkpoint {
     pub fn open(dir: &Path, extra_files: &[&str], dev: Device) -> Self {
-        let cfg: Value = serde_json::from_reader(File::open(dir.join("config.json")).expect("config.json")).unwrap();
-        let idx: Value = serde_json::from_reader(File::open(dir.join("model.safetensors.index.json")).expect("index")).unwrap();
+        // M11: whole-file reads (serde_json::from_reader on a bare File reads one byte per syscall: the 6 MB index of Qwen4's
+        // 64k tensors took 1.6 s)
+        let cfg: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).expect("config.json")).unwrap();
+        let idx: Value = serde_json::from_slice(&std::fs::read(dir.join("model.safetensors.index.json")).expect("index")).unwrap();
         let mut files: Vec<String> = idx["weight_map"].as_object().unwrap().values().map(|v| v.as_str().unwrap().to_string()).collect();
         files.sort();
         files.dedup();
@@ -70,8 +74,56 @@ impl Checkpoint {
         ck
     }
 
-    pub fn text_cfg(&self) -> &Value { &self.cfg["text_config"] }
     pub fn has(&self, k: &str) -> bool { self.tensors.contains_key(k) }
+
+    /// The n-gram table's row data (EXL3 rings `*.ngram_embedding.[shard_<i>.]trellis`, or the official FP8 row shards
+    /// `*.ngram_embedding.shard_<i>.weight`): never bulk-preloaded with its layer (ngram_table_fp8 / row_table read it).
+    fn is_ngram_table(k: &str) -> bool {
+        k.contains(".ngram_embedding.") && (k.ends_with(".trellis") || (k.contains(".shard_") && k.ends_with(".weight")))
+    }
+
+    /// The official FP8 n-gram table `<pre>shard_<i>.weight` (i = 0.., equal row counts except the last, [rows, width] F8_E4M3)
+    /// as one device tensor [rows, width] uint8, read with O_DIRECT (crate::readahead, shards in file order) and copied to
+    /// their row ranges. Returns the table and the load time.
+    pub fn ngram_table_fp8(&self, pre: &str) -> (Tensor, f64) {
+        let t0 = std::time::Instant::now();
+        let mut shards = Vec::new();
+        while let Some(t) = self.tensors.get(&format!("{pre}shard_{}.weight", shards.len())) { shards.push(t); }
+        assert!(!shards.is_empty(), "missing {pre}shard_0.weight");
+        let (per, width) = (shards[0].shape[0], shards[0].shape[1]);
+        let mut row0 = Vec::with_capacity(shards.len());
+        let mut rows = 0i64;
+        for (i, t) in shards.iter().enumerate() {
+            assert!(t.dtype == "F8_E4M3" && t.shape.len() == 2 && t.shape[1] == width && (t.shape[0] == per || i == shards.len() - 1),
+                    "{pre}shard_{i}.weight: {} {:?} (shards must be equal-sized F8_E4M3 [rows, {width}])", t.dtype, t.shape);
+            row0.push(rows);
+            rows += t.shape[0];
+        }
+        let table = Tensor::empty([rows, width], (Kind::Uint8, self.dev));
+        // regions in file order (sequential reads), each copied to its rows
+        let mut order: Vec<usize> = (0..shards.len()).collect();
+        order.sort_by_key(|&i| (shards[i].file, shards[i].offset));
+        let regions: Vec<crate::readahead::Region> = order.iter().map(|&i| {
+            let t = shards[i];
+            crate::readahead::Region { path: self.dir.join(&self.names[t.file]), a: t.offset, b: t.offset + t.len }
+        }).collect();
+        let mut ra = crate::readahead::Readahead::start(regions, 3, "qwen-ngram");
+        let base = table.data_ptr() as *mut u8;
+        for (ri, &i) in order.iter().enumerate() {
+            let t = shards[i];
+            let dst = (row0[i] * width) as usize;
+            match ra.get(ri) {
+                Some(src) => crate::readahead::copy_segments(base, src, &[(0, dst, t.len)], self.dev),
+                None => {   // the reader failed: copy out of the mmap
+                    let b = self.maps[t.file][t.offset..t.offset + t.len].as_ptr();
+                    let host = unsafe { Tensor::from_blob(b, &[t.len as i64], &[1], Kind::Uint8, Device::Cpu) };
+                    table.view([-1]).narrow(0, dst as i64, t.len as i64).copy_(&host);
+                }
+            }
+        }
+        drop(ra);
+        (table, t0.elapsed().as_secs_f64())
+    }
 
     pub fn bytes(&self, k: &str) -> &[u8] {
         let t = self.tensors.get(k).unwrap_or_else(|| panic!("missing tensor {k}"));
@@ -93,32 +145,59 @@ impl Checkpoint {
         self.get_on(k, self.dev)
     }
 
+    /// M9: a BF16 `.weight` shadowed by a same-named `.trellis` (EXL3 backbone checkpoints) is not loaded, unless prefill rows
+    /// take the BF16 weights (QWEN4_PREFILL_W=bf16; lm_head's never).
+    /// M12: a routed expert's FP8 `.weight` / `.weight_scale_inv` shadowed by its EXL3 `.trellis` (Qwen4 X6 directories) is never
+    /// loaded (no FP8 prefill copy: 32 GB).
+    fn shadowed(&self, k: &str) -> bool {
+        if k.contains(".mlp.experts.") {
+            if let Some(stem) = k.strip_suffix(".weight_scale_inv").or_else(|| k.strip_suffix(".weight")) {
+                if self.tensors.contains_key(&format!("{stem}.trellis")) { return true; }
+            }
+        }
+        let Some(stem) = k.strip_suffix(".weight") else { return false };
+        self.tensors.contains_key(&format!("{stem}.trellis")) && (stem == "lm_head" || !super::model::prefill_w_bf16())
+    }
     fn preload_keys(&self, prefix: &str) -> Vec<&String> {
         let mut keys: Vec<&String> = self.tensors.keys()
-            .filter(|k| k.starts_with(prefix) && !(k.contains(".ngram_embedding.") && k.ends_with(".trellis"))).collect();
+            .filter(|k| k.starts_with(prefix) && !Self::is_ngram_table(k) && !self.shadowed(k)).collect();
         keys.sort();
         keys
     }
 
     /// Start reading the tensors of `prefixes` (each the argument of a later `preload`, in the order they will be
     /// preloaded) ahead with O_DIRECT (QWEN_LOAD_AHEAD, default on; 0: `preload` copies out of the mmap). A prefix's
-    /// tensors lie together in its shard (a layer, ~1.35 GB): one region per file it spans.
+    /// tensors lie together in its shard (a layer, ~1.35 GB): one region per file it spans, split where the bytes
+    /// between two of its tensors are not loaded with it (QWEN_LOAD_GAP_MB, default 8; 0: one region per file).
+    /// M11: Qwen4's official FP8 shards 1..11 hold the n-gram table (read on its own, ngram_table_fp8) between the layers'
+    /// tensors, and the unsplit regions read 18.4 of its 20.5 GB a second time (58.1 GB read for 39.7 GB of tensors).
     pub fn read_ahead(&self, prefixes: &[String]) {
         if !self.dev.is_cuda() || std::env::var("QWEN_LOAD_AHEAD").as_deref() == Ok("0") { return; }
+        let gap = std::env::var("QWEN_LOAD_GAP_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8) << 20;
         let mut regions = Vec::new();
         let mut map = HashMap::new();
         for p in prefixes {
-            let mut per: std::collections::BTreeMap<usize, (usize, usize)> = Default::default();
+            // per file, the prefix's tensors in file order, merged into spans with gaps <= `gap` (gap 0: one span)
+            let mut per: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
             for k in self.preload_keys(p) {
                 let t = &self.tensors[k];
-                let e = per.entry(t.file).or_insert((t.offset, t.offset + t.len));
-                e.0 = e.0.min(t.offset);
-                e.1 = e.1.max(t.offset + t.len);
+                per.entry(t.file).or_default().push((t.offset, t.offset + t.len));
             }
-            let v = per.into_iter().map(|(f, (a, b))| {
-                regions.push(crate::readahead::Region { path: self.dir.join(&self.names[f]), a, b });
-                (regions.len() - 1, f, a)
-            }).collect();
+            let mut v = Vec::new();
+            for (f, mut spans) in per {
+                spans.sort_unstable();
+                let mut merged: Vec<(usize, usize)> = Vec::new();
+                for (a, b) in spans {
+                    match merged.last_mut() {
+                        Some(m) if gap == 0 || a <= m.1 + gap => m.1 = m.1.max(b),
+                        _ => merged.push((a, b)),
+                    }
+                }
+                for (a, b) in merged {
+                    regions.push(crate::readahead::Region { path: self.dir.join(&self.names[f]), a, b });
+                    v.push((regions.len() - 1, f, a, b));
+                }
+            }
             map.insert(p.clone(), v);
         }
         *self.ahead.borrow_mut() = Some((crate::readahead::Readahead::start(regions, 3, "qwen"), map));
@@ -207,9 +286,10 @@ impl Checkpoint {
         let mut dst = Vec::with_capacity(keys.len());
         let mut o = 0usize;
         for k in keys { dst.push(o); o += align(self.tensors[*k].len); }
-        for &(ri, f, a) in regs {
+        for &(ri, f, a, b) in regs {
             let Some(src) = ra.get(ri) else { return false };
-            let segs: Vec<(usize, usize, usize)> = keys.iter().zip(&dst).filter(|(k, _)| self.tensors[**k].file == f)
+            let segs: Vec<(usize, usize, usize)> = keys.iter().zip(&dst)
+                .filter(|(k, _)| { let t = &self.tensors[**k]; t.file == f && t.offset >= a && t.offset + t.len <= b })
                 .map(|(k, &d)| { let t = &self.tensors[*k]; (t.offset - a, d, t.len) }).collect();
             crate::readahead::copy_segments(gpu.data_ptr() as *mut u8, src, &segs, self.dev);
         }

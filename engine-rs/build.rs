@@ -80,7 +80,7 @@ fn main() {
     let nv: Vec<String> = ["-O3", "-std=c++17", "-Xcompiler", "-fPIC", "--fmad=false"].iter().map(|s| s.to_string())
         .chain([format!("-gencode=arch=compute_{arch},code=sm_{arch}")]).collect();
     let nvcc = format!("{cuda}/bin/nvcc");
-    let kernels = ["mhc","kda","gemv","latent","fp8","dataflow","kda_conv_chain","kda_correction","dsa_index","draft_selector","draft_conv","shared_gu","rdma_ar","rdma_arn","rdma_big","fp8_big","l2pf","c12","draft_head4","draft_q4","qwen_exl3","qwen_gdn","qwen_qsa","qwen_moe","qwen_hc","qwen_ple","qwen_f16","qwen_q8","glm_moe","ablate","spx","ds41","ds41_moe","ds41_hc","ds41_attn","ds41_ops","ds41_mx"];
+    let kernels = ["mhc","kda","gemv","latent","fp8","dataflow","kda_conv_chain","kda_correction","dsa_index","draft_selector","draft_conv","shared_gu","rdma_ar","rdma_arn","rdma_big","fp8_big","l2pf","c12","draft_head4","draft_q4","qwen_exl3","qwen_gdn","qwen_qsa","qwen_moe","qwen_hc","qwen_hcx","qwen_ple","qwen_f16","qwen_q8","glm_moe","ablate","spx","ds41","ds41_moe","ds41_hc","ds41_attn","ds41_ops","ds41_mx","bf16_gemv","fp8_b128","bf16_gemm","sampling","vit_attn"];
     let mut jobs: Vec<(String, Vec<String>, String, String)> = Vec::new();
     for src in ["shim/shim.cpp", "shim/lt.cpp", "shim/host_pin.cpp", "shim/vmm.cpp"] {
         jobs.push(("c++".into(), cxx.clone(), src.into(), cached_object(src, &cxx, hh)));
@@ -112,6 +112,16 @@ fn main() {
     }
     for l in ["cudart", "cuda", "cublas", "cublasLt", "ibverbs", "exllamav3_ext", "torch", "torch_cpu", "torch_cuda", "c10", "c10_cuda"] {
         println!("cargo:rustc-link-lib=dylib={l}");
+    }
+    // build commit (stats "config"; qwen-serve): short hash, "+dirty" with uncommitted changes; rebuilt when HEAD moves
+    let git = |a: &[&str]| Command::new("git").args(a).output().ok().filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let commit = git(&["rev-parse", "--short=7", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
+    println!("cargo:rustc-env=SPARK_BUILD_COMMIT={commit}{}", if dirty { "+dirty" } else { "" });
+    if let Some(d) = git(&["rev-parse", "--absolute-git-dir"]) {
+        println!("cargo:rerun-if-changed={d}/HEAD");
+        println!("cargo:rerun-if-changed={d}/logs/HEAD");
     }
     println!("cargo:rerun-if-changed={nccl_in}");
 }

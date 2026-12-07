@@ -7,7 +7,8 @@
 //!             k - 1 draft steps with on-device argmax) that yields the next round's drafts
 //! Inputs (ids, position, packed PLE rings, MTP hidden stacks) are copied into fixed buffers before a replay;
 //! outputs stay in the graphs' pools and are read before the next replay of the same graph.
-use super::model::{Model, Pending, Pick, Seq, H, D};
+use super::cfg;
+use super::model::{Model, Pending, Pick, Seq, H};
 use crate::tp::graph;
 use tch::{Device, Kind, Tensor};
 
@@ -23,7 +24,7 @@ pub struct Decoder { pub k: usize, verify: Verify, commits: Vec<graph::Owned>, m
 
 /// Capture into the memory pool shared by all batch graphs (they replay one after another; every tensor read across
 /// graphs is kept alive by its owner), with one cuBLAS workspace for all graphs.
-fn capture_shared<T>(f: impl FnOnce() -> T) -> (graph::Owned, T) {
+pub(crate) fn capture_shared<T>(f: impl FnOnce() -> T) -> (graph::Owned, T) {
     extern "C" { fn rs_graph_begin_pool(key: i64) -> i32; }
     fn cap<T>(f: impl FnOnce() -> T) -> (graph::Owned, T) {
         tch::Cuda::synchronize(0);
@@ -79,7 +80,7 @@ impl Decoder {
         let mut mtp = Vec::new();
         if m.mtp.is_some() {
             for n in 1..=r {
-                let hidden = Tensor::zeros([n, H, D], (Kind::Float, dev()));
+                let hidden = Tensor::zeros([n, H, cfg::d()], (Kind::Float, dev()));
                 let ids = Tensor::zeros([n], (Kind::Int64, dev()));
                 let pos = Tensor::zeros([1], (Kind::Int, dev()));
                 let (g, (logits, x)) = capture(|| m.mtp_dev(seq, &hidden, &ids, &pos, true));
@@ -178,13 +179,15 @@ impl Policy {
         // zh_prose T=1 +11.9%, story +6.3%, qa -1.5%, T=0 rounds unchanged by construction.
         // QWEN_SPEC_RATE=t: only in rounds with a sampled sequence (the caller clears `rate` in all-greedy rounds)
         if b > 1 && p.theta.is_some() && std::env::var("QWEN_SPEC_RATE").as_deref() != Ok("0") {
-            let c: Vec<f64> = std::env::var("QWEN_SPEC_COST").unwrap_or_else(|_| "37.3,10.6,2.55,2.25,1.08,0.15".into())
+            let c: Vec<f64> = std::env::var("QWEN_SPEC_COST").unwrap_or_else(|_| default_cost().into())
                 .split(',').filter_map(|v| v.trim().parse().ok()).collect();
             assert_eq!(c.len(), 6, "QWEN_SPEC_COST: six numbers");
             let x = (b - 1) as f64;
             p.rate = Some([c[0] + c[1] * x, c[2] + c[3] * x, c[4] + c[5] * x]);
             p.rag[0] = c[3];
         }
+        // M4c (Qwen4): 3+ sequences draft at most 2 (service sweep 2026-12-05: c4 kmax 2 37.6 vs 3: 37.1, 10: 36.3 tok/s per stream)
+        if b >= 3 && q4_defaults() && std::env::var("QWEN_SPEC_KMAX").is_err() && p.theta.is_some() { p.kmax = p.kmax.min(2); p.k = p.k.min(p.kmax); }
         p.ragged = b > 1 && p.theta.is_some() && ragged_widths_on();
         p.rag[1] = pad_cost();
         p
@@ -535,9 +538,15 @@ impl Lay { fn take(&mut self, bytes: usize) -> usize { let o = self.0; self.0 +=
 /// draft. Then one MTP draft-step graph replayed per further draft (its inputs are fed back on the device), so the
 /// chain length is decided between replays. Inputs and outputs live in mapped host memory. A greedy round replays
 /// verify, accept, commit and catch-up back to back and synchronizes once (plus once per further draft step).
-pub struct BatchG { nseg: i64, parts: Vec<Option<Part>>, step: Option<StepG> }
+pub struct BatchG { nseg: i64, parts: Vec<Option<Part>>, step: Option<StepG>,
+                    /// M4c: this round's coarse-head consumers (`set_head`); Some selects the coarse-head graph set (slots past COARSE)
+                    head: Option<Vec<super::sampler::HeadSeq>> }
+/// Part slots of the coarse-head graphs (verify widths stay below 65).
+const COARSE: usize = 128;
 struct Part { r1: i64, io: Mapped, o: PartOff, g: graph::Owned, logits: Tensor, x: Tensor, accept: graph::Owned,
-              commit: graph::Owned, catch: Option<graph::Owned>, catch_cpl: Option<graph::Owned>, nd_dev: Tensor, nd_map: Tensor, _keep: (Pending, Vec<Tensor>) }
+              commit: graph::Owned, catch: Option<graph::Owned>, catch_cpl: Option<graph::Owned>, nd_dev: Tensor, nd_map: Tensor, _keep: (Pending, Vec<Tensor>),
+              /// coarse-head graphs: the certificate rows (sampler::HeadSeq::row_bytes) [b*r1], written before each replay
+              hrows: Option<Mapped> }
 /// Offsets in Part::io: inputs ids [b*r1] i64, pos [b] i32, kk [b] i32, packed rings; accept outputs / host-path inputs
 /// nd [b] i32, cids [b*r1] i64, sel [b] i64; output greedy [b*r1] i64.
 struct PartOff { ids: usize, pos: usize, kk: usize, packed: usize, nd: usize, cids: usize, sel: usize, greedy: usize, src: Option<usize> }
@@ -548,15 +557,25 @@ struct PartOff { ids: usize, pos: usize, kk: usize, packed: usize, nd: usize, ci
 /// QWEN_DRAFT_TOP2=1 (measurement, read at capture): also each draft's second-best token, alt[cnt] (mapped, `alts`).
 struct StepG { g: graph::Owned, io: Mapped, kc: usize, hid: Tensor, d: Tensor, spos: Tensor, out: Tensor, cnt: Tensor, cpl: Option<Cpl>,
                alt: Option<(Mapped, Tensor)> }
-struct Cpl { o_temps: usize, o_keys: usize, temps: Tensor, keys: Tensor, g: Option<graph::Owned>, on: std::cell::Cell<bool> }
+struct Cpl { o_temps: usize, o_keys: usize, temps: Tensor, keys: Tensor, g: Option<graph::Owned>, on: std::cell::Cell<bool>,
+             /// M4b (QWEN_DRAFT_XFORM at capture): per sequence the request's penalties / top-k for the draft picks (sampler::DraftX
+             /// [b], mapped; written by `set_draft_x`)
+             x: Option<(usize, Tensor)> }
 
 /// QWEN_DRAFT_COUPLED (default on; 0: off; read when the graphs are captured): the draft steps of rounds with a sampled
 /// sequence pick coupled tokens (serve.rs `coupled_draft_temp`).
 pub fn coupled_on() -> bool { std::env::var("QWEN_DRAFT_COUPLED").as_deref() != Ok("0") }
 
 /// Draft tokens and the (token, confidence) pairs of MTP logits; coupled with `cpl` (key row *cnt, or 0 without cnt).
-fn pick_pair(m: &Model, lg: &Tensor, cpl: Option<(&Cpl, Option<&Tensor>)>) -> (Tensor, Tensor) {
-    let (d, c) = match cpl { Some((k, cnt)) => m.draft_pick_coupled_dev(lg, &k.temps, &k.keys, cnt), None => m.draft_pick(lg) };
+/// `chain`: the draft step's (token, confidence) pairs [kc, b, 2] of the drafts before this one (their penalty counts, M4b).
+fn pick_pair(m: &Model, lg: &Tensor, cpl: Option<(&Cpl, Option<&Tensor>)>, chain: Option<&Tensor>) -> (Tensor, Tensor) {
+    let (d, c) = match cpl {
+        Some((k, cnt)) => match &k.x {
+            Some((_, xs)) => m.draft_pick_coupled_x_dev(lg, &k.temps, &k.keys, cnt, xs, chain),
+            None => m.draft_pick_coupled_dev(lg, &k.temps, &k.keys, cnt),
+        },
+        None => m.draft_pick(lg),
+    };
     let pair = Tensor::stack(&[d.to_kind(Kind::Double), c.to_kind(Kind::Double)], 1);
     (d, pair)
 }
@@ -589,13 +608,15 @@ impl BatchG {
         let step = m.mtp.is_some().then(|| {
             let mut l = Lay(0);
             let (o_spos, o_out) = (l.take(4 * b as usize), l.take(16 * kc * b as usize));
-            let ocpl = coupled_on().then(|| (l.take(4 * b as usize), l.take(8 * kc * b as usize)));
+            let ocpl = coupled_on().then(|| (l.take(4 * b as usize), l.take(8 * kc * b as usize),
+                                             super::sampler::draft_xform_on().then(|| l.take(super::sampler::DRAFTX_BYTES * b as usize))));
             let io = Mapped::new(l.0);
-            let mut cpl = ocpl.map(|(o_temps, o_keys)| Cpl { o_temps, o_keys, temps: io.tensor(o_temps, &[b], Kind::Float),
-                                                              keys: io.tensor(o_keys, &[kc as i64, b], Kind::Int64), g: None, on: Default::default() });
+            let mut cpl = ocpl.map(|(o_temps, o_keys, o_x)| Cpl { o_temps, o_keys, temps: io.tensor(o_temps, &[b], Kind::Float),
+                                                              keys: io.tensor(o_keys, &[kc as i64, b], Kind::Int64), g: None, on: Default::default(),
+                                                              x: o_x.map(|o| (o, io.tensor(o, &[super::sampler::DRAFTX_BYTES as i64 * b], Kind::Uint8))) });
             let spos = io.tensor(o_spos, &[b], Kind::Int);
             let out = io.tensor(o_out, &[kc as i64, b, 2], Kind::Double);
-            let hid = Tensor::zeros([b, H, D], (Kind::Float, dev()));
+            let hid = Tensor::zeros([b, H, cfg::d()], (Kind::Float, dev()));
             let d = Tensor::zeros([b], (Kind::Int64, dev()));
             let cnt = Tensor::zeros([1], (Kind::Int64, dev()));
             let ones: Vec<(i64, i64)> = (0..b).map(|g| (g, 1)).collect();
@@ -606,7 +627,7 @@ impl BatchG {
             });
             let step = |k: Option<&Cpl>| capture_shared(|| {
                 let (lg, xs) = m.mtp_batch_dev(seqs, &hid, &d, &spos, &ones, Pick::All);
-                let (d2, pair) = pick_pair(m, &lg, k.map(|k| (k, Some(&cnt))));
+                let (d2, pair) = pick_pair(m, &lg, k.map(|k| (k, Some(&cnt))), Some(&out));
                 if let Some((_, a)) = &alt { let _ = a.shallow_clone().index_copy_(0, &cnt, &m.draft_second(&lg).unsqueeze(0)); }
                 let _ = out.shallow_clone().index_copy_(0, &cnt, &pair.unsqueeze(0));
                 put(&d, &d2);
@@ -618,7 +639,7 @@ impl BatchG {
             if let Some(k) = cpl.as_mut() { let gc = step(Some(&*k)); k.g = Some(gc); }
             StepG { g, io, kc, hid, d, spos, out, cnt, cpl, alt }
         });
-        let mut bg = BatchG { nseg: b, parts: (0..=kc + 1).map(|_| None).collect(), step };
+        let mut bg = BatchG { nseg: b, parts: (0..=kc + 1).map(|_| None).collect(), step, head: None };
         bg.ensure(m, seqs, kc as i64 + 1);
         bg
     }
@@ -627,9 +648,10 @@ impl BatchG {
     pub fn prepare(&mut self, m: &Model, seqs: &[&Seq], r1: usize) { self.ensure(m, seqs, r1 as i64); }
 
     fn ensure(&mut self, m: &Model, seqs: &[&Seq], r1: i64) {
-        assert!(r1 >= 2, "verify width");
-        if (r1 as usize) >= self.parts.len() { self.parts.resize_with(r1 as usize + 1, || None); }
-        if self.parts[r1 as usize].is_some() { return; }
+        assert!(r1 >= 2 || (r1 == 1 && self.step.is_none()), "verify width");   // 1: plain decode rows (no MTP head)
+        let slot = self.slot(r1 as usize);
+        if slot >= self.parts.len() { self.parts.resize_with(slot + 1, || None); }
+        if self.parts[slot].is_some() { return; }
         let b = self.nseg;
         let (bu, ru) = (b as usize, r1 as usize);
         let rb = m.ple_row_bytes().unwrap_or(0) as usize;
@@ -657,8 +679,13 @@ impl BatchG {
         if fused { for q in seqs { q.gpend(); } }
         let src = o.src.map(|off| io.tensor(off, &[b * r1], Kind::Int64));
         if let Some(off) = o.src { io.put(off, &(0..b * r1).collect::<Vec<i64>>()); }
+        let hrows = self.head.is_some().then(|| Mapped::new(64 * bu * ru));
         let (g, (logits, x, pend)) = capture_shared(|| {
-            let run = || m.run_batch_dev(seqs, &ids, &pos, packed.as_ref(), &rows, false, false);
+            let run = || match &hrows {
+                Some(h) => super::model::with_head_topk(super::model::HEAD_CERT_TOP, || super::sampler::with_head_rows(h.dev,
+                    || m.run_batch_dev(seqs, &ids, &pos, packed.as_ref(), &rows, false, false))),
+                None => m.run_batch_dev(seqs, &ids, &pos, packed.as_ref(), &rows, false, false),
+            };
             let run = || if fused { super::model::with_fused_commit(run) } else { run() };
             match &src { Some(t) => super::model::with_moe_src(t, run), None => run() }
         });
@@ -684,7 +711,7 @@ impl BatchG {
         let catch_g = |coupled: bool| self.step.as_ref().map(|st| {
             let (g, ()) = capture_shared(|| {
                 let (lg, xc) = m.mtp_batch_dev(seqs, &x, &cids, &pos, &rows, Pick::Rows(&sel));
-                let (d, pair) = pick_pair(m, &lg, st.cpl.as_ref().filter(|_| coupled).map(|k| (k, None)));
+                let (d, pair) = pick_pair(m, &lg, st.cpl.as_ref().filter(|_| coupled).map(|k| (k, None)), None);
                 if let Some((_, a)) = &st.alt { let _ = a.get(0).shallow_clone().copy_(&m.draft_second(&lg)); }
                 let _ = st.out.get(0).shallow_clone().copy_(&pair);
                 put(&st.d, &d);
@@ -696,10 +723,11 @@ impl BatchG {
         let catch = catch_g(false);
         let catch_cpl = if self.coupled() { catch_g(true) } else { None };
         let keep = vec![ids, pos, kk, cids, sel, greedy].into_iter().chain(packed).chain(src).collect();
-        self.parts[r1 as usize] = Some(Part { r1, io, o, g, logits, x, accept, commit, catch, catch_cpl, nd_dev: nd, nd_map, _keep: (pend, keep) });
+        self.parts[slot] = Some(Part { r1, io, o, g, logits, x, accept, commit, catch, catch_cpl, nd_dev: nd, nd_map, _keep: (pend, keep), hrows });
     }
 
-    fn part(&self, r1: usize) -> &Part { self.parts[r1].as_ref().expect("verify width not captured") }
+    fn part(&self, r1: usize) -> &Part { self.parts[self.slot(r1)].as_ref().expect("verify width not captured") }
+    fn slot(&self, r1: usize) -> usize { if self.head.is_some() { COARSE + r1 } else { r1 } }
 
     /// Rows of all captured verify widths (their outputs and pending inputs stay allocated: about 5 MB a row).
     pub fn rows_held(&self) -> i64 { self.parts.iter().flatten().map(|p| p.r1 * self.nseg).sum() }
@@ -723,6 +751,13 @@ impl BatchG {
         if m.ple_row_bytes().is_some() {
             let h: Vec<u8> = seqs.iter().zip(rows).flat_map(|(s, r)| m.ple_pack(s, r).unwrap()).collect();
             p.io.put(p.o.packed, &h);
+        }
+        if let (Some(hr), Some(hs)) = (&p.hrows, &self.head) {
+            // certificate rows: row j of sequence g counts its drafts d1..dj (the ids buffer just written)
+            let ids = p.io.dev as *const i64;
+            let bytes: Vec<u8> = hs.iter().enumerate().flat_map(|(g, h)| (0..r1).flat_map(move |j| h.row_bytes(unsafe { ids.add(p.o.ids / 8 + g * r1 + 1) }, j)))
+                .collect();
+            hr.put(0, &bytes);
         }
         p.g.replay();
         r1
@@ -841,5 +876,120 @@ impl BatchG {
         }
         take(&mut res, &used);
         (res, used)
+    }
+}
+
+/// M5a: forward graphs of R rows (1..=64; plain decode R = 1, verify-shaped R > 1) of ONE sequence store, either form
+/// (commit = true: the rows are committed, like `Model::run`; false: the state is left untouched and the graph's pending
+/// inputs stay in `RowsG::pend` for `Model::commit_with`). Captured on first use into the shared batch-graph pool
+/// (`capture_shared`; engine kernels only, no cuBLAS on the decode rows), keyed by (rows, commit, the head consumer's top-k); at most QWEN_STEP_GRAPHS
+/// (default 16, read at construction) are kept, the least recently used one is dropped. Inputs are fixed device buffers
+/// (ids [R] int64, position [1] int32, packed PLE contexts) written before each replay; outputs stay in the pool until the
+/// same graph replays again. The store's tensors are baked in: one StepGraphs per store (`Model::reset` zeroes in place).
+#[allow(dead_code)] // x / pend: for the verify (commit = false) users of the next milestone
+pub struct RowsG { g: graph::Owned, ids: Tensor, pos: Tensor, packed: Option<Tensor>, pub logits: Tensor, pub x: Tensor, pub pend: Option<Pending> }
+pub struct StepGraphs { list: Vec<((i64, bool, usize), RowsG, u64)>, cap: usize, tick: u64 }
+impl Default for StepGraphs { fn default() -> Self { Self::new() } }
+impl StepGraphs {
+    pub fn new() -> Self {
+        let cap = std::env::var("QWEN_STEP_GRAPHS").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize).max(1);
+        StepGraphs { list: Vec::new(), cap, tick: 0 }
+    }
+    /// The graph of (r, commit), captured now if absent (capturing only records: the store is not touched).
+    pub fn get(&mut self, m: &Model, seq: &mut Seq, r: i64, commit: bool) -> &RowsG {
+        assert!((1..=super::model::DEC_ROWS).contains(&r), "step graph rows 1..=64");
+        self.tick += 1;
+        let t = self.tick;
+        // (the output head's form depends on the declared logits consumer: model::with_head_topk)
+        let key = (r, commit, super::model::head_topk());
+        if let Some(i) = self.list.iter().position(|(k, _, _)| *k == key) {
+            self.list[i].2 = t;
+            return &self.list[i].1;
+        }
+        if self.list.len() >= self.cap {
+            let lru = (0..self.list.len()).min_by_key(|&i| self.list[i].2).unwrap();
+            self.list.swap_remove(lru);
+        }
+        assert!(seq.pending.is_none() && seq.pos + r <= seq.cap);
+        let ids = Tensor::zeros([r], (Kind::Int64, dev()));
+        let pos = Tensor::from_slice(&[seq.pos as i32]).to_device(dev());
+        let packed = m.ple_row_bytes().map(|b| Tensor::zeros([r * b], (Kind::Uint8, dev())));
+        let (g, (logits, x)) = capture_shared(|| m.run_dev(seq, &ids, &pos, packed.as_ref(), r, commit, false));
+        let pend = seq.pending.take();
+        self.list.push((key, RowsG { g, ids, pos, packed, logits, x, pend }, t));
+        &self.list.last().unwrap().1
+    }
+    /// Device-fed replay: ids [R] int64, packed PLE inputs of the rows (device, `Model::ple_pack` layout) at the store's
+    /// position. commit = true: the host bookkeeping (`Model::advance`) is the caller's (it knows the ids).
+    /// `pos`: the position as a device int32 [1] (None: written from seq.pos; a host-to-device copy, which torch synchronizes).
+    pub fn replay_dev(&mut self, m: &Model, seq: &mut Seq, ids: &Tensor, pos: Option<&Tensor>, packed: Option<&Tensor>, commit: bool) -> &RowsG {
+        let r = ids.size()[0];
+        let p0 = seq.pos;
+        let g = self.get(m, seq, r, commit);
+        put(&g.ids, ids);
+        match pos { Some(p) => put(&g.pos, p), None => put(&g.pos, &Tensor::from_slice(&[p0 as i32])) }
+        if let (Some(buf), Some(p)) = (&g.packed, packed) { put(buf, p); }
+        g.g.replay();
+        g
+    }
+    /// `Model::run` (all rows' logits) as a graph replay: returns the logits [R, vocab] (graph-pool tensor: read or copy it
+    /// before this graph replays again).
+    pub fn run(&mut self, m: &Model, seq: &mut Seq, ids: &[i64], commit: bool) -> Tensor {
+        let idt = Tensor::from_slice(&ids.iter().map(|&t| super::vision::vocab_id(t)).collect::<Vec<_>>()).to_device(dev());
+        let packed = m.ple_pack(seq, ids).map(|h| Tensor::from_slice(&h).to_device(dev()));
+        let lg = self.replay_dev(m, seq, &idt, None, packed.as_ref(), commit).logits.shallow_clone();
+        m.advance(seq, ids, commit);
+        lg
+    }
+}
+
+/// M4b: the draft picks of a coupled round with the requests' penalties / top-k (QWEN_DRAFT_XFORM, sampler.rs).
+impl BatchG {
+    /// Per sequence (store order) the draft transform; call after `set_draft_keys`, before the catch-up replay. A sequence with
+    /// one also turns the coupled graphs on in a round without sampled sequences (greedy requests with a penalty). No-op unless
+    /// captured with `coupled_on` and `draft_xform_on`.
+    pub fn set_draft_x(&self, xs: &[super::sampler::DraftX]) {
+        let Some(st) = &self.step else { return };
+        let Some(k) = &st.cpl else { return };
+        let Some((off, _)) = &k.x else { return };
+        assert_eq!(xs.len(), self.nseg as usize);
+        st.io.put(*off, xs);
+        if xs.iter().any(|x| x.active()) { k.on.set(true); }
+    }
+}
+
+/// M4c: the coarse output head for the verify / decode rows of a round.
+impl BatchG {
+    /// This round's head: per sequence (store order) its top-k need and penalties (coarse + exact-rescoring head, graphs captured
+    /// per width on first use), or None (the exact head). Call before `round_greedy` / `verify`; it holds for the round.
+    pub fn set_head(&mut self, head: Option<Vec<super::sampler::HeadSeq>>) {
+        if let Some(h) = &head { assert_eq!(h.len(), self.nseg as usize); }
+        self.head = head;
+    }
+    pub fn head_on(&self) -> bool { self.head.is_some() }
+}
+
+/// M4c: Qwen4 defaults of the draft policy (the environment overrides each): QWEN_SPEC_K 2 (first chain / batch floor), QWEN_SPEC_KMAX 3
+/// with the θ = 0.7 bound (3+ sequences: 2, `for_batch`), and the rate rule's static cost QWEN_SPEC_COST (`default_cost`).
+/// Service sweep 2026-12-05 (24 eval prompts x {greedy, official non-thinking, official thinking} x 192 tokens, outputs identical across
+/// arms): c1 tok/s fixed k 1 / 2 / 3: 52.9 / 55.4 / 52.2, θ kmax 2 / 3 / 4 / 10: 55.0 / 55.2 / 54.8 / 55.2; c4 per stream fixed 1 / 2 / 3:
+/// 36.8 / 36.3 / 33.8, θ kmax 2 / 3 / 4 / 10: 36.9 / 36.8 / 36.7 / 36.3; no drafts 36.4 (c1) / 26.3 (c4). Round time c1 27.6 ms + about
+/// 3.7 ms per verified draft (2.2 verify row + 1.5 MTP draft step); acceptance d1 0.69, d2 | d1 0.40, d3 | d1 d2 0.28.
+fn q4_defaults() -> bool { cfg::get().arch == cfg::Arch::Qwen4 }
+fn default_cost() -> &'static str {
+    // b = 1: base 28.2, per width 2.2, per draft step 1.5 (M5b curve 26.23 + 2.17 R; service sweep above); b = 4: base 38.1, 7.9 / width
+    // M9: EXL3 backbone checkpoints keep 28.2. Their qwen-step curve is 18.6 + 2.30 R (FP8 checkpoint 25.6 + 2.31 R), but base 21.2
+    // measured no gain in the service sweep (speed.sh ABBA, C1 0.5-1% behind 28.2 on prose / structured / code, C4 within noise)
+    if q4_defaults() { "28.2,3.3,2.2,1.9,1.5,0.15" } else { "37.3,10.6,2.55,2.25,1.08,0.15" }
+}
+impl Policy {
+    /// `from_env` with the loaded model's defaults (after Model::load).
+    pub fn for_model() -> Self {
+        let mut p = Policy::from_env();
+        if q4_defaults() {
+            if std::env::var("QWEN_SPEC_K").is_err() { p.k = 2; }
+            if std::env::var("QWEN_SPEC_KMAX").is_err() && p.theta.is_some() { p.kmax = 3; }
+        }
+        p
     }
 }

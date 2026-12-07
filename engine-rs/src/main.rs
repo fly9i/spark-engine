@@ -9,6 +9,7 @@ mod qwen;
 mod ds41;
 mod pcache;
 mod pcache_core;
+mod serve_conns;
 mod expert_load;
 mod kv_pool;
 mod mm_canvas;
@@ -91,6 +92,7 @@ fn main() {
         Some("qwen-serve") => qwen::serve::serve(Path::new(&args[2]), Path::new(&args[3])),
         Some("qwen-vision-probe") => qwen::vision::probe(Path::new(&args[2]), &args[3], args[4].parse().unwrap(), args[5].parse().unwrap(),
                                                          args[6].parse().unwrap(), &args[7]),
+        Some("qwen-mm-tail") => qwen::vision::mm_tail(Path::new(&args[2]), &args[3], args[4].parse().unwrap(), &args[5]),
         Some("qwen-spec") => qwen::probe::spec(Path::new(&args[2]), Path::new(&args[3]),
             args.get(4).and_then(|s| s.parse().ok()).unwrap_or(128), args.get(5).and_then(|s| s.parse().ok()).unwrap_or(3)),
         Some("spx-hessian") => spx_hess::run(Path::new(&args[2])),
@@ -104,6 +106,8 @@ fn main() {
         Some("qwen-refusal-dir") => qwen::probe::refusal_dir(Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]), Path::new(&args[5])),
         Some("qwen-batch") => qwen::probe::batch(Path::new(&args[2]), &args[3],
             args.get(4).and_then(|s| s.parse().ok()).unwrap_or(60), args.get(5).and_then(|s| s.parse().ok()).unwrap_or(3)),
+        Some("qwen-step-batch") => qwen::probe::step_batch(Path::new(&args[2]), &args[3], args[4].parse().expect("tail"), &args[5]),
+        Some("qwen-step") => qwen::probe::step_bench(Path::new(&args[2]), Path::new(&args[3]), args[4].parse().expect("tail"), &args[5]),
         Some("qwen-gen") => qwen::probe::gen(Path::new(&args[2]), Path::new(&args[3]),
             args.get(4).and_then(|s| s.parse().ok()).unwrap_or(32), args.get(5).map(Path::new)),
         Some("exl3-hash") => exl3_hash(Path::new(&args[2]), &args[3], true),

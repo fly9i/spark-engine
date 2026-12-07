@@ -25,13 +25,70 @@ pub fn gen(dir: &Path, ids_path: &Path, n_new: usize, dump: Option<&Path>) {
                 std::env::set_var(a, b);
                 (a.to_string(), old)
             }).collect();
+            // QWEN_TAIL_LIST=n0,n1,.. (M9): per-prompt tails instead of QWEN_TAIL (teacher-forced answer rows of different lengths)
+            let tails: Option<Vec<usize>> = std::env::var("QWEN_TAIL_LIST").ok().map(|v| v.split(',').map(|x| x.parse().expect("QWEN_TAIL_LIST")).collect());
             for (pi, ids) in prompts.iter().enumerate() {
+                let tail = tails.as_ref().map_or(tail, |t| t[pi]);
                 let mut seq = m.new_seq(ids.len() as i64 + 64);
+                // QWEN_TAIL_PREFILL=1 (read per arm): the whole prompt through the prefill path, its own logits of the tail rows
+                if std::env::var("QWEN_TAIL_PREFILL").as_deref() == Ok("1") {
+                    let lg = m.prefill_tail(&mut seq, ids, tail);
+                    // QWEN_TAIL_NLL=1 (M12, perplexity): instead of the logits, the next-token NLL of the tail rows that have a next
+                    // token (fp64 log-softmax over the full vocabulary) -> <dump>_<arm>_<prompt>.nll.f32 [tail - 1]
+                    if std::env::var("QWEN_TAIL_NLL").as_deref() == Ok("1") {
+                        let n = tail as i64 - 1;
+                        let tgt = Tensor::from_slice(&ids[ids.len() - n as usize..]).to_device(Device::Cuda(0));
+                        let (mut nll, mut top) = (Vec::new(), 0i64);
+                        for c in (0..n).step_by(256) {
+                            let k = (n - c).min(256);
+                            let x = lg.narrow(0, c, k).to_kind(Kind::Double).log_softmax(-1, Kind::Double);
+                            let t = tgt.narrow(0, c, k);
+                            nll.push(-x.gather(1, &t.unsqueeze(1), false).squeeze_dim(1));
+                            top += x.argmax(-1, false).eq_tensor(&t).sum(Kind::Int64).int64_value(&[]);
+                        }
+                        let v: Vec<f32> = Vec::try_from(Tensor::cat(&nll, 0).to_kind(Kind::Float).to_device(Device::Cpu)).unwrap();
+                        let path = format!("{}_{}_{}.nll.f32", d.display(), ai, pi);
+                        std::fs::write(&path, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }).unwrap();
+                        let s: f64 = v.iter().map(|&a| a as f64).sum();
+                        eprintln!("[qwen] arm {} prompt {}: {} scored rows, mean NLL {:.5}, top-1 {} -> {}", ai, pi, n, s / n as f64, top, path);
+                        continue;
+                    }
+                    let v: Vec<f32> = Vec::try_from(lg.to_device(Device::Cpu).to_kind(Kind::Float).flatten(0, -1)).unwrap();
+                    let path = format!("{}_{}_{}.f32", d.display(), ai, pi);
+                    std::fs::write(&path, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }).unwrap();
+                    eprintln!("[qwen] arm {} '{}' prompt {}: {} tail rows (prefill path) -> {}", ai, arm, pi, tail, path);
+                    continue;
+                }
                 let _ = m.prefill(&mut seq, &ids[..ids.len() - tail]);
                 // QWEN_STATE_DUMP=dir: the sequence state after the prefill, one file per layer and tensor
                 if let Ok(dir) = std::env::var("QWEN_STATE_DUMP") { m.dump_state(&seq, &format!("{dir}/st_{ai}_{pi}")); }
                 let mut lg = Vec::new();
-                for c in ids[ids.len() - tail..].chunks(step.max(1)) { lg.push(m.run(&mut seq, c, true, false).0); }
+                // QWEN_GEN_GRAPH=1 (read per arm): the tail steps as graph replays (graph::StepGraphs)
+                let mut sg = (std::env::var("QWEN_GEN_GRAPH").as_deref() == Ok("1")).then(super::graph::StepGraphs::new);
+                // QWEN_TAIL_MIXED=1 (read per arm, eager steps): also the head inputs (final HC mix) of the tail rows to
+                // <dump>_<arm>_<prompt>.mixed.f32 [n, hidden] (offline output-head studies)
+                // (=2: the head inputs only, no logits kept or written: long tails)
+                let mixed_on = matches!(std::env::var("QWEN_TAIL_MIXED").as_deref(), Ok("1") | Ok("2"));
+                let mixed_only = std::env::var("QWEN_TAIL_MIXED").as_deref() == Ok("2");
+                let mut mx = Vec::new();
+                for c in ids[ids.len() - tail..].chunks(step.max(1)) {
+                    lg.push(match sg.as_mut() { Some(g) => g.run(&m, &mut seq, c, true).copy(), None => {
+                        let (l, x) = m.run(&mut seq, c, true, false);
+                        if mixed_on { mx.push(m.head_input(&x)); }
+                        if mixed_only { Tensor::zeros([0], (Kind::Float, Device::Cuda(0))) } else { l }
+                    } });
+                }
+                drop(sg);
+                if mixed_only {
+                    let v: Vec<f32> = Vec::try_from(Tensor::cat(&mx, 0).to_device(Device::Cpu).flatten(0, -1)).unwrap();
+                    std::fs::write(format!("{}_{}_{}.mixed.f32", d.display(), ai, pi), unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }).unwrap();
+                    eprintln!("[qwen] arm {} prompt {}: head inputs of {} tail rows", ai, pi, tail);
+                    continue;
+                }
+                if !mx.is_empty() {
+                    let v: Vec<f32> = Vec::try_from(Tensor::cat(&mx, 0).to_device(Device::Cpu).flatten(0, -1)).unwrap();
+                    std::fs::write(format!("{}_{}_{}.mixed.f32", d.display(), ai, pi), unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }).unwrap();
+                }
                 let v: Vec<f32> = Vec::try_from(Tensor::cat(&lg, 0).to_device(Device::Cpu).to_kind(Kind::Float).flatten(0, -1)).unwrap();
                 let path = format!("{}_{}_{}.f32", d.display(), ai, pi);
                 std::fs::write(&path, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }).unwrap();
@@ -39,6 +96,7 @@ pub fn gen(dir: &Path, ids_path: &Path, n_new: usize, dump: Option<&Path>) {
             }
             for (a, old) in saved { match old { Some(v) => std::env::set_var(&a, v), None => std::env::remove_var(&a) } }
         }
+        super::ldump::flush();
         return;
     }
     let ids: Vec<i64> = serde_json::from_reader(std::fs::File::open(ids_path).expect("ids json")).expect("ids");
@@ -72,6 +130,10 @@ pub fn gen(dir: &Path, ids_path: &Path, n_new: usize, dump: Option<&Path>) {
     set_ab(false);
     let t1 = Instant::now();
     if chunked { for chunk in ids.chunks(16) { logits.push(m.step(&mut seq, chunk, true)); } }
+    // QWEN_TAIL_PREFILL=1: the whole prompt through the prefill path and its logits of the last QWEN_TAIL rows (0: all rows)
+    else if std::env::var("QWEN_TAIL_PREFILL").as_deref() == Ok("1") {
+        logits.push(m.prefill_tail(&mut seq, &ids, if tail > 0 { tail } else { ids.len() }));
+    }
     else if tail > 0 {
         let _ = m.prefill(&mut seq, &ids[..ids.len() - tail]);
         // QWEN_TAIL_STEP=n: the tail in chains of n rows (the decode / verify kernels, as speculative rounds of n - 1 drafts)
@@ -98,16 +160,23 @@ pub fn gen(dir: &Path, ids_path: &Path, n_new: usize, dump: Option<&Path>) {
     }
     let mut next = all.get(all.size()[0] - 1).argmax(0, false).int64_value(&[]);
     let mut out = vec![next];
+    // QWEN_GEN_GRAPH=1: the decode steps as graph replays (graph::StepGraphs, one 1-row graph)
+    let graphs = std::env::var("QWEN_GEN_GRAPH").as_deref() == Ok("1");
+    let mut sg = super::graph::StepGraphs::new();
     let t2 = Instant::now();
     for _ in 1..n_new {
         if next == 248046 || next == 248044 { break; }
-        let lg = m.step(&mut seq, &[next], true);
+        // QWEN_GEN_TOPK (default 1: greedy reads the argmax only; 0: full logits): the logits consumer declared to the head
+        let tk: usize = std::env::var("QWEN_GEN_TOPK").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let lg = super::model::with_head_topk(tk, || if graphs { sg.run(&m, &mut seq, &[next], true) } else { m.step(&mut seq, &[next], true) });
         next = lg.get(0).argmax(0, false).int64_value(&[]);
         out.push(next);
     }
     let dt = t2.elapsed().as_secs_f64();
-    eprintln!("[qwen] decode {} tokens {:.2}s ({:.1} tok/s, no graphs/spec)", out.len() - 1, dt, (out.len() - 1) as f64 / dt);
+    eprintln!("[qwen] decode {} tokens {:.2}s ({:.1} tok/s, {}, no spec)", out.len() - 1, dt, (out.len() - 1) as f64 / dt,
+              if graphs { "1-row graph" } else { "eager" });
     println!("OUT_IDS {}", serde_json::to_string(&out).unwrap());
+    super::ldump::flush();
 }
 
 /// `qwen-spec <model_dir> <ids.json> <n_new> <k>`: plain greedy vs MTP speculative greedy on the same prompt;
@@ -369,4 +438,186 @@ pub fn pcache_selftest(dir: &Path) {
     assert_eq!(bad, 0, "selftest: {bad} of {} state tensors differ", mem.len() + qsa_mem.len());
     let _ = std::fs::remove_dir_all(&tmp);
     println!("PCACHE-SELFTEST OK: {} tokens, ids + {} ckpt + {} QSA KV tensors bitwise identical disk<->memory", prefix.len(), mem.len(), qsa_mem.len());
+}
+
+/// `qwen-step <model_dir> <ids.json> <tail> <rows,rows,..>` (M5a): decode-step cost and bitwise probe. Per row count R and per
+/// arm (QWEN_STEP_ARMS="A;B;.." each a comma list of VAR=value, set while that arm captures and runs; default one arm ""): a fresh
+/// sequence prefilled with all but the last `tail` tokens, then the tail teacher-forced in steps of R rows (committed: the
+/// decode / verify-commit shape), each step a device-fed replay of the arm's R-row graph (graph::StepGraphs; QWEN_STEP_EAGER=1
+/// in an arm: `run_dev` eagerly), its inputs precomputed on the device (no host synchronization inside the timed loop). The
+/// arms advance through the same tokens interleaved in blocks of QWEN_STEP_BLOCK steps (default 8) in A B B A order; block 0
+/// (graph captures, first touches) is not timed. Prints per arm the mean ms per step over the timed blocks and the block
+/// spread; QWEN_STEP_DUMP=prefix: every arm's logits of all steps to <prefix>_<R>_<arm>.f32 and the count of bitwise
+/// mismatching logits against arm 0.
+pub fn step_bench(dir: &Path, ids_path: &Path, tail: usize, rows: &str) {
+    use super::graph::StepGraphs;
+    let _guard = tch::no_grad_guard();
+    let ids: Vec<i64> = serde_json::from_reader(std::fs::File::open(ids_path).expect("ids json")).expect("ids");
+    assert!(tail < ids.len());
+    let m = Model::load(dir);
+    let arms_s = std::env::var("QWEN_STEP_ARMS").unwrap_or_default();
+    let arms: Vec<Vec<(String, String)>> = arms_s.split(';').map(|a| a.split(',').filter(|kv| kv.contains('='))
+        .map(|kv| { let (k, v) = kv.split_once('=').unwrap(); (k.to_string(), v.to_string()) }).collect()).collect();
+    let set = |a: &[(String, String)]| -> Vec<(String, Option<String>)> {
+        a.iter().map(|(k, v)| { let old = std::env::var(k).ok(); std::env::set_var(k, v); (k.clone(), old) }).collect()
+    };
+    let restore = |s: Vec<(String, Option<String>)>| for (k, o) in s { match o { Some(v) => std::env::set_var(&k, v), None => std::env::remove_var(&k) } };
+    let block: usize = std::env::var("QWEN_STEP_BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(1);
+    let dump = std::env::var("QWEN_STEP_DUMP").ok();
+    let p = ids.len() - tail;
+    let dev = Device::Cuda(0);
+    for r in rows.split(',').map(|v| v.parse::<usize>().expect("rows")) {
+        let steps = tail / r;
+        let n = steps * r;
+        let mut seqs: Vec<_> = arms.iter().map(|a| {
+            let s0 = set(a);
+            let mut s = m.new_seq(ids.len() as i64 + 64);
+            let _ = m.prefill(&mut s, &ids[..p]);
+            restore(s0);
+            s
+        }).collect();
+        let tok = &ids[p..p + n];
+        let idt = Tensor::from_slice(&tok.iter().map(|&t| super::vision::vocab_id(t)).collect::<Vec<_>>()).to_device(dev);
+        let packed = m.ple_pack(&seqs[0], tok).map(|h| Tensor::from_slice(&h).to_device(dev));
+        let rb = m.ple_row_bytes().unwrap_or(0);
+        let pos_all = Tensor::arange_start_step(p as i64, (p + n) as i64, r as i64, (Kind::Int, dev));
+        let mut sgs: Vec<StepGraphs> = arms.iter().map(|_| StepGraphs::new()).collect();
+        let lgs: Vec<Option<Tensor>> = arms.iter().map(|_| dump.as_ref().map(|_| Tensor::zeros([n as i64, m.vocab], (Kind::Float, dev)))).collect();
+        let mut ms: Vec<Vec<f64>> = vec![vec![]; arms.len()];
+        // rows certified by the coarse output head (QWEN_STEP_TOPK > 0)
+        let mut certs: Vec<Tensor> = arms.iter().map(|_| Tensor::zeros([1], (Kind::Int64, dev))).collect();
+        let nb = steps.div_ceil(block);
+        tch::Cuda::synchronize(0);
+        for b in 0..nb {
+            let order: Vec<usize> = if b % 2 == 0 { (0..arms.len()).collect() } else { (0..arms.len()).rev().collect() };
+            for a in order {
+                let s0 = set(&arms[a]);
+                let eager = std::env::var("QWEN_STEP_EAGER").as_deref() == Ok("1");
+                // QWEN_STEP_TOPK (default 0: full logits): the logits consumer's top-k declared to the output head
+                let tk: usize = std::env::var("QWEN_STEP_TOPK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let t = Instant::now();
+                let (i0, i1) = (b * block, ((b + 1) * block).min(steps));
+                for i in i0..i1 {
+                    let (o, ri) = ((i * r) as i64, r as i64);
+                    let idr = idt.narrow(0, o, ri);
+                    let pk = packed.as_ref().map(|pk| pk.narrow(0, o * rb, ri * rb));
+                    let pos = pos_all.narrow(0, i as i64, 1);
+                    let seq = &mut seqs[a];
+                    let lg = super::model::with_head_topk(tk, || if eager { m.run_dev(seq, &idr, &pos, pk.as_ref(), ri, true, false).0 }
+                             else { sgs[a].replay_dev(&m, seq, &idr, Some(&pos), pk.as_ref(), true).logits.shallow_clone() });
+                    m.advance(seq, &tok[i * r..(i + 1) * r], true);
+                    if let Some(buf) = &lgs[a] { buf.narrow(0, o, ri).shallow_clone().copy_(&lg); }
+                    if let (true, Some(c)) = (tk > 0 && std::env::var("QWEN4_HEAD").as_deref().unwrap_or("coarse") == "coarse", m.head_cert()) {
+                        let _ = certs[a].g_add_(&c.narrow(0, 0, ri).sum(Kind::Int64));
+                    }
+                }
+                tch::Cuda::synchronize(0);
+                if b > 0 { ms[a].push(t.elapsed().as_secs_f64() * 1e3 / (i1 - i0) as f64); }
+                restore(s0);
+            }
+        }
+        for (a, v) in ms.iter().enumerate() {
+            let mean = v.iter().sum::<f64>() / v.len().max(1) as f64;
+            let (lo, hi) = v.iter().fold((f64::MAX, 0f64), |(l, h), &x| (l.min(x), h.max(x)));
+            eprintln!("[qwen-step] R={r} arm {a} '{}': {:.3} ms/step ({:.2} tok/s per row-step), blocks {} min {:.3} max {:.3}; coarse-head certified rows {}/{n}",
+                      arms_s.split(';').nth(a).unwrap_or(""), mean, r as f64 * 1e3 / mean, v.len(), lo, hi, certs[a].int64_value(&[0]));
+        }
+        if let Some(pre) = &dump {
+            let l0 = lgs[0].as_ref().unwrap();
+            for (a, l) in lgs.iter().enumerate() {
+                let l = l.as_ref().unwrap();
+                let bad = l.ne_tensor(l0).sum(Kind::Int64).int64_value(&[]);
+                let (t0, t1) = (l0.topk(20, 1, true, true), l.topk(20, 1, true, true));
+                let bad20 = t0.0.ne_tensor(&t1.0).sum(Kind::Int64).int64_value(&[]) + t0.1.ne_tensor(&t1.1).sum(Kind::Int64).int64_value(&[]);
+                eprintln!("[qwen-step] R={r} arm {a}: top-20 ids / values mismatches vs arm 0: {bad20}");
+                let v: Vec<f32> = Vec::try_from(l.to_device(Device::Cpu).flatten(0, -1)).unwrap();
+                let path = format!("{pre}_{r}_{a}.f32");
+                std::fs::write(&path, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }).unwrap();
+                eprintln!("[qwen-step] R={r} arm {a}: logits [{n}, {}] -> {path}; bitwise mismatches vs arm 0: {bad}", m.vocab);
+            }
+        }
+        drop(sgs);
+    }
+}
+
+/// `qwen-step-batch <model_dir> <ids.json,ids.json,..> <tail> <rows,rows,..>` (M5a): `qwen-step` for several sequences decoded together
+/// (one per prompt: the multi-sequence verify / decode shape), R rows of each per step, one graph per arm (`run_batch_dev` captured
+/// into the shared pool), inputs fed on the device. QWEN_STEP_ARMS / QWEN_STEP_BLOCK / QWEN_STEP_TOPK as in qwen-step.
+pub fn step_batch(dir: &Path, files: &str, tail: usize, rows: &str) {
+    let _guard = tch::no_grad_guard();
+    let prompts: Vec<Vec<i64>> = files.split(',').map(|f| serde_json::from_reader(std::fs::File::open(f).expect("ids json")).expect("ids")).collect();
+    assert!(prompts.iter().all(|p| p.len() > tail));
+    let m = Model::load(dir);
+    let arms_s = std::env::var("QWEN_STEP_ARMS").unwrap_or_default();
+    let arms: Vec<Vec<(String, String)>> = arms_s.split(';').map(|a| a.split(',').filter(|kv| kv.contains('='))
+        .map(|kv| { let (k, v) = kv.split_once('=').unwrap(); (k.to_string(), v.to_string()) }).collect()).collect();
+    let set = |a: &[(String, String)]| -> Vec<(String, Option<String>)> {
+        a.iter().map(|(k, v)| { let old = std::env::var(k).ok(); std::env::set_var(k, v); (k.clone(), old) }).collect()
+    };
+    let restore = |s: Vec<(String, Option<String>)>| for (k, o) in s { match o { Some(v) => std::env::set_var(&k, v), None => std::env::remove_var(&k) } };
+    let block: usize = std::env::var("QWEN_STEP_BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(1);
+    let dev = Device::Cuda(0);
+    let ns = prompts.len() as i64;
+    let rb = m.ple_row_bytes().unwrap_or(0);
+    for r in rows.split(',').map(|v| v.parse::<usize>().expect("rows")) {
+        let steps = tail / r;
+        let n = steps * r;
+        let ri = r as i64;
+        struct Arm { seqs: Vec<super::model::Seq>, g: Option<(crate::tp::graph::Owned, Tensor, Tensor, Option<Tensor>)> }
+        let mut st: Vec<Arm> = arms.iter().map(|a| {
+            let s0 = set(a);
+            let seqs = prompts.iter().map(|p| { let mut s = m.new_seq(p.len() as i64 + 64); let _ = m.prefill(&mut s, &p[..p.len() - tail]); s }).collect();
+            restore(s0);
+            Arm { seqs, g: None }
+        }).collect();
+        let toks: Vec<&[i64]> = prompts.iter().map(|p| &p[p.len() - tail..p.len() - tail + n]).collect();
+        // per step: ids [S * r], positions [S], packed [S * r * rb]
+        let ids_all: Vec<Tensor> = (0..steps).map(|i| Tensor::from_slice(&toks.iter().flat_map(|t| t[i * r..(i + 1) * r].iter().map(|&x| super::vision::vocab_id(x))).collect::<Vec<_>>()).to_device(dev)).collect();
+        let pos_all: Vec<Tensor> = (0..steps).map(|i| Tensor::from_slice(&prompts.iter().map(|p| (p.len() - tail + i * r) as i32).collect::<Vec<_>>()).to_device(dev)).collect();
+        let pk_seq: Vec<Option<Tensor>> = st[0].seqs.iter().zip(&toks).map(|(s, t)| m.ple_pack(s, t).map(|h| Tensor::from_slice(&h).to_device(dev))).collect();
+        let pk_all: Vec<Option<Tensor>> = (0..steps).map(|i| {
+            if pk_seq[0].is_none() { return None; }
+            Some(Tensor::cat(&pk_seq.iter().map(|p| p.as_ref().unwrap().narrow(0, (i * r) as i64 * rb, ri * rb)).collect::<Vec<_>>(), 0))
+        }).collect();
+        let segs: Vec<(i64, i64)> = (0..ns).map(|g| (g * ri, ri)).collect();
+        let mut ms: Vec<Vec<f64>> = vec![vec![]; arms.len()];
+        let mut certs: Vec<Tensor> = arms.iter().map(|_| Tensor::zeros([1], (Kind::Int64, dev))).collect();
+        for b in 0..steps.div_ceil(block) {
+            let order: Vec<usize> = if b % 2 == 0 { (0..arms.len()).collect() } else { (0..arms.len()).rev().collect() };
+            for a in order {
+                let s0 = set(&arms[a]);
+                let tk: usize = std::env::var("QWEN_STEP_TOPK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let arm = &mut st[a];
+                if arm.g.is_none() {
+                    let idb = Tensor::zeros([ns * ri], (Kind::Int64, dev));
+                    let posb = Tensor::zeros([ns], (Kind::Int, dev));
+                    let pkb = pk_all[0].as_ref().map(|p| p.zeros_like());
+                    let refs: Vec<&super::model::Seq> = arm.seqs.iter().collect();
+                    let (g, lg) = super::model::with_head_topk(tk, || super::graph::capture_shared(|| m.run_batch_dev(&refs, &idb, &posb, pkb.as_ref(), &segs, true, false).0));
+                    drop(lg);
+                    arm.g = Some((g, idb, posb, pkb));
+                }
+                let t = Instant::now();
+                let (i0, i1) = (b * block, ((b + 1) * block).min(steps));
+                for i in i0..i1 {
+                    let (g, idb, posb, pkb) = arm.g.as_ref().unwrap();
+                    let _ = idb.shallow_clone().copy_(&ids_all[i]);
+                    let _ = posb.shallow_clone().copy_(&pos_all[i]);
+                    if let (Some(d), Some(s)) = (pkb, &pk_all[i]) { let _ = d.shallow_clone().copy_(s); }
+                    g.replay();
+                    for (si, s) in arm.seqs.iter_mut().enumerate() { m.advance(s, &toks[si][i * r..(i + 1) * r], true); }
+                    if let (true, Some(c)) = (tk > 0, m.head_cert()) { let _ = certs[a].g_add_(&c.narrow(0, 0, ns * ri).sum(Kind::Int64)); }
+                }
+                tch::Cuda::synchronize(0);
+                if b > 0 { ms[a].push(t.elapsed().as_secs_f64() * 1e3 / (i1 - i0) as f64); }
+                restore(s0);
+            }
+        }
+        for (a, v) in ms.iter().enumerate() {
+            let mean = v.iter().sum::<f64>() / v.len().max(1) as f64;
+            let (lo, hi) = v.iter().fold((f64::MAX, 0f64), |(l, h), &x| (l.min(x), h.max(x)));
+            eprintln!("[qwen-step-batch] {ns} seqs x R={r} arm {a} '{}': {:.3} ms/step ({:.1} row-tok/s), blocks {} min {:.3} max {:.3}; certified rows {}",
+                      arms_s.split(';').nth(a).unwrap_or(""), mean, (ns * ri) as f64 * 1e3 / mean, v.len(), lo, hi, certs[a].int64_value(&[0]));
+        }
+    }
 }

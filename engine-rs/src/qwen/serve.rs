@@ -1,21 +1,24 @@
 //! `qwen-serve <model_dir> <socket>`: single-GPU serving loop for Qwen3.8 (same newline-JSON protocol as the
 //! GLM serve loop, so serve/qwen_server.py reuses the OpenAI front end).
-//!   request  {"id","prompt_ids","max_new","stop_token_ids","temperature","seed"} | {"cancel":id} | {"id","stats":true}
+//!   request  {"id","prompt_ids","max_new","stop_token_ids","temperature","seed"[,"top_k","top_p","min_p","presence_penalty",
+//!            "frequency_penalty","repetition_penalty"]} | {"cancel":id} | {"id","stats":true}
+//!   (sampling fields beyond temperature / seed: sampler.rs; a request without them takes the pre-M4b paths unchanged)
 //!   replies  {"id","queued":true} | {"id","delta":[ids]} (each round) | {"id","done":true,"token_ids",...timings}
 //! Up to QWEN_SERVE_MAX_SEQS (default 8) sequences are active. Each turn runs one prefill chunk (prefilling sequences in turn)
 //! and one speculative round of all decoding sequences together: graph::BatchG per set of stores (singletons captured
 //! at start-up, larger sets on first use) runs the batched verify, commit and MTP draft chain; the host syncs once
 //! for the verify tokens and once for the next drafts. QWEN_SERVE_GRAPH=0: eager, one sequence at a time.
+//! Without an MTP head (QWEN_MTP=0, or none in the checkpoint) every round is a plain batched decode step (verify width 1, no drafts).
 //! Stores (QWEN_SERVE_STORES, capacity QWEN_SERVE_CAP tokens) keep their committed history; a prompt that extends a
 //! store's history only prefills the suffix (the recurrent GDN state cannot rewind, so only exact prefixes reuse).
 use super::graph::{BatchG, Policy};
 use std::collections::HashMap;
 use super::model::{prefill_macro, Ckpt, Model, Seq};
 use super::spec::EOS;
+use super::sampler::{Pen, SampParams, Sampler};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Instant;
@@ -117,20 +120,18 @@ enum Phase {
 
 struct Active {
     id: Value, store: usize, prompt: Vec<i64>, max_new: usize, stop_ids: Vec<i64>, temp: f32, seed: u64,
+    /// all sampling parameters (temp / seed repeated); `pen`: the penalty counts of a request with a penalty
+    sp: SampParams, pen: Option<Pen>,
     phase: Phase, out: Vec<i64>, sent: usize, t_queue: Instant, t_start: Instant, prefill_ms: f64, queue_ms: f64,
     hit: usize, rounds: usize, drafted: usize, accepted: usize, cancelled: bool,
     look: super::lookup::Lookup, look_used: bool, look_prop: Option<Vec<i64>>,
     mm: Option<super::vision::MmState>,
     /// the rate rule's online acceptance calibration (graph::Cal)
     cal: super::graph::Cal,
+    /// the client connection the request came from (replies go there)
+    conn: u64,
 }
 
-/// The front end's connection. A new connection replaces it (a front-end restart keeps the engine, its stores and graphs);
-/// the requests of a replaced or closed connection are cancelled.
-struct Conn(std::sync::Arc<std::sync::Mutex<Option<UnixStream>>>);
-fn write_line(conn: &mut Conn, v: &Value) {
-    if let Some(s) = conn.0.lock().unwrap().as_mut() { let _ = s.write_all(format!("{v}\n").as_bytes()); }
-}
 
 /// QWEN_DRAFT_COUPLED (default on; 0: off): drafts of a sampled request (temperature T > 0) take the argmax of their
 /// logits plus the Gumbel noise the verify adds at the same position, scaled by QWEN_DRAFT_TEMP x T (default 1.0), instead
@@ -138,9 +139,17 @@ fn write_line(conn: &mut Conn, v: &Value) {
 /// a sampled sequence, greedy rounds replay the plain ones). The verify and its samples are unchanged (output identical
 /// per seed); only which drafts are proposed changes. 2026-10-28, fixed-seed service ABBA: T=1 c1 accepted drafts per
 /// round 0.839 -> 0.900, tok/s +0.9..+5.6% (c4 +0.6..+4.7%), T=0 unchanged; QWEN_DRAFT_TEMP=0.7 accepted fewer (0.882).
+/// M11 (Qwen4): default scale 0.7 (DS41's draft temperature 0.7 x T): fixed-seed service ABBA x2 (speed.sh, T=0.7, thinking
+/// on) C1 prose / structured / code +1.8 / +1.1 / +1.1% (every 0.7 arm above every 1.0 arm), C4 +0.6 / +2.6 / +0.5%;
+/// Qwen3.8 keeps 1.0 (its 10-29 reading was -2.2%). Output unchanged per seed either way.
 fn coupled_draft_temp(temp: f32) -> Option<f32> {
     if temp <= 0.0 || std::env::var("QWEN_DRAFT_COUPLED").as_deref() == Ok("0") { return None; }
-    Some(temp * std::env::var("QWEN_DRAFT_TEMP").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0))
+    Some(temp * draft_temp_scale())
+}
+/// QWEN_DRAFT_TEMP (default 0.7 for Qwen4, 1.0 for Qwen3.8; stats config.spec_policy.draft_temp)
+pub fn draft_temp_scale() -> f32 {
+    std::env::var("QWEN_DRAFT_TEMP").ok().and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(if super::cfg::get().arch == super::cfg::Arch::Qwen4 { 0.7 } else { 1.0 })
 }
 
 fn sample_rows(lg: &Tensor, temp: f32, seed: u64, pos0: i64) -> Vec<i64> {
@@ -157,8 +166,6 @@ fn sample_rows(lg: &Tensor, temp: f32, seed: u64, pos0: i64) -> Vec<i64> {
 
 pub fn serve(dir: &Path, socket: &Path) {
     let _guard = tch::no_grad_guard();
-    let pol = Policy::from_env();
-    let k = pol.k;
     let max_seqs = env_i64("QWEN_SERVE_MAX_SEQS", 8).clamp(1, 8) as usize;
     let n_stores = env_i64("QWEN_SERVE_STORES", 8).max(max_seqs as i64) as usize;
     // KV pool (QWEN_KV_TOKENS, default 1048576 = the former 8 stores x 131072, the same memory): every store gets an equal
@@ -168,30 +175,44 @@ pub fn serve(dir: &Path, socket: &Path) {
     let cap = total - 32;   // longest request (prompt + new tokens)
     let t0 = Instant::now();
     let m = Model::load(dir);
-    assert!(m.mtp.is_some(), "qwen-serve requires the MTP head (do not set QWEN_MTP=0)");
+    let t_pool = Instant::now();
+    let pol = Policy::for_model();   // the model's draft-policy defaults (M4c: Qwen4 k 2, kmax 3)
+    let k = pol.k;
+    // speculative rounds need the MTP head; without it (QWEN_MTP=0 or no head in the checkpoint) plain batched decode
+    let spec = m.mtp.is_some();
     let pool = m.new_kv_pool(total);
+    let samp = Sampler::new();
     if super::pcache::requested() { super::pcache::init(dir); }
     eprintln!("[qwen-serve] loaded in {:.1}s; KV pool {} tokens ({} stores of {} at start), {} concurrent, drafts {:?}", t0.elapsed().as_secs_f64(),
               total, n_stores, share, max_seqs, pol);
+    eprintln!("[qwen-serve] KV pool and sampler set up in {:.2}s", t_pool.elapsed().as_secs_f64());
+    eprintln!("[qwen-serve] KV cache {:?}; speculative decoding {} (MTP head {}); draft vocabulary {}", super::model::kv_kind(),
+              if spec { "on" } else { "off: plain batched decode" }, if spec { "loaded" } else { "absent (QWEN_MTP=0 or not in the checkpoint)" },
+              if m.draft_head.is_some() { super::draft_vocab::resolve(dir, &std::env::var("QWEN_DRAFT_VOCAB").unwrap_or_else(|_| "65536".into())) }
+              else { "none (full output head)".into() });
     let mut stores: Vec<Store> = (0..n_stores).map(|i| Store { seq: Some(m.new_seq_in(&pool, i as i64 * share, share)), history: vec![], pend_h: None,
                                                                busy: false, used: 0, base: i as i64 * share, len: share, ckpt: None }).collect();
     // warm-up: one short generation (cuBLAS handles, allocator pools)
+    let t_warm = Instant::now();
     {
         let mut st = super::spec::Stats::default();
-        let _ = super::spec::generate(&m, stores[0].seq_mut(), &[248045, 846, 198, 9419, 248046, 198, 248045, 74455, 198], 8, k, &mut st);
+        let warm = [248045, 846, 198, 9419, 248046, 198, 248045, 74455, 198];
+        if spec { let _ = super::spec::generate(&m, stores[0].seq_mut(), &warm, 8, k, &mut st); }
+        else { let _ = super::spec::generate_plain(&m, stores[0].seq_mut(), &warm, 8); }
         m.reset(stores[0].seq_mut());
     }
     let (al, rs) = super::graph::cuda_mem();
-    eprintln!("[qwen-serve] before graphs: CUDA allocated {:.1} GiB, reserved {:.1} GiB", al as f64 / (1u64 << 30) as f64, rs as f64 / (1u64 << 30) as f64);
-    let graphs_on = m.mtp.is_some() && std::env::var("QWEN_SERVE_GRAPH").map_or(true, |v| v != "0");
+    eprintln!("[qwen-serve] before graphs: CUDA allocated {:.1} GiB, reserved {:.1} GiB (warm-up {:.2}s)", al as f64 / (1u64 << 30) as f64, rs as f64 / (1u64 << 30) as f64,
+              t_warm.elapsed().as_secs_f64());
+    let graphs_on = std::env::var("QWEN_SERVE_GRAPH").map_or(true, |v| v != "0");
     let mut batch_graphs: HashMap<Vec<usize>, BatchG> = HashMap::new();
     let mut graph_use: HashMap<Vec<usize>, u64> = HashMap::new();
     if graphs_on {
         let t = Instant::now();
         for (i, st) in stores.iter().enumerate() {
             let p1 = pol.for_batch(1);
-            let mut bg = BatchG::capture(&m, &[st.seq()], p1.cap());
-            for kk in 1..p1.cap() { bg.prepare(&m, &[st.seq()], kk + 1); }   // every verify width of a single sequence
+            let mut bg = BatchG::capture(&m, &[st.seq()], if spec { p1.cap() } else { 0 });
+            if spec { for kk in 1..p1.cap() { bg.prepare(&m, &[st.seq()], kk + 1); } }   // every verify width of a single sequence
             batch_graphs.insert(vec![i], bg);
         }
         let (al, rs) = super::graph::cuda_mem();
@@ -201,28 +222,9 @@ pub fn serve(dir: &Path, socket: &Path) {
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket).expect("bind socket");
     eprintln!("[qwen-serve] ready on {}", socket.display());
-    let (tx, rx) = mpsc::channel::<String>();
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(None::<UnixStream>));
-    let mut conn = Conn(shared.clone());
-    let conn_gen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    {
-        let gen = conn_gen.clone();
-        std::thread::spawn(move || {
-            for s in listener.incoming() {
-                let Ok(s) = s else { continue };
-                let Ok(rd) = s.try_clone() else { continue };
-                let g = gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                *shared.lock().unwrap() = Some(s);
-                if g > 1 { let _ = tx.send(format!("{{\"connected\":{g}}}")); }
-                let tx = tx.clone();
-                std::thread::spawn(move || {
-                    for line in BufReader::new(rd).lines() { match line { Ok(l) => { if tx.send(l).is_err() { return; } } Err(_) => break } }
-                    let _ = tx.send(format!("{{\"disconnected\":{g}}}"));
-                });
-            }
-        });
-    }
-    let mut queue: VecDeque<(Value, Vec<i64>, usize, Vec<i64>, f32, u64, Instant, Vec<super::vision::MmItem>)> = VecDeque::new();
+    // clients: replies go back to the connection each request came from (crate::serve_conns, M10)
+    let (conns, rx) = crate::serve_conns::listen(listener);
+    let mut queue: VecDeque<(Value, Vec<i64>, usize, Vec<i64>, SampParams, Instant, Vec<super::vision::MmItem>, u64)> = VecDeque::new();
     let mut active: Vec<Active> = Vec::new();
     let mut tick: u64 = 0;
     let mut turn = 0usize;
@@ -230,60 +232,63 @@ pub fn serve(dir: &Path, socket: &Path) {
         super::pcache::poll();
         // ---- requests
         loop {
-            let line = if active.is_empty() && queue.is_empty() {
+            let (cid, line) = if active.is_empty() && queue.is_empty() {
                 match rx.recv() { Ok(l) => l, Err(_) => return }
             } else { match rx.try_recv() { Ok(l) => l, Err(mpsc::TryRecvError::Empty) => break, Err(_) => return } };
-            let v: Value = match serde_json::from_str(line.trim()) { Ok(v) => v, Err(e) => { write_line(&mut conn, &json!({"done": true, "error": format!("bad json: {e}")})); continue; } };
-            if v.get("shutdown").is_some() { super::pcache::shutdown(10); return; }
-            // a new front end (or the current one gone): its predecessor's requests have no client any more
-            let gone = v.get("connected").is_some()
-                || v.get("disconnected").and_then(|g| g.as_u64()) == Some(conn_gen.load(std::sync::atomic::Ordering::SeqCst) as u64);
-            if gone {
-                for a in active.iter_mut() { a.cancelled = true; }
-                if !queue.is_empty() || !active.is_empty() { eprintln!("[qwen-serve] front end reconnected/closed: cancelled {} active, {} queued", active.len(), queue.len()); }
-                queue.clear();
+            let Some(line) = line else {
+                // a client closed: its queued requests go, its running ones are cancelled (stores released at retirement)
+                let n_act = active.iter_mut().filter(|a| a.conn == cid && !a.cancelled).map(|a| a.cancelled = true).count();
+                let n_q = queue.len();
+                queue.retain(|q| q.7 != cid);
+                conns.remove(cid);
+                if n_act + n_q - queue.len() > 0 { eprintln!("[qwen-serve] client {cid} closed: cancelled {n_act} active, {} queued", n_q - queue.len()); }
                 continue;
-            }
-            if v.get("disconnected").is_some() { continue; }
+            };
+            let v: Value = match serde_json::from_str(line.trim()) { Ok(v) => v, Err(e) => { conns.send(cid, &json!({"done": true, "error": format!("bad json: {e}")})); continue; } };
+            if v.get("shutdown").is_some() { super::pcache::shutdown(10); return; }
             if let Some(c) = v.get("cancel") {
                 for a in active.iter_mut() { if &a.id == c { a.cancelled = true; } }
-                queue.retain(|q| { if &q.0 == c { write_line(&mut conn, &json!({"id": c, "done": true, "cancelled": true, "token_ids": []})); false } else { true } });
+                queue.retain(|q| { if &q.0 == c { conns.send(q.7, &json!({"id": c, "done": true, "cancelled": true, "token_ids": []})); false } else { true } });
                 continue;
             }
             if v.get("stats").is_some() {
                 // the fields of the front end's /metrics (as GLM's engine reports them); KV in tokens of store ranges
                 let held = |busy_only: bool| -> i64 { stores.iter().filter(|s| s.busy || !busy_only).map(|s| s.len).sum() };
                 let decoding = active.iter().filter(|a| matches!(a.phase, Phase::Decode { .. })).count();
-                write_line(&mut conn, &json!({"id": v["id"], "stats": {"active": active.len(), "queued": queue.len(), "running": active.len(),
+                conns.send(cid, &json!({"id": v["id"], "stats": {"active": active.len(), "queued": queue.len(), "running": active.len(),
                     "waiting": queue.len(), "decoding": decoding, "max_seqs": max_seqs, "stores": stores.iter().filter(|s| s.len > 0).count(),
                     "max_stores": n_stores, "capacity": cap, "kv_pool_tokens": total, "kv_budget_tokens": total,
-                    "kv_allocated_tokens": held(false), "kv_active_tokens": held(true), "batch": graphs_on, "pcache": super::pcache::stats()}}));
+                    "kv_allocated_tokens": held(false), "kv_active_tokens": held(true), "batch": graphs_on, "pcache": super::pcache::stats(),
+                    "sampling": super::sampler::APPLIED, "config": super::sampler::config_json(&m, dir, graphs_on, &pol),
+                    "coarse_head": super::sampler::head_stats_json(), "clients": conns.count()}}));
                 continue;
             }
             let ids: Vec<i64> = v["prompt_ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
             let max_new = v["max_new"].as_u64().unwrap_or(256) as usize;
             if ids.is_empty() || max_new == 0 || ids.len().checked_add(reserve(max_new)).map_or(true, |tot| range_for(tot) > total) {
-                write_line(&mut conn, &json!({"id": v["id"], "done": true, "error": format!("invalid request: {} prompt tokens + {} new must fit {} tokens", ids.len(), max_new, cap)}));
+                conns.send(cid, &json!({"id": v["id"], "done": true, "error": format!("invalid request: {} prompt tokens + {} new must fit {} tokens", ids.len(), max_new, cap)}));
                 continue;
             }
             // images / videos: canvas files and the placeholder runs of the (salted) prompt ids
             let items = match v.get("mm") {
                 None => Vec::new(),
-                Some(mm) if m.vision.is_none() => { let _ = mm; write_line(&mut conn, &json!({"id": v["id"], "done": true, "error": "image/video input needs QWEN_VISION=1"})); continue; }
+                Some(mm) if m.vision.is_none() => { let _ = mm; conns.send(cid, &json!({"id": v["id"], "done": true, "error": "image/video input needs QWEN_VISION=1"})); continue; }
                 Some(mm) => match super::vision::parse_items(mm).and_then(|it| super::vision::validate(&ids, m.vocab, &it).map(|_| it)) {
                     Ok(it) => it,
-                    Err(e) => { write_line(&mut conn, &json!({"id": v["id"], "done": true, "error": format!("invalid mm request: {e}")})); continue; }
+                    Err(e) => { conns.send(cid, &json!({"id": v["id"], "done": true, "error": format!("invalid mm request: {e}")})); continue; }
                 },
             };
             if items.is_empty() && ids.iter().any(|&t| t >= super::vision::MM_BASE) {
-                write_line(&mut conn, &json!({"id": v["id"], "done": true, "error": "placeholder ids without mm items"}));
+                conns.send(cid, &json!({"id": v["id"], "done": true, "error": "placeholder ids without mm items"}));
                 continue;
             }
             let stops: Vec<i64> = v["stop_token_ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
-            let temp = v["temperature"].as_f64().unwrap_or(0.0) as f32;
-            let seed = v["seed"].as_u64().unwrap_or(0);
-            write_line(&mut conn, &json!({"id": v["id"], "queued": true}));
-            queue.push_back((v["id"].clone(), ids, max_new, stops, temp, seed, Instant::now(), items));
+            let sp = match SampParams::parse(&v) {
+                Ok(sp) => sp,
+                Err(e) => { conns.send(cid, &json!({"id": v["id"], "done": true, "error": format!("invalid request: {e}")})); continue; }
+            };
+            conns.send(cid, &json!({"id": v["id"], "queued": true}));
+            queue.push_back((v["id"].clone(), ids, max_new, stops, sp, Instant::now(), items, cid));
         }
         // ---- admission: longest exact-prefix store whose range fits, else a free store whose range fits and has the same RoPE
         // mode, else a new range for the least recently used free store (other idle stores give up theirs, least recently used
@@ -352,7 +357,8 @@ pub fn serve(dir: &Path, socket: &Path) {
                     s
                 }
             };
-            let (id, prompt, max_new, stop_ids, temp, seed, tq, items) = queue.pop_front().unwrap();
+            let (id, prompt, max_new, stop_ids, sp, tq, items, conn) = queue.pop_front().unwrap();
+            let (temp, seed) = (sp.temp, sp.seed);
             let st = &mut stores[si];
             st.busy = true; tick += 1; st.used = tick;
             let mut hit = 0;
@@ -394,10 +400,11 @@ pub fn serve(dir: &Path, socket: &Path) {
             let (rp, delta) = if items.is_empty() { (Vec::new(), 0) } else { super::vision::rope_positions(prompt.len(), &items) };
             m.set_mrope(st.seq(), &rp, delta);
             let mm = (!items.is_empty()).then(|| super::vision::MmState::new(items));
-            active.push(Active { id, store: si, prompt, max_new, stop_ids, temp, seed, phase: Phase::Prefill { done: hit, mtp_pend, last: None },
+            let pen = sp.penalized().then(|| Pen::new(m.vocab, &prompt, sp.rep != 1.0));
+            active.push(Active { id, store: si, prompt, max_new, stop_ids, temp, seed, sp, pen, phase: Phase::Prefill { done: hit, mtp_pend, last: None },
                                  out: vec![], sent: 0, t_queue: tq, t_start: Instant::now(), prefill_ms: 0.0, queue_ms: tq.elapsed().as_secs_f64() * 1e3,
                                  hit, rounds: 0, drafted: 0, accepted: 0, cancelled: false, look: Default::default(), look_used: false, look_prop: None, mm,
-                                 cal: super::graph::Cal::new(temp > 0.0) });
+                                 cal: super::graph::Cal::new(temp > 0.0), conn });
         }
         if active.is_empty() { continue; }
         // ---- one prefill chunk (prefilling sequences in turn)
@@ -406,9 +413,9 @@ pub fn serve(dir: &Path, socket: &Path) {
             turn = (turn + 1) % pre.len();
             let a = &mut active[pre[turn]];
             super::graph::side_join();
-            prefill_step(&m, &pol, a, &mut stores[a.store]);
+            prefill_step(&m, &pol, &samp, a, &mut stores[a.store]);
             if a.out.len() > a.sent {   // first token out before the next decode round
-                write_line(&mut conn, &json!({"id": a.id, "delta": &a.out[a.sent..]}));
+                conns.send(a.conn, &json!({"id": a.id, "delta": &a.out[a.sent..]}));
                 a.sent = a.out.len();
             }
         }
@@ -432,10 +439,10 @@ pub fn serve(dir: &Path, socket: &Path) {
                 let mut key: Vec<usize> = dec.iter().map(|&i| active[i].store).collect();
                 key.sort_unstable();
                 graph_use.insert(key.clone(), tick);
-                decode_batch(&m, &pol, &mut active, &dec, &mut stores, &mut batch_graphs);
+                decode_batch(&m, &pol, &samp, &mut active, &dec, &mut stores, &mut batch_graphs);
                 evict_graphs(&mut batch_graphs, &graph_use, &key);
             }
-            else { for &i in &dec { let a = &mut active[i]; decode_one(&m, &pol, a, &mut stores[a.store]); } }
+            else { for &i in &dec { let a = &mut active[i]; decode_one(&m, &pol, &samp, a, &mut stores[a.store]); } }
         }
         // ---- deltas, stop conditions, retirement
         let mut i = 0;
@@ -445,7 +452,7 @@ pub fn serve(dir: &Path, socket: &Path) {
             if let Some(e) = a.out.iter().position(|t| EOS.contains(t) || a.stop_ids.contains(t)) { a.out.truncate(e + 1); finished = true; }
             if a.out.len() >= a.max_new { a.out.truncate(a.max_new); finished = true; }
             if a.out.len() > a.sent {
-                write_line(&mut conn, &json!({"id": a.id, "delta": &a.out[a.sent..]}));
+                conns.send(a.conn, &json!({"id": a.id, "delta": &a.out[a.sent..]}));
                 a.sent = a.out.len();
             }
             if !finished { i += 1; continue; }
@@ -461,7 +468,7 @@ pub fn serve(dir: &Path, socket: &Path) {
             st.history = if a.cancelled || matches!(a.phase, Phase::Prefill { .. }) || hist.len() != committed { vec![] } else { hist };
             if st.history.is_empty() { st.pend_h = None; }
             let total = a.t_queue.elapsed().as_secs_f64() * 1e3;
-            write_line(&mut conn, &json!({"id": a.id, "done": true, "token_ids": a.out, "cancelled": a.cancelled,
+            conns.send(a.conn, &json!({"id": a.id, "done": true, "token_ids": a.out, "cancelled": a.cancelled,
                 "queue_ms": a.queue_ms, "prefill_ms": a.prefill_ms, "decode_ms": total - a.queue_ms - a.prefill_ms, "total_ms": total,
                 "prefix_hit_tokens": a.hit, "rounds": a.rounds, "accepted_drafts": a.accepted, "drafted_tokens": a.drafted,
                 "mm_encode_ms": a.mm.as_ref().map(|x| x.encode_ms), "mm_encoded_tokens": a.mm.as_ref().map(|x| x.encoded_tokens)}));
@@ -470,7 +477,7 @@ pub fn serve(dir: &Path, socket: &Path) {
 }
 
 /// One prefill chunk of `a` (target + MTP catch-up); the last chunk samples the first token and the first drafts.
-fn prefill_step(m: &Model, pol: &Policy, a: &mut Active, st: &mut Store) {
+fn prefill_step(m: &Model, pol: &Policy, samp: &Sampler, a: &mut Active, st: &mut Store) {
     let Phase::Prefill { done, mtp_pend, last } = &mut a.phase else { return };
     let mut end = (*done + prefill_macro() as usize).min(a.prompt.len());
     // Prompt checkpoint at the start of the last message header (the final <|im_start|>): the next turn of a conversation
@@ -491,7 +498,7 @@ fn prefill_step(m: &Model, pol: &Policy, a: &mut Active, st: &mut Store) {
     if let Some((h, pos)) = mtp_pend.take() { hs.push(h); ids.push(c[0]); start = pos; }
     if n > 1 { hs.push(x.narrow(0, 0, n - 1)); ids.extend_from_slice(&c[1..]); }
     let cut = a.hit as i64 + m.mtp_tail_from(a.prompt.len() - a.hit);
-    super::spec::mtp_catch_up(m, st.seq_mut(), hs, ids, start, cut);
+    if m.mtp.is_some() { super::spec::mtp_catch_up(m, st.seq_mut(), hs, ids, start, cut); }
     *mtp_pend = Some((x.narrow(0, n - 1, 1).contiguous(), p0 + n - 1));
     *last = Some(lg);
     *done = end;
@@ -507,10 +514,14 @@ fn prefill_step(m: &Model, pol: &Policy, a: &mut Active, st: &mut Store) {
         st.ckpt = c;
     }
     if end == a.prompt.len() {
-        let next = sample_rows(last.as_ref().unwrap(), a.temp, a.seed, st.seq().pos)[0];
-        let (h, pos) = mtp_pend.take().unwrap();
-        let (lg_d, mul) = m.mtp_run(st.seq_mut(), &h, &[next], pos, true);
-        let (drafts, confs) = draft_chain(m, st.seq_mut(), &lg_d, &mul, &pol.first(), a.temp, a.seed);
+        let next = if a.sp.plain() { sample_rows(last.as_ref().unwrap(), a.temp, a.seed, st.seq().pos)[0] }
+                   else { samp.sample(last.as_ref().unwrap(), &[super::sampler::Row { row: 0, sp: &a.sp, pos: st.seq().pos, pen: a.pen.as_ref(), drafts: &[] }])[0] };
+        if let Some(p) = &a.pen { p.add(&[next]); }
+        let (drafts, confs) = if m.mtp.is_some() {
+            let (h, pos) = mtp_pend.take().unwrap();
+            let (lg_d, mul) = m.mtp_run(st.seq_mut(), &h, &[next], pos, true);
+            draft_chain(m, st.seq_mut(), &lg_d, &mul, &pol.first(), a.temp, a.seed, super::sampler::DraftX::of(&a.sp, a.pen.as_ref()))
+        } else { *mtp_pend = None; (vec![], vec![]) };
         a.prefill_ms = a.t_start.elapsed().as_secs_f64() * 1e3;
         a.out.push(next);
         a.phase = Phase::Decode { next, drafts, confs };
@@ -519,22 +530,25 @@ fn prefill_step(m: &Model, pol: &Policy, a: &mut Active, st: &mut Store) {
 
 /// Eager drafts d1..: d1 from the catch-up logits `lg`, then MTP steps from its last stack at seq.pos.. while the
 /// policy asks for more; returns (drafts, confidences).
-fn draft_chain(m: &Model, seq: &mut Seq, lg: &Tensor, mul: &Tensor, pol: &Policy, temp: f32, seed: u64) -> (Vec<i64>, Vec<f64>) {
+fn draft_chain(m: &Model, seq: &mut Seq, lg: &Tensor, mul: &Tensor, pol: &Policy, temp: f32, seed: u64, x: super::sampler::DraftX) -> (Vec<i64>, Vec<f64>) {
     let p = seq.pos;
+    // M4c: a request with sampling fields drafts with its transform too (as the coupled graphs do; QWEN_DRAFT_XFORM)
+    let xf = x.active() && super::sampler::draft_xform_on() && super::graph::coupled_on();
     // draft j guesses the token the verify samples with key (seed, p + 1 + j)
-    let pick_at = |lg: &Tensor, j: usize| {
+    let pick_at = |lg: &Tensor, j: usize, prev: &[i64]| {
         let (t, c) = m.draft_pick(lg);
-        let t = match coupled_draft_temp(temp) { Some(td) => m.draft_pick_coupled(lg, td, crate::sampling::key(seed, (p + 1 + j as i64) as u64)), None => t };
+        let key = crate::sampling::key(seed, (p + 1 + j as i64) as u64);
+        let t = if xf { super::sampler::draft_pick_x_eager(m, lg, coupled_draft_temp(temp).unwrap_or(0.0), key, j, prev, &x) }
+                else { match coupled_draft_temp(temp) { Some(td) => m.draft_pick_coupled(lg, td, key), None => t } };
         (t.int64_value(&[0]), super::graph::Policy::cal(c.double_value(&[0])))
     };
-    let pick = |lg: &Tensor| pick_at(lg, 0);
-    let (t, c) = pick(lg);
+    let (t, c) = pick_at(lg, 0, &[]);
     let (mut d, mut cf) = (vec![t], vec![c]);
     let mut multi = mul.narrow(0, mul.size()[0] - 1, 1).contiguous();
     while pol.more(&[cf.clone()]) {
         let j = d.len();
         let (l2, m2) = m.mtp_run(seq, &multi, &[d[j - 1]], p + j as i64 - 1, true);
-        let (t, c) = pick_at(&l2, j);
+        let (t, c) = pick_at(&l2, j, &d);
         d.push(t); cf.push(c);
         multi = m2;
     }
@@ -547,18 +561,33 @@ fn accept(a: &mut Active, d: &[i64], kk: usize, g: &[i64]) -> usize {
     let mut acc = 0;
     while acc < kk && g[acc] == d[acc] { acc += 1; }
     let bonus = g[acc];
+    spec_trace(a, d, kk, g, acc);
     a.rounds += 1; a.drafted += kk; a.accepted += acc;
+    let n0 = a.out.len();
     a.out.extend_from_slice(&d[..acc]);
     a.out.push(bonus);
+    // the penalty counts follow the output (stream-ordered before the next rows are sampled)
+    if let Some(p) = &a.pen { p.add(&a.out[n0..]); }
     if let Phase::Decode { next, .. } = &mut a.phase { *next = bonus; }
     acc
 }
 
-/// Drafts that may still be accepted (the output must not pass max_new).
-fn kk_of(k: usize, a: &Active) -> usize { k.min(a.max_new.saturating_sub(a.out.len())).max(1) }
+/// QWEN_SPEC_TRACE=<file> (diagnostic, read once; M7): one JSON line per verified round and sequence (request id, output length
+/// before the round, the verified drafts, the target tokens of the rows, accepted count) for comparisons with the reference.
+fn spec_trace(a: &Active, d: &[i64], kk: usize, g: &[i64], acc: usize) {
+    static F: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let Some(f) = F.get_or_init(|| std::env::var("QWEN_SPEC_TRACE").ok().filter(|v| !v.is_empty())
+        .map(|p| std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(p).expect("QWEN_SPEC_TRACE")))) else { return };
+    use std::io::Write;
+    let line = serde_json::json!({"id": a.id, "t": a.temp, "n": a.out.len(), "d": &d[..kk], "g": &g[..(kk + 1).min(g.len())], "acc": acc});
+    let _ = writeln!(f.lock().unwrap(), "{line}");
+}
+
+/// Drafts that may still be accepted (the output must not pass max_new); none without drafts.
+fn kk_of(k: usize, a: &Active) -> usize { if k == 0 { 0 } else { k.min(a.max_new.saturating_sub(a.out.len())).max(1) } }
 
 /// One eager speculative round of one sequence.
-fn decode_one(m: &Model, pol: &Policy, a: &mut Active, st: &mut Store) {
+fn decode_one(m: &Model, pol: &Policy, samp: &Sampler, a: &mut Active, st: &mut Store) {
     let p = st.seq().pos;
     let Phase::Decode { next, drafts, confs } = &a.phase else { unreachable!() };
     let d = drafts[..pol.verify_len(confs).min(drafts.len())].to_vec();
@@ -566,15 +595,18 @@ fn decode_one(m: &Model, pol: &Policy, a: &mut Active, st: &mut Store) {
     let mut rows = vec![*next];
     rows.extend_from_slice(&d);
     let (lg, x) = m.run(st.seq_mut(), &rows, false, false);
-    let g = sample_rows(&lg, a.temp, a.seed, p + 1);
+    let g = if a.sp.plain() { sample_rows(&lg, a.temp, a.seed, p + 1) }
+            else { samp.sample(&lg, &Sampler::verify_rows(0, rows.len(), &a.sp, p + 1, a.pen.as_ref(), &d)) };
     let cf = confs.clone();
     let acc = accept(a, &d, kk, &g);
     if !a.look_used { a.cal.observe(&cf, kk, acc); }
     m.commit(st.seq_mut(), acc as i64 + 1);
     let mut ids = d[..acc].to_vec();
     ids.push(g[acc]);
-    let (l3, m3) = m.mtp_run(st.seq_mut(), &x.narrow(0, 0, acc as i64 + 1).contiguous(), &ids, p, true);
-    let (nd, nc) = draft_chain(m, st.seq_mut(), &l3, &m3, pol, a.temp, a.seed);
+    let (nd, nc) = if m.mtp.is_some() {
+        let (l3, m3) = m.mtp_run(st.seq_mut(), &x.narrow(0, 0, acc as i64 + 1).contiguous(), &ids, p, true);
+        draft_chain(m, st.seq_mut(), &l3, &m3, pol, a.temp, a.seed, super::sampler::DraftX::of(&a.sp, a.pen.as_ref()))
+    } else { (vec![], vec![]) };
     if let Phase::Decode { drafts, confs, .. } = &mut a.phase { *drafts = nd; *confs = nc; }
     st.pend_h = Some(x.narrow(0, acc as i64, 1).copy());
 }
@@ -582,7 +614,7 @@ fn decode_one(m: &Model, pol: &Policy, a: &mut Active, st: &mut Store) {
 /// One speculative round of the decoding sequences: batched verify (width = the longest verify length of the
 /// policy among them, plus the next token), accept, commit and MTP chain (graphs). All-greedy rounds accept on the
 /// device and synchronize once before the draft steps; rounds with a sampling sequence accept on the host.
-fn decode_batch(m: &Model, pol: &Policy, active: &mut [Active], dec: &[usize], stores: &mut [Store], graphs: &mut HashMap<Vec<usize>, BatchG>) {
+fn decode_batch(m: &Model, pol: &Policy, samp: &Sampler, active: &mut [Active], dec: &[usize], stores: &mut [Store], graphs: &mut HashMap<Vec<usize>, BatchG>) {
     let mut clk = Clock::new();
     let t_round = Instant::now();
     let mut pol = pol.for_batch(dec.len());
@@ -602,11 +634,13 @@ fn decode_batch(m: &Model, pol: &Policy, active: &mut [Active], dec: &[usize], s
     let dr = |i: usize| { let Phase::Decode { drafts, confs, .. } = &active[i].phase else { unreachable!() }; (drafts.len(), confs) };
     let chain = order.iter().map(|&i| dr(i).0).min().unwrap();
     // per-sequence widths (QWEN_SPEC_RAGGED): the batch verifies the widest, the others' extra rows are padding
-    let ws: Option<Vec<usize>> = pol.ragged.then(|| {
+    let ws: Option<Vec<usize>> = (pol.ragged && chain > 0).then(|| {
         let accs: Vec<Vec<f64>> = order.iter().map(|&i| if pol.rate.is_some() { active[i].cal.ests(dr(i).1) } else { dr(i).1.clone() }).collect();
         pol.ragged_widths(&accs.iter().map(|e| e.as_slice()).collect::<Vec<_>>()).into_iter().map(|w| w.min(chain).max(1)).collect()
     });
-    let kv = if let Some(ws) = &ws { *ws.iter().max().unwrap() }
+    // (no drafts without the MTP head: verify width 1, a plain decode step)
+    let kv = if chain == 0 { 0 }
+             else if let Some(ws) = &ws { *ws.iter().max().unwrap() }
              else if pol.rate.is_some() {
                  let ests: Vec<Vec<f64>> = order.iter().map(|&i| active[i].cal.ests(dr(i).1)).collect();
                  pol.rate_width(&ests.iter().map(|e| e.as_slice()).collect::<Vec<_>>())
@@ -626,27 +660,47 @@ fn decode_batch(m: &Model, pol: &Policy, active: &mut [Active], dec: &[usize], s
     if fresh {
         let t = Instant::now();
         let seqs: Vec<&Seq> = key.iter().map(|&s| stores[s].seq()).collect();
-        graphs.insert(key.clone(), BatchG::capture(m, &seqs, pol.cap()));
+        graphs.insert(key.clone(), BatchG::capture(m, &seqs, if m.mtp.is_some() { pol.cap() } else { 0 }));
         eprintln!("[qwen-serve] captured batch graph for stores {:?} in {:.0} ms", key, t.elapsed().as_secs_f64() * 1e3);
     }
     let bg = graphs.get_mut(&key).unwrap();
+    // M4c: every sequence a top-k consumer (greedy, or top_k <= 20 with logit-lowering penalties): the coarse output head
+    let head = (super::sampler::serve_head_on() && m.coarse_head()).then(|| order.iter()
+        .map(|&i| super::sampler::HeadSeq::of(&active[i].sp, active[i].pen.as_ref())).collect::<Option<Vec<_>>>()).flatten();
+    bg.set_head(head);
     let held0 = bg.rows_held();
-    let greedy = order.iter().all(|&i| active[i].temp <= 0.0);
+    // all-greedy rounds of requests without new sampling fields: the device-side round (unchanged); a greedy request with a
+    // penalty takes the host path below like a sampled one
+    let greedy = order.iter().all(|&i| active[i].sp.plain_greedy());
     // coupled draft steps: a greedy round drafts by plain argmax (zero temperatures); a sampled one gets its keys below
     if greedy && bg.coupled() { bg.set_draft_keys(&vec![0.0; order.len()], &[]); }
     let (gs, x) = {
         let seqs: Vec<&Seq> = key.iter().map(|&s| stores[s].seq()).collect();
         if greedy { bg.round_greedy(m, &seqs, &rows, &kks) } else {
             let (lg, x) = bg.verify(m, &seqs, &rows, &kks);
-            let am = Vec::<i64>::try_from(lg.argmax(-1, false).to_device(Device::Cpu)).unwrap();
-            let gs = order.iter().enumerate().map(|(g, &i)| {
+            // the target argmax only when a plain greedy request is in the round (a device sync otherwise saved)
+            let am = if order.iter().any(|&i| active[i].sp.plain_greedy()) { Vec::<i64>::try_from(lg.argmax(-1, false).to_device(Device::Cpu)).unwrap() }
+                     else { vec![] };
+            let mut gs: Vec<Vec<i64>> = order.iter().enumerate().map(|(g, &i)| {
                 let a = &active[i];
-                if a.temp <= 0.0 { am[g * r1..(g + 1) * r1].to_vec() }
+                if !a.sp.plain() { vec![] }
+                else if a.temp <= 0.0 { am[g * r1..(g + 1) * r1].to_vec() }
                 else { sample_rows(&lg.narrow(0, (g * r1) as i64, r1 as i64), a.temp, a.seed, ps[g] + 1) }
             }).collect();
+            // the requests with sampling fields: all their rows in one sampler call (row j counts the drafts before it)
+            let ext: Vec<usize> = (0..order.len()).filter(|&g| !active[order[g]].sp.plain()).collect();
+            if !ext.is_empty() {
+                let reqs: Vec<super::sampler::Row> = ext.iter().flat_map(|&g| {
+                    let a = &active[order[g]];
+                    Sampler::verify_rows((g * r1) as i64, r1, &a.sp, ps[g] + 1, a.pen.as_ref(), &rows[g][1..])
+                }).collect();
+                let t = samp.sample(&lg, &reqs);
+                for (n, &g) in ext.iter().enumerate() { gs[g] = t[n * r1..(n + 1) * r1].to_vec(); }
+            }
             (gs, x)
         }
     };
+    if bg.head_on() { head_stats(m, order.len() * r1); }
     let mut ns = Vec::new();
     let mut cids = Vec::new();
     for (g, &i) in order.iter().enumerate() {
@@ -672,6 +726,8 @@ fn decode_batch(m: &Model, pol: &Policy, active: &mut [Active], dec: &[usize], s
             let keys: Vec<Vec<u64>> = order.iter().enumerate().map(|(g, &i)| (0..pol.cap())
                 .map(|j| crate::sampling::key(active[i].seed, (ps[g] + ns[g] as i64 + 1 + j as i64) as u64)).collect()).collect();
             bg.set_draft_keys(&temps, &keys);
+            // M4b: the draft picks see the requests' penalties / top-k too
+            bg.set_draft_x(&order.iter().map(|&i| super::sampler::DraftX::of(&active[i].sp, active[i].pen.as_ref())).collect::<Vec<_>>());
         }
         bg.commit_host(r1, &cids, &ps, &ns);
     }
@@ -693,18 +749,29 @@ fn decode_batch(m: &Model, pol: &Policy, active: &mut [Active], dec: &[usize], s
         p.filter(|_| a.look.usable())
     }).collect();
     let cals: Vec<super::graph::Cal> = order.iter().map(|&i| active[i].cal).collect();
-    let (next, used) = bg.drafts(pol, &looks, &cals);
+    let (next, used) = if m.mtp.is_some() { bg.drafts(pol, &looks, &cals) } else { (vec![(vec![], vec![]); order.len()], vec![false; order.len()]) };
     for (g, &i) in order.iter().enumerate() {
         if let Phase::Decode { drafts, confs, .. } = &mut active[i].phase { (*drafts, *confs) = next[g].clone(); }
         active[i].look_used = used[g];
     }
     clk.lap(3, dec.len());
     // the measured round (verify .. drafts; synchronized by the last draft step) into the online round-time model
-    if online && dec.len() > 1 && !fresh && held0 == bg_rows_after(graphs, &key) {
+    if online && m.mtp.is_some() && dec.len() > 1 && !fresh && held0 == bg_rows_after(graphs, &key) {
         if let Some(prior) = prior {
             let steps = next.iter().zip(&used).filter(|(_, u)| !**u).map(|(d, _)| d.0.len()).max().unwrap_or(1).saturating_sub(1);
             super::graph::cost_observe(dec.len(), sampled, prior, kv, steps, t_round.elapsed().as_secs_f64() * 1e3);
         }
+    }
+}
+
+/// Coarse-head certificates of the last verify (`rows` rows): counters, printed every 1000 coarse rounds (QWEN_HEAD_LOG=0: never).
+fn head_stats(m: &Model, rows: usize) {
+    let Some(c) = m.head_cert() else { return };
+    let ok: i64 = c.narrow(0, 0, rows as i64).sum(Kind::Int64).int64_value(&[]);
+    let mut s = super::sampler::HEAD_STATS.lock().unwrap();
+    s[0] += 1; s[1] += rows as u64; s[2] += ok as u64; s[3] += (ok < rows as i64) as u64;
+    if s[0] % 1000 == 0 && std::env::var("QWEN_HEAD_LOG").as_deref() != Ok("0") {
+        eprintln!("[qwen-serve] coarse head: {} rounds, {} rows, certified {:.4}, fallback rounds {}", s[0], s[1], s[2] as f64 / s[1].max(1) as f64, s[3]);
     }
 }
 

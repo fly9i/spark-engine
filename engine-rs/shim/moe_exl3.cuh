@@ -27,6 +27,10 @@ struct QwenMoe
     using XT = float; using WT = float; using IT = int;
     __device__ __forceinline__ static float act(float a, float u) { return a / (1.0f + __expf(-a)) * u; }
     static constexpr bool PERSIST = false, FINISH_COMBINE = false, PDL = false, APF = false, YD16 = false, HOLDERS = false, VARW = false;
+    // KU: the uniform trellis width the K-specialized instances take (kmask == 1 << KU); other masks: the mixed-K paths
+    static constexpr int KU = 4;
+    static constexpr bool WIDE_FINISH = false;   // (the gate-fold finish only)
+    static constexpr bool PREP_HAD = false;      // (M12) grouping + stage-1 transform in one decode launch
     static constexpr const char* GEMV_ENV = "QWEN_MOE_GEMV";
     static GemvCfgT gemv_default(int S, int) { return {2, 4, 4, S, S, 0, 0, 0}; }
 };
@@ -48,6 +52,8 @@ struct GlmMoe
     // rank; the grouping gives it no work items and the combine leaves its pairs out. TP3 splits every expert instead
     // (GlmMoe3); the holders layout (GLM53_TP3_EXPERTS=holders) runs its dummies through the kernels (exact zeros).
     static constexpr bool HOLDERS = false, VARW = false;
+    static constexpr int KU = 4;
+    static constexpr bool WIDE_FINISH = false, PREP_HAD = false;
     static constexpr const char* GEMV_ENV = "GLM53_MOE_GEMV";
     // glm-moe-ab (2026-10-08, layer 3, same process vs the cooperative library): up to 4 rows the fused kernel (stage 1,
     // mid and stage 2 in one persistent grid), above it the separate persistent GEMVs; 4 n-tiles per warp, 4 k-tiles ahead.
@@ -75,6 +81,24 @@ struct GlmMoe3 : GlmMoe
         if (R <= 4) return {4, 4, 4, 4, 2, 0, 0, 1};
         return GlmMoe::gemv_default(S, R);
     }
+};
+
+// Qwen4-35B-A3B (M12): 256 experts, top-8, hidden 2048, expert intermediate 512, mul1 codebook, SwiGLU as Qwen3.8; the
+// routed experts of the X6 checkpoints are uniformly 6 bit (KU = 6: the K-specialized instances, no per-item dispatch).
+// Decode: the persistent GEMVs (fused: stage 1, mid and stage 2 in one launch) and the finish + combine pass. The K slices
+// (s1, s2) are the same for every row count, so a row's value does not depend on how many rows a call has (verify chains,
+// batched sequences); tiles / warps / CTAs / prefetch depth do not change values. Tuning: QWEN4_MOE_GEMV (gemv_cfg).
+struct Qwen4Moe : QwenMoe
+{
+    static constexpr int E = 256, TOPK = 8, H = 2048, I = 512, CBK = 2, KU = 6;
+    static constexpr bool PERSIST = true, FINISH_COMBINE = true, PDL = false, APF = false, YD16 = false, HOLDERS = false, VARW = false;
+    // finish + combine: a block of 8 warps per (row, 128-block); grouping + stage-1 transform in one launch (microbench: README M12)
+    static constexpr bool WIDE_FINISH = true, PREP_HAD = true;
+    static constexpr const char* GEMV_ENV = "QWEN4_MOE_GEMV";
+    // M12 microbench (bench/qwen4/m12/bench_x6.py, CUDA graph, 4 layers' real experts rotated, random routes; FP8 fp8_b128 R=1 122.8 us):
+    // R = 1: fused 2-tile warps 99.4 us (separate launches 103.4..113.7); R = 2: fused 182.7; R >= 3 the separate persistent GEMVs with
+    // 4 tiles per warp (R = 4 335 vs fused 347, R = 16 1057 vs 1138). s1 = 8 / s2 = 2 slices for all R (s2 = 1, s1 = 4 / 6 / 16: slower).
+    static GemvCfgT gemv_default(int, int R) { return R <= 2 ? GemvCfgT{2, 4, 4, 8, 2, 0, 0, 1} : GemvCfgT{4, 4, 4, 8, 2, 0, 0, 0}; }
 };
 
 constexpr int CB = 64;   // rows per counting block
@@ -1016,6 +1040,94 @@ __global__ __launch_bounds__(512) void prep_small_kernel(const typename C::IT* _
         if (sidx[i] == e) { pairmap[i] = pos; prow[pos] = i / C::TOPK; pexp[pos] = e; ++pos; }
 }
 
+// M12 (C::PREP_HAD, Qwen4): prep_small_kernel and the stage-1 input transform (had_grouped_kernel, T = 2) in one launch. Block 0
+// is prep_small_kernel (its code); blocks 1.. are had_grouped_kernel's warps (t, compact row, kb), each finding its pair's compact
+// row itself from idx (the stable counting sort's order: experts ascending, pairs ascending within an expert), so they do not
+// wait for block 0. The same outputs (bitwise) as the two kernels; blockDim = C::E.
+template <class C, typename XT>
+__global__ __launch_bounds__(C::E) void prep_had_kernel(const typename C::IT* __restrict__ idx, int R, int GR, int* __restrict__ eoff,
+                                                        int* __restrict__ G, int* __restrict__ gexp, int* __restrict__ goff,
+                                                        int* __restrict__ gcnt, int* __restrict__ pairmap, int* __restrict__ prow,
+                                                        int* __restrict__ pexp, const uint64_t* __restrict__ tab, int* __restrict__ zero, int nzero,
+                                                        const XT* __restrict__ x, int64_t ldx, half* __restrict__ xh)
+{
+    static_assert(!C::HOLDERS, "prep_had_kernel: every expert has work");
+    pdl_enter();
+    __shared__ int sidx[CB * C::TOPK];
+    const int n = R * C::TOPK;
+    for (int i = threadIdx.x; i < n; i += C::E) sidx[i] = idx[i];
+    __syncthreads();
+    if (blockIdx.x > 0)
+    {
+        constexpr int K = C::H, nb = K / 128;
+        const int warp = (blockIdx.x - 1) * (C::E / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+        const int kb = warp % nb, rest = warp / nb, p = rest % n, t = rest / n;
+        if (t >= 2) return;
+        const int e = sidx[p];
+        int c = 0;
+        for (int i = lane; i < n; i += 32) c += sidx[i] < e || (sidx[i] == e && i < p);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) c += __shfl_xor_sync(0xffffffffu, c, o);
+        const half* suh = (const half*) tab[(3 + t) * C::E + e];
+        const int64_t src = p / C::TOPK;
+        float v[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            int k = kb * 128 + lane * 4 + i;
+            v[i] = tof(x[src * ldx + k]) * __half2float(suh[k]);
+        }
+        qexl3::fwht128(v, lane);
+        half* d = xh + ((int64_t) t * n + c) * K + kb * 128 + lane * 4;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) d[i] = __float2half_rn(v[i]);
+        return;
+    }
+    // block 0: prep_small_kernel
+    for (int i = threadIdx.x; i < nzero; i += blockDim.x) zero[i] = 0;
+    __shared__ int s_rows[C::E], s_items[C::E];
+    const int e = threadIdx.x;
+    int tot = 0;
+    for (int i = 0; i < n; ++i) tot += sidx[i] == e;
+    __shared__ int w_rows[32], w_items[32];
+    const int lane = e & 31, wp = e >> 5;
+    int ir = tot, ii = (tot + GR - 1) / GR;
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1)
+    {
+        const int a = __shfl_up_sync(0xffffffffu, ir, o), b = __shfl_up_sync(0xffffffffu, ii, o);
+        if (lane >= o) { ir += a; ii += b; }
+    }
+    if (lane == 31) { w_rows[wp] = ir; w_items[wp] = ii; }
+    __syncthreads();
+    if (wp == 0)
+    {
+        constexpr int NWP = (C::E + 31) / 32;
+        int a = lane < NWP ? w_rows[lane] : 0, b = lane < NWP ? w_items[lane] : 0;
+        #pragma unroll
+        for (int o = 1; o < 32; o <<= 1)
+        {
+            const int c = __shfl_up_sync(0xffffffffu, a, o), d = __shfl_up_sync(0xffffffffu, b, o);
+            if (lane >= o) { a += c; b += d; }
+        }
+        if (lane < NWP) { w_rows[lane] = a; w_items[lane] = b; }
+        if (lane == NWP - 1) *G = b;
+    }
+    __syncthreads();
+    s_rows[e] = ir - tot + (wp ? w_rows[wp - 1] : 0);
+    s_items[e] = ii - (tot + GR - 1) / GR + (wp ? w_items[wp - 1] : 0);
+    eoff[e] = s_rows[e];
+    for (int i = 0, it = s_items[e]; i * GR < tot; ++i, ++it)
+    {
+        gexp[it] = e;
+        goff[it] = s_rows[e] + i * GR;
+        gcnt[it] = min(GR, tot - i * GR);
+    }
+    int pos = s_rows[e];
+    for (int i = 0; i < n; ++i)
+        if (sidx[i] == e) { pairmap[i] = pos; prow[pos] = i / C::TOPK; pexp[pos] = e; ++pos; }
+}
+
 // Decode: finish of gate and up (T = 2), silu(gate) * up and the down input transform in one pass; warp per
 // (compact row, 128-block of the I columns); the same operations as finish_grouped_kernel, act_kernel and
 // had_grouped_kernel (stage 2) in sequence (bitwise equal). xh2 [P, I] fp16.
@@ -1412,6 +1524,122 @@ __global__ void finish_combine_kernel(const float* __restrict__ part, int S, con
     *(float4*) (out + o) = make_float4(a.x + acc[0], a.y + acc[1], a.z + acc[2], a.w + acc[3]);
 }
 
+// M12 (Qwen4): the shared expert's sigmoid gate folded into the combine. The add operand add[r][n] = sigmoid(gl[r, gcol]) *
+// dd[r][n] is formed in place with qwen_moe.cu gate_scale_kernel's expression, then the same addition as the plain kernels:
+// bitwise finish_combine_kernel / combine_kernel with add = gate_scale(gl, dd), without the add buffer and its launch.
+struct GateFold { const float* gl; int64_t ldg; int gcol; const float* dd; int64_t ldd; };
+__device__ __forceinline__ float gate_add(const GateFold& g, int r, int n)
+{
+    const float a = g.gl[(int64_t) r * g.ldg + g.gcol];
+    const float sg = 1.0f / (1.0f + expf(-a));
+    return sg * g.dd[(int64_t) r * g.ldd + n];
+}
+template <class C>
+__global__ void finish_combine_gate_kernel(const float* __restrict__ part, int S, const uint64_t* __restrict__ tab, int P,
+                                           const int* __restrict__ pairmap, const int* __restrict__ pexp, const typename C::WT* __restrict__ w,
+                                           const GateFold gf, float* __restrict__ out, int R)
+{
+    pdl_enter();
+    constexpr int N = C::H, NB = N / 128;
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    const int b = warp % NB, r = warp / NB;
+    if (r >= R) return;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int k = 0; k < C::TOPK; ++k)
+    {
+        const int row = pairmap[r * C::TOPK + k];
+        const half* svh = (const half*) tab[8 * C::E + pexp[row]];
+        const float wk = tof(w[r * C::TOPK + k]);
+        float v[4] = {};
+        for (int s = 0; s < S; ++s)
+        {
+            const float4 p = *(const float4*) (part + ((int64_t) s * P + row) * N + b * 128 + lane * 4);
+            v[0] += p.x; v[1] += p.y; v[2] += p.z; v[3] += p.w;
+        }
+        qexl3::fwht128(v, lane);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) acc[i] += wk * (v[i] * __half2float(svh[b * 128 + lane * 4 + i]));
+    }
+    const int n = b * 128 + lane * 4;
+    const int64_t o = (int64_t) r * N + n;
+    const float a0 = gate_add(gf, r, n), a1 = gate_add(gf, r, n + 1), a2 = gate_add(gf, r, n + 2), a3 = gate_add(gf, r, n + 3);
+    *(float4*) (out + o) = make_float4(a0 + acc[0], a1 + acc[1], a2 + acc[2], a3 + acc[3]);
+}
+// finish_combine_gate_kernel with a block of TOPK warps per (row, 128-block): warp k finishes slot k's partials (its S sums,
+// fwht128, * svh, * w) into shared memory, then warp 0 adds the slots in order from zero (with --fmad=false the same
+// roundings as the one-warp loop: bitwise equal). One row has only H / 128 = 16 warps of work in the one-warp form.
+template <class C>
+__global__ __launch_bounds__(C::TOPK * 32) void finish_combine_gate_wide_kernel(const float* __restrict__ part, int S, const uint64_t* __restrict__ tab,
+                                                                                int P, const int* __restrict__ pairmap, const int* __restrict__ pexp,
+                                                                                const typename C::WT* __restrict__ w, const GateFold gf,
+                                                                                float* __restrict__ out, int R)
+{
+    pdl_enter();
+    constexpr int N = C::H, NB = N / 128;
+    __shared__ float4 tk[C::TOPK][32];
+    const int k = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int b = blockIdx.x % NB, r = blockIdx.x / NB;
+    {
+        const int row = pairmap[r * C::TOPK + k];
+        const half* svh = (const half*) tab[8 * C::E + pexp[row]];
+        const float wk = tof(w[r * C::TOPK + k]);
+        float v[4] = {};
+        for (int s = 0; s < S; ++s)
+        {
+            const float4 p = *(const float4*) (part + ((int64_t) s * P + row) * N + b * 128 + lane * 4);
+            v[0] += p.x; v[1] += p.y; v[2] += p.z; v[3] += p.w;
+        }
+        qexl3::fwht128(v, lane);
+        float t[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) t[i] = wk * (v[i] * __half2float(svh[b * 128 + lane * 4 + i]));
+        tk[k][lane] = make_float4(t[0], t[1], t[2], t[3]);
+    }
+    __syncthreads();
+    if (k != 0) return;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    #pragma unroll
+    for (int j = 0; j < C::TOPK; ++j) { const float4 t = tk[j][lane]; acc[0] += t.x; acc[1] += t.y; acc[2] += t.z; acc[3] += t.w; }
+    const int n = b * 128 + lane * 4;
+    const int64_t o = (int64_t) r * N + n;
+    const float a0 = gate_add(gf, r, n), a1 = gate_add(gf, r, n + 1), a2 = gate_add(gf, r, n + 2), a3 = gate_add(gf, r, n + 3);
+    *(float4*) (out + o) = make_float4(a0 + acc[0], a1 + acc[1], a2 + acc[2], a3 + acc[3]);
+}
+// the decode finish + combine with the gate fold: the wide form for C::WIDE_FINISH configs
+template <class C>
+void launch_finish_gate(const float* part, int S, const uint64_t* tab, int P, const int* pairmap, const int* pexp, const typename C::WT* w,
+                        const GateFold& gf, float* out, int R, cudaStream_t st)
+{
+    if constexpr (C::WIDE_FINISH) klaunch<C>(finish_combine_gate_wide_kernel<C>, R * (C::H / 128), C::TOPK * 32, st, part, S, tab, P, pairmap, pexp, w, gf, out, R);
+    else
+    {
+        const int warps = R * (C::H / 128);
+        klaunch<C>(finish_combine_gate_kernel<C>, (warps * 32 + 255) / 256, 256, st, part, S, tab, P, pairmap, pexp, w, gf, out, R);
+    }
+}
+template <class C, typename YT>
+__global__ void combine_gate_kernel(const YT* __restrict__ yd, const int* __restrict__ pairmap, const typename C::WT* __restrict__ w,
+                                    const GateFold gf, float* __restrict__ out, int N)
+{
+    __shared__ int pm[C::TOPK];
+    __shared__ float pw[C::TOPK];
+    int r = blockIdx.x;
+    if (threadIdx.x < C::TOPK) { pm[threadIdx.x] = pairmap[r * C::TOPK + threadIdx.x]; pw[threadIdx.x] = tof(w[r * C::TOPK + threadIdx.x]); }
+    __syncthreads();
+    for (int n = threadIdx.x * 4; n < N; n += blockDim.x * 4)
+    {
+        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+        #pragma unroll
+        for (int k = 0; k < C::TOPK; ++k)
+        {
+            float4 v = ld4(yd + (int64_t) pm[k] * N + n);
+            acc.x += pw[k] * v.x; acc.y += pw[k] * v.y; acc.z += pw[k] * v.z; acc.w += pw[k] * v.w;
+        }
+        const float a0 = gate_add(gf, r, n), a1 = gate_add(gf, r, n + 1), a2 = gate_add(gf, r, n + 2), a3 = gate_add(gf, r, n + 3);
+        *(float4*) (out + (int64_t) r * N + n) = make_float4(a0 + acc.x, a1 + acc.y, a2 + acc.z, a3 + acc.w);
+    }
+}
+
 // rows per work item: 16 for decode / verify chains (S > 1, up to 64 rows: several sequences), 128 for prefill
 // chunks (S = 1 above 16 rows; GEMM)
 inline int group_rows(int R, int S) { return R > 64 || (R > 16 && S == 1) ? GM : 16; }
@@ -1518,15 +1746,17 @@ void down_mixed(int kmask, const half* xh2, const uint64_t* tab, const int* G, c
 
 // x [R, H] (row stride ldx), idx / w [R, TOPK], out [R, H] fp32 (+ add [R, H] fp32 if given).
 // shared: the layer's experts share one gate/up input scale vector suh0 (device pointer; prefill transforms each token once).
+// gf (M12, Qwen4; not with HOLDERS): add = sigmoid(gl[r, gcol]) * dd[r] formed in the combine (add is then ignored).
 template <class C>
 int experts(const void* x, int64_t ldx, int R, const void* idx, const void* w, const void* tab, const void* add, void* out,
-            void* ws, int S, cudaStream_t st, const void* suh0 = nullptr, int kmask = 1 << 4)
+            void* ws, int S, cudaStream_t st, const void* suh0 = nullptr, int kmask = 1 << 4, const GateFold* gf = nullptr)
 {
+    if (C::HOLDERS && gf) { fprintf(stderr, "[moe] the gate fold takes no holders layout\n"); abort(); }
     const bool shared = suh0 != nullptr;
     if (C::VARW && shared) { fprintf(stderr, "[moe] variable-width experts take no shared input scales\n"); abort(); }
     // kmask: bit K set when an expert of the layer has trellis width code K (bit 25: 2.5). 1 << 4 (uniform 4-bit): the previous
     // kernels exactly.
-    const bool mixed = kmask != (1 << 4);
+    const bool mixed = kmask != (1 << C::KU);
     if (mixed && (kmask & ~(0x7c | 1 << 25))) { fprintf(stderr, "[moe] unsupported expert K mask 0x%x (K must be 2..6 or 2.5)\n", kmask); abort(); }
     constexpr int H = C::H, I = C::I, E = C::E;
     using XT = typename C::XT;
@@ -1598,23 +1828,25 @@ int experts(const void* x, int64_t ldx, int R, const void* idx, const void* w, c
 #undef GU
         }
         else if (mixed) gux_mixed<C, XT>(kmask, (const XT*) x, ldx, tab_, G, gexp, goff, gcnt, prow, xh2, Gmax, st);
-        else gux_kernel<C, 4><<<dim3(I / 128, 2 * Gmax), 256, 0, st>>>((const XT*) x, ldx, tab_, G, gexp, goff, gcnt, prow, xh2);
+        else gux_kernel<C, C::KU><<<dim3(I / 128, 2 * Gmax), 256, 0, st>>>((const XT*) x, ldx, tab_, G, gexp, goff, gcnt, prow, xh2);
         // QWEN_MOE_YD16=1 (read per launch; off): the routed experts' outputs in fp16 (halves the down GEMM's writes and the
         // combine's reads). 2026-10-07: tail-512 KL vs the fp32 reference 0.00245 -> 0.00924, not adopted.
         const char* y16 = getenv("QWEN_MOE_YD16");
         if (!(C::YD16 || (y16 && *y16 == '1')))
         {
             if (mixed) down_mixed<C, float>(kmask, xh2, tab_, G, gexp, goff, gcnt, Gmax, P, (float*) yd, st);
-            else gemm_grouped_kernel<C, 4, 8, float><<<dim3(H / 128, Gmax), 256, 0, st>>>(xh2, tab_, 2, G, gexp, goff, gcnt, Gmax, P,
+            else gemm_grouped_kernel<C, C::KU, 8, float><<<dim3(H / 128, Gmax), 256, 0, st>>>(xh2, tab_, 2, G, gexp, goff, gcnt, Gmax, P,
                                                                                    I, H, (float*) yd, 8);
-            combine_kernel<C, float><<<R, 256, 0, st>>>((const float*) yd, pairmap, (const WT*) w, (const float*) add, (float*) out, H, (const IT*) idx, tab_);
+            if (gf) combine_gate_kernel<C, float><<<R, 256, 0, st>>>((const float*) yd, pairmap, (const WT*) w, *gf, (float*) out, H);
+            else combine_kernel<C, float><<<R, 256, 0, st>>>((const float*) yd, pairmap, (const WT*) w, (const float*) add, (float*) out, H, (const IT*) idx, tab_);
         }
         else
         {
             if (mixed) down_mixed<C, half>(kmask, xh2, tab_, G, gexp, goff, gcnt, Gmax, P, (half*) yd, st);
-            else gemm_grouped_kernel<C, 4, 8, half><<<dim3(H / 128, Gmax), 256, 0, st>>>(xh2, tab_, 2, G, gexp, goff, gcnt, Gmax, P,
+            else gemm_grouped_kernel<C, C::KU, 8, half><<<dim3(H / 128, Gmax), 256, 0, st>>>(xh2, tab_, 2, G, gexp, goff, gcnt, Gmax, P,
                                                                                   I, H, (half*) yd, 8);
-            combine_kernel<C, half><<<R, 256, 0, st>>>((const half*) yd, pairmap, (const WT*) w, (const float*) add, (float*) out, H, (const IT*) idx, tab_);
+            if (gf) combine_gate_kernel<C, half><<<R, 256, 0, st>>>((const half*) yd, pairmap, (const WT*) w, *gf, (float*) out, H);
+            else combine_kernel<C, half><<<R, 256, 0, st>>>((const half*) yd, pairmap, (const WT*) w, (const float*) add, (float*) out, H, (const IT*) idx, tab_);
         }
         return (int) cudaGetLastError();
     }
@@ -1633,8 +1865,18 @@ int experts(const void* x, int64_t ldx, int R, const void* idx, const void* w, c
     const char* uf = getenv("QWEN_MOE_UNFUSED");
     const bool fused = nb == 1 && !(uf && *uf == '1');
     if (C::VARW && !fused && !(R > 64 || GR == GM)) { fprintf(stderr, "[moe] variable-width experts need the fused decode path\n"); abort(); }
-    if (fused) klaunch<C>(prep_small_kernel<C>, 1, E, st, (const IT*) idx, R, GR, eoff, G, gexp, goff, gcnt, pairmap, prow, pexp,
-                          tab_, cnt1, fuse_all ? 2 * Gmax : 0);
+    int warps = 2 * P * (H / 128);
+    bool had_done = false;
+    if constexpr (C::PREP_HAD)   // grouping and the stage-1 transform in one launch (bitwise the two kernels below)
+        if (fused)
+        {
+            klaunch<C>(prep_had_kernel<C, XT>, 1 + (warps + E / 32 - 1) / (E / 32), E, st, (const IT*) idx, R, GR, eoff, G, gexp, goff, gcnt,
+                       pairmap, prow, pexp, tab_, cnt1, fuse_all ? 2 * Gmax : 0, (const XT*) x, ldx, xh1);
+            had_done = true;
+        }
+    if (had_done) {}
+    else if (fused) klaunch<C>(prep_small_kernel<C>, 1, E, st, (const IT*) idx, R, GR, eoff, G, gexp, goff, gcnt, pairmap, prow, pexp,
+                               tab_, cnt1, fuse_all ? 2 * Gmax : 0);
     else
     {
         count_kernel<C><<<nb, E, 0, st>>>((const IT*) idx, R, cblk);
@@ -1642,8 +1884,8 @@ int experts(const void* x, int64_t ldx, int R, const void* idx, const void* w, c
         fill_kernel<C><<<nb, E, 0, st>>>((const IT*) idx, R, cblk, eoff, pairmap, prow);
         pexp_kernel<<<Gmax, 128, 0, st>>>(G, gexp, goff, gcnt, pexp);
     }
-    int warps = 2 * P * (H / 128);
-    klaunch<C>(had_grouped_kernel<C, XT>, (warps * 32 + 255) / 256, 256, st, (const XT*) x, ldx, 0, tab_, 3, 2, P, prow, pexp, H, xh1);
+    if (!had_done)
+        klaunch<C>(had_grouped_kernel<C, XT>, (warps * 32 + 255) / 256, 256, st, (const XT*) x, ldx, 0, tab_, 3, 2, P, prow, pexp, H, xh1);
     // decode GEMV schedule (C::PERSIST): persistent grid, per-stage K slices; else the plain grids with S slices
     const GemvCfg gc = gemv_cfg<C>(S, R);
     int S1 = S, S2 = S;
@@ -1651,25 +1893,26 @@ int experts(const void* x, int64_t ldx, int R, const void* idx, const void* w, c
     {
         S2 = gc.s2;
 #define LFA gc.tpw, gc.pf, gc.warps, gc.apf, gc.ctas, xh1, xh2, tab_, G, gexp, goff, gcnt, Gmax, P, gc.s1, gc.s2, part, part2, cnt1, cnt1 + Gmax, st
-#define LF(a, b, c, d) (mixed ? launch_fused<C, 0, a, b, c, d>(LFA) : launch_fused<C, 4, a, b, c, d>(LFA))
+#define LF(a, b, c, d) (mixed ? launch_fused<C, 0, a, b, c, d>(LFA) : launch_fused<C, C::KU, a, b, c, d>(LFA))
         if (!(LF(2, 4, 4, false) || LF(2, 4, 4, true) || LF(4, 4, 4, false) || LF(4, 4, 4, true) || LF(2, 8, 4, false) || LF(4, 8, 4, true)
               || LF(8, 4, 4, false) || LF(8, 4, 4, true) || LF(4, 4, 8, false) || LF(4, 4, 8, true)))
         { fprintf(stderr, "[moe] no fused instance\n"); abort(); }
 #undef LF
 #undef LFA
         warps = R * (H / 128);
-        klaunch<C>(finish_combine_kernel<C>, (warps * 32 + 255) / 256, 256, st, part2, S2, tab_, P, pairmap, pexp, (const WT*) w,
-                   (const float*) add, (float*) out, R);
+        if (gf) launch_finish_gate<C>(part2, S2, tab_, P, pairmap, pexp, (const WT*) w, *gf, (float*) out, R, st);
+        else klaunch<C>(finish_combine_kernel<C>, (warps * 32 + 255) / 256, 256, st, part2, S2, tab_, P, pairmap, pexp, (const WT*) w,
+                        (const float*) add, (float*) out, R);
         return (int) cudaGetLastError();
     }
     if (C::PERSIST)
     {
         S1 = gc.s1; S2 = gc.s2;
         if (mixed) launch_decode_products<C, 0>(gc, xh1, tab_, 0, G, gexp, goff, gcnt, Gmax, 2, P, H, I, S1, part, st);
-        else launch_decode_products<C, 4>(gc, xh1, tab_, 0, G, gexp, goff, gcnt, Gmax, 2, P, H, I, S1, part, st);
+        else launch_decode_products<C, C::KU>(gc, xh1, tab_, 0, G, gexp, goff, gcnt, Gmax, 2, P, H, I, S1, part, st);
     }
     else if (mixed) launch_products<C, 0>(xh1, tab_, 0, G, gexp, goff, gcnt, Gmax, GR, 2, P, H, I, S, part, st);
-    else launch_products<C, 4>(xh1, tab_, 0, G, gexp, goff, gcnt, Gmax, GR, 2, P, H, I, S, part, st);
+    else launch_products<C, C::KU>(xh1, tab_, 0, G, gexp, goff, gcnt, Gmax, GR, 2, P, H, I, S, part, st);
     if (fused)
     {
         warps = P * (I / 128);
@@ -1684,19 +1927,21 @@ int experts(const void* x, int64_t ldx, int R, const void* idx, const void* w, c
         had_grouped_kernel<C, float><<<(warps * 32 + 255) / 256, 256, 0, st>>>(act, I, 1, tab_, 5, 1, P, prow, pexp, I, xh2);
     }
     if (C::PERSIST && mixed) launch_decode_products<C, 0>(gc, xh2, tab_, 2, G, gexp, goff, gcnt, Gmax, 1, P, I, H, S2, part, st);
-    else if (C::PERSIST) launch_decode_products<C, 4>(gc, xh2, tab_, 2, G, gexp, goff, gcnt, Gmax, 1, P, I, H, S2, part, st);
+    else if (C::PERSIST) launch_decode_products<C, C::KU>(gc, xh2, tab_, 2, G, gexp, goff, gcnt, Gmax, 1, P, I, H, S2, part, st);
     else if (mixed) launch_products<C, 0>(xh2, tab_, 2, G, gexp, goff, gcnt, Gmax, GR, 1, P, I, H, S, part, st);
-    else launch_products<C, 4>(xh2, tab_, 2, G, gexp, goff, gcnt, Gmax, GR, 1, P, I, H, S, part, st);
+    else launch_products<C, C::KU>(xh2, tab_, 2, G, gexp, goff, gcnt, Gmax, GR, 1, P, I, H, S, part, st);
     if (C::FINISH_COMBINE)
     {
         warps = R * (H / 128);
-        klaunch<C>(finish_combine_kernel<C>, (warps * 32 + 255) / 256, 256, st, part, S2, tab_, P, pairmap, pexp, (const WT*) w,
-                   (const float*) add, (float*) out, R);
+        if (gf) launch_finish_gate<C>(part, S2, tab_, P, pairmap, pexp, (const WT*) w, *gf, (float*) out, R, st);
+        else klaunch<C>(finish_combine_kernel<C>, (warps * 32 + 255) / 256, 256, st, part, S2, tab_, P, pairmap, pexp, (const WT*) w,
+                        (const float*) add, (float*) out, R);
         return (int) cudaGetLastError();
     }
     warps = P * (H / 128);
     finish_grouped_kernel<C><<<(warps * 32 + 255) / 256, 256, 0, st>>>(part, S2, tab_, 8, 1, P, pexp, H, yd);
-    combine_kernel<C, float><<<R, 256, 0, st>>>(yd, pairmap, (const WT*) w, (const float*) add, (float*) out, H, (const IT*) idx, tab_);
+    if (gf) combine_gate_kernel<C, float><<<R, 256, 0, st>>>(yd, pairmap, (const WT*) w, *gf, (float*) out, H);
+    else combine_kernel<C, float><<<R, 256, 0, st>>>(yd, pairmap, (const WT*) w, (const float*) add, (float*) out, H, (const IT*) idx, tab_);
     return (int) cudaGetLastError();
 }
 

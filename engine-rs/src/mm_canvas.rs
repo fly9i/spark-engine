@@ -9,8 +9,9 @@
 //!   the model, which writes them into the embedding before the vocabulary-parallel embed sum (the other ranks hold
 //!   zeros there: a salted id is outside every rank's vocabulary slice).
 //!
-//! Users: DeepSeek-V4.1 (crate::ds41::vision). GLM (crate::vision) and Qwen (crate::qwen::vision) still carry their
-//! own copies of this plumbing (same request format); moving them here needs their regression runs (bench/mm).
+//! Users: DeepSeek-V4.1 (crate::ds41::vision), Qwen3.8 / Qwen4 (crate::qwen::vision, M6: canvas geometry, salted-id kinds,
+//! encoder and mRoPE positions there). GLM (crate::vision) still carries its own copy of this plumbing (same request format);
+//! moving it here needs its regression runs (bench/mm).
 use std::path::PathBuf;
 use tch::{Device, Kind, Tensor};
 

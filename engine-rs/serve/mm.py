@@ -414,6 +414,9 @@ class CanvasStore:
 
     def __init__(self, directory, cap_bytes):
         self.dir, self.cap = directory, cap_bytes
+        # MM_CANVAS_DROP=1 (start-qwen4.sh; M11): cached items keep only their canvas's shape, not a second in-process copy of
+        # the pixels next to the /dev/shm file (Qwen4 front RSS grew with the cache toward the cap: 219 -> 639 MiB in 25 min)
+        self.drop_pixels = os.environ.get("MM_CANVAS_DROP") == "1"
         os.makedirs(directory, exist_ok=True)
         for f in os.listdir(directory):
             try:
@@ -456,6 +459,9 @@ class CanvasStore:
         with self.lock:
             if hx not in self.files:
                 self.files[hx] = [path, item.canvas.nbytes, 0, time.time(), False]
+                if self.drop_pixels:
+                    # the engine reads the file; after the digest and the write only the canvas's shape is used
+                    item.canvas = np.broadcast_to(np.zeros((), np.uint8), item.canvas.shape)
                 self.items[hx] = item
             self.by_key[key] = hx
             self._evict()

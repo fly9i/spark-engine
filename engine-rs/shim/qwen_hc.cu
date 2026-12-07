@@ -1,4 +1,5 @@
-// Gated-residual hyper-connections (hc_count 4, hidden 2560, rank 320) for decode / verify rows (R <= 16).
+// Gated-residual hyper-connections (hc_count 4, hidden D, rank RK: Qwen3.8 2560 / 320, Qwen4 2048 / 256; the kernels are
+// templates on the model's dims, qwen_dims.cuh) for decode / verify rows (R <= 16). Shapes below for Qwen3.8.
 //   n = RMSNorm_per_stream(X) * (1 + w)                         X [R, 4, 2560] fp32
 //   d = n_flat @ [down | inject]^T   (324 outputs)             F16 weights [324, 10240] (down rows, then inject)
 //   g = sigmoid(silu(d[:320] / 4) @ up^T)                       up [10240, 320] F16
@@ -7,10 +8,12 @@
 // All sums run in fixed orders (K slices summed in order) -> deterministic.
 #include <cuda_fp16.h>
 #include <cstdint>
+#include "qwen_dims.cuh"
 
 namespace qhc {
 
-constexpr int H = 4, D = 2560, F = H * D, RK = 320, NO = 324;
+// per model (template parameter M, qwen_dims.cuh): D hidden, F = H * D stack width, RK = M::HC_RK rank, NO = RK + H down outputs
+constexpr int H = 4;
 
 __device__ __forceinline__ float warp_sum(float v)
 {
@@ -20,8 +23,10 @@ __device__ __forceinline__ float warp_sum(float v)
 }
 
 // scale[r][s] = rsqrt(mean(X[r,s,:]^2) + eps); one warp per (r, s)
+template <class M>
 __global__ void rms_kernel(const float* __restrict__ X, float* __restrict__ scale, int R)
 {
+    constexpr int D = M::D;
     int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     if (w >= R * H) return;
     const float* x = X + (int64_t) w * D;
@@ -33,11 +38,13 @@ __global__ void rms_kernel(const float* __restrict__ X, float* __restrict__ scal
 
 // part[slice][r][o] = sum_{k in slice} n[r][k] * W[o][k]; grid (NO / 4, SL), block 128 = 4 warps = 4 outputs.
 // Each warp reads its weight row slice once and serves all R rows.
-constexpr int SL = 8, KS = F / SL;   // 8 K slices of 1280
+constexpr int SL = 8;   // 8 K slices (of 1280 for Qwen3.8)
+template <class M>
 __global__ __launch_bounds__(128) void down_kernel(const float* __restrict__ X, const float* __restrict__ scale,
                                                    const float* __restrict__ wnorm1, const half* __restrict__ W,
                                                    float* __restrict__ part, int R)
 {
+    constexpr int D = M::D, F = H * D, KS = F / SL, NO = M::HC_RK + H;
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int o = blockIdx.x * 4 + warp, sl = blockIdx.y, k0 = sl * KS;
     const half* wr = W + (int64_t) o * F + k0;
@@ -66,8 +73,10 @@ __global__ __launch_bounds__(128) void down_kernel(const float* __restrict__ X, 
 }
 
 // t[r][j] = silu(d[r][j] / 4) for j < 320; post[r][s] = 2 sigmoid(d[r][320 + s] / 4); d = sum of slices in order.
+template <class M>
 __global__ void mid_kernel(const float* __restrict__ part, float* __restrict__ t, float* __restrict__ post, int R, int inject)
 {
+    constexpr int RK = M::HC_RK, NO = RK + H;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= R * NO) return;
     int r = i / NO, o = i % NO;
@@ -79,10 +88,12 @@ __global__ void mid_kernel(const float* __restrict__ part, float* __restrict__ t
 
 // mixed[r][i] = (1/4) sum_s sigmoid(up[s*D + i] . t[r]) * n[r][s][i]; block per 32 channels i (4 warps = 4 streams),
 // each warp computes the 32 gate dots of its stream (warp-cooperative over k = 320).
+template <class M>
 __global__ __launch_bounds__(128) void up_kernel(const float* __restrict__ X, const float* __restrict__ scale,
                                                  const float* __restrict__ wnorm1, const half* __restrict__ up,
                                                  const float* __restrict__ t, float* __restrict__ mixed, int R)
 {
+    constexpr int D = M::D, RK = M::HC_RK, KW = RK / 32;   // KW: k values per lane (10 for Qwen3.8)
     __shared__ float ts[16][RK];
     __shared__ float gsh[H][16][32];
     int s = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -92,14 +103,14 @@ __global__ __launch_bounds__(128) void up_kernel(const float* __restrict__ X, co
     for (int c = 0; c < 32; ++c)
     {
         const half* w = up + (int64_t) (s * D + i0 + c) * RK;
-        float wv[10];
+        float wv[KW];
         #pragma unroll
-        for (int q = 0; q < 10; ++q) wv[q] = __half2float(w[lane + 32 * q]);
+        for (int q = 0; q < KW; ++q) wv[q] = __half2float(w[lane + 32 * q]);
         for (int r = 0; r < R; ++r)
         {
             float acc = 0.f;
             #pragma unroll
-            for (int q = 0; q < 10; ++q) acc += wv[q] * ts[r][lane + 32 * q];
+            for (int q = 0; q < KW; ++q) acc += wv[q] * ts[r][lane + 32 * q];
             acc = warp_sum(acc);
             if (lane == 0) gsh[s][r][c] = 1.0f / (1.0f + __expf(-acc));
         }
@@ -119,8 +130,10 @@ __global__ __launch_bounds__(128) void up_kernel(const float* __restrict__ X, co
 }
 
 // X[r][s][i] += post[r][s] * y[r][i]
+template <class M>
 __global__ void apply_kernel(float* __restrict__ X, const float* __restrict__ post, const float* __restrict__ y, int R)
 {
+    constexpr int D = M::D, F = H * D;
     int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (int64_t) R * F) return;
     int r = idx / F, s = (idx / D) % H, i = idx % D;
@@ -129,8 +142,10 @@ __global__ void apply_kernel(float* __restrict__ X, const float* __restrict__ po
 
 // v2 pieces (the GEMVs run in qwen_f16.cu with 16-byte weight loads):
 // n[r][s*2560 + i] = X[r][s][i] * rsqrt(mean_i X^2 + eps) * w1[s*2560 + i]; one block (256) per (r, s)
+template <class M>
 __global__ __launch_bounds__(256) void norm_kernel(const float* __restrict__ X, const float* __restrict__ w1, float* __restrict__ n)
 {
+    constexpr int D = M::D;
     __shared__ float red[8];
     int rs = blockIdx.x;
     const float* x = X + (int64_t) rs * D;
@@ -148,8 +163,10 @@ __global__ __launch_bounds__(256) void norm_kernel(const float* __restrict__ X, 
 }
 
 // t[r][j] = silu(d[r][j] / 4) (j < 320); post[r][s] = 2 sigmoid(d[r][320 + s] / 4); d [R, ldd]
+template <class M>
 __global__ void mid2_kernel(const float* __restrict__ d, int ldd, float* __restrict__ t, float* __restrict__ post, int R, int inject)
 {
+    constexpr int RK = M::HC_RK, NO = RK + H;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= R * NO) return;
     int r = i / NO, o = i % NO;
@@ -160,8 +177,10 @@ __global__ void mid2_kernel(const float* __restrict__ d, int ldd, float* __restr
 }
 
 // mixed[r][i] = (1/4) sum_s sigmoid(g[r][s*2560 + i]) * n[r][s*2560 + i]  (streams in order)
+template <class M>
 __global__ void mix2_kernel(const float* __restrict__ g, const float* __restrict__ n, float* __restrict__ mixed, int R)
 {
+    constexpr int D = M::D, F = H * D;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= R * D) return;
     int r = idx / D, i = idx % D;
@@ -175,9 +194,11 @@ __global__ void mix2_kernel(const float* __restrict__ g, const float* __restrict
 // ---- prefill rows (fp16 matmul operands, no fp32 n buffer); bitwise equal to norm / F16 matmul / mid2 / mix2
 // with the torch dtype conversions in between ----
 // n_h = fp16(x * sc * w1), sc[r * 4 + s] = rsqrt(mean x^2 + eps)
+template <class M>
 __global__ __launch_bounds__(256) void norm_h_kernel(const float* __restrict__ X, const float* __restrict__ w1, half* __restrict__ n,
                                                      float* __restrict__ scale)
 {
+    constexpr int D = M::D;
     __shared__ float red[8];
     int rs = blockIdx.x;
     const float* x = X + (int64_t) rs * D;
@@ -197,9 +218,11 @@ __global__ __launch_bounds__(256) void norm_h_kernel(const float* __restrict__ X
 
 // apply_kernel followed by norm_h_kernel in one pass: X += post * y (written back), then the row-stream rms and
 // n_h from the updated values (the same per-thread element order and reductions: bitwise equal)
+template <class M>
 __global__ __launch_bounds__(256) void apply_norm_h_kernel(float* __restrict__ X, const float* __restrict__ post, const float* __restrict__ y,
                                                            const float* __restrict__ w1, half* __restrict__ n, float* __restrict__ scale)
 {
+    constexpr int D = M::D;
     __shared__ float red[8];
     int rs = blockIdx.x, r = rs / H, s = rs % H;
     float* x = X + (int64_t) rs * D;
@@ -219,9 +242,11 @@ __global__ __launch_bounds__(256) void apply_norm_h_kernel(float* __restrict__ X
 }
 
 // decode rows: apply_kernel followed by norm_kernel in one pass (fp32 n; bitwise equal to the two kernels)
+template <class M>
 __global__ __launch_bounds__(256) void apply_norm_kernel(float* __restrict__ X, const float* __restrict__ post, const float* __restrict__ y,
                                                          const float* __restrict__ w1, float* __restrict__ n)
 {
+    constexpr int D = M::D;
     __shared__ float red[8];
     int rs = blockIdx.x, r = rs / H, s = rs % H;
     float* x = X + (int64_t) rs * D;
@@ -239,9 +264,74 @@ __global__ __launch_bounds__(256) void apply_norm_kernel(float* __restrict__ X, 
     for (int i = threadIdx.x; i < D; i += 256) n[(int64_t) rs * D + i] = x[i] * sc * w1[s * D + i];
 }
 
+// ---- prefill rows with BF16 HC weights (Qwen4): no fp32 n buffer ----
+// [apply_kernel +] norm_kernel whose n goes straight into the T bf16 planes of the HC down GEMM's input (bf16_gemm.cu
+// split: hi, lo, ..: n exactly for T = 3), plus the row-stream scale sc for mix2x_kernel. Same expressions and reduction
+// order as norm_kernel / apply_norm_kernel (the planes are the split of the same fp32 n).
+template <class M, int T>
+__global__ __launch_bounds__(256) void norm_p_kernel(float* __restrict__ X, const float* __restrict__ post, const float* __restrict__ y,
+                                                     const float* __restrict__ w1, __nv_bfloat16* __restrict__ planes, int64_t plane,
+                                                     float* __restrict__ scale)
+{
+    constexpr int D = M::D;
+    __shared__ float red[8];
+    int rs = blockIdx.x, r = rs / H, s = rs % H;
+    float* x = X + (int64_t) rs * D;
+    float ss = 0.f;
+    if (post)
+    {
+        const float* yr = y + (int64_t) r * D;
+        const float p = post[r * H + s];
+        for (int i = threadIdx.x; i < D; i += 256) { float v = x[i] + p * yr[i]; x[i] = v; ss += v * v; }
+    }
+    else
+        for (int i = threadIdx.x; i < D; i += 256) ss += x[i] * x[i];
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, m);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    float t = 0.f;
+    for (int i = 0; i < 8; ++i) t += red[i];
+    float sc = rsqrtf(t / D + 1e-6f);
+    if (threadIdx.x == 0) scale[rs] = sc;
+    for (int i = threadIdx.x; i < D; i += 256)
+    {
+        float v = x[i] * sc * w1[s * D + i];
+        #pragma unroll
+        for (int tt = 0; tt < T; ++tt)
+        {
+            const __nv_bfloat16 h = __float2bfloat16_rn(v);
+            planes[tt * plane + (int64_t) rs * D + i] = h;
+            v = v - __bfloat162float(h);
+        }
+    }
+}
+// mix2_kernel with n recomputed from X and the norm's scale (n = x * sc * w1, norm_kernel's expression: bitwise the same n)
+template <class M>
+__global__ void mix2x_kernel(const float* __restrict__ g, const float* __restrict__ X, const float* __restrict__ scale,
+                             const float* __restrict__ w1, float* __restrict__ mixed, int R)
+{
+    constexpr int D = M::D, F = H * D;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= R * D) return;
+    int r = idx / D, i = idx % D;
+    const float* gr = g + (int64_t) r * F;
+    const float* xr = X + (int64_t) r * F;
+    float v[H];
+    #pragma unroll
+    for (int s = 0; s < H; ++s)
+    {
+        const float n = xr[s * D + i] * scale[r * H + s] * w1[s * D + i];
+        v[s] = n / (1.0f + __expf(-gr[s * D + i]));
+    }
+    mixed[idx] = ((v[0] + v[1]) + (v[2] + v[3])) * 0.25f;
+}
+
 // t = fp16(silu(d / 4)); post = 2 sigmoid(d / 4); d fp16 [R, ldd]
+template <class M>
 __global__ void mid2h_kernel(const half* __restrict__ d, int ldd, half* __restrict__ t, float* __restrict__ post, int R, int inject)
 {
+    constexpr int RK = M::HC_RK, NO = RK + H;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= R * NO) return;
     int r = i / NO, o = i % NO;
@@ -252,9 +342,11 @@ __global__ void mid2h_kernel(const half* __restrict__ d, int ldd, half* __restri
 }
 
 // mixed as mix2_kernel, n recomputed from x (same expression as norm) instead of read
+template <class M>
 __global__ void mix2h_kernel(const half* __restrict__ g, const float* __restrict__ X, const float* __restrict__ scale,
                              const float* __restrict__ w1, float* __restrict__ mixed, int R)
 {
+    constexpr int D = M::D, F = H * D;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= R * D) return;
     int r = idx / D, i = idx % D;
@@ -289,9 +381,11 @@ __device__ __forceinline__ void um_mma(float* c, const uint32_t* a, uint32_t b0,
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+template <class M>
 __global__ __launch_bounds__(256) void upmix_kernel(const half* __restrict__ t, const half* __restrict__ up, const float* __restrict__ X,
                                                     const float* __restrict__ scale, const float* __restrict__ w1, float* __restrict__ mixed, int R)
 {
+    constexpr int D = M::D, F = H * D, RK = M::HC_RK;
     extern __shared__ __align__(16) half um[];
     const int i0 = blockIdx.x * UM_BI, r0 = blockIdx.y * UM_BM;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wr = warp & 1, wc = warp >> 1;
@@ -396,89 +490,160 @@ __global__ __launch_bounds__(256) void upmix_kernel(const half* __restrict__ t, 
 
 extern "C" {
 
-// wnorm1: fp32 (1 + hc_norm) [10240]; W: F16 [324 (or 320 without inject), 10240]; up F16 [10240, 320].
-// ws >= qwen_hc_ws_bytes(R). post may be null when inject == 0.
-size_t qwen_hc_ws_bytes(int R) { return (size_t) R * 4 * 4 + (size_t) qhc::SL * R * qhc::NO * 4 + (size_t) R * qhc::RK * 4 + 1024; }
+// Model variant of all Qwen kernels (qwen_dims.cuh): 0 Qwen3.8 (default), 1 Qwen4; -1 for a variant without instantiations.
+int qwen_set_variant(int v)
+{
+    if (v != qdims::Q38::VARIANT && v != qdims::Q4::VARIANT) return -1;
+    qdims::g_variant = v;
+    return 0;
+}
+int qwen_variant() { return qdims::g_variant; }
+
+// Shapes for Qwen3.8 (Qwen4: 2048 / 8192 / 256): wnorm1: fp32 (1 + hc_norm) [10240]; W: F16 [324 (or 320 without inject), 10240];
+// up F16 [10240, 320]. ws >= qwen_hc_ws_bytes(R). post may be null when inject == 0.
+size_t qwen_hc_ws_bytes(int R)
+{
+    return qwen_dispatch([&](auto m) -> size_t {
+        constexpr int RK = decltype(m)::HC_RK, NO = RK + qhc::H;
+        return (size_t) R * 4 * 4 + (size_t) qhc::SL * R * NO * 4 + (size_t) R * RK * 4 + 1024;
+    });
+}
 
 int qwen_hc_mix(const void* X, int R, const void* wnorm1, const void* W, int inject, const void* up,
                 void* mixed, void* post, void* ws, cudaStream_t st)
 {
     using namespace qhc;
     if (R > 16) return -1;
-    float* scale = (float*) ws;
-    float* part = scale + R * 4 + 64;
-    float* t = part + SL * R * NO + 64;
-    rms_kernel<<<(R * H * 32 + 127) / 128, 128, 0, st>>>((const float*) X, scale, R);
-    int no = inject ? NO : RK;
-    down_kernel<<<dim3(no / 4, SL), 128, 0, st>>>((const float*) X, scale, (const float*) wnorm1, (const half*) W, part, R);
-    mid_kernel<<<(R * NO + 255) / 256, 256, 0, st>>>(part, t, (float*) post, R, inject);
-    up_kernel<<<D / 32, 128, 0, st>>>((const float*) X, scale, (const float*) wnorm1, (const half*) up, t, (float*) mixed, R);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        constexpr int D = M::D, RK = M::HC_RK, NO = RK + H;
+        float* scale = (float*) ws;
+        float* part = scale + R * 4 + 64;
+        float* t = part + SL * R * NO + 64;
+        rms_kernel<M><<<(R * H * 32 + 127) / 128, 128, 0, st>>>((const float*) X, scale, R);
+        int no = inject ? NO : RK;
+        down_kernel<M><<<dim3(no / 4, SL), 128, 0, st>>>((const float*) X, scale, (const float*) wnorm1, (const half*) W, part, R);
+        mid_kernel<M><<<(R * NO + 255) / 256, 256, 0, st>>>(part, t, (float*) post, R, inject);
+        up_kernel<M><<<D / 32, 128, 0, st>>>((const float*) X, scale, (const float*) wnorm1, (const half*) up, t, (float*) mixed, R);
+        return (int) cudaGetLastError();
+    });
 }
 
 int qwen_hc_apply(void* X, const void* post, const void* y, int R, cudaStream_t st)
 {
-    int64_t n = (int64_t) R * qhc::F;
-    qhc::apply_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>((float*) X, (const float*) post, (const float*) y, R);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        int64_t n = (int64_t) R * qhc::H * M::D;
+        qhc::apply_kernel<M><<<(unsigned) ((n + 255) / 256), 256, 0, st>>>((float*) X, (const float*) post, (const float*) y, R);
+        return (int) cudaGetLastError();
+    });
 }
 
 
 int qwen_hc_norm(const void* X, int R, const void* w1, void* n, cudaStream_t st)
 {
-    qhc::norm_kernel<<<R * qhc::H, 256, 0, st>>>((const float*) X, (const float*) w1, (float*) n);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        qhc::norm_kernel<decltype(m)><<<R * qhc::H, 256, 0, st>>>((const float*) X, (const float*) w1, (float*) n);
+        return (int) cudaGetLastError();
+    });
 }
 int qwen_hc_mid2(const void* d, int ldd, void* t, void* post, int R, int inject, cudaStream_t st)
 {
-    qhc::mid2_kernel<<<(R * qhc::NO + 255) / 256, 256, 0, st>>>((const float*) d, ldd, (float*) t, (float*) post, R, inject);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        constexpr int NO = M::HC_RK + qhc::H;
+        qhc::mid2_kernel<M><<<(R * NO + 255) / 256, 256, 0, st>>>((const float*) d, ldd, (float*) t, (float*) post, R, inject);
+        return (int) cudaGetLastError();
+    });
 }
 int qwen_hc_mix2(const void* g, const void* n, void* mixed, int R, cudaStream_t st)
 {
-    qhc::mix2_kernel<<<(R * qhc::D + 255) / 256, 256, 0, st>>>((const float*) g, (const float*) n, (float*) mixed, R);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        qhc::mix2_kernel<M><<<(R * M::D + 255) / 256, 256, 0, st>>>((const float*) g, (const float*) n, (float*) mixed, R);
+        return (int) cudaGetLastError();
+    });
 }
 
 
 int qwen_hc_norm_h(const void* X, int R, const void* w1, void* n, void* scale, cudaStream_t st)
 {
-    qhc::norm_h_kernel<<<R * qhc::H, 256, 0, st>>>((const float*) X, (const float*) w1, (half*) n, (float*) scale);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        qhc::norm_h_kernel<decltype(m)><<<R * qhc::H, 256, 0, st>>>((const float*) X, (const float*) w1, (half*) n, (float*) scale);
+        return (int) cudaGetLastError();
+    });
 }
 int qwen_hc_mid2h(const void* d, int ldd, void* t, void* post, int R, int inject, cudaStream_t st)
 {
-    qhc::mid2h_kernel<<<(R * qhc::NO + 255) / 256, 256, 0, st>>>((const half*) d, ldd, (half*) t, (float*) post, R, inject);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        constexpr int NO = M::HC_RK + qhc::H;
+        qhc::mid2h_kernel<M><<<(R * NO + 255) / 256, 256, 0, st>>>((const half*) d, ldd, (half*) t, (float*) post, R, inject);
+        return (int) cudaGetLastError();
+    });
 }
-// t [R, 320] fp16, up [10240, 320] fp16 (Linear), X [R, 4, 2560], scale [R * 4], w1 [10240] -> mixed [R, 2560]
+// t [R, 320] fp16, up [10240, 320] fp16 (Linear), X [R, 4, 2560], scale [R * 4], w1 [10240] -> mixed [R, 2560] (Qwen3.8 shapes)
 int qwen_hc_upmix(const void* t, const void* up, const void* X, const void* scale, const void* w1, void* mixed, int R, cudaStream_t st)
 {
-    static bool attr = false;
-    if (!attr) { cudaFuncSetAttribute(qhc::upmix_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) qhc::UM_SMEM); attr = true; }
-    qhc::upmix_kernel<<<dim3(qhc::D / qhc::UM_BI, (R + qhc::UM_BM - 1) / qhc::UM_BM), 256, qhc::UM_SMEM, st>>>((const half*) t, (const half*) up,
-        (const float*) X, (const float*) scale, (const float*) w1, (float*) mixed, R);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        static bool attr = false;   // per instantiation
+        if (!attr) { cudaFuncSetAttribute(qhc::upmix_kernel<M>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) qhc::UM_SMEM); attr = true; }
+        qhc::upmix_kernel<M><<<dim3(M::D / qhc::UM_BI, (R + qhc::UM_BM - 1) / qhc::UM_BM), 256, qhc::UM_SMEM, st>>>((const half*) t, (const half*) up,
+            (const float*) X, (const float*) scale, (const float*) w1, (float*) mixed, R);
+        return (int) cudaGetLastError();
+    });
 }
 
 int qwen_hc_mix2h(const void* g, const void* X, const void* scale, const void* w1, void* mixed, int R, cudaStream_t st)
 {
-    qhc::mix2h_kernel<<<(R * qhc::D + 255) / 256, 256, 0, st>>>((const half*) g, (const float*) X, (const float*) scale,
-                                                                (const float*) w1, (float*) mixed, R);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        qhc::mix2h_kernel<M><<<(R * M::D + 255) / 256, 256, 0, st>>>((const half*) g, (const float*) X, (const float*) scale,
+                                                                     (const float*) w1, (float*) mixed, R);
+        return (int) cudaGetLastError();
+    });
 }
 
 int qwen_hc_apply_norm(void* X, const void* post, const void* y, const void* w1, void* n, int R, cudaStream_t st)
 {
-    qhc::apply_norm_kernel<<<R * qhc::H, 256, 0, st>>>((float*) X, (const float*) post, (const float*) y, (const float*) w1, (float*) n);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        qhc::apply_norm_kernel<decltype(m)><<<R * qhc::H, 256, 0, st>>>((float*) X, (const float*) post, (const float*) y, (const float*) w1, (float*) n);
+        return (int) cudaGetLastError();
+    });
 }
 
 int qwen_hc_apply_norm_h(void* X, const void* post, const void* y, const void* w1, void* n, void* scale, int R, cudaStream_t st)
 {
-    qhc::apply_norm_h_kernel<<<R * qhc::H, 256, 0, st>>>((float*) X, (const float*) post, (const float*) y, (const float*) w1, (half*) n,
-                                                       (float*) scale);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        qhc::apply_norm_h_kernel<decltype(m)><<<R * qhc::H, 256, 0, st>>>((float*) X, (const float*) post, (const float*) y, (const float*) w1,
+                                                                        (half*) n, (float*) scale);
+        return (int) cudaGetLastError();
+    });
+}
+
+// prefill rows, BF16 HC (see norm_p_kernel): [X += post * y;] planes [terms][R][4 D] bf16 of n, scale [R * 4]; post / y null: no apply
+int qwen_hc_norm_p(void* X, const void* post, const void* y, const void* w1, void* planes, void* scale, int R, int terms, cudaStream_t st)
+{
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        const int64_t plane = (int64_t) R * qhc::H * M::D;
+        auto go = [&](auto kern) {
+            kern<<<R * qhc::H, 256, 0, st>>>((float*) X, (const float*) post, (const float*) y, (const float*) w1, (__nv_bfloat16*) planes, plane, (float*) scale);
+        };
+        if (terms == 1) go(qhc::norm_p_kernel<M, 1>); else if (terms == 2) go(qhc::norm_p_kernel<M, 2>); else if (terms == 3) go(qhc::norm_p_kernel<M, 3>);
+        else return (int) cudaErrorInvalidValue;
+        return (int) cudaGetLastError();
+    });
+}
+int qwen_hc_mix2x(const void* g, const void* X, const void* scale, const void* w1, void* mixed, int R, cudaStream_t st)
+{
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        qhc::mix2x_kernel<M><<<(R * M::D + 255) / 256, 256, 0, st>>>((const float*) g, (const float*) X, (const float*) scale, (const float*) w1,
+                                                                     (float*) mixed, R);
+        return (int) cudaGetLastError();
+    });
 }
 
 }

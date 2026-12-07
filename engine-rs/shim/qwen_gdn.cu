@@ -1,7 +1,7 @@
 // Gated DeltaNet (Qwen3.8-Flash-Next linear attention): causal conv + sequential delta-rule recurrence.
 //
-// Per layer: 16 q/k heads, 48 v heads (v head j reads q/k head j/3), head dim 128, conv kernel 4 over
-// the 10240 q|k|v channels. State S[j] is [v=128][k=128] fp32; one block per v head, thread i owns row
+// Per layer: 16 q/k heads, NV v heads (v head j reads q/k head j/GQ, GQ = NV/16), head dim 128, conv kernel 4 over
+// the C = 4096 + 128 NV q|k|v channels (Qwen3.8: NV 48, C 10240; Qwen4: NV 32, C 8192; template parameter M, qwen_dims.cuh). State S[j] is [v=128][k=128] fp32; one block per v head, thread i owns row
 // S[j][i][:] in registers. Rows are processed in order (decode, verify chains and prefill alike):
 //   S = exp(g) S;  v' = beta (v - S k);  S += v' k^T;  o = S q
 // g = -exp(A_log) softplus(a + dt_bias), beta = sigmoid(b), q,k L2-normalized (eps 1e-6), q * 128^-0.5.
@@ -15,10 +15,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include "qwen_exl3.cuh"
+#include "qwen_dims.cuh"
 
 namespace qgdn {
 
-constexpr int C = 10240, NV = 48, D = 128, MAXSEG = 8;
+constexpr int D = 128, MAXSEG = 8, NK = 16;
+// per model: NV v heads, C conv channels (q 0..2047 | k 2048..4095 | v 4096..), GQ v heads per q/k head
+template <class M> struct G { static constexpr int NV = M::GDN_NV, C = 2 * NK * D + NV * D, GQ = NV / NK; static_assert(NV % NK == 0); };
 
 // PN[g] (null: none): rows of segment g's last chain accepted but not yet applied to S (QWEN_GDN_FUSED_COMMIT: the
 // commit only copied their inputs to PY[g] [rows, C] / PAB[g] [rows, 96]); the recurrence kernels apply them to S first,
@@ -42,9 +45,11 @@ __device__ __forceinline__ int seg_rows(const Segs& sg, const int* nd, int g)
 // grid (C / 256, segments, row blocks of CONV_RT): no recurrence (outputs only read inputs), so rows run in parallel;
 // each thread walks CONV_RT rows of one channel starting from the 3 inputs before its block.
 constexpr int CONV_RT = 16;
+template <class M>
 __global__ void conv_kernel(const float* __restrict__ x, int64_t ldx, const Segs sg,
                             const __nv_bfloat16* __restrict__ w, float* __restrict__ y)
 {
+    constexpr int C = G<M>::C;
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const int g = blockIdx.y, T = pick(sg.T, g), ta = blockIdx.z * CONV_RT;
@@ -66,8 +71,10 @@ __global__ void conv_kernel(const float* __restrict__ x, int64_t ldx, const Segs
 }
 
 // state <- last 3 of (state ++ x[0..n))
+template <class M>
 __global__ void conv_commit_kernel(const float* __restrict__ x, int64_t ldx, const Segs sg, const int* __restrict__ nd)
 {
+    constexpr int C = G<M>::C;
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int g = blockIdx.y, n = seg_rows(sg, nd, g);
     if (c >= C || n <= 0) return;
@@ -92,9 +99,11 @@ __device__ __forceinline__ float softplus(float x) { return x > 20.0f ? x : log1
 
 // One row of the recurrence without the output (a commit's row): s = thread i's row of S[j], updated in place. The same
 // operations in the same order as the recurrence kernels' loop body.
+template <class M>
 __device__ __forceinline__ void commit_row(float (&s)[D], const float* yt, const float* abt, int j, int kh, int i, float alog, float dtb,
                                            float* qs, float* ks, float* red)
 {
+    constexpr int NV = G<M>::NV;
     float q = yt[kh * D + i], k = yt[2048 + kh * D + i], v = yt[4096 + j * D + i];
     float qn = block_sum128(q * q, red);
     float kn = block_sum128(k * k, red);
@@ -116,14 +125,16 @@ __device__ __forceinline__ void commit_row(float (&s)[D], const float* yt, const
 }
 __device__ __forceinline__ int pend_rows(const Segs& sg, int g) { const int* pn = pick(sg.PN, g); return pn ? *pn : 0; }
 
-// grid (NV, segments) x 128 threads. y [T, 10240] conv output (q 0..2047 | k 2048..4095 | v 4096..),
-// ab [T, 96] (a 0..47 | b 48..95), z [T, 6144]; out [T, 6144] (fp32, may be null when only committing).
+// grid (NV, segments) x 128 threads. y [T, C] conv output (q 0..2047 | k 2048..4095 | v 4096..),
+// ab [T, 2 NV] (a 0..NV-1 | b NV..), z [T, 128 NV]; out [T, 128 NV] (fp32, may be null when only committing).
+template <class M>
 __global__ __launch_bounds__(128) void recur_kernel(
     const float* __restrict__ y, const float* __restrict__ ab, int64_t ldab, const float* __restrict__ z, int64_t ldz,
     const __nv_bfloat16* __restrict__ A_log, const __nv_bfloat16* __restrict__ dt_bias,
     const __nv_bfloat16* __restrict__ norm_w, const Segs sg, const int* __restrict__ nd, float* __restrict__ out, int write_state)
 {
-    const int j = blockIdx.x, i = threadIdx.x, kh = j / 3, g = blockIdx.y;
+    constexpr int C = G<M>::C, NV = G<M>::NV, GQ = G<M>::GQ;
+    const int j = blockIdx.x, i = threadIdx.x, kh = j / GQ, g = blockIdx.y;
     const int T = seg_rows(sg, nd, g), P = pend_rows(sg, g);
     if (T <= 0 && P <= 0) return;
     const int64_t r0 = pick(sg.r0, g);
@@ -145,7 +156,7 @@ __global__ __launch_bounds__(128) void recur_kernel(
     {
         const float* py = pick(sg.PY, g);
         const float* pab = pick(sg.PAB, g);
-        for (int t = 0; t < P; ++t) commit_row(s, py + (int64_t) t * C, pab + t * 2 * NV, j, kh, i, alog, dtb, qs, ks, red);
+        for (int t = 0; t < P; ++t) commit_row<M>(s, py + (int64_t) t * C, pab + t * 2 * NV, j, kh, i, alog, dtb, qs, ks, red);
         #pragma unroll
         for (int k = 0; k < D; k += 4) *(float4*) (Sj + k) = make_float4(s[k], s[k + 1], s[k + 2], s[k + 3]);
     }
@@ -187,13 +198,15 @@ __global__ __launch_bounds__(128) void recur_kernel(
 // instruction). Rows padded to 132 floats (conflict-free 16-byte row reads). Same arithmetic (bitwise equal);
 // QWEN_GDN_RECUR_V1=1 per launch: recur_kernel.
 constexpr int SLD = D + 4;
+template <class M>
 __global__ __launch_bounds__(128) void recur2_kernel(
     const float* __restrict__ y, const float* __restrict__ ab, int64_t ldab, const float* __restrict__ z, int64_t ldz,
     const __nv_bfloat16* __restrict__ A_log, const __nv_bfloat16* __restrict__ dt_bias,
     const __nv_bfloat16* __restrict__ norm_w, const Segs sg, const int* __restrict__ nd, float* __restrict__ out, int write_state)
 {
+    constexpr int C = G<M>::C, NV = G<M>::NV, GQ = G<M>::GQ;
     extern __shared__ __align__(16) float st_sm[];   // [128][SLD]
-    const int j = blockIdx.x, i = threadIdx.x, kh = j / 3, g = blockIdx.y;
+    const int j = blockIdx.x, i = threadIdx.x, kh = j / GQ, g = blockIdx.y;
     const int T = seg_rows(sg, nd, g), P = pend_rows(sg, g);
     if (T <= 0 && P <= 0) return;
     const int64_t r0 = pick(sg.r0, g);
@@ -221,7 +234,7 @@ __global__ __launch_bounds__(128) void recur2_kernel(
     {
         const float* py = pick(sg.PY, g);
         const float* pab = pick(sg.PAB, g);
-        for (int t = 0; t < P; ++t) commit_row(s, py + (int64_t) t * C, pab + t * 2 * NV, j, kh, i, alog, dtb, qs, ks, red);
+        for (int t = 0; t < P; ++t) commit_row<M>(s, py + (int64_t) t * C, pab + t * 2 * NV, j, kh, i, alog, dtb, qs, ks, red);
         __syncthreads();   // st_sm rows are read by other threads at load: everyone past it before it is overwritten
         #pragma unroll
         for (int k = 0; k < D; k += 4) *(float4*) (st_sm + i * SLD + k) = make_float4(s[k], s[k + 1], s[k + 2], s[k + 3]);
@@ -297,8 +310,8 @@ __device__ __forceinline__ float sum128_l4(const float* e)
     return (s0 + s1) + (s2 + s3);
 }
 // QK: also the recurrence's prep (prep_kernel, fused): the q / k blocks (channels < 4096) write normalized q * 128^-0.5 and k
-// to qk [rows, 16, 256] instead of y, the k blocks also decay / beta of their 3 v heads to db (bitwise equal to prep_kernel).
-template <bool QK>
+// to qk [rows, 16, 256] instead of y, the k blocks also decay / beta of their GQ v heads to db (bitwise equal to prep_kernel).
+template <class M, bool QK>
 __global__ __launch_bounds__(128) void conv_h_kernel(const half* __restrict__ part, int64_t ldp, const half* __restrict__ svh, const Segs sg,
                                                      const __nv_bfloat16* __restrict__ w, float* __restrict__ y,
                                                      const float* __restrict__ ab = nullptr, int64_t ldab = 0,
@@ -306,6 +319,7 @@ __global__ __launch_bounds__(128) void conv_h_kernel(const half* __restrict__ pa
                                                      const __nv_bfloat16* __restrict__ dt_bias = nullptr, float* __restrict__ qk = nullptr,
                                                      float* __restrict__ db = nullptr)
 {
+    constexpr int C = G<M>::C, NV = G<M>::NV, GQ = G<M>::GQ;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, blk = blockIdx.x * 4 + warp;
     const int g = blockIdx.y, T = pick(sg.T, g), ta = blockIdx.z * CONV_RT;
     if (ta >= T) return;
@@ -355,9 +369,9 @@ __global__ __launch_bounds__(128) void conv_h_kernel(const half* __restrict__ pa
         float* dst = qk + (row * 16 + kh) * 2 * D + (isk ? D : 0) + lane * 4;
         #pragma unroll
         for (int i = 0; i < 4; ++i) dst[i] = isk ? o[i] * rsqrtf(nrm + 1e-6f) : o[i] * rsqrtf(nrm + 1e-6f) * 0.08838834764831845f;
-        if (isk && lane < 3)
+        if (isk && lane < GQ)
         {
-            const int j = kh * 3 + lane;
+            const int j = kh * GQ + lane;
             float gg = -__expf(__bfloat162float(A_log[j])) * softplus(ab[row * ldab + j] + __bfloat162float(dt_bias[j]));
             db[(row * NV + j) * 2] = __expf(gg);
             db[(row * NV + j) * 2 + 1] = 1.0f / (1.0f + __expf(-ab[row * ldab + NV + j]));
@@ -390,9 +404,11 @@ __global__ __launch_bounds__(128) void conv_commit_h_kernel(const half* __restri
         for (int q = 0; q < 3; ++q) state[(blk * 128 + lane * 4 + i) * 3 + q] = h[q][i];
 }
 // onorm_kernel with z from its unfinished part [R, 6144] fp16: v head j = z's 128-block j, finished by warp 0
+template <class M>
 __global__ __launch_bounds__(128) void onorm_h_kernel(float* __restrict__ out, const half* __restrict__ zp, int64_t ldz, const half* __restrict__ zsvh,
                                                       const __nv_bfloat16* __restrict__ norm_w)
 {
+    constexpr int NV = G<M>::NV;
     __shared__ float red[4], zs[D];
     const int t = blockIdx.x, j = blockIdx.y, i = threadIdx.x;
     if (i < 32)
@@ -415,10 +431,12 @@ __global__ __launch_bounds__(128) void onorm_h_kernel(float* __restrict__ out, c
 //   rows_kernel   grid (48 v heads, 4 row groups, segments) x 32: lane owns one S row, tokens in order, raw o
 //   onorm_kernel  grid (R, 48) x 128: out = RMSNorm_128(o) * w * sigmoid(z) in place
 // Same operations and reduction orders as recur_kernel (bitwise equal results).
+template <class M>
 __global__ __launch_bounds__(128) void prep_kernel(const float* __restrict__ y, const float* __restrict__ ab, int64_t ldab,
                                                    const __nv_bfloat16* __restrict__ A_log, const __nv_bfloat16* __restrict__ dt_bias,
                                                    float* __restrict__ qk, float* __restrict__ db)
 {
+    constexpr int C = G<M>::C, NV = G<M>::NV, GQ = G<M>::GQ;
     __shared__ float red[4];
     const int t = blockIdx.x, kh = blockIdx.y, i = threadIdx.x;
     const float* yt = y + (int64_t) t * C;
@@ -427,20 +445,22 @@ __global__ __launch_bounds__(128) void prep_kernel(const float* __restrict__ y, 
     float kn = block_sum128(k * k, red);
     qk[((int64_t) t * 16 + kh) * 2 * D + i] = q * rsqrtf(qn + 1e-6f) * 0.08838834764831845f;
     qk[((int64_t) t * 16 + kh) * 2 * D + D + i] = k * rsqrtf(kn + 1e-6f);
-    if (i < 3)
+    if (i < GQ)
     {
-        int j = kh * 3 + i;
+        int j = kh * GQ + i;
         float g = -__expf(__bfloat162float(A_log[j])) * softplus(ab[t * ldab + j] + __bfloat162float(dt_bias[j]));
         db[((int64_t) t * NV + j) * 2] = __expf(g);
         db[((int64_t) t * NV + j) * 2 + 1] = 1.0f / (1.0f + __expf(-ab[t * ldab + NV + j]));
     }
 }
 
+template <class M>
 __global__ __launch_bounds__(32) void rows_kernel(const float* __restrict__ y, const float* __restrict__ qk, const float* __restrict__ db,
                                                   const Segs sg, const int* __restrict__ nd, float* __restrict__ out, int write_state)
 {
+    constexpr int C = G<M>::C, NV = G<M>::NV, GQ = G<M>::GQ;
     __shared__ __align__(16) float sq[D], sk[D];
-    const int j = blockIdx.x, kh = j / 3, g = blockIdx.z, lane = threadIdx.x, i = blockIdx.y * 32 + lane;
+    const int j = blockIdx.x, kh = j / GQ, g = blockIdx.z, lane = threadIdx.x, i = blockIdx.y * 32 + lane;
     const int T = seg_rows(sg, nd, g);
     if (T <= 0) return;
     const int64_t r0 = pick(sg.r0, g);
@@ -504,14 +524,16 @@ __global__ __launch_bounds__(32) void rows_kernel(const float* __restrict__ y, c
 // part p holding columns p, p + LPR, ... (interleaved: the parts read adjacent shared words, no bank conflicts); the row dot products k.S and q.S are summed per lane and then across the LPR lanes
 // (xor shuffles). Shorter dependency chains, no register spills, LPR x more warps.
 constexpr int LPR = 4, CPL = D / LPR;
+template <class M>
 __global__ __launch_bounds__(32) void rows4_kernel(const float* __restrict__ y, const float* __restrict__ qk, const float* __restrict__ db,
                                                    const Segs sg, const int* __restrict__ nd, float* __restrict__ out, int write_state)
 {
+    constexpr int C = G<M>::C, NV = G<M>::NV, GQ = G<M>::GQ;
     // q / k regrouped per part: part p's columns (p, p + LPR, ...) contiguous at p * PS (PS = CPL + 4: the parts'
     // 16-byte reads land in different banks), read 4 columns per 128-bit load
     constexpr int PS = CPL + 4;
     __shared__ __align__(16) float sq[LPR * PS], sk[LPR * PS];
-    const int j = blockIdx.x, kh = j / 3, g = blockIdx.z, lane = threadIdx.x;
+    const int j = blockIdx.x, kh = j / GQ, g = blockIdx.z, lane = threadIdx.x;
     const int i = blockIdx.y * (32 / LPR) + lane / LPR, part = lane % LPR;
     const int T = seg_rows(sg, nd, g);
     if (T <= 0) return;
@@ -578,9 +600,11 @@ __global__ __launch_bounds__(32) void rows4_kernel(const float* __restrict__ y, 
         for (int k = 0; k < CPL; ++k) Sj[k * LPR] = s[k];
 }
 
+template <class M>
 __global__ __launch_bounds__(128) void onorm_kernel(float* __restrict__ out, const float* __restrict__ z, int64_t ldz,
                                                     const __nv_bfloat16* __restrict__ norm_w)
 {
+    constexpr int NV = G<M>::NV;
     __shared__ float red[4];
     const int t = blockIdx.x, j = blockIdx.y, i = threadIdx.x;
     float* o = out + (int64_t) t * (NV * D) + j * D;
@@ -611,11 +635,13 @@ static int segs(qgdn::Segs& sg, int n, const int* r0, const int* T, void* const*
 
 namespace qgdn {
 // Fused commit (QWEN_GDN_FUSED_COMMIT): copy the first nd[g] rows of segment g's recurrence inputs (y [.., C] from row r0,
-// ab [.., 96] at row stride ldab) to its pending buffers and set its pending row count. grid (rows, segments) x 256.
+// ab [.., 2 NV] at row stride ldab) to its pending buffers and set its pending row count. grid (rows, segments) x 256.
 struct PendPtrs { float* py[MAXSEG]; float* pab[MAXSEG]; int* pn[MAXSEG]; };
+template <class M>
 __global__ void pend_copy_kernel(const float* __restrict__ y, const float* __restrict__ ab, int64_t ldab, const Segs sg,
                                  const int* __restrict__ nd, const PendPtrs pp)
 {
+    constexpr int C = G<M>::C, NV = G<M>::NV;
     float* const* py = pp.py; float* const* pab = pp.pab; int* const* pn = pp.pn;
     const int t = blockIdx.x, g = blockIdx.y;
     const int n = seg_rows(sg, nd, g);
@@ -633,24 +659,33 @@ extern "C" {
 
 int qwen_gdn_conv(const void* x, int64_t ldx, const void* state, const void* w, void* y, int T, cudaStream_t st)
 {
-    qgdn::conv_kernel<<<dim3(qgdn::C / 256, 1, (T + qgdn::CONV_RT - 1) / qgdn::CONV_RT), 256, 0, st>>>((const float*) x, ldx,
-        one((void*) state, T), (const __nv_bfloat16*) w, (float*) y);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        qgdn::conv_kernel<M><<<dim3(qgdn::G<M>::C / 256, 1, (T + qgdn::CONV_RT - 1) / qgdn::CONV_RT), 256, 0, st>>>((const float*) x, ldx,
+            one((void*) state, T), (const __nv_bfloat16*) w, (float*) y);
+        return (int) cudaGetLastError();
+    });
 }
 
 int qwen_gdn_conv_commit(const void* x, int64_t ldx, void* state, int n, cudaStream_t st)
 {
-    qgdn::conv_commit_kernel<<<qgdn::C / 256, 256, 0, st>>>((const float*) x, ldx, one(state, n), nullptr);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        qgdn::conv_commit_kernel<M><<<qgdn::G<M>::C / 256, 256, 0, st>>>((const float*) x, ldx, one(state, n), nullptr);
+        return (int) cudaGetLastError();
+    });
 }
 
 int qwen_gdn_recur(const void* y, const void* ab, int64_t ldab, const void* z, int64_t ldz, const void* A_log,
                    const void* dt_bias, const void* norm_w, void* S, void* out, int T, int write_state, cudaStream_t st)
 {
-    qgdn::recur_kernel<<<qgdn::NV, 128, 0, st>>>((const float*) y, (const float*) ab, ldab, (const float*) z, ldz,
-        (const __nv_bfloat16*) A_log, (const __nv_bfloat16*) dt_bias, (const __nv_bfloat16*) norm_w,
-        one(S, T), nullptr, (float*) out, write_state);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        qgdn::recur_kernel<M><<<qgdn::G<M>::NV, 128, 0, st>>>((const float*) y, (const float*) ab, ldab, (const float*) z, ldz,
+            (const __nv_bfloat16*) A_log, (const __nv_bfloat16*) dt_bias, (const __nv_bfloat16*) norm_w,
+            one(S, T), nullptr, (float*) out, write_state);
+        return (int) cudaGetLastError();
+    });
 }
 
 // Segmented variants: nseg sequences, rows [r0[g], r0[g] + T[g]) of the batch with state S[g] (host arrays, baked
@@ -662,9 +697,12 @@ int qwen_gdn_conv_segs(const void* x, int64_t ldx, int nseg, const int* r0, cons
     if (segs(sg, nseg, r0, T, state)) return -1;
     int tmax = 0;
     for (int g = 0; g < nseg; ++g) tmax = T[g] > tmax ? T[g] : tmax;
-    qgdn::conv_kernel<<<dim3(qgdn::C / 256, nseg, (tmax + qgdn::CONV_RT - 1) / qgdn::CONV_RT), 256, 0, st>>>((const float*) x, ldx, sg,
-        (const __nv_bfloat16*) w, (float*) y);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        qgdn::conv_kernel<M><<<dim3(qgdn::G<M>::C / 256, nseg, (tmax + qgdn::CONV_RT - 1) / qgdn::CONV_RT), 256, 0, st>>>((const float*) x, ldx, sg,
+            (const __nv_bfloat16*) w, (float*) y);
+        return (int) cudaGetLastError();
+    });
 }
 
 int qwen_gdn_conv_commit_segs(const void* x, int64_t ldx, int nseg, const int* r0, const int* T, void* const* state, const int* nd,
@@ -672,11 +710,14 @@ int qwen_gdn_conv_commit_segs(const void* x, int64_t ldx, int nseg, const int* r
 {
     qgdn::Segs sg;
     if (segs(sg, nseg, r0, T, state)) return -1;
-    qgdn::conv_commit_kernel<<<dim3(qgdn::C / 256, nseg), 256, 0, st>>>((const float*) x, ldx, sg, nd);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        qgdn::conv_commit_kernel<M><<<dim3(qgdn::G<M>::C / 256, nseg), 256, 0, st>>>((const float*) x, ldx, sg, nd);
+        return (int) cudaGetLastError();
+    });
 }
 
-// Prefill: conv / commit on the unfinished qkv projection (part fp16 [rows, 10240], row stride ldp, and its svh)
+// Prefill: conv / commit on the unfinished qkv projection (part fp16 [rows, C], row stride ldp, and its svh)
 int qwen_gdn_conv_h(const void* part, int64_t ldp, const void* svh, int nseg, const int* r0, const int* T, void* const* state, const void* w,
                     void* y, cudaStream_t st)
 {
@@ -684,9 +725,12 @@ int qwen_gdn_conv_h(const void* part, int64_t ldp, const void* svh, int nseg, co
     if (segs(sg, nseg, r0, T, state)) return -1;
     int tmax = 0;
     for (int g = 0; g < nseg; ++g) tmax = T[g] > tmax ? T[g] : tmax;
-    qgdn::conv_h_kernel<false><<<dim3(qgdn::C / 512, nseg, (tmax + qgdn::CONV_RT - 1) / qgdn::CONV_RT), 128, 0, st>>>((const half*) part, ldp,
-        (const half*) svh, sg, (const __nv_bfloat16*) w, (float*) y);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        qgdn::conv_h_kernel<M, false><<<dim3(qgdn::G<M>::C / 512, nseg, (tmax + qgdn::CONV_RT - 1) / qgdn::CONV_RT), 128, 0, st>>>((const half*) part, ldp,
+            (const half*) svh, sg, (const __nv_bfloat16*) w, (float*) y);
+        return (int) cudaGetLastError();
+    });
 }
 // conv_h with the recurrence's prep fused: qk / db go to ws (laid out as qwen_gdn_recur_segs uses it); y gets only v (channels
 // >= 4096). Follow with qwen_gdn_recur_segs_z(..., prepped = 1) on the same ws.
@@ -699,26 +743,35 @@ int qwen_gdn_conv_hq(const void* part, int64_t ldp, const void* svh, int nseg, c
     for (int g = 0; g < nseg; ++g) { tmax = T[g] > tmax ? T[g] : tmax; R = r0[g] + T[g] > R ? r0[g] + T[g] : R; }
     float* qk = (float*) ws;
     float* db = qk + (size_t) R * 16 * 2 * qgdn::D;
-    qgdn::conv_h_kernel<true><<<dim3(qgdn::C / 512, nseg, (tmax + qgdn::CONV_RT - 1) / qgdn::CONV_RT), 128, 0, st>>>((const half*) part, ldp,
-        (const half*) svh, sg, (const __nv_bfloat16*) w, (float*) y, (const float*) ab, ldab, (const __nv_bfloat16*) A_log,
-        (const __nv_bfloat16*) dt_bias, qk, db);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        qgdn::conv_h_kernel<M, true><<<dim3(qgdn::G<M>::C / 512, nseg, (tmax + qgdn::CONV_RT - 1) / qgdn::CONV_RT), 128, 0, st>>>((const half*) part, ldp,
+            (const half*) svh, sg, (const __nv_bfloat16*) w, (float*) y, (const float*) ab, ldab, (const __nv_bfloat16*) A_log,
+            (const __nv_bfloat16*) dt_bias, qk, db);
+        return (int) cudaGetLastError();
+    });
 }
 int qwen_gdn_conv_commit_h(const void* part, int64_t ldp, const void* svh, int nseg, const int* r0, const int* T, void* const* state, cudaStream_t st)
 {
     qgdn::Segs sg;
     if (segs(sg, nseg, r0, T, state)) return -1;
-    qgdn::conv_commit_h_kernel<<<dim3(qgdn::C / 512, nseg), 128, 0, st>>>((const half*) part, ldp, (const half*) svh, sg);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        qgdn::conv_commit_h_kernel<<<dim3(qgdn::G<M>::C / 512, nseg), 128, 0, st>>>((const half*) part, ldp, (const half*) svh, sg);
+        return (int) cudaGetLastError();
+    });
 }
 
 // ws: device scratch of qwen_gdn_ws_bytes(R) (R = rows of the batch)
-size_t qwen_gdn_ws_bytes(int R) { return (size_t) R * (16 * 2 * qgdn::D + qgdn::NV * 2) * 4 + 256; }
+size_t qwen_gdn_ws_bytes(int R)
+{
+    return qwen_dispatch([&](auto m) -> size_t { return (size_t) R * (16 * 2 * qgdn::D + qgdn::G<decltype(m)>::NV * 2) * 4 + 256; });
+}
 
 int qwen_gdn_recur_segs_z(const void* y, const void* ab, int64_t ldab, const void* z, int64_t ldz, const void* z_svh, const void* A_log,
                           const void* dt_bias, const void* norm_w, int nseg, const int* r0, const int* T, void* const* S, const int* nd,
                           void* out, int write_state, void* ws, cudaStream_t st);
-// qwen_gdn_recur_segs whose segments first apply their pending rows (py / pab [rows, C] / [rows, 96], count *pn[g]) to S
+// qwen_gdn_recur_segs whose segments first apply their pending rows (py / pab [rows, C] / [rows, 2 NV], count *pn[g]) to S
 // and write S back (QWEN_GDN_FUSED_COMMIT; T may be 0 for a flush).
 int qwen_gdn_recur_segs(const void* y, const void* ab, int64_t ldab, const void* z, int64_t ldz, const void* A_log,
                         const void* dt_bias, const void* norm_w, int nseg, const int* r0, const int* T, void* const* S, const int* nd,
@@ -744,8 +797,10 @@ int qwen_gdn_pend_copy(const void* y, const void* ab, int64_t ldab, int nseg, co
     if (segs(sg, nseg, r0, T, dummy)) return -1;
     qgdn::PendPtrs pp{};
     for (int g = 0; g < nseg; ++g) { pp.py[g] = (float*) py[g]; pp.pab[g] = (float*) pab[g]; pp.pn[g] = pn[g]; }
-    qgdn::pend_copy_kernel<<<dim3(rows, nseg), 256, 0, st>>>((const float*) y, (const float*) ab, ldab, sg, nd, pp);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        qgdn::pend_copy_kernel<decltype(m)><<<dim3(rows, nseg), 256, 0, st>>>((const float*) y, (const float*) ab, ldab, sg, nd, pp);
+        return (int) cudaGetLastError();
+    });
 }
 int qwen_gdn_recur_segs(const void* y, const void* ab, int64_t ldab, const void* z, int64_t ldz, const void* A_log,
                         const void* dt_bias, const void* norm_w, int nseg, const int* r0, const int* T, void* const* S, const int* nd,
@@ -788,38 +843,45 @@ static int recur_segs_impl(const void* y, const void* ab, int64_t ldab, const vo
         // segments x long chains (measured with DRAM-resident states: 1 sequence -20..30%, 8 x 11 rows +5..17%)
         const char* rv1 = getenv("QWEN_GDN_RECUR_V1");
         const int work = nseg * tmax;
-        if ((v1 && *v1 == '1') || (rv1 && *rv1 == '1') || work > (write_state ? 44 : 16))
-            qgdn::recur_kernel<<<dim3(qgdn::NV, nseg), 128, 0, st>>>((const float*) y, (const float*) ab, ldab, (const float*) z, ldz,
-                (const __nv_bfloat16*) A_log, (const __nv_bfloat16*) dt_bias, (const __nv_bfloat16*) norm_w, sg, nd, (float*) out, write_state);
-        else
-        {
-            constexpr int sm = qgdn::D * qgdn::SLD * 4;
-            static bool attr = false;
-            if (!attr) { cudaFuncSetAttribute(qgdn::recur2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sm); attr = true; }
-            qgdn::recur2_kernel<<<dim3(qgdn::NV, nseg), 128, sm, st>>>((const float*) y, (const float*) ab, ldab, (const float*) z, ldz,
-                (const __nv_bfloat16*) A_log, (const __nv_bfloat16*) dt_bias, (const __nv_bfloat16*) norm_w, sg, nd, (float*) out, write_state);
-        }
-        return (int) cudaGetLastError();
+        return qwen_dispatch([&](auto m) {
+            using M = decltype(m);
+            if ((v1 && *v1 == '1') || (rv1 && *rv1 == '1') || work > (write_state ? 44 : 16))
+                qgdn::recur_kernel<M><<<dim3(qgdn::G<M>::NV, nseg), 128, 0, st>>>((const float*) y, (const float*) ab, ldab, (const float*) z, ldz,
+                    (const __nv_bfloat16*) A_log, (const __nv_bfloat16*) dt_bias, (const __nv_bfloat16*) norm_w, sg, nd, (float*) out, write_state);
+            else
+            {
+                constexpr int sm = qgdn::D * qgdn::SLD * 4;
+                static bool attr = false;   // per instantiation
+                if (!attr) { cudaFuncSetAttribute(qgdn::recur2_kernel<M>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm); attr = true; }
+                qgdn::recur2_kernel<M><<<dim3(qgdn::G<M>::NV, nseg), 128, sm, st>>>((const float*) y, (const float*) ab, ldab, (const float*) z, ldz,
+                    (const __nv_bfloat16*) A_log, (const __nv_bfloat16*) dt_bias, (const __nv_bfloat16*) norm_w, sg, nd, (float*) out, write_state);
+            }
+            return (int) cudaGetLastError();
+        });
     }
     // rows of the whole batch [0, R): the last segment's end (segments are laid out in order)
     int R = 0;
     for (int g = 0; g < nseg; ++g) R = r0[g] + T[g] > R ? r0[g] + T[g] : R;
     float* qk = (float*) ws;
     float* db = qk + (size_t) R * 16 * 2 * qgdn::D;
-    if (!prepped)
-        qgdn::prep_kernel<<<dim3(R, 16), 128, 0, st>>>((const float*) y, (const float*) ab, ldab,
-            (const __nv_bfloat16*) A_log, (const __nv_bfloat16*) dt_bias, qk, db);
-    const char* r1 = getenv("QWEN_GDN_ROWS1");
-    if (r1 && *r1 == '1')
-        qgdn::rows_kernel<<<dim3(qgdn::NV, qgdn::D / 32, nseg), 32, 0, st>>>((const float*) y, qk, db, sg, nd, (float*) out, write_state);
-    else
-        qgdn::rows4_kernel<<<dim3(qgdn::NV, qgdn::D * qgdn::LPR / 32, nseg), 32, 0, st>>>((const float*) y, qk, db, sg, nd, (float*) out,
-                                                                                         write_state);
-    if (out && z_svh)
-        qgdn::onorm_h_kernel<<<dim3(R, qgdn::NV), 128, 0, st>>>((float*) out, (const half*) z, ldz, (const half*) z_svh, (const __nv_bfloat16*) norm_w);
-    else if (out)
-        qgdn::onorm_kernel<<<dim3(R, qgdn::NV), 128, 0, st>>>((float*) out, (const float*) z, ldz, (const __nv_bfloat16*) norm_w);
-    return (int) cudaGetLastError();
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        constexpr int NV = qgdn::G<M>::NV;
+        if (!prepped)
+            qgdn::prep_kernel<M><<<dim3(R, 16), 128, 0, st>>>((const float*) y, (const float*) ab, ldab,
+                (const __nv_bfloat16*) A_log, (const __nv_bfloat16*) dt_bias, qk, db);
+        const char* r1 = getenv("QWEN_GDN_ROWS1");
+        if (r1 && *r1 == '1')
+            qgdn::rows_kernel<M><<<dim3(NV, qgdn::D / 32, nseg), 32, 0, st>>>((const float*) y, qk, db, sg, nd, (float*) out, write_state);
+        else
+            qgdn::rows4_kernel<M><<<dim3(NV, qgdn::D * qgdn::LPR / 32, nseg), 32, 0, st>>>((const float*) y, qk, db, sg, nd, (float*) out,
+                                                                                          write_state);
+        if (out && z_svh)
+            qgdn::onorm_h_kernel<M><<<dim3(R, NV), 128, 0, st>>>((float*) out, (const half*) z, ldz, (const half*) z_svh, (const __nv_bfloat16*) norm_w);
+        else if (out)
+            qgdn::onorm_kernel<M><<<dim3(R, NV), 128, 0, st>>>((float*) out, (const float*) z, ldz, (const __nv_bfloat16*) norm_w);
+        return (int) cudaGetLastError();
+    });
 }
 
 }

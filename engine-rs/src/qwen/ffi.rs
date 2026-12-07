@@ -1,4 +1,5 @@
-//! FFI to the Qwen3.8 CUDA kernels (shim/qwen_*.cu). All launches go to torch's current stream.
+//! FFI to the Qwen CUDA kernels (shim/qwen_*.cu). All launches go to torch's current stream; the kernels run the
+//! instantiation of the loaded model (set_variant, from cfg::load).
 use std::ffi::c_void;
 use tch::Tensor;
 
@@ -63,6 +64,15 @@ impl Segs {
     fn n(&self) -> i32 { self.r0.len() as i32 }
 }
 
+/// Select the kernels' model instantiation (shim/qwen_dims.cuh: 0 Qwen3.8, 1 Qwen4) for the whole process.
+pub fn set_variant(v: i32) {
+    extern "C" { fn qwen_set_variant(v: i32) -> i32; }
+    assert_eq!(unsafe { qwen_set_variant(v) }, 0, "qwen kernel variant {v}");
+}
+/// KV cache element type of a QSA cache tensor: None = fp8 + scales (the original kernels), Some(1) bf16, Some(2) fp32, Some(3) fp16.
+fn kv_wide(kc: &Tensor) -> Option<i32> {
+    match kc.kind() { tch::Kind::BFloat16 => Some(1), tch::Kind::Float => Some(2), tch::Kind::Half => Some(3), _ => None }
+}
 #[inline] fn st() -> St { unsafe { rs_current_stream() } }
 #[inline] fn p(t: &Tensor) -> *mut c_void { t.data_ptr() }
 #[inline] fn opt(t: Option<&Tensor>) -> *mut c_void { t.map_or(std::ptr::null_mut(), |t| t.data_ptr()) }
@@ -87,6 +97,14 @@ pub fn qsa_prep(qp: &Tensor, kp: &Tensor, vp: &Tensor, ip: &Tensor, r: i64, pos0
                                     qn: *const c_void, kn: *const c_void, iqn: *const c_void, q: *mut c_void, gate: *mut c_void,
                                     kc: *mut c_void, ksc: *mut c_void, vc: *mut c_void, vsc: *mut c_void, qi: *mut c_void, ring: *mut c_void,
                                     yarn: i32, mtab: *const c_void, mctl: *const c_void, st: St) -> i32; }
+    if let Some(kvt) = kv_wide(kc) {
+        extern "C" { fn qwen_qsa_prep_w(qp: *const c_void, kp: *const c_void, vp: *const c_void, ip: *const c_void, r: i32, pos0: *const c_void,
+                                        qn: *const c_void, kn: *const c_void, iqn: *const c_void, q: *mut c_void, gate: *mut c_void,
+                                        kc: *mut c_void, vc: *mut c_void, qi: *mut c_void, ring: *mut c_void,
+                                        yarn: i32, mtab: *const c_void, mctl: *const c_void, kvt: i32, st: St) -> i32; }
+        return ok(unsafe { qwen_qsa_prep_w(p(qp), p(kp), p(vp), p(ip), r as i32, p(pos0), p(qn), p(kn), p(iqn), p(q), p(gate),
+                                           p(kc), p(vc), p(qi), p(ring), yarn, p(mtab), p(mctl), kvt, st()) }, "qsa_prep_w");
+    }
     ok(unsafe { qwen_qsa_prep_m(p(qp), p(kp), p(vp), p(ip), r as i32, p(pos0), p(qn), p(kn), p(iqn), p(q), p(gate),
                                 p(kc), p(ks), p(vc), p(vs), p(qi), p(ring), yarn, p(mtab), p(mctl), st()) }, "qsa_prep");
 }
@@ -122,6 +140,21 @@ pub fn exl3_reconstruct(tr: &Tensor, w: &Tensor, k: i64, n: i64, bits: i32) {
 pub fn qsa_attn(q: &Tensor, r: i64, pos0: &Tensor, sel: Option<(&Tensor, &Tensor, i64)>, kc: &Tensor, ks: &Tensor, vc: &Tensor,
                 vs: &Tensor, gate: &Tensor, ml: &Tensor, acc: &Tensor, splits: i64, out: &Tensor) {
     let (sp, cp, ld) = sel.map_or((std::ptr::null_mut(), std::ptr::null_mut(), 0), |(s, c, l)| (p(s), p(c), l as i32));
+    if let Some(kvt) = kv_wide(kc) {
+        // prefill rows on a bf16 / fp16 cache: the tensor-core flash kernel (Qwen4)
+        if let (true, true, Some((tq, tp))) = (r > 16, kvt != 2, attn_terms(kvt)) {
+            extern "C" { fn qwen_qsa_attn_flb(q: *const c_void, r: i32, pos0: *const c_void, sel: *const c_void, cnt: *const c_void, sel_ld: i32,
+                                              kc: *const c_void, vc: *const c_void, gate: *const c_void, out: *mut c_void, tq: i32, tp: i32,
+                                              kvt: i32, st: St) -> i32; }
+            let rc = unsafe { qwen_qsa_attn_flb(p(q), r as i32, p(pos0), sp, cp, ld, p(kc), p(vc), p(gate), p(out), tq, tp, kvt, st()) };
+            if rc != -2 { return ok(rc, "qsa_attn_flb"); }
+        }
+        extern "C" { fn qwen_qsa_attn_w(q: *const c_void, r: i32, pos0: *const c_void, sel: *const c_void, cnt: *const c_void, sel_ld: i32,
+                                        kc: *const c_void, vc: *const c_void, gate: *const c_void, part_ml: *mut c_void, part_acc: *mut c_void,
+                                        splits: i32, out: *mut c_void, kvt: i32, st: St) -> i32; }
+        return ok(unsafe { qwen_qsa_attn_w(p(q), r as i32, p(pos0), sp, cp, ld, p(kc), p(vc), p(gate), p(ml), p(acc), splits as i32, p(out), kvt, st()) },
+                  "qsa_attn_w");
+    }
     ok(unsafe { qwen_qsa_attn(p(q), r as i32, p(pos0), sp, cp, ld, p(kc), p(ks), p(vc), p(vs), p(gate), p(ml), p(acc),
                               splits as i32, p(out), st()) }, "qsa_attn");
 }
@@ -134,6 +167,18 @@ pub fn moe_ws_bytes(r: i64, s: i32) -> i64 { unsafe { qwen_moe_ws_bytes(r as i32
 /// which reads each expert's width from row 9 of `tab`).
 pub fn moe_experts(x: &Tensor, r: i64, idx: &Tensor, w: &Tensor, tab: &Tensor, add: Option<&Tensor>, out: &Tensor, ws: &Tensor, s: i32, kmask: i32) {
     ok(unsafe { qwen_moe_experts(p(x), x.stride()[0], r as i32, p(idx), p(w), p(tab), opt(add), p(out), p(ws), s, kmask, st()) }, "moe_experts");
+}
+/// M12 (Qwen4 EXL3 experts): `moe_experts` with the shared expert's gate folded into the combine: out = routed sum +
+/// sigmoid(gl[r, gcol]) * dd[r] (bitwise `moe_experts` with add = moe_gate_scale(gl, gcol, dd)).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_experts_gate(x: &Tensor, r: i64, idx: &Tensor, w: &Tensor, tab: &Tensor, gl: &Tensor, gcol: i64, dd: &Tensor, out: &Tensor, ws: &Tensor,
+                        s: i32, kmask: i32) {
+    extern "C" { fn qwen_moe_experts_gate(x: *const c_void, ldx: i64, r: i32, idx: *const c_void, w: *const c_void, tab: *const c_void,
+                                          gl: *const c_void, ldg: i64, gcol: i32, dd: *const c_void, ldd: i64, out: *mut c_void, ws: *mut c_void,
+                                          s: i32, kmask: i32, st: St) -> i32; }
+    assert!(gl.stride()[1] == 1 && dd.stride()[1] == 1 && out.is_contiguous(), "moe_experts_gate: row-contiguous operands");
+    ok(unsafe { qwen_moe_experts_gate(p(x), x.stride()[0], r as i32, p(idx), p(w), p(tab), p(gl), gl.stride()[0], gcol as i32, p(dd), dd.stride()[0],
+                                      p(out), p(ws), s, kmask, st()) }, "moe_experts_gate");
 }
 pub fn hc_ws_bytes(r: i64) -> i64 { unsafe { qwen_hc_ws_bytes(r as i32) as i64 } }
 #[allow(clippy::too_many_arguments)]
@@ -339,4 +384,242 @@ pub fn q8_gemv(x: &Tensor, m: i64, q: &Tensor, s: &Tensor, k: i64, n: i64, y: &T
 }
 pub fn hc_apply_norm_h(x: &Tensor, post: &Tensor, y: &Tensor, w1: &Tensor, n: &Tensor, scale: &Tensor, r: i64) {
     ok(unsafe { qwen_hc_apply_norm_h(p(x), p(post), p(y), p(w1), p(n), p(scale), r as i32, st()) }, "hc_apply_norm_h");
+}
+
+// ---- shared modules used by the Qwen4 (official FP8 checkpoint) path ----
+
+/// y [M, N] fp32 = x [M <= 64, K] fp32 @ W^T, W [N, K] bf16 (shim/bf16_gemv.cu: exact BF16 weights, x split into three bf16
+/// terms, fp32 accumulation; batch-independent). ws: >= bf16_ws_bytes(m, n, k) bytes.
+pub fn bf16_gemv(x: &Tensor, m: i64, w: &Tensor, k: i64, n: i64, y: &Tensor, ws: &Tensor) {
+    extern "C" { fn spark_bf16_gemv(x: *const c_void, ldx: i64, m: i32, w: *const c_void, k: i32, n: i32, y: *mut c_void, ldy: i64, ws: *mut c_void, st: St) -> i32; }
+    ok(unsafe { spark_bf16_gemv(p(x), x.stride()[0], m as i32, p(w), k as i32, n as i32, p(y), y.stride()[0], p(ws), st()) }, "bf16_gemv");
+}
+pub fn bf16_ws_bytes(m: i64, n: i64, k: i64) -> i64 {
+    extern "C" { fn spark_bf16_gemv_ws_bytes(m: i32, n: i32, k: i32) -> usize; }
+    unsafe { spark_bf16_gemv_ws_bytes(m as i32, n as i32, k as i32) as i64 }
+}
+/// One linear of `bf16_gemv_multi` (shim/bf16_gemv.cu SparkGemvJob): W BF16 [N, K] (e4 null), or its C12 coding (w = m8, e4, eb,
+/// escape CSR ep / ec / ev); y [M, N] fp32 (row stride ldy); cnt: zeroed [ceil(N / 128)] int32 arrival counters (fused K-slice sum).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GemvJob {
+    pub w: *const c_void, pub e4: *const c_void, pub eb: *const c_void, pub ep: *const c_void, pub ec: *const c_void, pub ev: *const c_void,
+    pub y: *mut c_void, pub ldy: i64, pub cnt: *mut c_void, pub n: i32, pub k: i32,
+}
+/// y_j = x W_j^T for up to 6 linears on the same x [M <= 64, K_j] fp32 in one launch (per output bitwise `bf16_gemv`).
+pub fn bf16_gemv_multi(x: &Tensor, m: i64, jobs: &[GemvJob], pdl: bool) {
+    extern "C" {
+        fn spark_bf16_gemv_multi_ws_bytes(m: i32, jobs: *const GemvJob, nj: i32) -> usize;
+        fn spark_bf16_gemv_multi(x: *const c_void, ldx: i64, m: i32, jobs: *const GemvJob, nj: i32, ws: *mut c_void, pdl: i32, st: St) -> i32;
+    }
+    let b = unsafe { spark_bf16_gemv_multi_ws_bytes(m as i32, jobs.as_ptr(), jobs.len() as i32) } as i64;
+    let ws = Tensor::empty([b], (tch::Kind::Uint8, tch::Device::Cuda(0)));
+    ok(unsafe { spark_bf16_gemv_multi(p(x), x.stride()[0], m as i32, jobs.as_ptr(), jobs.len() as i32, p(&ws), pdl as i32, st()) }, "bf16_gemv_multi");
+}
+/// `bf16_gemv_multi` on the gated input silu(g) * u (g, u [M, K] fp32 with the same row stride; qwen_moe_silu_mul's expression,
+/// computed while loading: bitwise the GEMV of the materialized product)
+pub fn bf16_gemv_multi_gu(g: &Tensor, u: &Tensor, m: i64, jobs: &[GemvJob]) {
+    extern "C" {
+        fn spark_bf16_gemv_multi_ws_bytes(m: i32, jobs: *const GemvJob, nj: i32) -> usize;
+        fn spark_bf16_gemv_multi_gu(x: *const c_void, ldx: i64, m: i32, jobs: *const GemvJob, nj: i32, ws: *mut c_void, pdl: i32, guard: *const c_void,
+                                    u: *const c_void, st: St) -> i32;
+    }
+    assert_eq!(g.stride()[0], u.stride()[0]);
+    let b = unsafe { spark_bf16_gemv_multi_ws_bytes(m as i32, jobs.as_ptr(), jobs.len() as i32) } as i64;
+    let ws = Tensor::empty([b], (tch::Kind::Uint8, tch::Device::Cuda(0)));
+    ok(unsafe { spark_bf16_gemv_multi_gu(p(g), g.stride()[0], m as i32, jobs.as_ptr(), jobs.len() as i32, p(&ws), 0, std::ptr::null(), p(u), st()) },
+       "bf16_gemv_multi_gu");
+}
+/// Mismatching weights of the C12 coding `c` (m8, e4, eb, ep, ec, ev) against the BF16 W [n, k], decoded by the GEMV's own decoder.
+pub fn bf16_c12_verify(w: &Tensor, c: &[Tensor; 6], n: i64, k: i64) -> i64 {
+    extern "C" { fn spark_bf16_c12_verify(w: *const c_void, m8: *const c_void, e4: *const c_void, eb: *const c_void, ep: *const c_void,
+                                          ec: *const c_void, ev: *const c_void, n: i32, k: i32, bad: *mut c_void, st: St) -> i32; }
+    let bad = Tensor::zeros([1], (tch::Kind::Int64, tch::Device::Cuda(0)));
+    ok(unsafe { spark_bf16_c12_verify(p(w), p(&c[0]), p(&c[1]), p(&c[2]), p(&c[3]), p(&c[4]), p(&c[5]), n as i32, k as i32, p(&bad), st()) },
+       "bf16_c12_verify");
+    bad.int64_value(&[0])
+}
+/// FP8 per-row copy of the BF16 head w [v, k]: q [v, k] e4m3, sc [v], b [v, 2] (shim/bf16_gemv.cu spark_head_fp8_encode)
+pub fn head_fp8_encode(w: &Tensor, v: i64, k: i64, q: &Tensor, sc: &Tensor, b: &Tensor) {
+    extern "C" { fn spark_head_fp8_encode(w: *const c_void, v: i32, k: i32, q: *mut c_void, sc: *mut c_void, b: *mut c_void, st: St) -> i32; }
+    ok(unsafe { spark_head_fp8_encode(p(w), v as i32, k as i32, p(q), p(sc), p(b), st()) }, "head_fp8_encode");
+}
+/// out [m, V] = the FP8 head's logits of x [m, k] fp32
+pub fn head_fp8(x: &Tensor, m: i64, q: &Tensor, sc: &Tensor, out: &Tensor) {
+    extern "C" { fn spark_head_fp8(x: *const c_void, ldx: i64, m: i32, q: *const c_void, sc: *const c_void, v: i32, k: i32, out: *mut c_void, ldo: i64, st: St) -> i32; }
+    let (v, k) = (q.size()[0], q.size()[1]);
+    ok(unsafe { spark_head_fp8(p(x), x.stride()[0], m as i32, p(q), p(sc), v as i32, k as i32, p(out), out.stride()[0], st()) }, "head_fp8");
+}
+/// out [m, V]: the exact head's logits on the certified candidates (-inf elsewhere), or the full exact head (`exact`, its job) when
+/// some row is not certified; guard [1] / cert [>= m] int device scratch.
+#[allow(clippy::too_many_arguments)]
+pub fn head_coarse(x: &Tensor, m: i64, q: &Tensor, sc: &Tensor, b: &Tensor, c: i64, top: i64, exact: &GemvJob, out: &Tensor, guard: &Tensor, cert: &Tensor) {
+    extern "C" {
+        fn spark_head_coarse_ws_bytes(m: i32, v: i32, c: i32) -> usize;
+        fn spark_head_coarse(x: *const c_void, ldx: i64, m: i32, q: *const c_void, sc: *const c_void, b: *const c_void, v: i32, k: i32, c: i32, top: i32,
+                             exact: *const GemvJob, out: *mut c_void, ldo: i64, ws: *mut c_void, guard: *mut c_void, cert: *mut c_void, st: St) -> i32;
+    }
+    let (v, k) = (q.size()[0], q.size()[1]);
+    let ws = Tensor::empty([unsafe { spark_head_coarse_ws_bytes(m as i32, v as i32, c as i32) } as i64], (tch::Kind::Uint8, tch::Device::Cuda(0)));
+    ok(unsafe { spark_head_coarse(p(x), x.stride()[0], m as i32, p(q), p(sc), p(b), v as i32, k as i32, c as i32, top as i32, exact, p(out), out.stride()[0],
+                                  p(&ws), p(guard), p(cert), st()) }, "head_coarse");
+}
+/// Routed experts in FP8 E4M3 with 128 x 128 F32 block scales (shim/fp8_b128.cu): out [R, H] = add + sum_k w[r, k] *
+/// expert idx[r, k](x[r]). tab: [6, E] int64 device pointers (gate / up / down weights, then their scales); mode 0 = W8A8
+/// (official dynamic per-token-group-128 activation quantization), 1 = W8A16.
+#[allow(clippy::too_many_arguments)]
+pub fn fp8_b128_moe(x: &Tensor, r: i64, idx: &Tensor, w: &Tensor, topk: i64, tab: &Tensor, e: i64, h: i64, i: i64, add: Option<&Tensor>,
+                    out: &Tensor, mode: i32, ws: &Tensor) {
+    extern "C" { fn spark_fp8_b128_moe(x: *const c_void, ldx: i64, r: i32, idx: *const c_void, w: *const c_void, topk: i32, tab: *const c_void, e: i32,
+                                       h: i32, i: i32, add: *const c_void, lda: i64, out: *mut c_void, ldo: i64, mode: i32, ws: *mut c_void, st: St) -> i32; }
+    ok(unsafe { spark_fp8_b128_moe(p(x), x.stride()[0], r as i32, p(idx), p(w), topk as i32, p(tab), e as i32, h as i32, i as i32, opt(add),
+                                   add.map_or(0, |a| a.stride()[0]), p(out), out.stride()[0], mode, p(ws), st()) }, "fp8_b128_moe");
+}
+/// `fp8_b128_moe` with add = sigmoid(gl[:, gcol]) * dd (qwen_moe_gate_scale) folded into the combine, the grouping and the x
+/// quantization in one launch (bitwise the unfused sequence)
+#[allow(clippy::too_many_arguments)]
+pub fn fp8_b128_moe_gate(x: &Tensor, r: i64, idx: &Tensor, w: &Tensor, topk: i64, tab: &Tensor, e: i64, h: i64, i: i64, gl: &Tensor, gcol: i64,
+                         dd: &Tensor, out: &Tensor, mode: i32, ws: &Tensor) {
+    extern "C" { fn spark_fp8_b128_moe_gate(x: *const c_void, ldx: i64, r: i32, idx: *const c_void, w: *const c_void, topk: i32, tab: *const c_void, e: i32,
+                                            h: i32, i: i32, gl: *const c_void, ldg: i64, gcol: i32, dd: *const c_void, ldd: i64, out: *mut c_void, ldo: i64,
+                                            mode: i32, ws: *mut c_void, st: St) -> i32; }
+    ok(unsafe { spark_fp8_b128_moe_gate(p(x), x.stride()[0], r as i32, p(idx), p(w), topk as i32, p(tab), e as i32, h as i32, i as i32, p(gl), gl.stride()[0],
+                                        gcol as i32, p(dd), dd.stride()[0], p(out), out.stride()[0], mode, p(ws), st()) }, "fp8_b128_moe_gate");
+}
+pub fn fp8_b128_moe_ws_bytes(r: i64, topk: i64, e: i64, h: i64, i: i64) -> i64 {
+    extern "C" { fn spark_fp8_b128_moe_ws_bytes(r: i32, topk: i32, e: i32, h: i32, i: i32) -> usize; }
+    unsafe { spark_fp8_b128_moe_ws_bytes(r as i32, topk as i32, e as i32, h as i32, i as i32) as i64 }
+}
+/// The bf16 planes [terms, M, K] of x [M, K] fp32 (one split shared by several linears on the same input).
+pub fn bf16_split(x: &Tensor, m: i64, k: i64, terms: i32, planes: &Tensor) {
+    extern "C" { fn spark_bf16_split(x: *const c_void, ldx: i64, m: i32, k: i32, terms: i32, planes: *mut c_void, st: St) -> i32; }
+    ok(unsafe { spark_bf16_split(p(x), x.stride()[0], m as i32, k as i32, terms, p(planes), st()) }, "bf16_split");
+}
+/// y [M, N] fp32 = planes [terms, M, K] bf16 @ W^T (W [N, K] bf16).
+pub fn bf16_gemm_planes(planes: &Tensor, m: i64, k: i64, w: &Tensor, n: i64, y: &Tensor, terms: i32) {
+    extern "C" { fn spark_bf16_gemm_planes(planes: *const c_void, m: i32, k: i32, w: *const c_void, n: i32, y: *mut c_void, ldy: i64, terms: i32, st: St) -> i32; }
+    ok(unsafe { spark_bf16_gemm_planes(p(planes), m as i32, k as i32, p(w), n as i32, p(y), y.stride()[0], terms, st()) }, "bf16_gemm_planes");
+}
+/// Prefill rows, BF16 HC: [x += post * y;] the bf16 planes [terms, R, 4 D] of the normed streams n and their scales [R * 4]
+/// (no fp32 n; hc_mix2x recomputes n from x).
+#[allow(clippy::too_many_arguments)]
+pub fn hc_norm_p(x: &Tensor, apply: Option<(&Tensor, &Tensor)>, w1: &Tensor, planes: &Tensor, scale: &Tensor, r: i64, terms: i32) {
+    extern "C" { fn qwen_hc_norm_p(x: *mut c_void, post: *const c_void, y: *const c_void, w1: *const c_void, planes: *mut c_void, scale: *mut c_void,
+                                   r: i32, terms: i32, st: St) -> i32; }
+    let (po, y) = apply.map_or((std::ptr::null_mut(), std::ptr::null_mut()), |(a, b)| (p(a), p(b)));
+    ok(unsafe { qwen_hc_norm_p(p(x), po, y, p(w1), p(planes), p(scale), r as i32, terms, st()) }, "hc_norm_p");
+}
+/// Prefill rows, BF16 HC (M5b): the up GEMM on the planes of t [terms, R, K] fused with hc_mix2x (g never stored; bitwise
+/// bf16_gemm_planes + hc_mix2x).
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_gemm_hcmix(planes: &Tensor, r: i64, k: i64, up: &Tensor, d: i64, x: &Tensor, scale: &Tensor, w1: &Tensor, mixed: &Tensor, terms: i32) {
+    extern "C" { fn spark_bf16_gemm_hcmix(planes: *const c_void, m: i32, k: i32, up: *const c_void, d: i32, x: *const c_void, sc: *const c_void,
+                                          w1: *const c_void, mixed: *mut c_void, ldm: i64, terms: i32, st: St) -> i32; }
+    ok(unsafe { spark_bf16_gemm_hcmix(p(planes), r as i32, k as i32, p(up), d as i32, p(x), p(scale), p(w1), p(mixed), mixed.stride()[0], terms, st()) },
+       "bf16_gemm_hcmix");
+}
+/// Decode rows, BF16 HC (M5b): down GEMV on n [R, K] with qwen_hc_mid2 in its slice sum -> t [R, rk], post [R, 4] (bitwise GEMV + mid2).
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_hc_down(n: &Tensor, r: i64, w: &Tensor, nrows: i64, k: i64, rk: i64, t: &Tensor, post: Option<&Tensor>, cnt: &Tensor) {
+    extern "C" {
+        fn spark_bf16_hc_down_ws_bytes(m: i32, n: i32, k: i32) -> usize;
+        fn spark_bf16_hc_down(n: *const c_void, ldn: i64, m: i32, w: *const c_void, nr: i32, k: i32, rk: i32, t: *mut c_void, post: *mut c_void,
+                              cnt: *mut c_void, ws: *mut c_void, st: St) -> i32;
+    }
+    let b = unsafe { spark_bf16_hc_down_ws_bytes(r as i32, nrows as i32, k as i32) } as i64;
+    let ws = Tensor::empty([b], (tch::Kind::Uint8, tch::Device::Cuda(0)));
+    ok(unsafe { spark_bf16_hc_down(p(n), n.stride()[0], r as i32, p(w), nrows as i32, k as i32, rk as i32, p(t), opt(post), p(cnt), p(&ws), st()) },
+       "bf16_hc_down");
+}
+/// Decode rows, BF16 HC (M5b): up GEMV on t [R, K] fused with qwen_hc_mix2 (n [R, 4 D]) -> mixed [R, D] (bitwise GEMV + mix2).
+pub fn bf16_hc_upmix(t: &Tensor, r: i64, w: &Tensor, d: i64, k: i64, n: &Tensor, mixed: &Tensor) {
+    extern "C" { fn spark_bf16_hc_upmix(t: *const c_void, ldt: i64, m: i32, w: *const c_void, d: i32, k: i32, n: *const c_void, mixed: *mut c_void,
+                                        ldm: i64, st: St) -> i32; }
+    ok(unsafe { spark_bf16_hc_upmix(p(t), t.stride()[0], r as i32, p(w), d as i32, k as i32, p(n), p(mixed), mixed.stride()[0], st()) }, "bf16_hc_upmix");
+}
+/// Prefill rows, BF16 HC (M5b): [x += post * y;] the norm scales [R * 4] and the down GEMM on n = x * sc * w1 split into `terms`
+/// bf16 terms while staging (bitwise hc_norm_p + bf16_gemm_planes, no planes in memory).
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_hc_norm_down(x: &Tensor, apply: Option<(&Tensor, &Tensor)>, w1: &Tensor, d: i64, r: i64, scale: &Tensor, wd: &Tensor, n: i64, out: &Tensor,
+                         terms: i32) {
+    extern "C" { fn spark_bf16_hc_norm_down(x: *mut c_void, post: *const c_void, y: *const c_void, w1: *const c_void, d: i32, r: i32, scale: *mut c_void,
+                                            wd: *const c_void, n: i32, out: *mut c_void, ldd: i64, terms: i32, st: St) -> i32; }
+    let (po, y) = apply.map_or((std::ptr::null_mut(), std::ptr::null_mut()), |(a, b)| (p(a), p(b)));
+    ok(unsafe { spark_bf16_hc_norm_down(p(x), po, y, p(w1), d as i32, r as i32, p(scale), p(wd), n as i32, p(out), out.stride()[0], terms, st()) },
+       "bf16_hc_norm_down");
+}
+pub fn hc_mix2x(g: &Tensor, x: &Tensor, scale: &Tensor, w1: &Tensor, mixed: &Tensor, r: i64) {
+    extern "C" { fn qwen_hc_mix2x(g: *const c_void, x: *const c_void, scale: *const c_void, w1: *const c_void, mixed: *mut c_void, r: i32, st: St) -> i32; }
+    ok(unsafe { qwen_hc_mix2x(p(g), p(x), p(scale), p(w1), p(mixed), r as i32, st()) }, "hc_mix2x");
+}
+/// fp8_b128_moe for many rows (prefill): grouped GEMMs, the same per-row results (bitwise) as the decode-row entry.
+#[allow(clippy::too_many_arguments)]
+pub fn fp8_b128_moe_gemm(x: &Tensor, r: i64, idx: &Tensor, w: &Tensor, topk: i64, tab: &Tensor, e: i64, h: i64, i: i64, add: Option<&Tensor>,
+                         out: &Tensor, mode: i32, ws: &Tensor) {
+    extern "C" { fn spark_fp8_b128_moe_gemm(x: *const c_void, ldx: i64, r: i32, idx: *const c_void, w: *const c_void, topk: i32, tab: *const c_void, e: i32,
+                                            h: i32, i: i32, add: *const c_void, lda: i64, out: *mut c_void, ldo: i64, mode: i32, ws: *mut c_void, st: St) -> i32; }
+    ok(unsafe { spark_fp8_b128_moe_gemm(p(x), x.stride()[0], r as i32, p(idx), p(w), topk as i32, p(tab), e as i32, h as i32, i as i32, opt(add),
+                                        add.map_or(0, |a| a.stride()[0]), p(out), out.stride()[0], mode, p(ws), st()) }, "fp8_b128_moe_gemm");
+}
+/// fp8_b128_moe_gemm with the shared expert's gate folded into the combine (M5b; bitwise add = moe_gate_scale(gl, gcol, dd)).
+#[allow(clippy::too_many_arguments)]
+pub fn fp8_b128_moe_gemm_gate(x: &Tensor, r: i64, idx: &Tensor, w: &Tensor, topk: i64, tab: &Tensor, e: i64, h: i64, i: i64, gl: &Tensor, gcol: i64,
+                              dd: &Tensor, out: &Tensor, mode: i32, ws: &Tensor) {
+    extern "C" { fn spark_fp8_b128_moe_gemm_gate(x: *const c_void, ldx: i64, r: i32, idx: *const c_void, w: *const c_void, topk: i32, tab: *const c_void,
+                                                 e: i32, h: i32, i: i32, gl: *const c_void, ldg: i64, gcol: i32, dd: *const c_void, ldd: i64,
+                                                 out: *mut c_void, ldo: i64, mode: i32, ws: *mut c_void, st: St) -> i32; }
+    ok(unsafe { spark_fp8_b128_moe_gemm_gate(p(x), x.stride()[0], r as i32, p(idx), p(w), topk as i32, p(tab), e as i32, h as i32, i as i32, p(gl),
+                                             gl.stride()[0], gcol as i32, p(dd), dd.stride()[0], p(out), out.stride()[0], mode, p(ws), st()) },
+       "fp8_b128_moe_gemm_gate");
+}
+pub fn fp8_b128_moe_gemm_ws_bytes(r: i64, topk: i64, e: i64, h: i64, i: i64) -> i64 {
+    extern "C" { fn spark_fp8_b128_moe_gemm_ws_bytes(r: i32, topk: i32, e: i32, h: i32, i: i32) -> usize; }
+    unsafe { spark_fp8_b128_moe_gemm_ws_bytes(r as i32, topk as i32, e as i32, h as i32, i as i32) as i64 }
+}
+/// QWEN4_ATTN_TERMS (read per call) = "<q terms><P terms>", e.g. "22" (default ATTN_TERMS_DEFAULT = "33": exact operands; the
+/// kernel is bound by K / V loads, 33 costs ~4% over 11): bf16 terms of q and of
+/// the softmax probabilities in the bf16-KV prefill attention (attn_flb_kernel); "33" = exact operands; "11" = bf16 operands.
+/// With an fp16 cache (QWEN_KV=f16) the same digits count fp16 terms (attn_flb_kernel on fp16 MMAs; 11 more bits per term,
+/// so the default there is "22" = ATTN_TERMS_DEFAULT_F16: 5.7e-7 / 1.0e-6 against fp64 in test_kern_m3.py, as bf16 "33").
+/// QWEN4_ATTN_TERMS=scalar: the fp32 scalar kernel (attn_w_kernel, as decode).
+pub const ATTN_TERMS_DEFAULT: &str = "33";
+pub const ATTN_TERMS_DEFAULT_F16: &str = "22";
+fn attn_terms(kvt: i32) -> Option<(i32, i32)> {
+    let v = std::env::var("QWEN4_ATTN_TERMS").unwrap_or_else(|_| (if kvt == 3 { ATTN_TERMS_DEFAULT_F16 } else { ATTN_TERMS_DEFAULT }).to_string());
+    if v == "scalar" { return None; }
+    let b = v.as_bytes();
+    assert!(b.len() == 2 && b.iter().all(|c| (b'1'..=b'3').contains(c)), "QWEN4_ATTN_TERMS: two digits 1..3 or scalar");
+    Some(((b[0] - b'0') as i32, (b[1] - b'0') as i32))
+}
+/// PLE rows of the resident FP8 n-gram table: ctx [R, 3] int64 (device), table [rows, RD] uint8 (e4m3) -> emb [R, D] fp32.
+#[allow(clippy::too_many_arguments)]
+pub fn ple_fp8_gather(ctx: &Tensor, table: &Tensor, mult: &[i64; 3], size: &[i64], off: &[i64], hpn: i64, scale: f32, emb: &Tensor, r: i64) {
+    extern "C" { fn qwen_ple_fp8_gather(ctx: *const c_void, table: *const c_void, mult: *const i64, size: *const i64, off: *const i64, hpn: i32,
+                                        scale: f32, emb: *mut c_void, r: i32, st: St) -> i32; }
+    assert!(size.len() == 16 && off.len() == 16);
+    ok(unsafe { qwen_ple_fp8_gather(p(ctx), p(table), mult.as_ptr(), size.as_ptr(), off.as_ptr(), hpn as i32, scale, p(emb), r as i32, st()) }, "ple_fp8_gather");
+}
+
+// ---- M9 stage C: Qwen4 HC with EXL3 down / up (shim/qwen_hcx.cu), decode / verify rows (R <= 64) ----
+/// [X += post * y;] n = per-stream RMSNorm * w1 (fp32 [R, 4 D]), xh = fp16(had128(n * suh)) [R, 4 D] (the down linear's input),
+/// injp [R, 4, 4] = per-stream partial dots of n with the BF16 inject rows winj [4, 4 D] (None: no inject).
+#[allow(clippy::too_many_arguments)]
+pub fn hcx_norm(x: &Tensor, apply: Option<(&Tensor, &Tensor)>, w1: &Tensor, suh: &Tensor, winj: Option<&Tensor>, n: &Tensor, xh: &Tensor,
+                injp: &Tensor, r: i64) {
+    extern "C" { fn qwen_hcx_norm(x: *mut c_void, post: *const c_void, y: *const c_void, w1: *const c_void, suh: *const c_void, winj: *const c_void,
+                                  n: *mut c_void, xh: *mut c_void, injp: *mut c_void, r: i32, st: St) -> i32; }
+    let (po, y) = apply.map_or((std::ptr::null_mut(), std::ptr::null_mut()), |(a, b)| (p(a), p(b)));
+    ok(unsafe { qwen_hcx_norm(p(x), po, y, p(w1), p(suh), opt(winj), p(n), p(xh), p(injp), r as i32, st()) }, "hcx_norm");
+}
+/// down finish + mid (t = silu(d / 4)) + the up linear's input transform -> xh2 [R, RK] fp16; post [R, 4] from injp (inject).
+#[allow(clippy::too_many_arguments)]
+pub fn hcx_mid(part: &Tensor, s: i32, svh: &Tensor, suh2: &Tensor, injp: &Tensor, xh2: &Tensor, post: Option<&Tensor>, r: i64) {
+    extern "C" { fn qwen_hcx_mid(part: *const c_void, s: i32, svh: *const c_void, suh2: *const c_void, injp: *const c_void, xh2: *mut c_void,
+                                 post: *mut c_void, r: i32, inject: i32, st: St) -> i32; }
+    ok(unsafe { qwen_hcx_mid(p(part), s, p(svh), p(suh2), p(injp), p(xh2), opt(post), r as i32, post.is_some() as i32, st()) }, "hcx_mid");
+}
+/// up finish + HC mix: mixed [R, D] = mean_s sigmoid(g[s]) * n[s].
+pub fn hcx_upmix(part: &Tensor, s: i32, svh: &Tensor, n: &Tensor, mixed: &Tensor, r: i64) {
+    extern "C" { fn qwen_hcx_upmix(part: *const c_void, s: i32, svh: *const c_void, n: *const c_void, mixed: *mut c_void, r: i32, st: St) -> i32; }
+    ok(unsafe { qwen_hcx_upmix(p(part), s, p(svh), p(n), p(mixed), r as i32, st()) }, "hcx_upmix");
 }

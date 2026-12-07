@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Instant;
@@ -74,6 +74,8 @@ struct Active {
     src: &'static str,
     /// image input (rank 0): canvases and their encoded spans waiting for the chunks that consume them
     mm: Option<crate::mm_canvas::MmState>,
+    /// the client connection the request came from (replies go there)
+    conn: u64,
 }
 
 /// A speculative verify in flight on this rank (between the `sverify` and `scommit` steps).
@@ -381,10 +383,6 @@ fn spec_log(temp: f32, conf: &[f32], d: usize, k: usize, b: usize, rows: usize, 
 }
 fn spec_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_SPEC").map_or(true, |v| v != "0")) }
 
-struct Conn(std::sync::Arc<std::sync::Mutex<Option<UnixStream>>>);
-fn write_line(conn: &mut Conn, v: &Value) {
-    if let Some(s) = conn.0.lock().unwrap().as_mut() { let _ = s.write_all(format!("{v}\n").as_bytes()); }
-}
 
 pub(super) fn sample(lg: &Tensor, temp: f32, seed: u64, pos: i64) -> i64 {
     if temp <= 0.0 { return lg.argmax(-1, false).int64_value(&[0]); }
@@ -842,28 +840,9 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket).expect("bind socket");
     eprintln!("[ds41-serve] ready on {} (max context {cap})", socket.display());
-    let (tx, rx) = mpsc::channel::<String>();
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(None::<UnixStream>));
-    let mut conn = Conn(shared.clone());
-    let conn_gen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    {
-        let gen = conn_gen.clone();
-        std::thread::spawn(move || {
-            for s in listener.incoming() {
-                let Ok(s) = s else { continue };
-                let Ok(rd) = s.try_clone() else { continue };
-                let g = gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                *shared.lock().unwrap() = Some(s);
-                if g > 1 { let _ = tx.send(format!("{{\"connected\":{g}}}")); }
-                let tx = tx.clone();
-                std::thread::spawn(move || {
-                    for line in BufReader::new(rd).lines() { match line { Ok(l) => { if tx.send(l).is_err() { return; } } Err(_) => break } }
-                    let _ = tx.send(format!("{{\"disconnected\":{g}}}"));
-                });
-            }
-        });
-    }
-    let mut queue: VecDeque<(Value, Vec<i64>, usize, Vec<i64>, f32, u64, Instant, Option<crate::mm_canvas::MmState>)> = VecDeque::new();
+    // clients: replies go back to the connection each request came from (crate::serve_conns, M10)
+    let (conns, rx) = crate::serve_conns::listen(listener);
+    let mut queue: VecDeque<(Value, Vec<i64>, usize, Vec<i64>, f32, u64, Instant, Option<crate::mm_canvas::MmState>, u64)> = VecDeque::new();
     let mut active: Vec<Active> = Vec::new();
     let mut tick = 0u64;
     let mut turn = 0usize;
@@ -889,7 +868,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
         if let Some(p) = pc.as_mut() { p.poll(); }
         // ---- requests
         loop {
-            let line = if active.is_empty() && queue.is_empty() && wk < deferred.len() {
+            let (cid, line) = if active.is_empty() && queue.is_empty() && wk < deferred.len() {
                 // idle: the next deferred warm-up item (every rank runs it), unless a request is waiting
                 match rx.try_recv() {
                     Ok(l) => l,
@@ -911,31 +890,36 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             } else if active.is_empty() && queue.is_empty() {
                 match rx.recv() { Ok(l) => l, Err(_) => { ctrl.send(&json!({"op": "quit"})); return } }
             } else { match rx.try_recv() { Ok(l) => l, Err(mpsc::TryRecvError::Empty) => break, Err(_) => { ctrl.send(&json!({"op": "quit"})); return } } };
-            let v: Value = match serde_json::from_str(line.trim()) { Ok(v) => v, Err(e) => { write_line(&mut conn, &json!({"done": true, "error": format!("bad json: {e}")})); continue; } };
+            let Some(line) = line else {
+                // a client closed: its queued requests go, its running ones are cancelled (stores released at retirement)
+                let n_act = active.iter_mut().filter(|a| a.conn == cid && !a.cancelled).map(|a| a.cancelled = true).count();
+                let n_q = queue.len();
+                queue.retain(|q| q.8 != cid);
+                conns.remove(cid);
+                if n_act + n_q - queue.len() > 0 { eprintln!("[ds41-serve] client {cid} closed: cancelled {n_act} active, {} queued", n_q - queue.len()); }
+                continue;
+            };
+            let v: Value = match serde_json::from_str(line.trim()) { Ok(v) => v, Err(e) => { conns.send(cid, &json!({"done": true, "error": format!("bad json: {e}")})); continue; } };
             if v.get("shutdown").is_some() { ctrl.send(&json!({"op": "quit"})); if let Some(p) = pc.as_mut() { p.shutdown(10); } return; }
-            let gone = v.get("connected").is_some()
-                || v.get("disconnected").and_then(|g| g.as_u64()) == Some(conn_gen.load(std::sync::atomic::Ordering::SeqCst) as u64);
-            if gone { for a in active.iter_mut() { a.cancelled = true; } queue.clear(); continue; }
-            if v.get("disconnected").is_some() { continue; }
             if let Some(c) = v.get("cancel") {
                 for a in active.iter_mut() { if &a.id == c { a.cancelled = true; } }
-                queue.retain(|q| { if &q.0 == c { write_line(&mut conn, &json!({"id": c, "done": true, "cancelled": true, "token_ids": []})); false } else { true } });
+                queue.retain(|q| { if &q.0 == c { conns.send(q.8, &json!({"id": c, "done": true, "cancelled": true, "token_ids": []})); false } else { true } });
                 continue;
             }
             if v.get("stats").is_some() {
                 let decoding = active.iter().filter(|a| a.done_prompt >= a.prompt.len()).count();
                 let held: i64 = stores.iter().filter(|s| s.busy).map(|s| s.seq.pos).sum();
                 let alloc: i64 = stores.iter().map(|s| s.lease.as_ref().map_or(0, |l| l.len)).sum();
-                write_line(&mut conn, &json!({"id": v["id"], "stats": {"running": active.len(), "waiting": queue.len(), "decoding": decoding,
+                conns.send(cid, &json!({"id": v["id"], "stats": {"running": active.len(), "waiting": queue.len(), "decoding": decoding,
                     "max_seqs": n_stores, "stores": n_stores, "max_stores": n_stores, "kv_allocated_tokens": alloc,
                     "kv_active_tokens": held, "kv_budget_tokens": rows, "batch": false, "pcache": pc.as_ref().map_or(Value::Null, |p| p.stats()),
-                    "inv_over_calls": INV_OVER.load(std::sync::atomic::Ordering::Relaxed), "inv_rows": inv_rows()}}));
+                    "inv_over_calls": INV_OVER.load(std::sync::atomic::Ordering::Relaxed), "inv_rows": inv_rows(), "clients": conns.count()}}));
                 continue;
             }
             let ids: Vec<i64> = v["prompt_ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
             let max_new = v["max_new"].as_u64().unwrap_or(256) as usize;
             if ids.is_empty() || ids.len().saturating_add(max_new) > cap as usize {   // (saturating: a huge max_new must not wrap past the check)
-                write_line(&mut conn, &json!({"id": v["id"], "done": true, "error": format!("invalid request: {} prompt tokens + {} new must fit {} tokens", ids.len(), max_new, cap)}));
+                conns.send(cid, &json!({"id": v["id"], "done": true, "error": format!("invalid request: {} prompt tokens + {} new must fit {} tokens", ids.len(), max_new, cap)}));
                 continue;
             }
             // image input: the canvases and their placeholder runs; every id a vocabulary id or one of those placeholders
@@ -947,13 +931,13 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             let mm = mm.and_then(|items| crate::mm_canvas::validate(&ids, m.c.vocab, items.as_deref().unwrap_or(&[])).map(|_| items));
             let mm = match mm {
                 Ok(items) => items.map(crate::mm_canvas::MmState::new),
-                Err(e) => { write_line(&mut conn, &json!({"id": v["id"], "done": true, "error": format!("invalid request: {e}")})); continue; }
+                Err(e) => { conns.send(cid, &json!({"id": v["id"], "done": true, "error": format!("invalid request: {e}")})); continue; }
             };
             let stop: Vec<i64> = v["stop_token_ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
             let temp = v["temperature"].as_f64().unwrap_or(0.0) as f32;
             let seed = v["seed"].as_u64().unwrap_or(0);
-            write_line(&mut conn, &json!({"id": v["id"], "queued": true}));
-            queue.push_back((v["id"].clone(), ids, max_new, stop, temp, seed, Instant::now(), mm));
+            conns.send(cid, &json!({"id": v["id"], "queued": true}));
+            queue.push_back((v["id"].clone(), ids, max_new, stop, temp, seed, Instant::now(), mm, cid));
         }
         // ---- admit: the idle store sharing the longest committed prefix, else the least recently used idle store
         while let Some(q) = queue.front() {
@@ -999,14 +983,14 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 if whole { 0 } else { l }
             }).max().unwrap_or(0));
             let fork_at = if pc.is_some() && fork >= pc_min && fork > hit && fork + 1 < prompt.len() { fork } else { usize::MAX };
-            let (id, prompt, max_new, stop_ids, temp, seed, tq, mm) = queue.pop_front().unwrap();
+            let (id, prompt, max_new, stop_ids, temp, seed, tq, mm, conn) = queue.pop_front().unwrap();
             tick += 1;
             stores[best].busy = true;
             stores[best].used = tick;
             if hit == 0 { stores[best].history.clear(); }
             active.push(Active { id, store: best, done_prompt: hit, prompt, max_new, stop_ids, temp, seed, out: vec![], sent: 0, hit,
                                  queue_ms: tq.elapsed().as_secs_f64() * 1e3, t_queue: tq, prefill_ms: 0.0, t_first: None, cancelled: false,
-                                 rounds: 0, drafted: 0, accepted: 0, pf_started: false, fork_at, src, mm });
+                                 rounds: 0, drafted: 0, accepted: 0, pf_started: false, fork_at, src, mm, conn });
         }
         if active.is_empty() { continue; }
         // ---- one prefill chunk (prefilling sequences in turn)
@@ -1188,7 +1172,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             if let Some(e) = a.out[a.sent..].iter().position(|t| eos.contains(t) || a.stop_ids.contains(t)) { a.out.truncate(a.sent + e + 1); finished = true; }
             if a.out.len() >= a.max_new { a.out.truncate(a.max_new); finished = true; }
             if a.out.len() > a.sent {
-                write_line(&mut conn, &json!({"id": a.id, "delta": &a.out[a.sent..]}));
+                conns.send(a.conn, &json!({"id": a.id, "delta": &a.out[a.sent..]}));
                 a.sent = a.out.len();
             }
             if !finished { i += 1; continue; }
@@ -1208,7 +1192,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 a.hit, a.src, if a.fork_at != usize::MAX { format!(", fork checkpoint at {}", a.fork_at) } else { String::new() },
                 a.prefill_ms, a.t_first.map_or(0.0, |t| (t - a.t_queue).as_secs_f64() * 1e3), a.out.len(), super::mem::brief());
             let decode_ms = a.t_first.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
-            write_line(&mut conn, &json!({"id": a.id, "done": true, "token_ids": a.out, "cancelled": a.cancelled,
+            conns.send(a.conn, &json!({"id": a.id, "done": true, "token_ids": a.out, "cancelled": a.cancelled,
                 "queue_ms": a.queue_ms, "prefill_ms": a.prefill_ms, "decode_ms": decode_ms, "total_ms": total,
                 "prefix_hit_tokens": a.hit, "rounds": if a.rounds > 0 { a.rounds } else { a.out.len() }, "accepted_drafts": a.accepted, "drafted_tokens": a.drafted,
                 "mm_encode_ms": a.mm.as_ref().map(|x| x.encode_ms), "mm_encoded_tokens": a.mm.as_ref().map(|x| x.encoded_tokens)}));

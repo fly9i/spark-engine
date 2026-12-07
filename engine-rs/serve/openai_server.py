@@ -579,7 +579,7 @@ class App:
     def __init__(self, args):
         self.engine = Engine(args.socket)
         d = Path(args.model_dir)
-        self.tok = Tokenizer.from_file(str(d / "tokenizer.json"))
+        self.tok = self.load_tokenizer(d)
         env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
         env.filters["tojson"] = lambda v, ensure_ascii=True, indent=None, **_: json.dumps(v, ensure_ascii=ensure_ascii, indent=indent)
         env.globals["raise_exception"] = lambda msg: (_ for _ in ()).throw(jinja2.TemplateError(msg))
@@ -607,6 +607,11 @@ class App:
         self.m = {"requests": 0, "errors": 0, "prompt_tokens": 0, "completion_tokens": 0,
                   "prefill_ms": 0.0, "decode_ms": 0.0, "prefix_hit_tokens": 0}
         self.mlock = threading.Lock()
+
+    def load_tokenizer(self, model_dir):
+        """The model's tokenizer (HF tokenizers interface: encode(...).ids, decode, token_to_id); qwen4_server.py
+        substitutes the official tiktoken one."""
+        return Tokenizer.from_file(str(model_dir / "tokenizer.json"))
 
     # --- prompts
     @staticmethod
@@ -1233,12 +1238,33 @@ def main():
     p.add_argument("--ready-file", default=None, help="start before the engine is ready: load everything, then wait for this file "
                    "(its content: the max model length) before listening")
     args = p.parse_args()
+    # FRONT_TRACEMALLOC=<seconds> (debug, off): tracemalloc, and every <seconds> the 15 largest allocation sites' growth since
+    # the previous report and the traced total on stderr (M11: locating the front end's RSS growth under mixed load)
+    tm = float(os.environ.get("FRONT_TRACEMALLOC", "0") or 0)
+    if tm > 0:
+        import tracemalloc
+        tracemalloc.start(8)
+        def _tm_report():
+            prev = tracemalloc.take_snapshot()
+            while True:
+                time.sleep(tm)
+                cur = tracemalloc.take_snapshot()
+                stats = cur.compare_to(prev, "lineno")[:15]
+                total = sum(st.size for st in cur.statistics("filename")) >> 20
+                print(f"[tracemalloc] traced {total} MiB; top growth:", flush=True)
+                for st in stats:
+                    print(f"[tracemalloc]   {st.size_diff >> 10:+8d} KiB  {st.size >> 10:8d} KiB  {st.count_diff:+6d}  {st.traceback[0]}", flush=True)
+                prev = cur
+        threading.Thread(target=_tm_report, daemon=True).start()
     app = App(args)
     if args.ready_file:
         # the imports, tokenizer and media set-up above overlapped the engine's start; listen once it is ready
         while not (os.path.exists(args.ready_file) and open(args.ready_file).read().strip()):
             time.sleep(0.02)
         app.max_len = int(open(args.ready_file).read().strip())
+        # front ends that check the engine at start-up do it now (qwen4_server: the engine's stats report)
+        if hasattr(app, "after_ready"):
+            app.after_ready()
     # listen backlog: socketserver default is 5; bursts of 8+ concurrent clients were reset
     ThreadingHTTPServer.request_queue_size = 128
     server = ThreadingHTTPServer((args.host, args.port), make_handler(app))
