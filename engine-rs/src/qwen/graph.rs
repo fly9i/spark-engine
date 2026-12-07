@@ -748,8 +748,7 @@ impl BatchG {
             let src: Vec<i64> = (0..rows.len()).flat_map(|g| (0..r1).map(move |i| (g * r1 + if i <= kk[g] { i } else { 0 }) as i64)).collect();
             p.io.put(off, &src);
         }
-        if m.ple_row_bytes().is_some() {
-            let h: Vec<u8> = seqs.iter().zip(rows).flat_map(|(s, r)| m.ple_pack(s, r).unwrap()).collect();
+        if let Some(h) = m.ple_pack_batch(seqs, rows) {
             p.io.put(p.o.packed, &h);
         }
         if let (Some(hr), Some(hs)) = (&p.hrows, &self.head) {

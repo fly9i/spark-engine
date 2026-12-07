@@ -177,6 +177,32 @@ __global__ void mid2_kernel(const float* __restrict__ d, int ldd, float* __restr
 }
 
 // mixed[r][i] = (1/4) sum_s sigmoid(g[r][s*2560 + i]) * n[r][s*2560 + i]  (streams in order)
+// mid2 writing t directly as T BF16 planes [T, R, RK] (bitwise mid2_kernel + spark_bf16_split)
+template <class M, int T>
+__global__ void mid2_planes_kernel(const float* __restrict__ d, int ldd, __nv_bfloat16* __restrict__ planes, float* __restrict__ post, int R, int inject)
+{
+    constexpr int RK = M::HC_RK, NO = RK + H;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= R * NO) return;
+    int r = i / NO, o = i % NO;
+    if (o >= RK && !inject) return;
+    float v = d[(int64_t) r * ldd + o];
+    if (o < RK)
+    {
+        float a = v * 0.25f;
+        float rem = a / (1.0f + __expf(-a));
+        const int64_t plane = (int64_t) R * RK;
+        const int64_t idx = (int64_t) r * RK + o;
+        #pragma unroll
+        for (int tt = 0; tt < T; ++tt)
+        {
+            const __nv_bfloat16 h = __float2bfloat16_rn(rem);
+            planes[tt * plane + idx] = h;
+            rem = rem - __bfloat162float(h);
+        }
+    }
+    else if (inject) post[r * H + (o - RK)] = 2.0f / (1.0f + __expf(-v * 0.25f));
+}
 template <class M>
 __global__ void mix2_kernel(const float* __restrict__ g, const float* __restrict__ n, float* __restrict__ mixed, int R)
 {
@@ -553,6 +579,19 @@ int qwen_hc_mid2(const void* d, int ldd, void* t, void* post, int R, int inject,
         using M = decltype(m);
         constexpr int NO = M::HC_RK + qhc::H;
         qhc::mid2_kernel<M><<<(R * NO + 255) / 256, 256, 0, st>>>((const float*) d, ldd, (float*) t, (float*) post, R, inject);
+        return (int) cudaGetLastError();
+    });
+}
+int qwen_hc_mid2_planes(const void* d, int ldd, void* planes, void* post, int R, int inject, int terms, cudaStream_t st)
+{
+    if (terms < 1 || terms > 2) return (int) cudaErrorInvalidValue;
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        constexpr int NO = M::HC_RK + qhc::H;
+        if (terms == 1)
+            qhc::mid2_planes_kernel<M, 1><<<(R * NO + 255) / 256, 256, 0, st>>>((const float*) d, ldd, (__nv_bfloat16*) planes, (float*) post, R, inject);
+        else
+            qhc::mid2_planes_kernel<M, 2><<<(R * NO + 255) / 256, 256, 0, st>>>((const float*) d, ldd, (__nv_bfloat16*) planes, (float*) post, R, inject);
         return (int) cudaGetLastError();
     });
 }

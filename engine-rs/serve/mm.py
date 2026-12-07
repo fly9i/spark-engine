@@ -414,7 +414,7 @@ class CanvasStore:
 
     def __init__(self, directory, cap_bytes):
         self.dir, self.cap = directory, cap_bytes
-        # MM_CANVAS_DROP=1 (start-qwen4.sh; M11): cached items keep only their canvas's shape, not a second in-process copy of
+        # MM_CANVAS_DROP=1 (start-qwen4.sh): cached items keep only their canvas's shape, not a second in-process copy of
         # the pixels next to the /dev/shm file (Qwen4 front RSS grew with the cache toward the cap: 219 -> 639 MiB in 25 min)
         self.drop_pixels = os.environ.get("MM_CANVAS_DROP") == "1"
         os.makedirs(directory, exist_ok=True)

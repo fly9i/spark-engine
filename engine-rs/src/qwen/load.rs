@@ -85,6 +85,31 @@ impl Checkpoint {
     /// The official FP8 n-gram table `<pre>shard_<i>.weight` (i = 0.., equal row counts except the last, [rows, width] F8_E4M3)
     /// as one device tensor [rows, width] uint8, read with O_DIRECT (crate::readahead, shards in file order) and copied to
     /// their row ranges. Returns the table and the load time.
+    /// (QWEN4_PLE_NVME=1): metadata of the FP8 n-gram row shards `<pre>shard_<i>.weight` without reading
+    /// or allocating the 20.48 GB table in GPU/host memory.
+    pub fn ngram_shards_fp8(&self, pre: &str) -> NgramShardsFp8 {
+        let mut shards = Vec::new();
+        while let Some(t) = self.tensors.get(&format!("{pre}shard_{}.weight", shards.len())) { shards.push(t); }
+        assert!(!shards.is_empty(), "missing {pre}shard_0.weight");
+        let (per, width) = (shards[0].shape[0], shards[0].shape[1]);
+        let mut file_map: HashMap<usize, usize> = HashMap::new();
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        let mut out = Vec::with_capacity(shards.len());
+        let mut total_rows = 0i64;
+        for (i, t) in shards.iter().enumerate() {
+            assert!(t.dtype == "F8_E4M3" && t.shape.len() == 2 && t.shape[1] == width && (t.shape[0] == per || i == shards.len() - 1),
+                    "{pre}shard_{i}.weight: {} {:?} (shards must be equal-sized F8_E4M3 [rows, {width}])", t.dtype, t.shape);
+            let fi = *file_map.entry(t.file).or_insert_with(|| {
+                let id = files.len();
+                files.push(self.dir.join(&self.names[t.file]));
+                id
+            });
+            out.push(NgramShard { file: fi, offset: t.offset, row_start: total_rows, rows: t.shape[0] });
+            total_rows += t.shape[0];
+        }
+        NgramShardsFp8 { files, shards: out, total_rows, width, uniform_rows: per }
+    }
+
     pub fn ngram_table_fp8(&self, pre: &str) -> (Tensor, f64) {
         let t0 = std::time::Instant::now();
         let mut shards = Vec::new();
@@ -352,4 +377,15 @@ impl Checkpoint {
         }
         eprintln!("[qwen] released the page cache of {:.1} GB of loaded shards", bytes as f64 / 1e9);
     }
+}
+
+/// One FP8 n-gram shard location inside its safetensors file (QWEN4_PLE_NVME=1).
+pub struct NgramShard { pub file: usize, pub offset: usize, pub row_start: i64, pub rows: i64 }
+/// Metadata of all FP8 n-gram shards for on-demand NVMe reading (zero resident table allocation).
+pub struct NgramShardsFp8 {
+    pub files: Vec<std::path::PathBuf>,
+    pub shards: Vec<NgramShard>,
+    pub total_rows: i64,
+    pub width: i64,
+    pub uniform_rows: i64,
 }

@@ -3,7 +3,7 @@
 // one architecture at two sizes, so every kernel whose work depends on a
 // model size takes one of these structs as a template parameter: the sizes stay compile-time constants (loop bounds,
 // register arrays, shared memory, launch bounds, divisions), and the Q38 instantiation is the code from before the
-// parameterization (its SASS was compared against the old objects, see bench/qwen/README.md 2026-12-04).
+// parameterization (its SASS was compared against the old objects).
 // The extern "C" wrappers pick the instantiation of the loaded model through qwen_dispatch: the model variant is set once
 // at load (qwen_set_variant, from src/qwen/cfg.rs) and is process-wide (one model per engine process).
 // Sizes both models share (and the kernels keep as plain constants): 4 HC streams, GDN 16 q/k heads of 128 with a

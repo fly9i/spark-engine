@@ -679,6 +679,467 @@ __global__ __launch_bounds__(256) void gemm_kernel(const int64_t* __restrict__ t
     }
 }
 
+// vectorized combine_gate (float4; bitwise combine_gate_kernel)
+__global__ void combine_gate_v4_kernel(const float* __restrict__ y, const float* __restrict__ w, int topk, int H, const float* __restrict__ gl,
+                                       int64_t ldg, int gcol, const float* __restrict__ dd, int64_t ldd, float* __restrict__ out, int64_t ldo)
+{
+    const int r = blockIdx.x, d4 = blockIdx.y * 256 + threadIdx.x;
+    if (d4 * 4 >= H) return;
+    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int k = 0; k < topk; ++k)
+    {
+        const float wk = w[r * topk + k];
+        const float4 yv = *(const float4*) (y + (int64_t) (r * topk + k) * H + d4 * 4);
+        v.x += wk * yv.x; v.y += wk * yv.y; v.z += wk * yv.z; v.w += wk * yv.w;
+    }
+    const float sg = 1.0f / (1.0f + expf(-gl[(int64_t) r * ldg + gcol]));
+    const float4 dv = *(const float4*) (dd + (int64_t) r * ldd + d4 * 4);
+    *(float4*) (out + (int64_t) r * ldo + d4 * 4) = make_float4(v.x + sg * dv.x, v.y + sg * dv.y, v.z + sg * dv.z, v.w + sg * dv.w);
+}
+
+// A16 down GEMM (2 blocks/SM, 128 regs, 0 spills, XOR-swizzled 32KB smem; bitwise gemm_kernel<ACT_A16, false>)
+__global__ __launch_bounds__(256, 2) void down_a16_v2_kernel(
+    const int64_t* __restrict__ tab, int E, const int* __restrict__ gbase, int maxt, int topk,
+    const uint8_t* __restrict__ act, const float* __restrict__ sa, int K, int Nout, float* __restrict__ out)
+{
+    constexpr int WB = 128 * 64, AB = GT * 128;
+    extern __shared__ __align__(16) uint8_t gsm[];
+    __shared__ int srow[GT], spair[GT];
+    __shared__ float ssa[GT][17], ssw[16];
+    const GG g = gg_at((int*) gbase, E, maxt);
+    const int tile = blockIdx.y;
+    if (tile >= g.hdr[0]) return;
+    const int e = g.te[tile], p0 = g.tp[tile], cnt = g.cnt[e];
+    const int* pl = g.pl + g.off[e];
+    const int nv = min(GT, cnt - p0);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gq = lane >> 2, t = lane & 3;
+    const int mw = warp & 3, nw = warp >> 2;
+    const int n0 = blockIdx.x * 128, nkb = K / BLK, nks = K / 64;
+    const int64_t ldact = 4 * (int64_t) K;
+    if (tid < GT)
+    {
+        const int pp = tid < nv ? pl[p0 + tid] : -1;
+        spair[tid] = pp;
+        srow[tid] = pp;
+    }
+    const uint8_t* W0 = (const uint8_t*) tab[2 * E + e] + (int64_t) n0 * K;
+    const uint8_t* W1 = W0 + (int64_t) 64 * K;
+    const float* ws = (const float*) tab[5 * E + e] + (n0 / BLK) * nkb;
+    __syncthreads();
+    for (int i = tid; i < GT * nkb; i += 256)
+    {
+        const int c = i / nkb, kb = i % nkb, r = srow[c];
+        ssa[c][kb] = r >= 0 ? sa[(int64_t) r * nkb + kb] : 0.f;
+    }
+    if (tid < nkb) ssw[tid] = ws[tid];
+    __syncthreads();
+    auto swW = [](int row, int c) { return row * 64 + ((c ^ (row & 3)) << 4); };
+    auto swA = [](int row, int c) { return row * 128 + ((c ^ (row & 7)) << 4); };
+    uint8_t* sW_base = gsm;
+    uint8_t* sA_base = gsm + 2 * WB;
+    auto loadW = [&](int slot, int ks) {
+        uint8_t* sW = sW_base + slot * WB;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+        {
+            const int i = tid + j * 256, row = i >> 2, c = i & 3;
+            const uint8_t* src = (row < 64 ? W0 + (int64_t) row * K : W1 + (int64_t) (row - 64) * K) + ks * 64 + c * 16;
+            cpa16z(sW + swW(row, c), src, true);
+        }
+    };
+    auto loadA = [&](int slot, int ks, int pln) {
+        uint8_t* sA = sA_base + slot * AB;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+        {
+            const int i = tid + j * 256, tok = i >> 3, c = i & 7, r = srow[tok];
+            const uint8_t* src = r >= 0 ? act + (int64_t) r * ldact + (int64_t) pln * 2 * K + ks * 128 + c * 16 : act;
+            cpa16z(sA + swA(tok, c), src, r >= 0);
+        }
+    };
+    float p[2][4][4] = {}, acc[2][4][4] = {};
+    loadW(0, 0);
+    loadA(0, 0, 1);
+    asm volatile("cp.async.commit_group;\n" ::);
+    for (int ks = 0; ks < nks; ++ks)
+    {
+        const int ws_cur = ks & 1, ws_nxt = ws_cur ^ 1;
+        loadA(1, ks, 0);
+        if (ks + 1 < nks) loadW(ws_nxt, ks + 1);
+        asm volatile("cp.async.commit_group;\n" ::);
+        asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncthreads();
+        const uint8_t* sW = sW_base + ws_cur * WB;
+        auto do_plane = [&](const uint8_t* sA) {
+            #pragma unroll
+            for (int half = 0; half < 2; ++half)
+            {
+                uint4 xh[4];
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+                    xh[nt] = *(const uint4*) (sA + swA(nw * 32 + nt * 8 + gq, 2 * t + half));
+                #pragma unroll
+                for (int mt = 0; mt < 2; ++mt)
+                {
+                    const int r = mw * 32 + mt * 16 + gq;
+                    const uint2 w0 = *(const uint2*) (sW + swW(r, t) + half * 8);
+                    const uint2 w1 = *(const uint2*) (sW + swW(r + 8, t) + half * 8);
+                    const uint32_t w0a[2] = {w0.x, w0.y}, w1a[2] = {w1.x, w1.y};
+                    #pragma unroll
+                    for (int jj = 0; jj < 2; ++jj)
+                    {
+                        const uint32_t a0 = e4m3x2_h2(w0a[jj]), a2 = e4m3x2_h2(w0a[jj] >> 16);
+                        const uint32_t a1 = e4m3x2_h2(w1a[jj]), a3 = e4m3x2_h2(w1a[jj] >> 16);
+                        #pragma unroll
+                        for (int nt = 0; nt < 4; ++nt)
+                        {
+                            const uint32_t* xw = (const uint32_t*) &xh[nt];
+                            mma_f16_s(p[mt][nt], a0, a1, a2, a3, xw[2 * jj], xw[2 * jj + 1]);
+                        }
+                    }
+                }
+            }
+        };
+        do_plane(sA_base);
+        __syncthreads();
+        if (ks + 1 < nks) loadA(0, ks + 1, 1);
+        asm volatile("cp.async.commit_group;\n" ::);
+        asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncthreads();
+        do_plane(sA_base + AB);
+        __syncthreads();
+        if (ks & 1)
+        {
+            const int kb = ks >> 1;
+            const float sw = ssw[kb];
+            #pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+                {
+                    const int c0 = nw * 32 + nt * 8 + 2 * t;
+                    const float a0 = ssa[c0][kb] * sw, a1 = ssa[c0 + 1][kb] * sw;
+                    acc[mt][nt][0] += p[mt][nt][0] * a0; acc[mt][nt][1] += p[mt][nt][1] * a1;
+                    acc[mt][nt][2] += p[mt][nt][2] * a0; acc[mt][nt][3] += p[mt][nt][3] * a1;
+                    p[mt][nt][0] = p[mt][nt][1] = p[mt][nt][2] = p[mt][nt][3] = 0.f;
+                }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+    float* red = (float*) gsm;
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+        {
+            const int r = mw * 32 + mt * 16 + gq, c0 = nw * 32 + nt * 8 + 2 * t;
+            red[r * (GT + 1) + c0] = acc[mt][nt][0]; red[r * (GT + 1) + c0 + 1] = acc[mt][nt][1];
+            red[(r + 8) * (GT + 1) + c0] = acc[mt][nt][2]; red[(r + 8) * (GT + 1) + c0 + 1] = acc[mt][nt][3];
+        }
+    __syncthreads();
+    for (int i = tid; i < GT * 128; i += 256)
+    {
+        const int col = i >> 7, row = i & 127;
+        if (col >= nv) break;
+        out[(int64_t) spair[col] * Nout + n0 + row] = red[row * (GT + 1) + col];
+    }
+}
+
+// A16 up GEMM 64x64 (32 gate + 32 up, 2 blocks/SM, 104 regs, 0 spills, 24KB smem; bitwise gemm_kernel<ACT_A16, true>)
+__global__ __launch_bounds__(256, 2) void up_a16_64x64_kernel(
+    const int64_t* __restrict__ tab, int E, const int* __restrict__ gbase, int maxt, int topk,
+    const uint8_t* __restrict__ act, const float* __restrict__ sa, int K, int Nout, float* __restrict__ out)
+{
+    constexpr int WB = 64 * 64, AB = GT * 128;
+    extern __shared__ __align__(16) uint8_t gsm[];
+    __shared__ int srow[GT], spair[GT];
+    __shared__ float ssa[GT][17], ssw[2][16];
+    const GG g = gg_at((int*) gbase, E, maxt);
+    const int tile = blockIdx.y;
+    if (tile >= g.hdr[0]) return;
+    const int e = g.te[tile], p0 = g.tp[tile], cnt = g.cnt[e];
+    const int* pl = g.pl + g.off[e];
+    const int nv = min(GT, cnt - p0);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gq = lane >> 2, t = lane & 3;
+    const int mw = warp & 3, nw = warp >> 2;
+    const int n0 = blockIdx.x * 32, nkb = K / BLK, nks = K / 64;
+    const int64_t ldact = 4 * (int64_t) K;
+    if (tid < GT)
+    {
+        const int pp = tid < nv ? pl[p0 + tid] : -1;
+        spair[tid] = pp;
+        srow[tid] = pp < 0 ? -1 : pp / topk;
+    }
+    const uint8_t* W0 = (const uint8_t*) tab[e] + (int64_t) n0 * K;
+    const uint8_t* W1 = (const uint8_t*) tab[E + e] + (int64_t) n0 * K;
+    const float* ws0 = (const float*) tab[3 * E + e] + (n0 / BLK) * nkb;
+    const float* ws1 = (const float*) tab[4 * E + e] + (n0 / BLK) * nkb;
+    __syncthreads();
+    for (int i = tid; i < GT * nkb; i += 256)
+    {
+        const int c = i / nkb, kb = i % nkb, r = srow[c];
+        ssa[c][kb] = r >= 0 ? sa[(int64_t) r * nkb + kb] : 0.f;
+    }
+    if (tid < 2 * nkb) ssw[tid / nkb][tid % nkb] = (tid < nkb ? ws0 : ws1)[tid % nkb];
+    __syncthreads();
+    auto swW = [](int row, int c) { return row * 64 + ((c ^ (row & 3)) << 4); };
+    auto swA = [](int row, int c) { return row * 128 + ((c ^ (row & 7)) << 4); };
+    uint8_t* sW_base = gsm;
+    uint8_t* sA_base = gsm + 2 * WB;
+    auto loadW = [&](int slot, int ks) {
+        uint8_t* sW = sW_base + slot * WB;
+        const int row = tid >> 2, c = tid & 3;
+        const uint8_t* src = (row < 32 ? W0 + (int64_t) row * K : W1 + (int64_t) (row - 32) * K) + ks * 64 + c * 16;
+        cpa16z(sW + swW(row, c), src, true);
+    };
+    auto loadA = [&](int slot, int ks, int pln) {
+        uint8_t* sA = sA_base + slot * AB;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+        {
+            const int i = tid + j * 256, tok = i >> 3, c = i & 7, r = srow[tok];
+            const uint8_t* src = r >= 0 ? act + (int64_t) r * ldact + (int64_t) pln * 2 * K + ks * 128 + c * 16 : act;
+            cpa16z(sA + swA(tok, c), src, r >= 0);
+        }
+    };
+    float p[4][4] = {}, acc[4][4] = {}, tot[4][4] = {};
+    loadW(0, 0);
+    loadA(0, 0, 1);
+    asm volatile("cp.async.commit_group;\n" ::);
+    for (int ks = 0; ks < nks; ++ks)
+    {
+        const int ws_cur = ks & 1, ws_nxt = ws_cur ^ 1;
+        loadA(1, ks, 0);
+        if (ks + 1 < nks) loadW(ws_nxt, ks + 1);
+        asm volatile("cp.async.commit_group;\n" ::);
+        asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncthreads();
+        const uint8_t* sW = sW_base + ws_cur * WB;
+        const int r = mw * 16 + gq;
+        uint32_t h0[8], h1[8];
+        e4m3x16_h2(*(const uint4*) (sW + swW(r, t)), h0);
+        e4m3x16_h2(*(const uint4*) (sW + swW(r + 8, t)), h1);
+        auto do_plane = [&](const uint8_t* sA) {
+            uint4 xv[4][2];
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+            {
+                const int col = nw * 32 + nt * 8 + gq;
+                xv[nt][0] = *(const uint4*) (sA + swA(col, 2 * t));
+                xv[nt][1] = *(const uint4*) (sA + swA(col, 2 * t + 1));
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+                {
+                    const uint32_t* xw = (const uint32_t*) xv[nt];
+                    mma_f16_s(p[nt], h0[2 * j], h1[2 * j], h0[2 * j + 1], h1[2 * j + 1], xw[2 * j], xw[2 * j + 1]);
+                }
+        };
+        do_plane(sA_base);
+        __syncthreads();
+        if (ks + 1 < nks) loadA(0, ks + 1, 1);
+        asm volatile("cp.async.commit_group;\n" ::);
+        asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncthreads();
+        do_plane(sA_base + AB);
+        __syncthreads();
+        if (ks & 1)
+        {
+            const int kb = ks >> 1;
+            const float sw = ssw[mw >= 2 ? 1 : 0][kb];
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+            {
+                const int c0 = nw * 32 + nt * 8 + 2 * t;
+                const float a0 = ssa[c0][kb] * sw, a1 = ssa[c0 + 1][kb] * sw;
+                acc[nt][0] += p[nt][0] * a0; acc[nt][1] += p[nt][1] * a1;
+                acc[nt][2] += p[nt][2] * a0; acc[nt][3] += p[nt][3] * a1;
+                p[nt][0] = p[nt][1] = p[nt][2] = p[nt][3] = 0.f;
+            }
+            if ((kb & 3) == 3)
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) { tot[nt][c] = kb == 3 ? acc[nt][c] : tot[nt][c] + acc[nt][c]; acc[nt][c] = 0.f; }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+    float* red = (float*) gsm;
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
+    {
+        const int r = mw * 16 + gq, c0 = nw * 32 + nt * 8 + 2 * t;
+        red[r * (GT + 1) + c0] = tot[nt][0]; red[r * (GT + 1) + c0 + 1] = tot[nt][1];
+        red[(r + 8) * (GT + 1) + c0] = tot[nt][2]; red[(r + 8) * (GT + 1) + c0 + 1] = tot[nt][3];
+    }
+    __syncthreads();
+    for (int i = tid; i < GT * 32; i += 256)
+    {
+        const int col = i >> 5, row = i & 31;
+        if (col >= nv) break;
+        const float gs = red[row * (GT + 1) + col], us = red[(32 + row) * (GT + 1) + col];
+        out[(int64_t) spair[col] * Nout + n0 + row] = (gs / (1.0f + expf(-gs))) * us;
+    }
+}
+
+// L1 (opt-in QWEN4_FP8_MOE_NOTOT=1, default off): A16 up GEMM 128x64 without 512-k tot slice reduction
+// (only changes FP32 addition order of the 16 k-blocks; 2 blocks/SM, 128 regs, 32KB smem)
+__global__ __launch_bounds__(256, 2) void up_a16_notot_kernel(
+    const int64_t* __restrict__ tab, int E, const int* __restrict__ gbase, int maxt, int topk,
+    const uint8_t* __restrict__ act, const float* __restrict__ sa, int K, int Nout, float* __restrict__ out)
+{
+    constexpr int WB = 128 * 64, AB = GT * 128;
+    extern __shared__ __align__(16) uint8_t gsm[];
+    __shared__ int srow[GT], spair[GT];
+    __shared__ float ssa[GT][17], ssw[2][16];
+    const GG g = gg_at((int*) gbase, E, maxt);
+    const int tile = blockIdx.y;
+    if (tile >= g.hdr[0]) return;
+    const int e = g.te[tile], p0 = g.tp[tile], cnt = g.cnt[e];
+    const int* pl = g.pl + g.off[e];
+    const int nv = min(GT, cnt - p0);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gq = lane >> 2, t = lane & 3;
+    const int mw = warp & 3, nw = warp >> 2;
+    const int n0 = blockIdx.x * 64, nkb = K / BLK, nks = K / 64;
+    const int64_t ldact = 4 * (int64_t) K;
+    if (tid < GT)
+    {
+        const int pp = tid < nv ? pl[p0 + tid] : -1;
+        spair[tid] = pp;
+        srow[tid] = pp < 0 ? -1 : pp / topk;
+    }
+    const uint8_t* W0 = (const uint8_t*) tab[e] + (int64_t) n0 * K;
+    const uint8_t* W1 = (const uint8_t*) tab[E + e] + (int64_t) n0 * K;
+    const float* ws0 = (const float*) tab[3 * E + e] + (n0 / BLK) * nkb;
+    const float* ws1 = (const float*) tab[4 * E + e] + (n0 / BLK) * nkb;
+    __syncthreads();
+    for (int i = tid; i < GT * nkb; i += 256)
+    {
+        const int c = i / nkb, kb = i % nkb, r = srow[c];
+        ssa[c][kb] = r >= 0 ? sa[(int64_t) r * nkb + kb] : 0.f;
+    }
+    if (tid < 2 * nkb) ssw[tid / nkb][tid % nkb] = (tid < nkb ? ws0 : ws1)[tid % nkb];
+    __syncthreads();
+    auto swW = [](int row, int c) { return row * 64 + ((c ^ (row & 3)) << 4); };
+    auto swA = [](int row, int c) { return row * 128 + ((c ^ (row & 7)) << 4); };
+    uint8_t* sW_base = gsm;
+    uint8_t* sA_base = gsm + 2 * WB;
+    auto loadW = [&](int slot, int ks) {
+        uint8_t* sW = sW_base + slot * WB;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+        {
+            const int i = tid + j * 256, row = i >> 2, c = i & 3;
+            const uint8_t* src = (row < 64 ? W0 + (int64_t) row * K : W1 + (int64_t) (row - 64) * K) + ks * 64 + c * 16;
+            cpa16z(sW + swW(row, c), src, true);
+        }
+    };
+    auto loadA = [&](int slot, int ks, int pln) {
+        uint8_t* sA = sA_base + slot * AB;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+        {
+            const int i = tid + j * 256, tok = i >> 3, c = i & 7, r = srow[tok];
+            const uint8_t* src = r >= 0 ? act + (int64_t) r * ldact + (int64_t) pln * 2 * K + ks * 128 + c * 16 : act;
+            cpa16z(sA + swA(tok, c), src, r >= 0);
+        }
+    };
+    float p[2][4][4] = {}, acc[2][4][4] = {};
+    loadW(0, 0);
+    loadA(0, 0, 1);
+    asm volatile("cp.async.commit_group;\n" ::);
+    for (int ks = 0; ks < nks; ++ks)
+    {
+        const int ws_cur = ks & 1, ws_nxt = ws_cur ^ 1;
+        loadA(1, ks, 0);
+        if (ks + 1 < nks) loadW(ws_nxt, ks + 1);
+        asm volatile("cp.async.commit_group;\n" ::);
+        asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncthreads();
+        const uint8_t* sW = sW_base + ws_cur * WB;
+        auto do_plane = [&](const uint8_t* sA) {
+            #pragma unroll
+            for (int half = 0; half < 2; ++half)
+            {
+                uint4 xh[4];
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+                    xh[nt] = *(const uint4*) (sA + swA(nw * 32 + nt * 8 + gq, 2 * t + half));
+                #pragma unroll
+                for (int mt = 0; mt < 2; ++mt)
+                {
+                    const int r = mw * 32 + mt * 16 + gq;
+                    const uint2 w0 = *(const uint2*) (sW + swW(r, t) + half * 8);
+                    const uint2 w1 = *(const uint2*) (sW + swW(r + 8, t) + half * 8);
+                    const uint32_t w0a[2] = {w0.x, w0.y}, w1a[2] = {w1.x, w1.y};
+                    #pragma unroll
+                    for (int jj = 0; jj < 2; ++jj)
+                    {
+                        const uint32_t a0 = e4m3x2_h2(w0a[jj]), a2 = e4m3x2_h2(w0a[jj] >> 16);
+                        const uint32_t a1 = e4m3x2_h2(w1a[jj]), a3 = e4m3x2_h2(w1a[jj] >> 16);
+                        #pragma unroll
+                        for (int nt = 0; nt < 4; ++nt)
+                        {
+                            const uint32_t* xw = (const uint32_t*) &xh[nt];
+                            mma_f16_s(p[mt][nt], a0, a1, a2, a3, xw[2 * jj], xw[2 * jj + 1]);
+                        }
+                    }
+                }
+            }
+        };
+        do_plane(sA_base);
+        __syncthreads();
+        if (ks + 1 < nks) loadA(0, ks + 1, 1);
+        asm volatile("cp.async.commit_group;\n" ::);
+        asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncthreads();
+        do_plane(sA_base + AB);
+        __syncthreads();
+        if (ks & 1)
+        {
+            const int kb = ks >> 1;
+            #pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+            {
+                const float sw = ssw[mw >= 2 ? 1 : 0][kb];
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+                {
+                    const int c0 = nw * 32 + nt * 8 + 2 * t;
+                    const float a0 = ssa[c0][kb] * sw, a1 = ssa[c0 + 1][kb] * sw;
+                    acc[mt][nt][0] += p[mt][nt][0] * a0; acc[mt][nt][1] += p[mt][nt][1] * a1;
+                    acc[mt][nt][2] += p[mt][nt][2] * a0; acc[mt][nt][3] += p[mt][nt][3] * a1;
+                    p[mt][nt][0] = p[mt][nt][1] = p[mt][nt][2] = p[mt][nt][3] = 0.f;
+                }
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+    float* red = (float*) gsm;
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+        {
+            const int r = mw * 32 + mt * 16 + gq, c0 = nw * 32 + nt * 8 + 2 * t;
+            red[r * (GT + 1) + c0] = acc[mt][nt][0]; red[r * (GT + 1) + c0 + 1] = acc[mt][nt][1];
+            red[(r + 8) * (GT + 1) + c0] = acc[mt][nt][2]; red[(r + 8) * (GT + 1) + c0 + 1] = acc[mt][nt][3];
+        }
+    __syncthreads();
+    for (int i = tid; i < GT * 64; i += 256)
+    {
+        const int col = i >> 6, row = i & 63;
+        if (col >= nv) break;
+        const float gs = red[row * (GT + 1) + col], us = red[(64 + row) * (GT + 1) + col];
+        out[(int64_t) spair[col] * Nout + n0 + row] = (gs / (1.0f + expf(-gs))) * us;
+    }
+}
+
 struct GWs { int* grp; uint8_t* actx; float* sax; float* h; uint8_t* acth; float* sah; float* y; size_t bytes; };
 static GWs gcarve(void* base, int R, int topk, int E, int H, int I)
 {
@@ -714,6 +1175,36 @@ static int run_gemm(const float* x, int64_t ldx, int R, const int* idx, const fl
     gfill_kernel<<<(np + 255) / 256, 256, 0, st>>>(idx, np, g);
     const int64_t ldx_op = MODE == ACT_A8 ? H : 4 * H, ldh_op = MODE == ACT_A8 ? I : 4 * I;
     quant_kernel<MODE><<<dim3(R, (H + 511) / 512), 128, 0, st>>>(x, ldx, H, w.actx, ldx_op, w.sax);
+    const char* v1e = getenv("QWEN4_FP8_MOE_V1");
+    const bool use_v1 = v1e && v1e[0] == '1';
+    if constexpr (MODE == ACT_A16)
+    {
+        if (!use_v1)
+        {
+            constexpr int SM_DN = 128 * (GT + 1) * 4;
+            constexpr int SM_U64 = 2 * 64 * 64 + 2 * GT * 128;
+            static bool attr2 = false;
+            if (!attr2)
+            {
+                cudaFuncSetAttribute(down_a16_v2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SM_DN);
+                cudaFuncSetAttribute(up_a16_64x64_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SM_U64);
+                cudaFuncSetAttribute(up_a16_notot_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SM_DN);
+                attr2 = true;
+            }
+            const char* nte = getenv("QWEN4_FP8_MOE_NOTOT");
+            if (nte && nte[0] == '1')
+                up_a16_notot_kernel<<<dim3(I / 64, maxt), 256, SM_DN, st>>>(tab, E, w.grp, maxt, topk, w.actx, w.sax, H, I, w.h);
+            else
+                up_a16_64x64_kernel<<<dim3(I / 32, maxt), 256, SM_U64, st>>>(tab, E, w.grp, maxt, topk, w.actx, w.sax, H, I, w.h);
+            quant_kernel<MODE><<<dim3(np, (I + 511) / 512), 128, 0, st>>>(w.h, I, I, w.acth, ldh_op, w.sah);
+            down_a16_v2_kernel<<<dim3(H / 128, maxt), 256, SM_DN, st>>>(tab, E, w.grp, maxt, topk, w.acth, w.sah, I, H, w.y);
+            if (gl && (H & 3) == 0 && (lda & 3) == 0 && (ldo & 3) == 0 && (((uintptr_t) add & 15) == 0) && (((uintptr_t) out & 15) == 0))
+                combine_gate_v4_kernel<<<dim3(R, (H / 4 + 255) / 256), 256, 0, st>>>(w.y, wt, topk, H, gl, ldg, gcol, add, lda, out, ldo);
+            else if (gl) combine_gate_kernel<<<dim3(R, (H + 255) / 256), 256, 0, st>>>(w.y, wt, topk, H, gl, ldg, gcol, add, lda, out, ldo);
+            else combine_kernel<<<dim3(R, (H + 255) / 256), 256, 0, st>>>(w.y, wt, topk, H, add, lda, out, ldo);
+            return (int) cudaGetLastError();
+        }
+    }
     static bool attr = false;   // per instantiation
     if (!attr)
     {

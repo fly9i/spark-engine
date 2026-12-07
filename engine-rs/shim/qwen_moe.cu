@@ -83,6 +83,23 @@ __global__ void silu_mul_kernel(const float* __restrict__ g, const float* __rest
     const float sl = x / (1.0f + expf(-x));
     h[i] = sl * u[i];
 }
+// shared expert silu_mul writing directly as T BF16 planes [T, n] (bitwise silu_mul_kernel + spark_bf16_split)
+template <int T>
+__global__ void silu_mul_planes_kernel(const float* __restrict__ g, const float* __restrict__ u, __nv_bfloat16* __restrict__ planes, int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float x = g[i];
+    float rem = (x / (1.0f + expf(-x))) * u[i];
+    const int64_t plane = (int64_t) n;
+    #pragma unroll
+    for (int tt = 0; tt < T; ++tt)
+    {
+        const __nv_bfloat16 h = __float2bfloat16_rn(rem);
+        planes[tt * plane + i] = h;
+        rem = rem - __bfloat162float(h);
+    }
+}
 __global__ void gate_scale_kernel(const float* __restrict__ gl, int64_t ldg, int col, const float* __restrict__ d, float* __restrict__ out, int R, int N)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -117,6 +134,13 @@ int qwen_moe_route_ld(const void* logits, int64_t ld, int R, void* idx, void* w,
 int qwen_moe_silu_mul(const void* g, const void* u, void* h, int n, cudaStream_t st)
 {
     qmoe::silu_mul_kernel<<<(n + 255) / 256, 256, 0, st>>>((const float*) g, (const float*) u, (float*) h, n);
+    return (int) cudaGetLastError();
+}
+int qwen_moe_silu_mul_planes(const void* g, const void* u, void* planes, int n, int terms, cudaStream_t st)
+{
+    if (terms < 1 || terms > 2) return (int) cudaErrorInvalidValue;
+    if (terms == 1) qmoe::silu_mul_planes_kernel<1><<<(n + 255) / 256, 256, 0, st>>>((const float*) g, (const float*) u, (__nv_bfloat16*) planes, n);
+    else qmoe::silu_mul_planes_kernel<2><<<(n + 255) / 256, 256, 0, st>>>((const float*) g, (const float*) u, (__nv_bfloat16*) planes, n);
     return (int) cudaGetLastError();
 }
 int qwen_moe_gate_scale(const void* gl, int64_t ldg, int col, const void* d, void* out, int R, int N, cudaStream_t st)

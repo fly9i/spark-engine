@@ -158,6 +158,23 @@ pub fn qsa_attn(q: &Tensor, r: i64, pos0: &Tensor, sel: Option<(&Tensor, &Tensor
     ok(unsafe { qwen_qsa_attn(p(q), r as i32, p(pos0), sp, cp, ld, p(kc), p(ks), p(vc), p(vs), p(gate), p(ml), p(acc),
                               splits as i32, p(out), st()) }, "qsa_attn");
 }
+/// prefill QSA flash attention writing directly to `out_terms` BF16 planes [out_terms, R, HQ*D]
+/// (bitwise qsa_attn_flb + bf16_split; returns false if not applicable so caller falls back to qsa_attn).
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_attn_planes(q: &Tensor, r: i64, pos0: &Tensor, sel: Option<(&Tensor, &Tensor, i64)>, kc: &Tensor, vc: &Tensor,
+                       gate: &Tensor, planes: &Tensor, out_terms: i32) -> bool {
+    let Some(kvt) = kv_wide(kc) else { return false; };
+    if r <= 16 || kvt == 2 || out_terms < 1 || out_terms > 2 { return false; }
+    let Some((tq, tp)) = attn_terms(kvt) else { return false; };
+    let (sp, cp, ld) = sel.map_or((std::ptr::null_mut(), std::ptr::null_mut(), 0), |(s, c, l)| (p(s), p(c), l as i32));
+    extern "C" { fn qwen_qsa_attn_flb_p(q: *const c_void, r: i32, pos0: *const c_void, sel: *const c_void, cnt: *const c_void, sel_ld: i32,
+                                        kc: *const c_void, vc: *const c_void, gate: *const c_void, planes: *mut c_void, tq: i32, tp: i32,
+                                        kvt: i32, out_terms: i32, st: St) -> i32; }
+    let rc = unsafe { qwen_qsa_attn_flb_p(p(q), r as i32, p(pos0), sp, cp, ld, p(kc), p(vc), p(gate), p(planes), tq, tp, kvt, out_terms, st()) };
+    if rc == -2 { return false; }
+    ok(rc, "qsa_attn_flb_p");
+    true
+}
 pub fn moe_route(logits: &Tensor, r: i64, idx: &Tensor, w: &Tensor) {
     ok(unsafe { qwen_moe_route(p(logits), r as i32, p(idx), p(w), st()) }, "moe_route");
 }
@@ -254,6 +271,11 @@ pub fn moe_silu_mul(g: &Tensor, u: &Tensor, h: &Tensor) {
     extern "C" { fn qwen_moe_silu_mul(g: *const c_void, u: *const c_void, h: *mut c_void, n: i32, st: St) -> i32; }
     ok(unsafe { qwen_moe_silu_mul(p(g), p(u), p(h), g.numel() as i32, st()) }, "moe_silu_mul");
 }
+/// shared expert silu(g)*u writing directly to `terms` BF16 planes [terms, n] (bitwise moe_silu_mul + bf16_split).
+pub fn moe_silu_mul_planes(g: &Tensor, u: &Tensor, planes: &Tensor, terms: i32) {
+    extern "C" { fn qwen_moe_silu_mul_planes(g: *const c_void, u: *const c_void, planes: *mut c_void, n: i32, terms: i32, st: St) -> i32; }
+    ok(unsafe { qwen_moe_silu_mul_planes(p(g), p(u), p(planes), g.numel() as i32, terms, st()) }, "moe_silu_mul_planes");
+}
 pub fn moe_gate_scale(gl: &Tensor, col: i64, d: &Tensor, out: &Tensor) {
     extern "C" { fn qwen_moe_gate_scale(gl: *const c_void, ldg: i64, col: i32, d: *const c_void, out: *mut c_void, r: i32, n: i32, st: St) -> i32; }
     ok(unsafe { qwen_moe_gate_scale(p(gl), gl.stride()[0], col as i32, p(d), p(out), d.size()[0] as i32, d.size()[1] as i32, st()) }, "moe_gate_scale");
@@ -309,6 +331,35 @@ pub fn gdn_conv_commit_h(part: &Tensor, svh: &Tensor, sg: &Segs) {
 /// gdn_conv_h with the recurrence's prep fused (q / k normalized into ws, decay / beta too; y gets v only), then
 /// gdn_recur_segs_zq on the same ws: prefill chunks (> 16 rows) only, bitwise equal to conv + prep.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_conv_prep_segs(x: &Tensor, sg: &Segs, w: &Tensor, y: &Tensor, ab: &Tensor, a_log: &Tensor, dt_bias: &Tensor, ws: &Tensor) {
+    extern "C" { fn qwen_gdn_conv_prep_segs(x: *const c_void, ldx: i64, nseg: i32, r0: *const i32, t: *const i32, s: *const *mut c_void,
+                                            w: *const c_void, y: *mut c_void, ab: *const c_void, ldab: i64, a_log: *const c_void,
+                                            dt_bias: *const c_void, ws: *mut c_void, st: St) -> i32; }
+    ok(unsafe { qwen_gdn_conv_prep_segs(p(x), x.stride()[0], sg.n(), sg.r0.as_ptr(), sg.t.as_ptr(), sg.s.as_ptr(), p(w), p(y),
+                                        p(ab), ab.stride()[0], p(a_log), p(dt_bias), p(ws), st()) }, "gdn_conv_prep_segs");
+}
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_recur_segs_q(y: &Tensor, ab: &Tensor, z: &Tensor, a_log: &Tensor, dt_bias: &Tensor, norm: &Tensor, sg: &Segs,
+                        out: &Tensor, write: bool, ws: &Tensor) {
+    extern "C" { fn qwen_gdn_recur_segs_q(y: *const c_void, ab: *const c_void, ldab: i64, z: *const c_void, ldz: i64, a_log: *const c_void,
+                                          dt_bias: *const c_void, norm_w: *const c_void, nseg: i32, r0: *const i32, t: *const i32,
+                                          s: *const *mut c_void, out: *mut c_void, write: i32, ws: *mut c_void, st: St) -> i32; }
+    ok(unsafe { qwen_gdn_recur_segs_q(p(y), p(ab), ab.stride()[0], p(z), z.stride()[0], p(a_log), p(dt_bias), p(norm), sg.n(),
+                                      sg.r0.as_ptr(), sg.t.as_ptr(), sg.s.as_ptr(), p(out), write as i32, p(ws), st()) }, "gdn_recur_segs_q");
+}
+/// gdn_recur_segs_q with onorm writing directly to `terms` BF16 planes [terms, R, NV*D] (bitwise gdn_recur_segs_q + bf16_split).
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_recur_segs_qp(y: &Tensor, ab: &Tensor, z: &Tensor, a_log: &Tensor, dt_bias: &Tensor, norm: &Tensor, sg: &Segs,
+                         out_tmp: &Tensor, out_planes: &Tensor, terms: i32, write: bool, ws: &Tensor) {
+    extern "C" { fn qwen_gdn_recur_segs_qp(y: *const c_void, ab: *const c_void, ldab: i64, z: *const c_void, ldz: i64, a_log: *const c_void,
+                                           dt_bias: *const c_void, norm: *const c_void, nseg: i32, r0: *const i32, t: *const i32,
+                                           s: *const *mut c_void, out_tmp: *mut c_void, out_planes: *mut c_void, terms: i32,
+                                           write: i32, ws: *mut c_void, st: St) -> i32; }
+    ok(unsafe { qwen_gdn_recur_segs_qp(p(y), p(ab), ab.stride()[0], p(z), z.stride()[0], p(a_log), p(dt_bias), p(norm), sg.n(),
+                                       sg.r0.as_ptr(), sg.t.as_ptr(), sg.s.as_ptr(), p(out_tmp), p(out_planes), terms, write as i32, p(ws), st()) },
+       "gdn_recur_segs_qp");
+}
 pub fn gdn_conv_hq(part: &Tensor, svh: &Tensor, sg: &Segs, w: &Tensor, y: &Tensor, ab: &Tensor, a_log: &Tensor, dt_bias: &Tensor, ws: &Tensor) {
     extern "C" { fn qwen_gdn_conv_hq(part: *const c_void, ldp: i64, svh: *const c_void, nseg: i32, r0: *const i32, t: *const i32, state: *const *mut c_void,
                                      w: *const c_void, y: *mut c_void, ab: *const c_void, ldab: i64, a_log: *const c_void, dt_bias: *const c_void,
@@ -357,6 +408,11 @@ pub fn f16_gemv(x: &Tensor, m: i64, w: &Tensor, k: i64, n: i64, y: &Tensor, ws: 
 pub fn hc_norm(x: &Tensor, r: i64, w1: &Tensor, n: &Tensor) { ok(unsafe { qwen_hc_norm(p(x), r as i32, p(w1), p(n), st()) }, "hc_norm"); }
 pub fn hc_mid2(d: &Tensor, t: &Tensor, post: Option<&Tensor>, r: i64, inject: bool) {
     ok(unsafe { qwen_hc_mid2(p(d), d.stride()[0] as i32, p(t), opt(post), r as i32, inject as i32, st()) }, "hc_mid2");
+}
+/// hc_mid2 writing t directly as `terms` BF16 planes [terms, R, rk] (bitwise hc_mid2 + bf16_split).
+pub fn hc_mid2_planes(d: &Tensor, planes: &Tensor, post: Option<&Tensor>, r: i64, inject: bool, terms: i32) {
+    extern "C" { fn qwen_hc_mid2_planes(d: *const c_void, ldd: i32, planes: *mut c_void, post: *mut c_void, r: i32, inject: i32, terms: i32, st: St) -> i32; }
+    ok(unsafe { qwen_hc_mid2_planes(p(d), d.stride()[0] as i32, p(planes), opt(post), r as i32, inject as i32, terms, st()) }, "hc_mid2_planes");
 }
 pub fn hc_mix2(g: &Tensor, n: &Tensor, mixed: &Tensor, r: i64) { ok(unsafe { qwen_hc_mix2(p(g), p(n), p(mixed), r as i32, st()) }, "hc_mix2"); }
 pub fn hc_norm_h(x: &Tensor, r: i64, w1: &Tensor, n: &Tensor, scale: &Tensor) {
@@ -518,6 +574,15 @@ pub fn bf16_gemm_hcmix(planes: &Tensor, r: i64, k: i64, up: &Tensor, d: i64, x: 
     ok(unsafe { spark_bf16_gemm_hcmix(p(planes), r as i32, k as i32, p(up), d as i32, p(x), p(scale), p(w1), p(mixed), mixed.stride()[0], terms, st()) },
        "bf16_gemm_hcmix");
 }
+/// bf16_gemm_hcmix writing mixed directly as `out_terms` BF16 planes [out_terms, R, D] (bitwise bf16_gemm_hcmix + bf16_split).
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_gemm_hcmix_planes(planes: &Tensor, r: i64, k: i64, up: &Tensor, d: i64, x: &Tensor, scale: &Tensor, w1: &Tensor,
+                              out_planes: &Tensor, terms: i32, out_terms: i32) {
+    extern "C" { fn spark_bf16_gemm_hcmix_planes(planes: *const c_void, m: i32, k: i32, up: *const c_void, d: i32, x: *const c_void,
+                                                 sc: *const c_void, w1: *const c_void, out_planes: *mut c_void, terms: i32, out_terms: i32, st: St) -> i32; }
+    ok(unsafe { spark_bf16_gemm_hcmix_planes(p(planes), r as i32, k as i32, p(up), d as i32, p(x), p(scale), p(w1), p(out_planes), terms, out_terms, st()) },
+       "bf16_gemm_hcmix_planes");
+}
 /// Decode rows, BF16 HC (M5b): down GEMV on n [R, K] with qwen_hc_mid2 in its slice sum -> t [R, rk], post [R, 4] (bitwise GEMV + mid2).
 #[allow(clippy::too_many_arguments)]
 pub fn bf16_hc_down(n: &Tensor, r: i64, w: &Tensor, nrows: i64, k: i64, rk: i64, t: &Tensor, post: Option<&Tensor>, cnt: &Tensor) {
@@ -598,6 +663,11 @@ pub fn ple_fp8_gather(ctx: &Tensor, table: &Tensor, mult: &[i64; 3], size: &[i64
                                         scale: f32, emb: *mut c_void, r: i32, st: St) -> i32; }
     assert!(size.len() == 16 && off.len() == 16);
     ok(unsafe { qwen_ple_fp8_gather(p(ctx), p(table), mult.as_ptr(), size.as_ptr(), off.as_ptr(), hpn as i32, scale, p(emb), r as i32, st()) }, "ple_fp8_gather");
+}
+/// (QWEN4_PLE_NVME=1): decode host-gathered FP8 bytes packed [R, D] uint8 -> emb [R, D] fp32 (bitwise ple_fp8_gather).
+pub fn ple_fp8_decode(packed: &Tensor, scale: f32, emb: &Tensor, r: i64) {
+    extern "C" { fn qwen_ple_fp8_decode(packed: *const c_void, scale: f32, emb: *mut c_void, r: i32, st: St) -> i32; }
+    ok(unsafe { qwen_ple_fp8_decode(p(packed), scale, p(emb), r as i32, st()) }, "ple_fp8_decode");
 }
 
 // ---- M9 stage C: Qwen4 HC with EXL3 down / up (shim/qwen_hcx.cu), decode / verify rows (R <= 64) ----

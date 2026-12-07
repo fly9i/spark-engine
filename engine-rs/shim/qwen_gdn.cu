@@ -378,6 +378,78 @@ __global__ __launch_bounds__(128) void conv_h_kernel(const half* __restrict__ pa
         }
     }
 }
+// fused conv + prep for BF16/FP32 prefill (Qwen4): reads qkv (float4), writes normalized q/k to qk,
+// decay/beta to db, and only v channels (blk >= 32) to y (bitwise equal to conv_kernel + prep_kernel).
+template <class M>
+__global__ __launch_bounds__(128) void conv_prep_f32_kernel(
+    const float* __restrict__ x, int64_t ldx, const Segs sg, const __nv_bfloat16* __restrict__ w, float* __restrict__ y,
+    const float* __restrict__ ab, int64_t ldab, const __nv_bfloat16* __restrict__ A_log,
+    const __nv_bfloat16* __restrict__ dt_bias, float* __restrict__ qk, float* __restrict__ db)
+{
+    constexpr int C = G<M>::C, NV = G<M>::NV, GQ = G<M>::GQ;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, blk = blockIdx.x * 4 + warp;
+    const int g = blockIdx.y, T = pick(sg.T, g), ta = blockIdx.z * CONV_RT;
+    if (ta >= T) return;
+    const int64_t row0 = pick(sg.r0, g);
+    x += row0 * ldx;
+    y += row0 * C;
+    const float* state = pick(sg.S, g);
+    float w0[4], w1[4], w2[4], w3[4], h0[4], h1[4], h2[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+    {
+        const int c = blk * 128 + lane * 4 + i;
+        w0[i] = __bfloat162float(w[c * 4 + 0]); w1[i] = __bfloat162float(w[c * 4 + 1]);
+        w2[i] = __bfloat162float(w[c * 4 + 2]); w3[i] = __bfloat162float(w[c * 4 + 3]);
+    }
+    auto in = [&](int t, float* v) {
+        if (t >= 0)
+        {
+            const float4 f4 = *(const float4*) (x + (int64_t) t * ldx + blk * 128 + lane * 4);
+            v[0] = f4.x; v[1] = f4.y; v[2] = f4.z; v[3] = f4.w;
+        }
+        else
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = state[(blk * 128 + lane * 4 + i) * 3 + 3 + t];
+    };
+    in(ta - 3, h0); in(ta - 2, h1); in(ta - 1, h2);
+    for (int t = ta; t < min(T, ta + CONV_RT); ++t)
+    {
+        float cur[4], o[4];
+        in(t, cur);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            float sv = w0[i] * h0[i] + w1[i] * h1[i] + w2[i] * h2[i] + w3[i] * cur[i];
+            o[i] = sv / (1.0f + __expf(-sv));
+            h0[i] = h1[i]; h1[i] = h2[i]; h2[i] = cur[i];
+        }
+        if (blk >= 32)
+        {
+            *(float4*) (y + (int64_t) t * C + blk * 128 + lane * 4) = make_float4(o[0], o[1], o[2], o[3]);
+            continue;
+        }
+        const bool isk = blk >= 16;
+        const int kh = blk & 15;
+        const int64_t row = row0 + t;
+        float sq[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) sq[i] = o[i] * o[i];
+        const float nrm = sum128_l4(sq);
+        const float inv = rsqrtf(nrm + 1e-6f);
+        float out4[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) out4[i] = isk ? o[i] * inv : o[i] * inv * 0.08838834764831845f;
+        *(float4*) (qk + (row * 16 + kh) * 2 * D + (isk ? D : 0) + lane * 4) = make_float4(out4[0], out4[1], out4[2], out4[3]);
+        if (isk && lane < GQ)
+        {
+            const int j = kh * GQ + lane;
+            float gg = -__expf(__bfloat162float(A_log[j])) * softplus(ab[row * ldab + j] + __bfloat162float(dt_bias[j]));
+            db[(row * NV + j) * 2] = __expf(gg);
+            db[(row * NV + j) * 2 + 1] = 1.0f / (1.0f + __expf(-ab[row * ldab + NV + j]));
+        }
+    }
+}
 // conv_commit_kernel (all rows) on the unfinished part: state <- last 3 of (state ++ finished rows)
 __global__ __launch_bounds__(128) void conv_commit_h_kernel(const half* __restrict__ part, int64_t ldp, const half* __restrict__ svh, const Segs sg)
 {
@@ -600,6 +672,94 @@ __global__ __launch_bounds__(32) void rows4_kernel(const float* __restrict__ y, 
         for (int k = 0; k < CPL; ++k) Sj[k * LPR] = s[k];
 }
 
+// multi-warp 2-vhead batched rows4 for Q4 (GQ == 2): 4 warps/block share one sq/sk buffer across both v-heads
+// of a k-head, batching BT=16 tokens per sync (bitwise equal to rows4_kernel).
+template <class M, int NW = 4, int BT = 16>
+__global__ __launch_bounds__(NW * 32) void rows4_2vh_kernel(
+    const float* __restrict__ y, const float* __restrict__ qk, const float* __restrict__ db,
+    const Segs sg, const int* __restrict__ nd, float* __restrict__ out, int write_state)
+{
+    constexpr int C = G<M>::C, NV = G<M>::NV, GQ = G<M>::GQ;
+    static_assert(GQ == 2, "2-vhead sharing for GQ == 2");
+    constexpr int PS = CPL + 4;
+    constexpr int RPW = 32 / LPR;           // 8 rows/warp
+    constexpr int WPV = NW / 2;             // 2 warps per v-head
+    constexpr int RPV = WPV * RPW;          // 16 rows per v-head per block
+    __shared__ __align__(16) float sq[BT][LPR * PS], sk[BT][LPR * PS];
+    __shared__ float sdb[BT][2][2];
+    __shared__ float sv[BT][2][RPV];
+    const int kh = blockIdx.x, g = blockIdx.z, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int T = seg_rows(sg, nd, g);
+    if (T <= 0) return;
+    const int64_t r0 = pick(sg.r0, g);
+    const int vh = warp / WPV, j = kh * 2 + vh, wloc = warp % WPV;
+    const int i_loc = wloc * RPW + lane / LPR, i = blockIdx.y * RPV + i_loc, part = lane % LPR;
+    float* Sj = pick(sg.S, g) + ((int64_t) j * D + i) * D + part;
+    float s[CPL];
+    #pragma unroll
+    for (int k = 0; k < CPL; ++k) s[k] = Sj[k * LPR];
+
+    for (int tb = 0; tb < T; tb += BT)
+    {
+        const int n = min(BT, T - tb);
+        for (int b = warp; b < n; b += NW)
+        {
+            const int64_t row = r0 + tb + b;
+            const float* src = qk + (row * 16 + kh) * 2 * D;
+            const float4 q4 = *(const float4*) (src + lane * 4);
+            const float4 k4 = *(const float4*) (src + D + lane * 4);
+            sq[b][0 * PS + lane] = q4.x; sq[b][1 * PS + lane] = q4.y; sq[b][2 * PS + lane] = q4.z; sq[b][3 * PS + lane] = q4.w;
+            sk[b][0 * PS + lane] = k4.x; sk[b][1 * PS + lane] = k4.y; sk[b][2 * PS + lane] = k4.z; sk[b][3 * PS + lane] = k4.w;
+            if (lane < 2)
+            {
+                const float2 d2 = *(const float2*) (db + (row * NV + kh * 2 + lane) * 2);
+                sdb[b][lane][0] = d2.x; sdb[b][lane][1] = d2.y;
+            }
+            for (int r = lane; r < 2 * RPV; r += 32)
+            {
+                const int vv = r / RPV, rr = r % RPV;
+                sv[b][vv][rr] = y[row * C + 4096 + (kh * 2 + vv) * D + blockIdx.y * RPV + rr];
+            }
+        }
+        __syncthreads();
+        for (int b = 0; b < n; ++b)
+        {
+            const int64_t row = r0 + tb + b;
+            const float decay = sdb[b][vh][0], beta = sdb[b][vh][1], v = sv[b][vh][i_loc];
+            const float* skp = sk[b] + part * PS;
+            const float* sqp = sq[b] + part * PS;
+            float kv = 0.0f;
+            #pragma unroll
+            for (int kk = 0; kk < CPL; kk += 4)
+            {
+                const float4 k4 = *(const float4*) (skp + kk);
+                const float ka[4] = {k4.x, k4.y, k4.z, k4.w};
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) { s[kk + u] *= decay; kv += s[kk + u] * ka[u]; }
+            }
+            #pragma unroll
+            for (int m = 1; m < LPR; m <<= 1) kv += __shfl_xor_sync(0xffffffffu, kv, m);
+            const float vp = beta * (v - kv);
+            float o = 0.0f;
+            #pragma unroll
+            for (int kk = 0; kk < CPL; kk += 4)
+            {
+                const float4 k4 = *(const float4*) (skp + kk), q4 = *(const float4*) (sqp + kk);
+                const float ka[4] = {k4.x, k4.y, k4.z, k4.w}, qa[4] = {q4.x, q4.y, q4.z, q4.w};
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) { s[kk + u] += vp * ka[u]; o += s[kk + u] * qa[u]; }
+            }
+            #pragma unroll
+            for (int m = 1; m < LPR; m <<= 1) o += __shfl_xor_sync(0xffffffffu, o, m);
+            if (out && part == 0) out[row * (NV * D) + j * D + i] = o;
+        }
+        __syncthreads();
+    }
+    if (write_state)
+        #pragma unroll
+        for (int k = 0; k < CPL; ++k) Sj[k * LPR] = s[k];
+}
+
 template <class M>
 __global__ __launch_bounds__(128) void onorm_kernel(float* __restrict__ out, const float* __restrict__ z, int64_t ldz,
                                                     const __nv_bfloat16* __restrict__ norm_w)
@@ -614,6 +774,28 @@ __global__ __launch_bounds__(128) void onorm_kernel(float* __restrict__ out, con
     o[i] = ov * rsqrtf(ms + 1e-6f) * __bfloat162float(norm_w[i]) / (1.0f + __expf(-zz));
 }
 
+// onorm fused with BF16 T-plane split (avoids writing normalized FP32 out + split_kernel for g.o; bitwise)
+template <class M, int T>
+__global__ __launch_bounds__(128) void onorm_planes_kernel(const float* __restrict__ out, const float* __restrict__ z, int64_t ldz,
+                                                           const __nv_bfloat16* __restrict__ norm_w, __nv_bfloat16* __restrict__ planes, int R)
+{
+    constexpr int NV = G<M>::NV;
+    __shared__ float red[4];
+    const int t = blockIdx.x, j = blockIdx.y, i = threadIdx.x;
+    const int64_t idx = (int64_t) t * (NV * D) + j * D + i;
+    const float ov = out[idx];
+    const float ms = block_sum128(ov * ov, red) * (1.0f / D);
+    const float zz = z[(int64_t) t * ldz + j * D + i];
+    float r = ov * rsqrtf(ms + 1e-6f) * __bfloat162float(norm_w[i]) / (1.0f + __expf(-zz));
+    const int64_t plane = (int64_t) R * (NV * D);
+    #pragma unroll
+    for (int tt = 0; tt < T; ++tt)
+    {
+        const __nv_bfloat16 h = __float2bfloat16_rn(r);
+        planes[tt * plane + idx] = h;
+        r = r - __bfloat162float(h);
+    }
+}
 }  // namespace qgdn
 
 static qgdn::Segs one(void* S, int T) { qgdn::Segs sg{}; sg.n = 1; sg.r0[0] = 0; sg.T[0] = T; sg.S[0] = (float*) S; return sg; }
@@ -751,6 +933,30 @@ int qwen_gdn_conv_hq(const void* part, int64_t ldp, const void* svh, int nseg, c
         return (int) cudaGetLastError();
     });
 }
+// fused conv + prep for BF16/FP32 prefill (fills ws = qk | db, writes only v to y; bitwise conv_segs + prep)
+int qwen_gdn_conv_prep_segs(const void* x, int64_t ldx, int nseg, const int* r0, const int* T, void* const* state,
+                            const void* w, void* y, const void* ab, int64_t ldab, const void* A_log, const void* dt_bias,
+                            void* ws, cudaStream_t st)
+{
+    qgdn::Segs sg;
+    if (segs(sg, nseg, r0, T, state)) return -1;
+    if (ldx & 3) return -2;
+    int tmax = 0, R = 0;
+    for (int g = 0; g < nseg; ++g)
+    {
+        if (T[g] > tmax) tmax = T[g];
+        if (r0[g] + T[g] > R) R = r0[g] + T[g];
+    }
+    float* qk = (float*) ws;
+    float* db = qk + (size_t) R * 16 * 2 * qgdn::D;
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        qgdn::conv_prep_f32_kernel<M><<<dim3(qgdn::G<M>::C / 512, nseg, (tmax + qgdn::CONV_RT - 1) / qgdn::CONV_RT), 128, 0, st>>>(
+            (const float*) x, ldx, sg, (const __nv_bfloat16*) w, (float*) y, (const float*) ab, ldab,
+            (const __nv_bfloat16*) A_log, (const __nv_bfloat16*) dt_bias, qk, db);
+        return (int) cudaGetLastError();
+    });
+}
 int qwen_gdn_conv_commit_h(const void* part, int64_t ldp, const void* svh, int nseg, const int* r0, const int* T, void* const* state, cudaStream_t st)
 {
     qgdn::Segs sg;
@@ -819,6 +1025,13 @@ int qwen_gdn_recur_segs_z(const void* y, const void* ab, int64_t ldab, const voi
     return recur_segs_impl(y, ab, ldab, z, ldz, z_svh, A_log, dt_bias, norm_w, nseg, r0, T, S, nd, out, write_state, ws, 0, st);
 }
 // as qwen_gdn_recur_segs_z after qwen_gdn_conv_hq filled ws (prefill chunks only; no prep launch)
+// as qwen_gdn_recur_segs after qwen_gdn_conv_prep_segs filled ws (prefill chunks only; no prep launch)
+int qwen_gdn_recur_segs_q(const void* y, const void* ab, int64_t ldab, const void* z, int64_t ldz, const void* A_log,
+                          const void* dt_bias, const void* norm_w, int nseg, const int* r0, const int* T, void* const* S,
+                          void* out, int write_state, void* ws, cudaStream_t st)
+{
+    return recur_segs_impl(y, ab, ldab, z, ldz, nullptr, A_log, dt_bias, norm_w, nseg, r0, T, S, nullptr, out, write_state, ws, 1, st);
+}
 int qwen_gdn_recur_segs_zq(const void* y, const void* ab, int64_t ldab, const void* z, int64_t ldz, const void* z_svh, const void* A_log,
                            const void* dt_bias, const void* norm_w, int nseg, const int* r0, const int* T, void* const* S,
                            void* out, int write_state, void* ws, cudaStream_t st)
@@ -871,8 +1084,18 @@ static int recur_segs_impl(const void* y, const void* ab, int64_t ldab, const vo
             qgdn::prep_kernel<M><<<dim3(R, 16), 128, 0, st>>>((const float*) y, (const float*) ab, ldab,
                 (const __nv_bfloat16*) A_log, (const __nv_bfloat16*) dt_bias, qk, db);
         const char* r1 = getenv("QWEN_GDN_ROWS1");
+        const char* rv1 = getenv("QWEN4_GDN_ROWS_V1");
         if (r1 && *r1 == '1')
             qgdn::rows_kernel<M><<<dim3(NV, qgdn::D / 32, nseg), 32, 0, st>>>((const float*) y, qk, db, sg, nd, (float*) out, write_state);
+        else if constexpr (qgdn::G<M>::GQ == 2)
+        {
+            if (rv1 && *rv1 == '1')
+                qgdn::rows4_kernel<M><<<dim3(NV, qgdn::D * qgdn::LPR / 32, nseg), 32, 0, st>>>((const float*) y, qk, db, sg, nd, (float*) out,
+                                                                                              write_state);
+            else
+                qgdn::rows4_2vh_kernel<M, 4, 16><<<dim3(16, qgdn::D / 16, nseg), 128, 0, st>>>((const float*) y, qk, db, sg, nd, (float*) out,
+                                                                                              write_state);
+        }
         else
             qgdn::rows4_kernel<M><<<dim3(NV, qgdn::D * qgdn::LPR / 32, nseg), 32, 0, st>>>((const float*) y, qk, db, sg, nd, (float*) out,
                                                                                           write_state);
@@ -884,4 +1107,40 @@ static int recur_segs_impl(const void* y, const void* ab, int64_t ldab, const vo
     });
 }
 
+
+// prefill recurrence (after conv_prep_segs filled ws) with onorm writing T BF16 planes directly for g.o
+int qwen_gdn_recur_segs_qp(const void* y, const void* ab, int64_t ldab, const void* z, int64_t ldz, const void* A_log,
+                           const void* dt_bias, const void* norm_w, int nseg, const int* r0, const int* T, void* const* S,
+                           void* out_tmp, void* out_planes, int terms, int write_state, void* ws, cudaStream_t st)
+{
+    if (terms < 1 || terms > 2) return -4;
+    qgdn::Segs sg;
+    if (segs(sg, nseg, r0, T, S)) return -1;
+    int R = 0;
+    for (int g = 0; g < nseg; ++g) R = r0[g] + T[g] > R ? r0[g] + T[g] : R;
+    float* qk = (float*) ws;
+    float* db = qk + (size_t) R * 16 * 2 * qgdn::D;
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        constexpr int NV = qgdn::G<M>::NV;
+        const char* r1 = getenv("QWEN_GDN_ROWS1");
+        const char* rv1 = getenv("QWEN4_GDN_ROWS_V1");
+        if (r1 && *r1 == '1')
+            qgdn::rows_kernel<M><<<dim3(NV, qgdn::D / 32, nseg), 32, 0, st>>>((const float*) y, qk, db, sg, nullptr, (float*) out_tmp, write_state);
+        else if constexpr (qgdn::G<M>::GQ == 2)
+        {
+            if (rv1 && *rv1 == '1')
+                qgdn::rows4_kernel<M><<<dim3(NV, qgdn::D * qgdn::LPR / 32, nseg), 32, 0, st>>>((const float*) y, qk, db, sg, nullptr, (float*) out_tmp, write_state);
+            else
+                qgdn::rows4_2vh_kernel<M, 4, 16><<<dim3(16, qgdn::D / 16, nseg), 128, 0, st>>>((const float*) y, qk, db, sg, nullptr, (float*) out_tmp, write_state);
+        }
+        else
+            qgdn::rows4_kernel<M><<<dim3(NV, qgdn::D * qgdn::LPR / 32, nseg), 32, 0, st>>>((const float*) y, qk, db, sg, nullptr, (float*) out_tmp, write_state);
+        if (terms == 1)
+            qgdn::onorm_planes_kernel<M, 1><<<dim3(R, NV), 128, 0, st>>>((const float*) out_tmp, (const float*) z, ldz, (const __nv_bfloat16*) norm_w, (__nv_bfloat16*) out_planes, R);
+        else
+            qgdn::onorm_planes_kernel<M, 2><<<dim3(R, NV), 128, 0, st>>>((const float*) out_tmp, (const float*) z, ldz, (const __nv_bfloat16*) norm_w, (__nv_bfloat16*) out_planes, R);
+        return (int) cudaGetLastError();
+    });
+}
 }

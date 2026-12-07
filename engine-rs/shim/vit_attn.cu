@@ -7,7 +7,7 @@
 // [g][heads][np][HDP] halves per (tensor, hi / lo) (np = n rounded up to 64, HDP = hd rounded up to 16; the padding is zero).
 // Every product is formed as lo*hi + hi*lo + hi*hi on the fp16 MMA (m16n8k16, fp32 accumulate), S = Q K^T and O = P V with P,
 // the fp32 softmax weights in [0, 1], split the same way in registers. The dropped lo*lo term is 2^-22 relative: the result
-// matches an fp32 SIMT attention to ~1e-6 (bench/qwen4/m7/test_vit_attn.py).
+// matches an fp32 SIMT attention to ~1e-6.
 // Flash form: one block (8 warps, 16 query rows each) per 128 query rows of a (segment, head); key tiles of 64 in order with an
 // fp32 online softmax (expf). K and V tiles each have one shared buffer filled by cp.async: V(t) loads during S(t), K(t + 1)
 // during the softmax and P V of tile t. Each tile's P V is summed by the tensor cores from zero, then O = O * corr + tile in

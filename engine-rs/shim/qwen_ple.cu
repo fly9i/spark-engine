@@ -136,6 +136,19 @@ __global__ void fp8_gather_kernel(const long long* __restrict__ ctx, const uint8
     emb[(int64_t) r * M::D + h * RD + e] = (float) f * scale;
 }
 
+// (QWEN4_PLE_NVME=1): decode host-gathered FP8 bytes packed [R, NH, RD] uint8 -> emb [R, D] fp32;
+// exact same expression `(float) f * scale` as fp8_gather_kernel (bitwise identical).
+template <class M>
+__global__ void fp8_decode_kernel(const uint8_t* __restrict__ packed, float scale, float* __restrict__ emb, int R)
+{
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t n = (int64_t) R * M::D;
+    if (i >= n) return;
+    __nv_fp8_e4m3 f;
+    f.__x = packed[i];
+    emb[i] = (float) f * scale;
+}
+
 // window <- last 9 of (window ++ nrm[0..n))
 template <class M>
 __global__ void commit_kernel(float* __restrict__ win, const float* __restrict__ nrm, int n, const int* __restrict__ nd)
@@ -202,6 +215,17 @@ int qwen_ple_fp8_gather(const void* ctx, const void* table, const long long* mul
 }
 
 // nd (device int, may be null): commit min(*nd, n) rows (one captured graph for any acceptance)
+// decode host-gathered FP8 rows [R, D] uint8 -> emb [R, D] fp32 (bitwise fp8_gather_kernel).
+int qwen_ple_fp8_decode(const void* packed, float scale, void* emb, int R, cudaStream_t st)
+{
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        const int64_t n = (int64_t) R * M::D;
+        qple::fp8_decode_kernel<M><<<(unsigned) ((n + 255) / 256), 256, 0, st>>>((const uint8_t*) packed, scale, (float*) emb, R);
+        return (int) cudaGetLastError();
+    });
+}
+
 int qwen_ple_commit(void* win, const void* nrm, int n, const int* nd, cudaStream_t st)
 {
     return qwen_dispatch([&](auto m) {

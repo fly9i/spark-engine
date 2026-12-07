@@ -24,8 +24,16 @@ case $kind in
     for f in encoding_qwen4.py tokenization_qwen4.py tiktoken.model tokenizer_config.json; do
       [[ -f $model/$f ]] || { echo "$model/$f missing (download every file of Qwen/Qwen4-35B-A3B-FP8)" >&2; exit 2; }
     done
-    # resident: ~57 GB with the official FP8 experts (~49 GB with the 6-bit expert recipes) plus KV and graphs
-    min=${QWEN4_MIN_AVAIL_GIB:-70}
+    # QWEN4_PLE_NVME=1 keeps the 20.48 GB FP8 PLE n-gram table on NVMe (O_DIRECT on-demand reads; default 0 = GPU resident).
+    # Other Qwen4 switches in spark.env (QWEN4_PLE_NVME_IO, QWEN4_FP8_MOE_NOTOT, QWEN4_QSA_DB32, and rollback switches
+    # QWEN4_FP8_MOE_V1, QWEN4_GDN_ROWS_V1, QWEN4_GDN_CONV_PREP, QWEN4_PF_FUSE_SPLIT) are exported automatically by common.sh.
+    export QWEN4_PLE_NVME=${QWEN4_PLE_NVME:-0}
+    # resident: ~57 GB with the official FP8 experts (~38 GB with QWEN4_PLE_NVME=1; ~49 GB with 6-bit expert recipes) plus KV and graphs
+    if [[ $QWEN4_PLE_NVME == 1 ]]; then
+      min=${QWEN4_MIN_AVAIL_GIB:-50}
+    else
+      min=${QWEN4_MIN_AVAIL_GIB:-70}
+    fi
     avail=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo)
     (( avail >= min )) || { echo "MemAvailable ${avail} GiB < ${min} GiB: not starting Qwen4 (QWEN4_MIN_AVAIL_GIB)" >&2; exit 2; }
     # speculative decoding (MTP drafts) on by default; QWEN4_SPEC=0: plain batched decode. The front end checks the

@@ -92,10 +92,10 @@ struct Qwen4Moe : QwenMoe
 {
     static constexpr int E = 256, TOPK = 8, H = 2048, I = 512, CBK = 2, KU = 6;
     static constexpr bool PERSIST = true, FINISH_COMBINE = true, PDL = false, APF = false, YD16 = false, HOLDERS = false, VARW = false;
-    // finish + combine: a block of 8 warps per (row, 128-block); grouping + stage-1 transform in one launch (microbench: README M12)
+    // finish + combine: a block of 8 warps per (row, 128-block); grouping + stage-1 transform in one launch
     static constexpr bool WIDE_FINISH = true, PREP_HAD = true;
     static constexpr const char* GEMV_ENV = "QWEN4_MOE_GEMV";
-    // M12 microbench (bench/qwen4/m12/bench_x6.py, CUDA graph, 4 layers' real experts rotated, random routes; FP8 fp8_b128 R=1 122.8 us):
+    // Microbench (CUDA graph, 4 layers' real experts rotated, random routes; FP8 fp8_b128 R=1 122.8 us):
     // R = 1: fused 2-tile warps 99.4 us (separate launches 103.4..113.7); R = 2: fused 182.7; R >= 3 the separate persistent GEMVs with
     // 4 tiles per warp (R = 4 335 vs fused 347, R = 16 1057 vs 1138). s1 = 8 / s2 = 2 slices for all R (s2 = 1, s1 = 4 / 6 / 16: slower).
     static GemvCfgT gemv_default(int, int R) { return R <= 2 ? GemvCfgT{2, 4, 4, 8, 2, 0, 0, 1} : GemvCfgT{4, 4, 4, 8, 2, 0, 0, 0}; }

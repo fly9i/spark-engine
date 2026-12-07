@@ -13,3 +13,4 @@ pub mod pcache;
 pub mod vision;
 pub mod sampler;
 pub mod draft_vocab;
+pub mod ple_nvme;

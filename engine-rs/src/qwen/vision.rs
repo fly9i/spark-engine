@@ -5,10 +5,10 @@
 //! Two weight formats, one forward:
 //!   - Qwen3.8-Flash-Next: `vision_k6.safetensors` (EXL3 6-bit linears with biases; the fused qkv as stored in F16), merger
 //!     to 2560;
-//!   - Qwen4-35B-A3B (M6): the official BF16 tower inside the checkpoint shards (`model.visual.*`, identical in the BF16 and
+//!   - Qwen4-35B-A3B: the official BF16 tower inside the checkpoint shards (`model.visual.*`, identical in the BF16 and
 //!     FP8 repositories), merger to 2048. Its linears run on the shared BF16 GEMM (shim/bf16_gemm.cu) with fp32 activations
 //!     split into QWEN_VIS_TERMS bf16 planes (default 3: exact operands, fp32 accumulation and output); attention in fp32
-//!     (QWEN_VIS_ATT; fp16 flash is a measurable logits KL term). Measurements: bench/qwen/README.md (M6). Since M7 the fp32
+//!     (QWEN_VIS_ATT; fp16 flash is a measurable logits KL term). The fp32
 //!     attention runs on the shared shim/vit_attn.cu (fp16 tensor cores with hi / lo operands, fp32 accuracy).
 //! Data flow (crate::mm_canvas, as DS41): the front end resizes every image / video to its canvas (uint8 HWC, frames
 //! stacked, sides multiples of 32) and expands each placeholder into salted ids in [MM_BASE, 2^24) (even: image, odd:
@@ -95,7 +95,7 @@ fn f32t(t: Tensor) -> Tensor { t.to_kind(Kind::Float).contiguous() }
 fn exact_on() -> bool { std::env::var("QWEN_VIS_EXACT").as_deref() != Ok("0") }
 /// Attention numerics (read per call): QWEN_VIS_ATT = f32 | f16 (flash) | bf16 | auto (f32 for segments of at most
 /// QWEN_VIS_ATT32_MAX patches, default 16384 = 4096 merged tokens, f16 beyond); QWEN_VIS_ATT32=1 is the older spelling of
-/// f32. Default: Qwen3.8 f16 (f32 measured 0.0032 -> 0.0022 relL2 at +55% time); Qwen4 f32 (M6). M6 vs the official fp32
+/// f32. Default: Qwen3.8 f16 (f32 measured 0.0032 -> 0.0022 relL2 at +55% time); Qwen4 f32. Against the official fp32
 /// tower: f32 relL2 0.7..2.7e-5, f16 1.0..2.6e-3, bf16 0.9..2.3e-2; and in the logits (tail KL vs the fp32 reference, KV f32 to
 /// isolate the tower): f32 1e-4 (cat) / 9e-4 (video) / 3.5e-3 (two images), f16 0.20 / 0.008 / 0.014 -- fp16 attention is a
 /// measurable KL term. Cost: f32 is 1.5..2.3x the f16 encode time on images of 1..2.4K tokens and 4x at 12K tokens (38 s vs
@@ -201,7 +201,7 @@ impl Vision {
         let (p, m, t) = (self.patch, self.merge, self.tps);
         assert!(h % (p * m) == 0 && w % (p * m) == 0, "canvas {h}x{w} not aligned to {}", p * m);
         // Qwen4: the official (torchvision) processors' fused rescale + normalize, (x - 127.5) / 127.5 in IEEE float32, as a
-        // 256-entry table (the device's division by a scalar rounds differently; bench/qwen4/m6/norm_lut.py). Qwen3.8 keeps
+        // 256-entry table (the device's division by a scalar rounds differently). Qwen3.8 keeps
         // its x * (1 / 255), (x - 0.5) / 0.5 (1 ulp apart at some levels).
         let x = if self.bf16 {
             let lut: Vec<f32> = (0..256).map(|v| (v as f32 - 127.5f32) / 127.5f32).collect();
@@ -557,7 +557,7 @@ fn probe_one(v: &Vision, canvas: &str, frames: i64, h: i64, w: i64, out: &str) {
 /// `qwen-mm-tail <model_dir> <request.json> <n> <out.f32>` (M6, QWEN_VISION=1): prefill one multimodal prompt as qwen-serve
 /// does (request = the engine request's "prompt_ids" + "mm"; mRoPE positions, canvases encoded per prefill pass, rows written
 /// into the embedding, QWEN_PREFILL_MACRO passes) and write the logits of its last n rows (float32 [n, vocab]) for the tail
-/// KL against the reference (bench/qwen4/m6/mm_kl.py).
+/// KL against the reference.
 pub fn mm_tail(dir: &std::path::Path, req: &str, n: usize, out: &str) {
     let _g = tch::no_grad_guard();
     assert!(enabled(), "qwen-mm-tail needs QWEN_VISION=1");

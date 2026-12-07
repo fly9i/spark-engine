@@ -1194,6 +1194,330 @@ __global__ __launch_bounds__(128, 3) void attn_flb_kernel(
         }
 }
 
+// attn_flb writing directly to OT BF16 planes [OT, R, HQ*D] (bitwise attn_flb_kernel + spark_bf16_split)
+template <class M, int TQ, int TP, class E, int OT>
+__global__ __launch_bounds__(128, 3) void attn_flb_p_kernel(
+    const float* __restrict__ q, int R, const int* __restrict__ pos0p, const int* __restrict__ sel, const int* __restrict__ cnt, int sel_ld,
+    const E* __restrict__ kc, const E* __restrict__ vc, const float* __restrict__ gate, __nv_bfloat16* __restrict__ planes)
+{
+    constexpr int HQ = Q<M>::HQ, GQ = Q<M>::GQ;
+    static_assert(GQ == 8, "one n8 tile of q heads per kv head");
+    constexpr int SP = FT + 4;
+    __shared__ __align__(16) uint8_t sKV[FT * FLB_LD];
+    __shared__ float sS[GQ * SP];
+    __shared__ float sM[GQ], sL[GQ], sC[GQ];
+    __shared__ int sTok[FT];
+    const int r = blockIdx.x, kh = blockIdx.y;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int pos = *pos0p + r;
+    const int n = sel ? cnt[r] : pos + 1;
+    uint32_t qb[16][2][TQ];
+    {
+        const float* q0 = q + ((int64_t) r * HQ + kh * GQ + g) * D;
+        #pragma unroll
+        for (int ks = 0; ks < 16; ++ks)
+        {
+            const int k = ks * 16 + 2 * t;
+            split_e<E, TQ>(q0[k] * 0.0625f, q0[k + 1] * 0.0625f, qb[ks][0]);
+            split_e<E, TQ>(q0[k + 8] * 0.0625f, q0[k + 9] * 0.0625f, qb[ks][1]);
+        }
+    }
+    if (tid < GQ) { sM[tid] = -FLT_MAX; sL[tid] = 0.f; }
+    float o[4][4] = {};
+    const E* kb = kc + (int64_t) kh * D;
+    const E* vb = vc + (int64_t) kh * D;
+    for (int t0 = 0; t0 < n; t0 += FT)
+    {
+        const int nt = min(FT, n - t0);
+        __syncthreads();
+        if (tid < FT) sTok[tid] = tid < nt ? (sel ? sel[(int64_t) r * sel_ld + t0 + tid] : t0 + tid) : -1;
+        __syncthreads();
+        for (int i = tid; i < FT * (D / 8); i += 128)
+        {
+            const int tk = i / (D / 8), c = i % (D / 8), tok = sTok[tk];
+            void* dst = sKV + tk * FLB_LD + c * 16;
+            if (tok >= 0) cpa16(dst, kb + (int64_t) tok * HK * D + c * 8);
+            else *(uint4*) dst = make_uint4(0, 0, 0, 0);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+        asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+        {
+            float c[4] = {0.f, 0.f, 0.f, 0.f};
+            const uint8_t* ka = sKV + (warp * 16 + (lane & 15)) * FLB_LD + (lane >> 4) * 16;
+            #pragma unroll
+            for (int qq = 0; qq < 4; ++qq)
+            {
+                float cq[4] = {0.f, 0.f, 0.f, 0.f};
+                #pragma unroll
+                for (int k4 = 0; k4 < 4; ++k4)
+                {
+                    const int ks = qq * 4 + k4;
+                    uint32_t a[4];
+                    ldsm_x4(a, ka + ks * 32, false);
+                    #pragma unroll
+                    for (int tt = TQ - 1; tt >= 0; --tt) mma_e<E>(cq, a, qb[ks][0][tt], qb[ks][1][tt]);
+                }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) c[i] += cq[i];
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+            {
+                const int col = warp * 16 + g + (i >= 2 ? 8 : 0), h = 2 * t + (i & 1);
+                sS[h * SP + col] = col < nt ? c[i] : -FLT_MAX;
+            }
+        }
+        __syncthreads();
+        for (int i = tid; i < FT * (D / 8); i += 128)
+        {
+            const int tk = i / (D / 8), c = i % (D / 8), tok = sTok[tk];
+            void* dst = sKV + tk * FLB_LD + c * 16;
+            if (tok >= 0) cpa16(dst, vb + (int64_t) tok * HK * D + c * 8);
+            else *(uint4*) dst = make_uint4(0, 0, 0, 0);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+        {
+            const int h = warp * 2 + i;
+            float mx = -FLT_MAX;
+            for (int c2 = lane; c2 < FT; c2 += 32) mx = fmaxf(mx, sS[h * SP + c2]);
+            #pragma unroll
+            for (int m = 16; m > 0; m >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, m));
+            const float mo = sM[h], mn = fmaxf(mo, mx);
+            float l = 0.f;
+            for (int c2 = lane; c2 < FT; c2 += 32)
+            {
+                const float pv = c2 < nt ? expf(sS[h * SP + c2] - mn) : 0.f;
+                sS[h * SP + c2] = pv;
+                l += pv;
+            }
+            #pragma unroll
+            for (int m = 16; m > 0; m >>= 1) l += __shfl_xor_sync(0xffffffffu, l, m);
+            if (lane == 0)
+            {
+                const float corr = mo == -FLT_MAX ? 0.f : expf(mo - mn);
+                sC[h] = corr; sM[h] = mn; sL[h] = sL[h] * corr + l;
+            }
+        }
+        asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+        const float c0 = sC[2 * t], c1 = sC[2 * t + 1];
+        float ot[4][4] = {};
+        #pragma unroll
+        for (int kt = 0; kt < FT / 16; ++kt)
+        {
+            const float* pr = sS + g * SP + kt * 16 + 2 * t;
+            uint32_t pb0[TP], pb1[TP];
+            split_e<E, TP>(pr[0], pr[1], pb0);
+            split_e<E, TP>(pr[8], pr[9], pb1);
+            const int mat = lane >> 3;
+            const uint8_t* va = sKV + (kt * 16 + (lane & 7) + (mat >> 1) * 8) * FLB_LD + (warp * 64 + (mat & 1) * 8) * 2;
+            #pragma unroll
+            for (int mt = 0; mt < 4; ++mt)
+            {
+                uint32_t a[4];
+                ldsm_x4(a, va + mt * 32, true);
+                #pragma unroll
+                for (int tt = TP - 1; tt >= 0; --tt) mma_e<E>(ot[mt], a, pb0[tt], pb1[tt]);
+            }
+        }
+        #pragma unroll
+        for (int mt = 0; mt < 4; ++mt)
+        {
+            o[mt][0] = o[mt][0] * c0 + ot[mt][0]; o[mt][1] = o[mt][1] * c1 + ot[mt][1];
+            o[mt][2] = o[mt][2] * c0 + ot[mt][2]; o[mt][3] = o[mt][3] * c1 + ot[mt][3];
+        }
+    }
+    __syncthreads();
+    const int64_t oplane = (int64_t) R * HQ * D;
+    #pragma unroll
+    for (int mt = 0; mt < 4; ++mt)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            const int d = warp * 64 + mt * 16 + g + (i >= 2 ? 8 : 0), h = 2 * t + (i & 1);
+            const int64_t oi = ((int64_t) r * HQ + kh * GQ + h) * D + d;
+            float rem = o[mt][i] / sL[h] * gate[oi];
+            #pragma unroll
+            for (int ot = 0; ot < OT; ++ot)
+            {
+                const __nv_bfloat16 hv = __float2bfloat16_rn(rem);
+                planes[ot * oplane + oi] = hv;
+                rem = rem - __bfloat162float(hv);
+            }
+        }
+}
+
+// L1 (opt-in QWEN4_QSA_DB32=1, default off): double-buffered FT=32 (3 blocks/SM, overlaps V load with QK^T and next K load with PV;
+// all 4 warps active in QK^T via K-split; only changes online softmax tile size 64 -> 32). OT=0 writes FP32 out, OT=1|2 writes BF16 planes.
+template <class M, int TQ, int TP, class E, int OT>
+__global__ __launch_bounds__(128, 3) void attn_flb_db32_kernel(
+    const float* __restrict__ q, int R, const int* __restrict__ pos0p, const int* __restrict__ sel, const int* __restrict__ cnt, int sel_ld,
+    const E* __restrict__ kc, const E* __restrict__ vc, const float* __restrict__ gate, void* __restrict__ out_v)
+{
+    constexpr int HQ = Q<M>::HQ, GQ = Q<M>::GQ, F32 = 32, SP = F32 + 4;
+    static_assert(GQ == 8, "one n8 tile of q heads per kv head");
+    __shared__ __align__(16) uint8_t sBuf[2][F32 * FLB_LD];   // 2 x 16896 = 33792 B (same as single FT=64!)
+    __shared__ float sS[GQ * SP], sS2[GQ * SP];
+    __shared__ float sM[GQ], sL[GQ], sC[GQ];
+    __shared__ int sTok[2][F32];
+    const int r = blockIdx.x, kh = blockIdx.y;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int pos = *pos0p + r;
+    const int n = sel ? cnt[r] : pos + 1;
+    const int khalf = warp >> 1;
+    uint32_t qb[8][2][TQ];
+    {
+        const float* q0 = q + ((int64_t) r * HQ + kh * GQ + g) * D + khalf * 128;
+        #pragma unroll
+        for (int k8 = 0; k8 < 8; ++k8)
+        {
+            const int k = k8 * 16 + 2 * t;
+            split_e<E, TQ>(q0[k] * 0.0625f, q0[k + 1] * 0.0625f, qb[k8][0]);
+            split_e<E, TQ>(q0[k + 8] * 0.0625f, q0[k + 9] * 0.0625f, qb[k8][1]);
+        }
+    }
+    if (tid < GQ) { sM[tid] = -FLT_MAX; sL[tid] = 0.f; }
+    float o[4][4] = {};
+    const E* kb = kc + (int64_t) kh * D;
+    const E* vb = vc + (int64_t) kh * D;
+    auto load_toks = [&](int slot, int t0) {
+        const int nt = min(F32, n - t0);
+        if (tid < F32) sTok[slot][tid] = tid < nt ? (sel ? sel[(int64_t) r * sel_ld + t0 + tid] : t0 + tid) : -1;
+    };
+    auto load_kv = [&](uint8_t* dst_base, const E* base, int tok_slot) {
+        for (int i = tid; i < F32 * (D / 8); i += 128)
+        {
+            const int tk = i / (D / 8), c = i % (D / 8), tok = sTok[tok_slot][tk];
+            void* dst = dst_base + tk * FLB_LD + c * 16;
+            if (tok >= 0) cpa16(dst, base + (int64_t) tok * HK * D + c * 8);
+            else *(uint4*) dst = make_uint4(0, 0, 0, 0);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    if (n <= 0) return;
+    load_toks(0, 0);
+    __syncthreads();
+    load_kv(sBuf[0], kb, 0);
+    for (int t0 = 0, ti = 0; t0 < n; t0 += F32, ++ti)
+    {
+        const int nt = min(F32, n - t0);
+        const int ts = ti & 1, tnext = ts ^ 1;
+        load_kv(sBuf[1], vb, ts);
+        if (t0 + F32 < n) load_toks(tnext, t0 + F32);
+        asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncthreads();
+        // QK^T: warps 0,1 do K-quarters 0,1; warps 2,3 do K-quarters 2,3 (all 4 warps active!)
+        {
+            const int tw = warp & 1;
+            float c[4] = {0.f, 0.f, 0.f, 0.f};
+            const uint8_t* ka = sBuf[0] + (tw * 16 + (lane & 15)) * FLB_LD + (lane >> 4) * 16 + khalf * 256;
+            #pragma unroll
+            for (int qq = 0; qq < 2; ++qq)
+            {
+                float cq[4] = {0.f, 0.f, 0.f, 0.f};
+                #pragma unroll
+                for (int k4 = 0; k4 < 4; ++k4)
+                {
+                    const int k8 = qq * 4 + k4;
+                    uint32_t a[4];
+                    ldsm_x4(a, ka + k8 * 32, false);
+                    #pragma unroll
+                    for (int tt = TQ - 1; tt >= 0; --tt) mma_e<E>(cq, a, qb[k8][0][tt], qb[k8][1][tt]);
+                }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) c[i] += cq[i];
+            }
+            float* dstS = khalf == 0 ? sS : sS2;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+            {
+                const int col = tw * 16 + g + (i >= 2 ? 8 : 0), h = 2 * t + (i & 1);
+                dstS[h * SP + col] = c[i];
+            }
+        }
+        __syncthreads();
+        if (t0 + F32 < n) load_kv(sBuf[0], kb, tnext);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+        {
+            const int h = warp * 2 + i;
+            float v = lane < nt ? (sS[h * SP + lane] + sS2[h * SP + lane]) : -FLT_MAX;
+            float mx = v;
+            #pragma unroll
+            for (int m = 16; m > 0; m >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, m));
+            const float mo = sM[h], mn = fmaxf(mo, mx);
+            const float pv = lane < nt ? expf(v - mn) : 0.f;
+            sS[h * SP + lane] = pv;
+            float l = pv;
+            #pragma unroll
+            for (int m = 16; m > 0; m >>= 1) l += __shfl_xor_sync(0xffffffffu, l, m);
+            if (lane == 0)
+            {
+                const float corr = mo == -FLT_MAX ? 0.f : expf(mo - mn);
+                sC[h] = corr; sM[h] = mn; sL[h] = sL[h] * corr + l;
+            }
+        }
+        if (t0 + F32 < n) asm volatile("cp.async.wait_group 1;\n" ::);
+        else              asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+        const float c0 = sC[2 * t], c1 = sC[2 * t + 1];
+        float ot[4][4] = {};
+        #pragma unroll
+        for (int kt = 0; kt < F32 / 16; ++kt)
+        {
+            const float* pr = sS + g * SP + kt * 16 + 2 * t;
+            uint32_t pb0[TP], pb1[TP];
+            split_e<E, TP>(pr[0], pr[1], pb0);
+            split_e<E, TP>(pr[8], pr[9], pb1);
+            const int mat = lane >> 3;
+            const uint8_t* va = sBuf[1] + (kt * 16 + (lane & 7) + (mat >> 1) * 8) * FLB_LD + (warp * 64 + (mat & 1) * 8) * 2;
+            #pragma unroll
+            for (int mt = 0; mt < 4; ++mt)
+            {
+                uint32_t a[4];
+                ldsm_x4(a, va + mt * 32, true);
+                #pragma unroll
+                for (int tt = TP - 1; tt >= 0; --tt) mma_e<E>(ot[mt], a, pb0[tt], pb1[tt]);
+            }
+        }
+        #pragma unroll
+        for (int mt = 0; mt < 4; ++mt)
+        {
+            o[mt][0] = o[mt][0] * c0 + ot[mt][0]; o[mt][1] = o[mt][1] * c1 + ot[mt][1];
+            o[mt][2] = o[mt][2] * c0 + ot[mt][2]; o[mt][3] = o[mt][3] * c1 + ot[mt][3];
+        }
+        __syncthreads();
+    }
+    const int64_t oplane = (int64_t) R * HQ * D;
+    #pragma unroll
+    for (int mt = 0; mt < 4; ++mt)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            const int d = warp * 64 + mt * 16 + g + (i >= 2 ? 8 : 0), h = 2 * t + (i & 1);
+            const int64_t oi = ((int64_t) r * HQ + kh * GQ + h) * D + d;
+            float rem = o[mt][i] / sL[h] * gate[oi];
+            if constexpr (OT == 0)
+            {
+                ((float*) out_v)[oi] = rem;
+            }
+            else
+            {
+                __nv_bfloat16* planes = (__nv_bfloat16*) out_v;
+                #pragma unroll
+                for (int ot = 0; ot < OT; ++ot)
+                {
+                    const __nv_bfloat16 hv = __float2bfloat16_rn(rem);
+                    planes[ot * oplane + oi] = hv;
+                    rem = rem - __bfloat162float(hv);
+                }
+            }
+        }
+}
+
 // out[r, h*256 + d] = gate * sum_s exp(m_s - M) acc_s / sum_s exp(m_s - M) l_s, splits in order.
 __global__ void attn_combine_kernel(const float* __restrict__ part_ml, const float* __restrict__ part_acc,
                                     const float* __restrict__ gate, float* __restrict__ out, int splits)
@@ -1692,6 +2016,8 @@ int qwen_qsa_attn_w(const void* q, int R, const void* pos0, const void* sel, con
 int qwen_qsa_attn_flb(const void* q, int R, const void* pos0, const void* sel, const void* cnt, int sel_ld, const void* kc, const void* vc,
                       const void* gate, void* out, int tq, int tp, int kvt, cudaStream_t st)
 {
+    const char* db32e = getenv("QWEN4_QSA_DB32");
+    const bool db32 = db32e && db32e[0] == '1';
     return qwen_dispatch([&](auto m) {
         using M = decltype(m);
         if constexpr (qqsa::Q<M>::GQ != 8) return -2;
@@ -1700,6 +2026,13 @@ int qwen_qsa_attn_flb(const void* q, int R, const void* pos0, const void* sel, c
             const dim3 grid(R, qqsa::HK);
             auto run = [&](auto* e) {
                 using E = std::remove_pointer_t<decltype(e)>;
+                if (db32 && tq == 2 && tp == 2)
+                {
+                    qqsa::attn_flb_db32_kernel<M, 2, 2, E, 0><<<grid, 128, 0, st>>>(
+                        (const float*) q, R, (const int*) pos0, (const int*) sel, (const int*) cnt, sel_ld,
+                        (const E*) kc, (const E*) vc, (const float*) gate, out);
+                    return (int) cudaGetLastError();
+                }
                 auto go = [&](auto kern) {
                     kern<<<grid, 128, 0, st>>>((const float*) q, R, (const int*) pos0, (const int*) sel, (const int*) cnt, sel_ld,
                                                (const E*) kc, (const E*) vc, (const float*) gate, (float*) out);
@@ -1712,6 +2045,70 @@ int qwen_qsa_attn_flb(const void* q, int R, const void* pos0, const void* sel, c
                     case 32: go(qqsa::attn_flb_kernel<M, 3, 2, E>); break;
                     case 33: go(qqsa::attn_flb_kernel<M, 3, 3, E>); break;
                     default: return (int) cudaErrorInvalidValue;
+                }
+                return (int) cudaGetLastError();
+            };
+            if (kvt == 1) return run((__nv_bfloat16*) nullptr);
+            if (kvt == 3) return run((__half*) nullptr);
+            return (int) cudaErrorInvalidValue;
+        }
+    });
+}
+
+// attn_flb writing directly to out_terms BF16 planes [out_terms, R, HQ*D] (bitwise attn_flb + split)
+int qwen_qsa_attn_flb_p(const void* q, int R, const void* pos0, const void* sel, const void* cnt, int sel_ld, const void* kc, const void* vc,
+                        const void* gate, void* planes, int tq, int tp, int kvt, int out_terms, cudaStream_t st)
+{
+    if (out_terms < 1 || out_terms > 2) return (int) cudaErrorInvalidValue;
+    const char* db32e = getenv("QWEN4_QSA_DB32");
+    const bool db32 = db32e && db32e[0] == '1';
+    return qwen_dispatch([&](auto m) {
+        using M = decltype(m);
+        if constexpr (qqsa::Q<M>::GQ != 8) return -2;
+        else
+        {
+            const dim3 grid(R, qqsa::HK);
+            auto run = [&](auto* e) {
+                using E = std::remove_pointer_t<decltype(e)>;
+                if (db32 && tq == 2 && tp == 2)
+                {
+                    if (out_terms == 1)
+                        qqsa::attn_flb_db32_kernel<M, 2, 2, E, 1><<<grid, 128, 0, st>>>(
+                            (const float*) q, R, (const int*) pos0, (const int*) sel, (const int*) cnt, sel_ld,
+                            (const E*) kc, (const E*) vc, (const float*) gate, planes);
+                    else
+                        qqsa::attn_flb_db32_kernel<M, 2, 2, E, 2><<<grid, 128, 0, st>>>(
+                            (const float*) q, R, (const int*) pos0, (const int*) sel, (const int*) cnt, sel_ld,
+                            (const E*) kc, (const E*) vc, (const float*) gate, planes);
+                    return (int) cudaGetLastError();
+                }
+                auto go = [&](auto kern) {
+                    kern<<<grid, 128, 0, st>>>((const float*) q, R, (const int*) pos0, (const int*) sel, (const int*) cnt, sel_ld,
+                                               (const E*) kc, (const E*) vc, (const float*) gate, (__nv_bfloat16*) planes);
+                };
+                if (out_terms == 1)
+                {
+                    switch (tq * 10 + tp)
+                    {
+                        case 11: go(qqsa::attn_flb_p_kernel<M, 1, 1, E, 1>); break;
+                        case 21: go(qqsa::attn_flb_p_kernel<M, 2, 1, E, 1>); break;
+                        case 22: go(qqsa::attn_flb_p_kernel<M, 2, 2, E, 1>); break;
+                        case 32: go(qqsa::attn_flb_p_kernel<M, 3, 2, E, 1>); break;
+                        case 33: go(qqsa::attn_flb_p_kernel<M, 3, 3, E, 1>); break;
+                        default: return (int) cudaErrorInvalidValue;
+                    }
+                }
+                else
+                {
+                    switch (tq * 10 + tp)
+                    {
+                        case 11: go(qqsa::attn_flb_p_kernel<M, 1, 1, E, 2>); break;
+                        case 21: go(qqsa::attn_flb_p_kernel<M, 2, 1, E, 2>); break;
+                        case 22: go(qqsa::attn_flb_p_kernel<M, 2, 2, E, 2>); break;
+                        case 32: go(qqsa::attn_flb_p_kernel<M, 3, 2, E, 2>); break;
+                        case 33: go(qqsa::attn_flb_p_kernel<M, 3, 3, E, 2>); break;
+                        default: return (int) cudaErrorInvalidValue;
+                    }
                 }
                 return (int) cudaGetLastError();
             };

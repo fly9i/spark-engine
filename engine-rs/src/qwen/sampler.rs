@@ -173,6 +173,7 @@ pub fn config_json(m: &super::model::Model, dir: &std::path::Path, graphs: bool,
                          "draft_transform": draft_xform_on() },
         "decode_graphs": graphs, "vision": m.vision.is_some(), "vision_tower": m.vision.as_ref().map(|v| v.describe()),
         "coarse_head": m.coarse_head() && serve_head_on(),
+        "ple_nvme": m.ple_nvme(), "ple_nvme_io": m.ple_nvme_io(),
         "backbone": m.backbone_json(),
         "build": env!("SPARK_BUILD_COMMIT"),
     })

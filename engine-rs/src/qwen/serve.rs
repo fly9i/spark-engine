@@ -114,7 +114,7 @@ fn find_gap(stores: &[Store], skip: usize, total: i64, len: i64) -> Option<i64> 
 }
 
 enum Phase {
-    Prefill { done: usize, mtp_pend: Option<(Tensor, i64)>, last: Option<Tensor> },
+    Prefill { done: usize, mtp_pend: Option<(Tensor, i64)>, last: Option<Tensor>, ple_pre: Option<super::model::PlePrefetch> },
     Decode { next: i64, drafts: Vec<i64>, confs: Vec<f64> },
 }
 
@@ -260,7 +260,9 @@ pub fn serve(dir: &Path, socket: &Path) {
                     "max_stores": n_stores, "capacity": cap, "kv_pool_tokens": total, "kv_budget_tokens": total,
                     "kv_allocated_tokens": held(false), "kv_active_tokens": held(true), "batch": graphs_on, "pcache": super::pcache::stats(),
                     "sampling": super::sampler::APPLIED, "config": super::sampler::config_json(&m, dir, graphs_on, &pol),
-                    "coarse_head": super::sampler::head_stats_json(), "clients": conns.count()}}));
+                    "coarse_head": super::sampler::head_stats_json(),
+                    "ple_nvme": m.ple_nvme_stats().map(|(g, r, pg, ns)| json!({"gathers": g, "rows": r, "pages": pg, "io_ms": (ns as f64 / 1e6 * 10.0).round() / 10.0})),
+                    "clients": conns.count()}}));
                 continue;
             }
             let ids: Vec<i64> = v["prompt_ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
@@ -401,7 +403,7 @@ pub fn serve(dir: &Path, socket: &Path) {
             m.set_mrope(st.seq(), &rp, delta);
             let mm = (!items.is_empty()).then(|| super::vision::MmState::new(items));
             let pen = sp.penalized().then(|| Pen::new(m.vocab, &prompt, sp.rep != 1.0));
-            active.push(Active { id, store: si, prompt, max_new, stop_ids, temp, seed, sp, pen, phase: Phase::Prefill { done: hit, mtp_pend, last: None },
+            active.push(Active { id, store: si, prompt, max_new, stop_ids, temp, seed, sp, pen, phase: Phase::Prefill { done: hit, mtp_pend, last: None, ple_pre: None },
                                  out: vec![], sent: 0, t_queue: tq, t_start: Instant::now(), prefill_ms: 0.0, queue_ms: tq.elapsed().as_secs_f64() * 1e3,
                                  hit, rounds: 0, drafted: 0, accepted: 0, cancelled: false, look: Default::default(), look_used: false, look_prop: None, mm,
                                  cal: super::graph::Cal::new(temp > 0.0), conn });
@@ -478,19 +480,27 @@ pub fn serve(dir: &Path, socket: &Path) {
 
 /// One prefill chunk of `a` (target + MTP catch-up); the last chunk samples the first token and the first drafts.
 fn prefill_step(m: &Model, pol: &Policy, samp: &Sampler, a: &mut Active, st: &mut Store) {
-    let Phase::Prefill { done, mtp_pend, last } = &mut a.phase else { return };
-    let mut end = (*done + prefill_macro() as usize).min(a.prompt.len());
+    let Phase::Prefill { done, mtp_pend, last, ple_pre } = &mut a.phase else { return };
+    let mc = prefill_macro() as usize;
+    let mut end = (*done + mc).min(a.prompt.len());
     // Prompt checkpoint at the start of the last message header (the final <|im_start|>): the next turn of a conversation
     // repeats everything before it, while what follows (this reply as the template renders it back: thinking dropped or
     // re-spaced, tool calls re-serialized) rarely matches the generated tokens, and the recurrent state cannot rewind.
     let b = a.prompt.iter().rposition(|&t| t == IM_START).unwrap_or(0);
     let at_ckpt = b >= ckpt_min() && *done < b && b <= end;
     if at_ckpt { end = b; }
+    // prefetch next macro-chunk's PLE NVMe rows in the background while GPU executes this chunk.
+    let cur_pre = ple_pre.take();
+    if end < a.prompt.len() && m.ple_nvme() {
+        let mut nend = (end + mc).min(a.prompt.len());
+        if b >= ckpt_min() && end < b && b <= nend { nend = b; }
+        *ple_pre = m.ple_prefetch(&a.prompt, end, nend - end);
+    }
     let c = a.prompt[*done..end].to_vec();
     let p0 = st.seq().pos;
     let n = c.len() as i64;
     let vrows = match (&mut a.mm, &m.vision) { (Some(mm), Some(v)) => mm.chunk_rows(v, *done, end), _ => None };
-    let (lg, x) = m.prefill_lm_mm(st.seq_mut(), &c, vrows);
+    let (lg, x) = m.prefill_lm_mm_pre(st.seq_mut(), &c, vrows, cur_pre);
     // MTP catch-up for this chunk (the pending row from the previous chunk / store gets c[0])
     let mut hs = Vec::new();
     let mut ids = Vec::new();

@@ -11,7 +11,7 @@ replaced here:
     rounding (mm_qwen up-scales first, as the video rule does);
   - video smart_resize (Qwen3VL): the pixel budget counts t_bar = ceil(frames / 2) * 2 frames, and beta uses t_bar too
     (mm_qwen: max(2, round(frames / 2) * 2) and the sampled count; they differ for odd frame counts).
-Checked id for id and pixel for pixel against the official processor by bench/qwen4/m6/pre_cmp.py.
+Checked id for id and pixel for pixel against the official processor.
 """
 import math
 

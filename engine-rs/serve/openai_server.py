@@ -1239,7 +1239,7 @@ def main():
                    "(its content: the max model length) before listening")
     args = p.parse_args()
     # FRONT_TRACEMALLOC=<seconds> (debug, off): tracemalloc, and every <seconds> the 15 largest allocation sites' growth since
-    # the previous report and the traced total on stderr (M11: locating the front end's RSS growth under mixed load)
+    # the previous report and the traced total on stderr
     tm = float(os.environ.get("FRONT_TRACEMALLOC", "0") or 0)
     if tm > 0:
         import tracemalloc

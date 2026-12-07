@@ -6,7 +6,7 @@ Reuses openai_server.py / qwen_server.py (HTTP, SSE, metrics, stop strings, requ
     model directory (not bundled). Every request goes through Qwen4ChatEncoder.encode -> segments -> ids: only
     protocol delimiters may become control tokens, request text never does (anti-injection), and the ids are the ones
     the model was trained on. The Jinja template in tokenizer-compat/ is NOT used: its re-tokenized string differs
-    from the encoder's ids (bench/qwen/README.md, M4a), and the prefix cache needs one encoding throughout.
+    from the encoder's ids, and the prefix cache needs one encoding throughout.
   - thinking: effort xhigh / high (default) / low / off, mapped from reasoning_effort, enable_thinking,
     chat_template_kwargs and Anthropic-style `thinking` (see _effort); unknown values fall back to high and are logged.
   - output: </think>, <tool_call>, </tool_call> are recognised by token id only (the same strings spelled with
@@ -14,9 +14,9 @@ Reuses openai_server.py / qwen_server.py (HTTP, SSE, metrics, stop strings, requ
     Tool calls: qwen3_coder XML, arguments typed by the tool schema like the official qwen4_detector.py.
   - sampling: requests that omit a parameter get the official recommendation of their mode (thinking: T 1.0, top_p
     0.95, top_k 20; non-thinking: T 0.7, top_p 0.8, top_k 20, presence_penalty 1.5); top_p / top_k / min_p /
-    penalties are sent to the engine as their own fields. An M4b engine applies all of them and lists them in its stats
+    penalties are sent to the engine as their own fields. A current engine applies all of them and lists them in its stats
     "sampling"; an older engine ignores them and the response's glm53_timing.qwen4.not_applied says which were set.
-Images / videos (--vision on, the engine needs QWEN_VISION=1; M6): OpenAI image_url / video_url and the other part shapes of
+Images / videos (--vision on, the engine needs QWEN_VISION=1): OpenAI image_url / video_url and the other part shapes of
 openai_server._content (input_image, image / video with url / path / frame lists, Anthropic base64 source), data URLs,
 http(s) and allow-listed local files under mm.py's fetch policy. The official encoder renders each media part as
 <|vision_start|><|image_pad|><|vision_end|> (video: <|video_pad|>), in the order of its own message view
@@ -480,7 +480,7 @@ class Qwen4App(qs.QwenApp):
         self._probe_args = None
         if _EARGS is not None and not _EARGS.no_probe:
             if getattr(args, "ready_file", None):
-                # M11: started together with the engine (start-qwen.sh QWEN_FRONT_EARLY): probe once it is ready (after_ready)
+                # started together with the engine (start-qwen.sh QWEN_FRONT_EARLY): probe once it is ready (after_ready)
                 self._probe_args = (_EARGS, args.model_dir)
             else:
                 self.probe_engine(_EARGS, args.model_dir)
@@ -706,7 +706,7 @@ _ENGINE_ENV = re.compile(r"^(QWEN_|QWEN4_|GLM53_|SPARK_|CUDA_VISIBLE|PYTORCH_)")
 
 def report_engine(log_path, pid_path, model_dir, vision_on, ecfg=None):
     """Print the engine's effective configuration and check it; returns the failed checks. An engine whose stats reply has
-    "config" (M4b) is checked on what it reports (model type, expert format, KV dtype, MTP / speculative decoding, graphs,
+    "config" is checked on what it reports (model type, expert format, KV dtype, MTP / speculative decoding, graphs,
     vision, build); older engines from their log and environment. Expectations (env): QWEN4_EXPECT_SPEC 0|1 (default 0),
     QWEN4_EXPECT_KV (default f16), QWEN4_EXPECT_EXPERTS (default Fp8)."""
     errs = []
@@ -766,7 +766,7 @@ def report_engine(log_path, pid_path, model_dir, vision_on, ecfg=None):
         mm = line(pat)
         if mm:
             print("[qwen4] engine log: " + mm.group(0).split("] ", 1)[1], flush=True)
-    kv = env.get("QWEN_KV") or "f16 (engine default for Qwen4 since M7)"
+    kv = env.get("QWEN_KV") or "f16 (engine default for Qwen4)"
     print(f"[qwen4] KV cache: {kv}", flush=True)
     want_kv = os.environ.get("QWEN4_EXPECT_KV", "f16")
     if want_kv and not kv.startswith(want_kv):
@@ -802,7 +802,7 @@ def report_engine(log_path, pid_path, model_dir, vision_on, ecfg=None):
 
 def _want_experts(model_dir):
     """Expected routed-expert format: QWEN4_EXPECT_EXPERTS, else Exl3 for directories with EXL3 routed experts (config.json
-    "spark_experts", M12 X6 directories), else Fp8."""
+    "spark_experts", X6 recipe directories), else Fp8."""
     w = os.environ.get("QWEN4_EXPECT_EXPERTS")
     if w:
         return w
@@ -832,7 +832,7 @@ def _check_config(c, model_dir, vision_on):
     kv = c.get("kv_cache")
     bb = c.get("backbone") or {}
     if bb.get("exl3_linears"):
-        print(f"[qwen4] backbone: {bb.get('exl3_linears')} EXL3 linears (M9), lm_head {bb.get('lm_head')}, prefill weights {bb.get('prefill_weights')}", flush=True)
+        print(f"[qwen4] backbone: {bb.get('exl3_linears')} EXL3 linears, lm_head {bb.get('lm_head')}, prefill weights {bb.get('prefill_weights')}", flush=True)
     print(f"[qwen4] KV cache: {kv} (engine report)", flush=True)
     want_kv = os.environ.get("QWEN4_EXPECT_KV", "f16")
     if want_kv and kv != want_kv:

@@ -352,6 +352,135 @@ __global__ __launch_bounds__(32 * WM_ * WN_, MINB) void gemm2_kernel(const __nv_
             }
     }
 }
+// HC up GEMM + mix writing directly as OT BF16 planes [OT, M, D] (bitwise spark_bf16_gemm_hcmix + spark_bf16_split)
+template <int T, int OT>
+__global__ __launch_bounds__(256, 2) void gemm2_hcmix_p_kernel(const __nv_bfloat16* __restrict__ planes, int M, int K,
+                                                               const __nv_bfloat16* __restrict__ W, int N, __nv_bfloat16* __restrict__ out_planes,
+                                                               Mix mx)
+{
+    constexpr int BM = 64, BN = 128, WM_ = 2, WN_ = 4, ST = 3, GM = 8, NTH = 256;
+    constexpr int AB = BM * TBK * 2, BB = BN * TBK * 2, SB = T * AB + BB;
+    constexpr int WTM = BM / WM_, WTN = BN / WN_, MT = WTM / 16, NT = WTN / 8;
+    constexpr int AU = T * BM * 4, BU = BN * 4;
+    extern __shared__ __align__(16) uint8_t sm[];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int wm = warp % WM_, wn = warp / WM_;
+    constexpr int BJ = BN / 4;
+    const int D = N / 4;
+    const int nbm = (M + BM - 1) / BM, nbn = D / BJ;
+    const int per = GM * nbn, grp = blockIdx.x / per, first = grp * GM, gsz = min(nbm - first, GM), inb = blockIdx.x % per;
+    const int m0 = (first + inb % gsz) * BM, n0 = (inb / gsz) * BJ;
+    const int64_t plane = (int64_t) M * K;
+    const int nk = K / TBK;
+    auto load = [&](int stg, int kc) {
+        uint8_t* s = sm + stg * SB;
+        const int k = kc * TBK;
+        #pragma unroll
+        for (int j = 0; j < AU / NTH; ++j)
+        {
+            const int i = tid + j * NTH, tt = i / (BM * 4), r = (i >> 2) % BM, c = i & 3;
+            const bool v = m0 + r < M;
+            cpa16z(s + tt * AB + swz(r, c), v ? planes + tt * plane + (int64_t) (m0 + r) * K + k + c * 8 : planes, v);
+        }
+        #pragma unroll
+        for (int j = 0; j < BU / NTH; ++j)
+        {
+            const int i = tid + j * NTH, r = i >> 2, c = i & 3;
+            const int wr = (r / BJ) * D + n0 + r % BJ;
+            cpa16z(s + T * AB + swz(r, c), W + (int64_t) wr * K + k + c * 8, true);
+        }
+    };
+    float acc[MT][NT][4];
+    #pragma unroll
+    for (int a = 0; a < MT; ++a)
+        #pragma unroll
+        for (int b = 0; b < NT; ++b) acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.f;
+    #pragma unroll
+    for (int s = 0; s < ST - 1; ++s)
+    {
+        if (s < nk) load(s, s);
+        asm volatile("cp.async.commit_group;\n" ::);
+    }
+    for (int kc = 0; kc < nk; ++kc)
+    {
+        asm volatile("cp.async.wait_group %0;\n" :: "n"(ST - 2));
+        __syncthreads();
+        if (kc + ST - 1 < nk) load((kc + ST - 1) % ST, kc + ST - 1);
+        asm volatile("cp.async.commit_group;\n" ::);
+        const uint8_t* s = sm + (kc % ST) * SB;
+        uint32_t b[2][NT][2];
+        #pragma unroll
+        for (int kk = 0; kk < 2; ++kk)
+            #pragma unroll
+            for (int np = 0; np < NT / 2; ++np)
+            {
+                const int r = wn * WTN + np * 16 + (lane & 7) + ((lane >> 4) << 3), c = kk * 2 + ((lane >> 3) & 1);
+                uint32_t v[4];
+                ldsm4(v, s + T * AB + swz(r, c));
+                b[kk][2 * np][0] = v[0]; b[kk][2 * np][1] = v[1]; b[kk][2 * np + 1][0] = v[2]; b[kk][2 * np + 1][1] = v[3];
+            }
+        #pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+        {
+            uint32_t a[T][2][4];
+            #pragma unroll
+            for (int tt = 0; tt < T; ++tt)
+                #pragma unroll
+                for (int kk = 0; kk < 2; ++kk)
+                    ldsm4(a[tt][kk], s + tt * AB + swz(wm * WTM + mt * 16 + (lane & 15), kk * 2 + (lane >> 4)));
+            float tmp[NT][4];
+            #pragma unroll
+            for (int nt = 0; nt < NT; ++nt) tmp[nt][0] = tmp[nt][1] = tmp[nt][2] = tmp[nt][3] = 0.f;
+            #pragma unroll
+            for (int tt = T - 1; tt >= 0; --tt)
+                #pragma unroll
+                for (int kk = 0; kk < 2; ++kk)
+                    #pragma unroll
+                    for (int nt = 0; nt < NT; ++nt) mma_bf16(tmp[nt], a[tt][kk], b[kk][nt][0], b[kk][nt][1]);
+            #pragma unroll
+            for (int nt = 0; nt < NT; ++nt)
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) acc[mt][nt][i] += tmp[nt][i];
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    constexpr int LG = BN + 4;
+    float* sg = (float*) sm;
+    __syncthreads();
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+        #pragma unroll
+        for (int nt = 0; nt < NT; ++nt)
+        {
+            const int r = wm * WTM + mt * 16 + g, c = wn * WTN + nt * 8 + 2 * t;
+            sg[r * LG + c] = acc[mt][nt][0]; sg[r * LG + c + 1] = acc[mt][nt][1];
+            sg[(r + 8) * LG + c] = acc[mt][nt][2]; sg[(r + 8) * LG + c + 1] = acc[mt][nt][3];
+        }
+    __syncthreads();
+    const int64_t oplane = (int64_t) M * D;
+    for (int i = tid; i < BM * BJ; i += NTH)
+    {
+        const int r = i / BJ, jj = i % BJ, row = m0 + r, j = n0 + jj;
+        if (row >= M) break;
+        const float* xr = mx.X + (int64_t) row * N;
+        float v[4];
+        #pragma unroll
+        for (int s = 0; s < 4; ++s)
+        {
+            const float n = xr[s * D + j] * mx.sc[row * 4 + s] * mx.w1[s * D + j];
+            v[s] = n / (1.0f + __expf(-sg[r * LG + s * BJ + jj]));
+        }
+        float rem = ((v[0] + v[1]) + (v[2] + v[3])) * 0.25f;
+        const int64_t oidx = (int64_t) row * D + j;
+        #pragma unroll
+        for (int ot = 0; ot < OT; ++ot)
+        {
+            const __nv_bfloat16 h = __float2bfloat16_rn(rem);
+            out_planes[ot * oplane + oidx] = h;
+            rem = rem - __bfloat162float(h);
+        }
+    }
+}
 template <int T, int BM, int BN, int WM_, int WN_, int ST, int MINB, int GM, bool MIX = false>
 static int launch_tc2(const __nv_bfloat16* planes, int M, int K, const __nv_bfloat16* W, int N, float* y, int64_t ldy, cudaStream_t st,
                       Mix mx = Mix{})
@@ -524,7 +653,7 @@ __global__ __launch_bounds__(256, 2) void hcdown_kernel(const float* __restrict_
             }
         }
 }
-// QWEN_BF16_TC2=<n> (read per call; A/B of the v2 configs, M5b measurements in bench/qwen/README.md): 0 = gemm_kernel; unset =
+// QWEN_BF16_TC2=<n> (read per call; A/B of the v2 configs): 0 = gemm_kernel; unset =
 // the default choice below (T <= 2: c17 for N >= 2048 and K >= 1024, c12 for other K >= 512, gemm_kernel otherwise and for T = 3)
 template <int T>
 static int launch_v2(int cfg, const __nv_bfloat16* planes, int M, int K, const __nv_bfloat16* W, int N, float* y, int64_t ldy, cudaStream_t st)
@@ -634,6 +763,28 @@ int spark_bf16_split(const void* x, int64_t ldx, int M, int K, int terms, void* 
         case 2: sbf16g::split_kernel<2><<<grid, 256, 0, st>>>((const float*) x, ldx, M, K, p); break;
         default: sbf16g::split_kernel<3><<<grid, 256, 0, st>>>((const float*) x, ldx, M, K, p); break;
     }
+    return (int) cudaGetLastError();
+}
+// spark_bf16_gemm_hcmix writing directly as out_terms BF16 planes [out_terms, M, D] (bitwise hcmix + split)
+int spark_bf16_gemm_hcmix_planes(const void* planes_, int M, int K, const void* up, int D, const void* X, const void* sc, const void* w1,
+                                 void* out_planes, int terms, int out_terms, cudaStream_t st)
+{
+    if (M < 1 || K % sbf16g::TBK || D % 32 || terms < 1 || terms > 2 || out_terms < 1 || out_terms > 2) return (int) cudaErrorInvalidValue;
+    const sbf16g::Mix mx{(const float*) X, (const float*) sc, (const float*) w1};
+    const __nv_bfloat16* p = (const __nv_bfloat16*) planes_;
+    const __nv_bfloat16* w = (const __nv_bfloat16*) up;
+    __nv_bfloat16* op = (__nv_bfloat16*) out_planes;
+    const int nb = ((M + 63) / 64) * (D / 32);
+    auto go = [&](auto kern, int T, bool& attr) {
+        const int smem = 3 * (T * 64 * sbf16g::TBK * 2 + 128 * sbf16g::TBK * 2);
+        if (!attr) { cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, smem); attr = true; }
+        kern<<<nb, 256, smem, st>>>(p, M, K, w, 4 * D, op, mx);
+    };
+    static bool a11 = false, a12 = false, a21 = false, a22 = false;
+    if (terms == 1 && out_terms == 1) go(sbf16g::gemm2_hcmix_p_kernel<1, 1>, 1, a11);
+    else if (terms == 1 && out_terms == 2) go(sbf16g::gemm2_hcmix_p_kernel<1, 2>, 1, a12);
+    else if (terms == 2 && out_terms == 1) go(sbf16g::gemm2_hcmix_p_kernel<2, 1>, 2, a21);
+    else go(sbf16g::gemm2_hcmix_p_kernel<2, 2>, 2, a22);
     return (int) cudaGetLastError();
 }
 int spark_bf16_gemm_planes(const void* planes_, int M, int K, const void* W, int N, void* y, int64_t ldy, int terms, cudaStream_t st);
