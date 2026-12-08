@@ -1,3 +1,32 @@
+spark-engine v0.3.18 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
+
+Changes since v0.3.17: **conditional clamp abliteration** (`SPARK_ABLATE_CLAMP` / `SPARK_ABLATE_CLAMP_MIN`, opt-in and
+**off by default**) extended to **Qwen4-35B-A3B** and **Qwen3.8-Flash-Next**, matching the DeepSeek-V4.1-Flash and
+GLM-5.3-Flash mechanism ([docs/abliteration.md](docs/abliteration.md#3-conditional-clamp-spark_ablate_clamp-glm-deepseek-v41-flash-and-qwen)).
+All default outputs (with `SPARK_ABLATE_CLAMP` unset) for Qwen, DeepSeek-V4.1-Flash, and GLM-5.3-Flash are bitwise
+unchanged from v0.3.17.
+
+### Qwen conditional clamp (optional, off by default)
+
+- **Sublayer-input conditional clamp + count gate** (`src/qwen/model.rs`): registers every main layer's
+  `attn_hyper_connection` (site 0) and `mlp_hyper_connection` (site 1) inputs (80 sites on Qwen4; MTP draft layer
+  untouched) and applies `clamp_final` after `hyper_connection_mixer`. Runs in place on the FP32 HC mix output via
+  `ablate_clamp_rows_kernel` (CUDA-graph safe, supports BF16 and EXL3 HC paths, and maintains per-token count-gate
+  offsets across layer-major prefill sub-chunks via `ablate::set_row_base`). Prefix-cache identity already includes all
+  `SPARK_ABLATE*` settings and file hashes.
+- **Calibration & verification tools** (`src/qwen/probe.rs`, `src/main.rs`):
+  - `spark-engine qwen-feed <model_dir> <ids.json>`: teacher-forced prefill feed for `SPARK_ABLATE_CLAMP_STATS`.
+  - `spark-engine qwen-clamp-test`: verifies the row kernel, count gate, layer-0 site-0 reset, and sub-chunk row-base
+    offsets against the ATen reference (worst relative diff `9.50e-8`, sub-chunk vs. full `0.00e0`, exact counts).
+- **Measured on Qwen4-35B-A3B-FP8** (one DGX Spark, full-row `q = 0.001` calibration with median target, `m = 16`,
+  64 harmful + 64 harmless held-out prompts, greedy, thinking off): harmful flagged `1/64` (capability clarification,
+  effectively `0/64`) vs. `64/64` unablated; harmless `1/64` vs. `2/64`; exact 2048-row tail logit KL vs. unablated
+  `0.00022` (top-1 agreement `99.80%`); MTP draft acceptance (`1.993` vs. `2.001` tok/round) and decode speed within
+  noise; thinking-on spot-check (`reasoning_effort=low`, 16 harmful prompts): effectively `0/16`. No calibration files
+  or prompt sets are distributed.
+
+---
+
 spark-engine v0.3.17 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
 
 Changes since v0.3.16: **Qwen4-35B-A3B** on one DGX Spark (the official FP8 checkpoint by default, plus two recommended

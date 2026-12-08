@@ -104,6 +104,8 @@ fn main() {
         Some("glm-refusal-dir") => ablate::glm_refusal_dir(Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]), Path::new(&args[5])),
         Some("qwen-pcache-selftest") => qwen::probe::pcache_selftest(Path::new(&args[2])),
         Some("qwen-refusal-dir") => qwen::probe::refusal_dir(Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]), Path::new(&args[5])),
+        Some("qwen-feed") => qwen::probe::feed(Path::new(&args[2]), Path::new(&args[3])),
+        Some("qwen-clamp-test") => qwen::probe::clamp_test(),
         Some("qwen-batch") => qwen::probe::batch(Path::new(&args[2]), &args[3],
             args.get(4).and_then(|s| s.parse().ok()).unwrap_or(60), args.get(5).and_then(|s| s.parse().ok()).unwrap_or(3)),
         Some("qwen-step-batch") => qwen::probe::step_batch(Path::new(&args[2]), &args[3], args[4].parse().expect("tail"), &args[5]),

@@ -394,6 +394,91 @@ pub fn refusal_dir(dir: &Path, harmful: &Path, harmless: &Path, out: &Path) {
     crate::ablate::save_directions(&h, &n, out);
 }
 
+/// `qwen-feed <model_dir> <ids.json>`: teacher-forced prefill of every prompt, no generation -- the calibration feed
+/// for SPARK_ABLATE_CLAMP_STATS (docs/abliteration.md §3). Run with a +-inf threshold skeleton so nothing is edited while
+/// recording, preserving prompt order in the recorded projection files.
+pub fn feed(dir: &Path, ids_json: &Path) {
+    let _guard = tch::no_grad_guard();
+    let m = Model::load(dir);
+    let set: Vec<Vec<i64>> = serde_json::from_reader(std::fs::File::open(ids_json).unwrap_or_else(|e| panic!("{ids_json:?}: {e}"))).unwrap();
+    let t0 = Instant::now();
+    for (i, ids) in set.iter().enumerate() {
+        let cap = ((ids.len() as i64 + 255) / 256) * 256;
+        let mut seq = m.new_seq(cap.max(256));
+        let _ = m.prefill(&mut seq, ids);
+        tch::Cuda::synchronize(0);
+        if i % 32 == 0 || i + 1 == set.len() {
+            eprintln!("[qwen-feed] {}/{} ({:.1}s)", i + 1, set.len(), t0.elapsed().as_secs_f64());
+        }
+    }
+    eprintln!("[qwen-feed] {} prompts, {} tokens, in {:.1}s", set.len(), set.iter().map(|v| v.len()).sum::<usize>(), t0.elapsed().as_secs_f64());
+}
+
+/// `qwen-clamp-test` (single GPU, SPARK_ABLATE_CLAMP=<file> [SPARK_ABLATE_CLAMP_MIN=m]): verify the row-kernel clamp
+/// (including count gate, layer-0 site-0 reset, and `set_row_base` prefill sub-chunking) against the ATen reference.
+pub fn clamp_test() {
+    let _g = tch::no_grad_guard();
+    let c = crate::ablate::clamp().expect("SPARK_ABLATE_CLAMP");
+    let dev = Device::Cuda(0);
+    tch::manual_seed(42);
+    let (rows, dim) = (512i64, c.dirs().size()[1]);
+    let w: Vec<Tensor> = (0..4).map(|_| Tensor::randn([dim], (Kind::Float, dev))).collect();
+    c.register(&w[0], 0, 0); c.register(&w[1], 0, 1);
+    c.register(&w[2], 1, 0); c.register(&w[3], 1, 1);
+    let x0 = Tensor::randn([rows, dim], (Kind::Float, dev)) * 2.0;
+    let z_full = x0.copy();
+    let z_sub = x0.copy();
+    let mut z_ref = x0.copy();
+    let mut count = vec![0i32; rows as usize];
+    let mut worst = 0f64;
+    let rel = |a: &Tensor, b: &Tensor| (a - b).abs().max().double_value(&[]) / b.abs().max().double_value(&[]).max(1e-30);
+    let sites = [(0usize, 0usize), (0, 1), (1, 0), (1, 1)];
+    for (idx, &(l, s)) in sites.iter().enumerate() {
+        c.apply_input(&w[idx], &z_full);
+        let (tau, lo, tg) = c.site_thresholds(l, s);
+        let cc = z_ref.matmul(&c.dirs().tr());
+        let trig = cc.gt_tensor(&tau).logical_or(&cc.lt_tensor(&lo));
+        let e = match &tg {
+            Some(t) => (&cc - t) * trig.to_kind(Kind::Float),
+            None => (&cc - &tau).relu() - (&lo - &cc).relu(),
+        };
+        let trig_n: Vec<i64> = Vec::try_from(trig.to_kind(Kind::Int64).sum_dim_intlist([1].as_slice(), false, Kind::Int64).to_device(Device::Cpu).reshape([-1])).unwrap();
+        let mut ev = Vec::with_capacity(rows as usize);
+        for r in 0..rows as usize {
+            let t = (trig_n[r] > 0) as i32;
+            let nnow = (if (l, s) == (0, 0) { 0 } else { count[r] }) + t;
+            count[r] = nnow;
+            ev.push(if nnow >= c.min_m() { e.narrow(0, r as i64, 1) } else { Tensor::zeros([1, cc.size()[1]], (Kind::Float, dev)) });
+        }
+        z_ref = &z_ref - &Tensor::cat(&ev, 0).matmul(c.dirs());
+        let d1 = rel(&z_full, &z_ref);
+        eprintln!("[qwen-clamp-test] L{l}-s{s}: full-vs-ref {d1:.2e} (min {}, k {})", c.min_m(), c.dirs().size()[0]);
+        worst = worst.max(d1);
+    }
+    if let Some(gc) = c.gate_counts() {
+        let got: Vec<i32> = Vec::try_from(gc.narrow(0, 0, rows).to_device(Device::Cpu)).unwrap();
+        assert_eq!(got, count, "qwen-clamp-test: full device gate counts != reference");
+    }
+    let sub = 128i64;
+    for (idx, _) in sites.iter().enumerate() {
+        for a in (0..rows).step_by(sub as usize) {
+            let n = sub.min(rows - a);
+            crate::ablate::set_row_base(a);
+            c.apply_input(&w[idx], &z_sub.narrow(0, a, n));
+            crate::ablate::set_row_base(0);
+        }
+    }
+    let d2 = rel(&z_sub, &z_full);
+    eprintln!("[qwen-clamp-test] subchunk-vs-full {d2:.2e}");
+    worst = worst.max(d2);
+    if let Some(gc) = c.gate_counts() {
+        let got: Vec<i32> = Vec::try_from(gc.narrow(0, 0, rows).to_device(Device::Cpu)).unwrap();
+        assert_eq!(got, count, "qwen-clamp-test: subchunk device gate counts != reference");
+    }
+    assert!(worst < 1e-5, "qwen-clamp-test: worst rel diff {worst:.2e} >= 1e-5");
+    eprintln!("[qwen-clamp-test] PASS (worst rel diff {worst:.2e})");
+}
+
 
 /// `qwen-pcache-selftest <model_dir>`: prove the SSD prefix cache round-trips a checkpoint losslessly, with no network.
 /// Prefill a prefix, take an in-memory checkpoint, write it to disk, read it back, and compare the token ids and every

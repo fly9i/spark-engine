@@ -11,7 +11,7 @@ The engine has three independent mechanisms, usable alone or together, all opt-i
 | --- | --- | --- | --- |
 | o_proj transplant | `GLM53_ABLIT` | GLM-5.3-Flash | Loads layers 15–44's attention `o_proj` from an abliterated donor checkpoint of the same model (byte copy, verified) instead of the originals. |
 | Direction ablation | `SPARK_ABLATE` | GLM, Qwen | Removes one or more refusal directions (computed by the engine from your own prompt sets) from everything each layer writes into the residual stream. |
-| Conditional clamp | `SPARK_ABLATE_CLAMP` (DeepSeek: `DS41_ABLATE_CLAMP`) | GLM, DeepSeek-V4.1-Flash | Clips the component of each sublayer input along a few refusal directions into the range ordinary text occupies; text inside the range is left bitwise unchanged. |
+| Conditional clamp | `SPARK_ABLATE_CLAMP` (DeepSeek: `DS41_ABLATE_CLAMP`) | GLM, DeepSeek-V4.1-Flash, Qwen | Clips the component of each sublayer input along a few refusal directions into the range ordinary text occupies; text inside the range is left bitwise unchanged. |
 
 ## 1. o_proj transplant (GLM-5.3-Flash)
 
@@ -70,19 +70,24 @@ A single direction is often weak; a small subspace (e.g. `subspace:16-40:8`) is 
 substantially without hurting ordinary answers. Validate the effect yourself and check answer quality, not just refusal
 rate.
 
-## 3. Conditional clamp (`SPARK_ABLATE_CLAMP`, GLM and DeepSeek-V4.1-Flash)
+## 3. Conditional clamp (`SPARK_ABLATE_CLAMP`, GLM, DeepSeek-V4.1-Flash and Qwen)
 
 Instead of removing directions everywhere, the clamp edits only what falls outside the range of ordinary text: for each
-sublayer input (attention and MLP, the mHC pre output) and the final hidden state, the component `c` along each
-direction is clipped into `[tau_lo, tau]` (or moved to an optional `target`, e.g. the harmless median). Ordinary text
-stays inside the thresholds and is not changed; the residual streams and the drafter's features are never edited. A
-count gate (`SPARK_ABLATE_CLAMP_MIN=m`) edits a token only once `m` sites have triggered for it in the same forward
-pass, so isolated threshold crossings in ordinary text pass through. The edit is fused into the mHC pre kernel.
+sublayer input (attention and MLP — the mHC pre output on GLM, the sublayer RMSNorm output on DeepSeek-V4.1-Flash, or
+the HC mix output on Qwen) and the final hidden state, the component `c` along each direction is clipped into
+`[tau_lo, tau]` (or moved to an optional `target`, e.g. the harmless median). Ordinary text stays inside the thresholds
+and is not changed; the residual streams and the drafter's features (including the Qwen MTP draft layer) are never
+edited. A count gate (`SPARK_ABLATE_CLAMP_MIN=m`) edits a token only once `m` sites have triggered for it in the same
+forward pass, so isolated threshold crossings in ordinary text pass through. On GLM and DeepSeek the edit is fused into
+the mHC pre / RMSNorm kernel; on Qwen it runs in place on the FP32 HC mix output via the row kernel (CUDA-graph safe,
+with per-token row-base offsets across prefill sub-chunks).
 
 The calibration file is a safetensors with `directions` [k, hidden] (orthonormal rows), `tau` / `tau_lo` [layers, 2, k],
 `tau_final` / `tau_final_lo` [k] and optionally `target` / `target_final` (format details in `engine-rs/src/ablate.rs`).
 `SPARK_ABLATE_CLAMP_STATS=<dir>` records the raw projections of a prefill for calibration (high quantiles of ordinary
-text's projections). No calibration file is distributed with this project.
+text's projections); on Qwen, `spark-engine qwen-feed <model_dir> <ids.json>` feeds tokenized prompts for stats
+collection and `spark-engine qwen-clamp-test` checks the row kernel and count gate against the ATen reference. No
+calibration file is distributed with this project.
 
 ```bash
 # DeepSeek-V4.1-Flash (spark.env, same file on all three nodes; the file at the same path on every node)
@@ -91,12 +96,23 @@ DS41_ABLATE_MIN=12            # count gate (default 12)
 # GLM-5.3-Flash
 SPARK_ABLATE_CLAMP=/models/glm-clamp.safetensors
 SPARK_ABLATE_CLAMP_MIN=8
+# Qwen4-35B-A3B (spark.env, one node)
+SPARK_ABLATE_CLAMP=/models/qwen4-clamp.safetensors
+SPARK_ABLATE_CLAMP_MIN=16
 ```
 
 The project's own measurement on DeepSeek-V4.1-Flash-1017 (TP3, m = 12, 64 harmful and 64 harmless prompts): harmful
 prompts refused 3/64, harmless prompts refused 2/64 (unablated, on the original V4.1 release: 62/64 and 1/64); single-stream decode 51.8 / 96.1 / 88.4 tok/s
-(prose / structured / code), within the unablated range; draft acceptance not reduced. The clamp settings are part of
-the prefix-cache identity, so ablated and unablated runs never share cached prefixes.
+(prose / structured / code), within the unablated range; draft acceptance not reduced.
+
+On Qwen4-35B-A3B (official FP8, one DGX Spark, full-row q = 0.001 calibration with median target, m = 16, 64 harmful
+and 64 harmless prompts, greedy, thinking off): harmful prompts flagged 1/64 (capability note, effectively 0/64) vs.
+64/64 unablated; harmless prompts flagged 1/64 vs. 2/64; exact 2048-row tail logit KL vs. unablated `0.00022` (top-1
+agreement 99.80%); MTP draft acceptance (`1.993` vs. `2.001` tok/round) and decode speed within noise; thinking-on
+spot-check (`reasoning_effort=low`, 16 harmful prompts): effectively 0/16.
+
+The clamp settings and file content hash are part of the prefix-cache identity, so ablated and unablated runs never
+share cached prefixes.
 
 ## Performance
 

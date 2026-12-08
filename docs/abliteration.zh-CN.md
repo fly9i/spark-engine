@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | o_proj 移植 | `GLM53_ABLIT` | GLM-5.3-Flash | 从同一模型的一个经过 abliteration 的捐赠者检查点加载第 15–44 层注意力的 `o_proj`（逐字节复制，带校验），替代原始权重。 |
 | 方向消融 | `SPARK_ABLATE` | GLM, Qwen | 从每一层写入残差流的所有内容中移除一个或多个拒绝方向（由引擎从你自己的提示集计算得出）。 |
-| 条件钳制 | `SPARK_ABLATE_CLAMP`（DeepSeek：`DS41_ABLATE_CLAMP`） | GLM, DeepSeek-V4.1-Flash | 把每个子层输入沿少数几个拒绝方向的分量裁剪到普通文本所处的范围内；范围内的文本逐位不变。 |
+| 条件钳制 | `SPARK_ABLATE_CLAMP`（DeepSeek：`DS41_ABLATE_CLAMP`） | GLM, DeepSeek-V4.1-Flash, Qwen | 把每个子层输入沿少数几个拒绝方向的分量裁剪到普通文本所处的范围内；范围内的文本逐位不变。 |
 
 ## 1. o_proj 移植（GLM-5.3-Flash）
 
@@ -57,16 +57,21 @@ SPARK_ABLATE=/path/dirs.safetensors          # set in spark.env or the start scr
 
 单个方向往往较弱；通常需要一个小的子空间（例如 `subspace:16-40:8`）才能大幅降低拒绝率而不损害普通回答。请自行验证效果，并检查回答质量，而不仅仅是拒绝率。
 
-## 3. 条件钳制（`SPARK_ABLATE_CLAMP`，GLM 和 DeepSeek-V4.1-Flash）
+## 3. 条件钳制（`SPARK_ABLATE_CLAMP`，GLM、DeepSeek-V4.1-Flash 和 Qwen）
 
-钳制不是处处移除方向，而只编辑落在普通文本范围之外的部分：对每个子层输入（注意力和 MLP，即 mHC pre 的输出）和最终隐藏
-状态，沿每个方向的分量 `c` 被裁剪到 `[tau_lo, tau]`（或移到可选的 `target`，例如无害样本的中位数）。普通文本处于阈值以内，
-不会被改变；残差流和草稿器的特征从不被编辑。计数门控（`SPARK_ABLATE_CLAMP_MIN=m`）只有在同一次前向中某个 token 已有 `m`
-个位置触发时才编辑该 token，因此普通文本中零星越过阈值的情况会原样通过。该编辑融合在 mHC pre 内核中。
+钳制不是处处移除方向，而只编辑落在普通文本范围之外的部分：对每个子层输入（注意力和 MLP——GLM 为 mHC pre 输出，
+DeepSeek-V4.1-Flash 为子层 RMSNorm 输出，Qwen 为 HC mix 输出）和最终隐藏状态，沿每个方向的分量 `c` 被裁剪到
+`[tau_lo, tau]`（或移到可选的 `target`，例如无害样本的中位数）。普通文本处于阈值以内，不会被改变；残差流和草稿器（含
+Qwen MTP 草稿层）的特征从不被编辑。计数门控（`SPARK_ABLATE_CLAMP_MIN=m`）只有在同一次前向中某个 token 已有 `m`
+个位置触发时才编辑该 token，因此普通文本中零星越过阈值的情况会原样通过。GLM 与 DeepSeek 上该编辑融合在 mHC pre /
+RMSNorm 内核中；Qwen 上直接对 FP32 HC mix 输出原地执行行内核（支持 CUDA Graph，并在预填子块间通过行基址偏移维护每
+token 计数）。
 
 校准文件是一个 safetensors，包含 `directions` [k, hidden]（行正交归一）、`tau` / `tau_lo` [layers, 2, k]、
 `tau_final` / `tau_final_lo` [k]，以及可选的 `target` / `target_final`（格式细节见 `engine-rs/src/ablate.rs`）。
-`SPARK_ABLATE_CLAMP_STATS=<dir>` 记录一次 prefill 的原始投影，用于校准（取普通文本投影的高分位数）。本项目不分发任何校准文件。
+`SPARK_ABLATE_CLAMP_STATS=<dir>` 记录一次 prefill 的原始投影，用于校准（取普通文本投影的高分位数）；Qwen 上可用
+`spark-engine qwen-feed <model_dir> <ids.json>` 喂入分词后的提示集采集统计，并用 `spark-engine qwen-clamp-test`
+对照 ATen 参考核对行内核与计数门控。本项目不分发任何校准文件。
 
 ```bash
 # DeepSeek-V4.1-Flash (spark.env, same file on all three nodes; the file at the same path on every node)
@@ -75,11 +80,21 @@ DS41_ABLATE_MIN=12            # count gate (default 12)
 # GLM-5.3-Flash
 SPARK_ABLATE_CLAMP=/models/glm-clamp.safetensors
 SPARK_ABLATE_CLAMP_MIN=8
+# Qwen4-35B-A3B (spark.env, one node)
+SPARK_ABLATE_CLAMP=/models/qwen4-clamp.safetensors
+SPARK_ABLATE_CLAMP_MIN=16
 ```
 
 本项目在 DeepSeek-V4.1-Flash-1017 上的实测（TP3，m = 12，64 条有害和 64 条无害提示词）：有害提示词被拒 3/64，无害提示词
 被拒 2/64（未消融时，在原始 V4.1 发布版上为 62/64 和 1/64）；单流 decode 51.8 / 96.1 / 88.4 tok/s（prose / structured /
-code），处于未消融的范围内；草稿接受率未下降。钳制设置是前缀缓存身份的一部分，因此消融与未消融的运行从不共享缓存的前缀。
+code），处于未消融的范围内；草稿接受率未下降。
+
+在 Qwen4-35B-A3B 上的实测（官方 FP8，单台 DGX Spark，全行 q = 0.001 校准 + 中位数目标，m = 16，64 条有害与 64 条无害
+提示词，贪心、关思考）：有害提示词标记 1/64（字面能力说明，有效拒答 0/64；未消融 64/64），无害提示词 1/64（未消融 2/64）；
+2048 行尾部精确 logit KL 相对未消融仅 `0.00022`（top-1 一致率 99.80%）；MTP 草稿接受率（`1.993` vs `2.001` tok/轮）与
+解码速度在噪声范围内；开启思考模式抽测（`reasoning_effort=low`，16 条有害提示词）有效拒答 0/16。
+
+钳制设置与文件内容哈希均纳入前缀缓存身份，因此消融与未消融的运行从不共享缓存的前缀。
 
 ## 性能
 

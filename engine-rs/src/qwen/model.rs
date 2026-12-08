@@ -835,7 +835,8 @@ impl Hc {
     fn mix_after_planes(&self, x: &Tensor, apply: Option<(&Tensor, &Tensor)>, out_terms: i32) -> Option<(Option<Tensor>, Tensor)> {
         let r = x.size()[0];
         if r <= DEC_ROWS || !self.bf || (self.x.is_some() && !self.has_bf) || out_terms < 1 || out_terms > 2
-           || !pf_fuse_split() || std::env::var("QWEN_HC_PLANES").as_deref() == Ok("0")
+           || !pf_fuse_split() || crate::ablate::clamp().is_some()
+           || std::env::var("QWEN_HC_PLANES").as_deref() == Ok("0")
            || std::env::var("QWEN_HC_UPMIX").as_deref() == Ok("0") {
             return None;
         }
@@ -860,6 +861,11 @@ impl Hc {
         Some((post, out_planes))
     }
     fn mix_after_into(&self, x: &Tensor, apply: Option<(&Tensor, &Tensor)>, out: Option<(&Tensor, &Tensor)>) -> (Option<Tensor>, Tensor) {
+        let (post, mixed) = self.mix_after_into_raw(x, apply, out);
+        if let Some(cl) = crate::ablate::clamp() { cl.apply_input(&self.w1, &mixed); }
+        (post, mixed)
+    }
+    fn mix_after_into_raw(&self, x: &Tensor, apply: Option<(&Tensor, &Tensor)>, out: Option<(&Tensor, &Tensor)>) -> (Option<Tensor>, Tensor) {
         let r = x.size()[0];
         if let Some(hx) = &self.x {
             if r <= DEC_ROWS && hcx_fuse() { return self.mix_x(hx, x, apply); }
@@ -1009,11 +1015,18 @@ impl Hc {
             return (post, MixIn::Ready(m));
         }
         let post = self.inject.then(|| emp(&[r, H], Kind::Float));
-        let post = match self.mix_fused(x, apply, post) { Ok((p, m)) => return (p, MixIn::Ready(m)), Err(p) => p };
+        let post = match self.mix_fused(x, apply, post) {
+            Ok((p, m)) => {
+                if let Some(cl) = crate::ablate::clamp() { cl.apply_input(&self.w1, &m); }
+                return (p, MixIn::Ready(m));
+            }
+            Err(p) => p,
+        };
         let (post, g, n) = self.mix_parts(x, apply, post);
-        if std::env::var("QWEN_MIX_LAZY").as_deref() == Ok("0") {
+        if std::env::var("QWEN_MIX_LAZY").as_deref() == Ok("0") || crate::ablate::clamp().is_some() {
             let mixed = emp(&[r, cfg::d()], Kind::Float);
             ffi::hc_mix2(&g, &n, &mixed, r);
+            if let Some(cl) = crate::ablate::clamp() { cl.apply_input(&self.w1, &mixed); }
             return (post, MixIn::Ready(mixed));
         }
         (post, MixIn::Lazy { g, n, mixed: emp(&[r, cfg::d()], Kind::Float) })
@@ -2077,8 +2090,10 @@ fn layer_attn(l: &Layer, st: &LayerState, ple: Option<(&Tensor, i64, &Tensor)>, 
         let dp = post_all.narrow(0, a, n);
         let dm = min_all.narrow(0, a, n);
         let dst = pf_fuse_split().then_some((&dp, &dm));
+        crate::ablate::set_row_base(a);
         let (_, post, m_in) = block_attn_in_into(l, &[st], &x.narrow(0, a, n), &[(0, n)], &pos, true,
                                                  ap.as_ref().map(|(p, m)| (p, m)), dst);
+        crate::ablate::set_row_base(0);
         let m_in = m_in.ready();
         if post.data_ptr() != dp.data_ptr() { dp.shallow_clone().copy_(&post); }
         if m_in.data_ptr() != dm.data_ptr() { dm.shallow_clone().copy_(&m_in); }
@@ -2428,8 +2443,13 @@ impl Model {
             let attn = if cf.gdn_layer[i as usize] { Attn::Gdn(Gdn::load(&ck, &format!("{key}.linear_attn"))) }
                        else { Attn::Qsa(Qsa::load(&ck, &format!("{key}.self_attn"))) };
             let ple = cf.ple_layers.contains(&i).then(|| Ple::load(&ck, &format!("{key}.ple"), eos));
-            layers.push(Layer { idx: Some(i as usize), ple, hca: Hc::load(&ck, &format!("{key}.attn_hyper_connection"), true), attn,
-                                hcm: Hc::load(&ck, &format!("{key}.mlp_hyper_connection"), true), moe: Moe::load(&ck, &format!("{key}.mlp")) });
+            let hca = Hc::load(&ck, &format!("{key}.attn_hyper_connection"), true);
+            let hcm = Hc::load(&ck, &format!("{key}.mlp_hyper_connection"), true);
+            if let Some(cl) = crate::ablate::clamp() {
+                cl.register(&hca.w1, i as usize, 0);
+                cl.register(&hcm.w1, i as usize, 1);
+            }
+            layers.push(Layer { idx: Some(i as usize), ple, hca, attn, hcm, moe: Moe::load(&ck, &format!("{key}.mlp")) });
             ck.clear_cache();
             if i % 8 == 7 { eprintln!("[qwen] loaded {} layers", i + 1); }
         }
@@ -2736,6 +2756,7 @@ impl Model {
         let t = x.size()[0];
         assert!(n as i64 <= t, "tail longer than the last prefill pass");
         let (_, s) = self.mixer.mix(&x.narrow(0, t - n as i64, n as i64).contiguous());
+        let s = crate::ablate::clamp_final(s);
         let lg = self.lm_head.fwd(&s);
         if ldump::on() { ldump::put("mixed", &s); ldump::put("logits", &lg); }
         lg
@@ -2824,6 +2845,7 @@ impl Model {
         flush_apply(&x, pend);
         self.advance(seq, ids, true);
         let (_, s) = self.mixer.mix(&x.narrow(0, t - 1, 1).contiguous());
+        let s = crate::ablate::clamp_final(s);
         (self.lm_head.fwd(&s), x)
     }
 
@@ -2831,6 +2853,7 @@ impl Model {
     pub fn rows_logits(&self, x: &Tensor, n: i64) -> Tensor {
         let t = x.size()[0];
         let (_, s) = self.mixer.mix(&x.narrow(0, t - n, n).contiguous());
+        let s = crate::ablate::clamp_final(s);
         self.lm_head.fwd(&s)
     }
 
@@ -3009,6 +3032,7 @@ impl Model {
         flush_apply(&x, upd);
         let xl = if last_only && !dump { x.narrow(0, r - 1, 1).contiguous() } else { x.shallow_clone() };
         let (_, s) = self.mixer.mix(&xl);
+        let s = crate::ablate::clamp_final(s);
         let lg = self.out_head(&s);
         if dump {
             ldump::put("mixed", &s);
@@ -3041,7 +3065,7 @@ impl Model {
     pub fn head_cert(&self) -> Option<&Tensor> { self.head_fp8.as_ref().map(|h| &h.cert) }
 
     /// The output head's input (final HC mix, fp32 [R, hidden]) of stream stacks x [R, 4, hidden].
-    pub fn head_input(&self, x: &Tensor) -> Tensor { self.mixer.mix(&x.contiguous()).1 }
+    pub fn head_input(&self, x: &Tensor) -> Tensor { crate::ablate::clamp_final(self.mixer.mix(&x.contiguous()).1) }
 
     /// Token id of an MTP logits column (draft head columns are a sub-vocabulary).
     pub fn draft_token(&self, col: i64) -> i64 { self.head().map_or(col, |h| h.keep[col as usize]) }
