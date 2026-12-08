@@ -393,6 +393,34 @@ class DsApp(o.App):
                     calls.append(c)
                 mm["tool_calls"] = calls
             messages.append(mm)
+        t0, good_items = time.time(), {}
+        if media:
+            loaded = self._load_media_safe(media, body)
+            failed = {}
+            for idx, (it, err) in enumerate(loaded):
+                if it is not None:
+                    good_items[idx] = it
+                else:
+                    failed[idx] = err
+            if failed:
+                for msg in messages:
+                    c = msg.get("content")
+                    if not isinstance(c, list):
+                        continue
+                    new_blocks, has_img = [], False
+                    for p in c:
+                        url = (p.get("image_url") or {}).get("url", "") if isinstance(p, dict) and p.get("type") == "image_url" else ""
+                        if url.startswith(_REF):
+                            idx = int(url[len(_REF):])
+                            if idx in failed:
+                                note = o._omitted_media_text("Image", failed[idx])
+                                if new_blocks and new_blocks[-1].get("type") == "text" and new_blocks[-1].get("text") and not new_blocks[-1]["text"].endswith("\n"):
+                                    note = "\n" + note
+                                new_blocks.append({"type": "text", "text": note})
+                                continue
+                            has_img = True
+                        new_blocks.append(p)
+                    msg["content"] = new_blocks if has_img else self._text(new_blocks)
         # every string from the request is escaped: added-token strings in it stay ordinary text (SafeEncoder)
         messages = self.safe.escape(messages)
         if messages[-1]["role"] == "assistant" and msgs[-1].get("prefix"):
@@ -429,14 +457,13 @@ class DsApp(o.App):
         ids = self.safe.encode(text)
         body["_ds41"] = {"thinking": thinking, "effort": effort, "in_call": required}
         self._log_prompt(body, text, ids)
-        if not media:
+        if not good_items:
             return ids, reasoning, [], ids
         # the images in prompt order (their blocks carry the index of the content part)
         order = [int(r.get("url", "")[len(_REF):]) for r in mmd["images"] if str(r.get("url", "")).startswith(_REF)]
-        if sorted(order) != list(range(len(media))):
+        if sorted(order) != sorted(good_items.keys()):
             raise o.ApiError(400, "the prompt encoding dropped or reordered an image", param="messages")
-        t0 = time.time()
-        items = self._load_media([media[i] for i in order], body)
+        items = [good_items[i] for i in order]
         try:
             ids, specs, plain = o.media_mod.expand(ids, items, lambda t: self.tok.encode(t, add_special_tokens=False).ids)
         except o.media_mod.MediaError as e:
@@ -491,7 +518,7 @@ class DsApp(o.App):
             content = [content]
         if not isinstance(content, list) or o.media_mod is None or not any(isinstance(p, dict) and o.media_mod.part_kind(p) for p in content):
             return self._text(content)
-        blocks = []
+        blocks, has_img = [], False
         for p in content:
             if isinstance(p, str):
                 blocks.append({"type": "text", "text": p})
@@ -503,16 +530,38 @@ class DsApp(o.App):
                 blocks.append({"type": "text", "text": p.get("text", "")})
             elif kind == "image":
                 if self.media is None:
-                    raise o.ApiError(400, "image input is disabled on this server (--vision off)")
+                    if o.MM_STRICT:
+                        raise o.ApiError(400, "image input is disabled on this server (--vision off)")
+                    note = o._omitted_media_text("Image", "vision is disabled on this server (--vision off)")
+                    if blocks and blocks[-1].get("type") == "text" and blocks[-1].get("text") and not blocks[-1]["text"].endswith("\n"):
+                        note = "\n" + note
+                    blocks.append({"type": "text", "text": note})
+                    continue
                 blocks.append({"type": "image_url", "image_url": {"url": f"{_REF}{len(media)}"}})
                 media.append(p)
+                has_img = True
             elif kind == "video":
-                raise o.ApiError(400, "DeepSeek-V4.1 takes images only; video input is not supported")
+                if o.MM_STRICT:
+                    raise o.ApiError(400, "DeepSeek-V4.1 takes images only; video input is not supported")
+                note = o._omitted_media_text("Video", "DeepSeek-V4.1 takes images only; video input is not supported")
+                if blocks and blocks[-1].get("type") == "text" and blocks[-1].get("text") and not blocks[-1]["text"].endswith("\n"):
+                    note = "\n" + note
+                blocks.append({"type": "text", "text": note})
             elif kind == "audio":
-                raise o.ApiError(400, "this model has no audio encoder; audio input is not supported")
+                if o.MM_STRICT:
+                    raise o.ApiError(400, "this model has no audio encoder; audio input is not supported")
+                note = o._omitted_media_text("Audio", "this model has no audio encoder")
+                if blocks and blocks[-1].get("type") == "text" and blocks[-1].get("text") and not blocks[-1]["text"].endswith("\n"):
+                    note = "\n" + note
+                blocks.append({"type": "text", "text": note})
             else:
-                raise o.ApiError(400, f"content part type {t!r} is not supported")
-        return blocks
+                if o.MM_STRICT:
+                    raise o.ApiError(400, f"content part type {t!r} is not supported")
+                note = o._omitted_media_text("Attachment", f"unsupported content type {t!r}")
+                if blocks and blocks[-1].get("type") == "text" and blocks[-1].get("text") and not blocks[-1]["text"].endswith("\n"):
+                    note = "\n" + note
+                blocks.append({"type": "text", "text": note})
+        return blocks if has_img else self._text(blocks)
 
 
 if __name__ == "__main__":

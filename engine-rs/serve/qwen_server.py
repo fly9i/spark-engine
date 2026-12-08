@@ -64,6 +64,36 @@ class QwenApp(o.App):
                     calls.append(tc)
                 mm["tool_calls"] = calls
             messages.append(mm)
+        t0, good_items = time.time(), {}
+        if media:
+            loaded = self._load_media_safe(media, body)
+            failed = {}
+            for idx, (it, err) in enumerate(loaded):
+                if it is not None:
+                    good_items[idx] = it
+                else:
+                    failed[idx] = err
+            if failed:
+                idx = 0
+                for msg in messages:
+                    c = msg.get("content")
+                    if not isinstance(c, list):
+                        continue
+                    new_parts, has_media = [], False
+                    for p in c:
+                        if isinstance(p, dict) and p.get("type") in ("image", "video"):
+                            cur = idx
+                            idx += 1
+                            if cur in failed:
+                                label = "Video" if p.get("type") == "video" else "Image"
+                                note = o._omitted_media_text(label, failed[cur])
+                                if new_parts and new_parts[-1].get("type") == "text" and new_parts[-1].get("text") and not new_parts[-1]["text"].endswith("\n"):
+                                    note = "\n" + note
+                                new_parts.append({"type": "text", "text": note})
+                                continue
+                            has_media = True
+                        new_parts.append(p)
+                    msg["content"] = new_parts if has_media else self._text(new_parts)
         kwargs = dict(body.get("chat_template_kwargs") or {})
         if "thinking" in kwargs and "enable_thinking" not in kwargs:
             kwargs["enable_thinking"] = kwargs.pop("thinking")
@@ -90,10 +120,9 @@ class QwenApp(o.App):
             raise o.ApiError(400, f"chat template error: {e}")
         reasoning = text.rstrip("\n").endswith(o.THINK_OPEN)
         ids = self.tok.encode(text, add_special_tokens=False).ids
-        if not media:
+        if not good_items:
             return ids, reasoning, [], ids
-        t0 = time.time()
-        items = self._load_media(media, body)
+        items = [good_items[i] for i in sorted(good_items.keys())]
         try:
             ids, specs, plain = o.media_mod.expand(ids, items, lambda t: self.tok.encode(t, add_special_tokens=False).ids)
         except o.media_mod.MediaError as e:

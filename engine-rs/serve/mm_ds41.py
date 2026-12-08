@@ -63,13 +63,14 @@ def plan_image_grid(width, height, max_n_token=MAX_TOKENS):
 
 def open_image(b):
     """Reference load_image: RGB of the first frame, no EXIF transpose."""
-    kind = mm.sniff(b)
-    if kind in ("svg", "pdf", "audio"):
-        raise mm.MediaError(415, f"unsupported image type ({kind})")
     try:
         with Image.open(io.BytesIO(b)) as source:
+            source.load()
             return source.convert("RGB")
     except Exception as e:
+        kind = mm.sniff(b)
+        if kind in ("svg", "pdf", "audio", "video"):
+            raise mm.MediaError(415, f"unsupported image type ({kind})")
         raise mm.MediaError(415, f"cannot decode image: {e}{'' if mm.HEIF else ' (HEIC needs pillow-heif)'}")
 
 
