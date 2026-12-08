@@ -542,13 +542,30 @@ class Qwen4App(qs.QwenApp):
             elif o.media_mod is not None and o.media_mod.part_kind(p) in ("image", "video") or t in (
                     "image", "image_url", "video", "video_url", "input_image", "input_video"):
                 if self.media is None:
-                    raise o.ApiError(400, "image/video input is disabled on this server (--vision off; engine QWEN_VISION=0)", param="messages")
+                    if o.MM_STRICT:
+                        raise o.ApiError(400, "image/video input is disabled on this server (--vision off; engine QWEN_VISION=0)", param="messages")
+                    label = "Video" if (t and "video" in t) else "Image"
+                    note = o._omitted_media_text(label, "vision is disabled on this server (--vision off)")
+                    if parts and parts[-1].get("type") == "text" and parts[-1].get("text") and not parts[-1]["text"].endswith("\n"):
+                        note = "\n" + note
+                    parts.append({"type": "text", "text": note})
+                    continue
                 parts.append({"type": o.media_mod.part_kind(p), "_mm": len(media)})
                 media.append(p)
             elif t in ("audio", "audio_url", "input_audio"):
-                raise o.ApiError(400, "this model server has no audio encoder; audio input is not supported", param="messages")
+                if o.MM_STRICT:
+                    raise o.ApiError(400, "this model server has no audio encoder; audio input is not supported", param="messages")
+                note = o._omitted_media_text("Audio", "this model server has no audio encoder")
+                if parts and parts[-1].get("type") == "text" and parts[-1].get("text") and not parts[-1]["text"].endswith("\n"):
+                    note = "\n" + note
+                parts.append({"type": "text", "text": note})
             else:
-                raise o.ApiError(400, f"content part type {t!r} is not supported", param="messages")
+                if o.MM_STRICT:
+                    raise o.ApiError(400, f"content part type {t!r} is not supported", param="messages")
+                note = o._omitted_media_text("Attachment", f"unsupported content type {t!r}")
+                if parts and parts[-1].get("type") == "text" and parts[-1].get("text") and not parts[-1]["text"].endswith("\n"):
+                    note = "\n" + note
+                parts.append({"type": "text", "text": note})
         return parts
 
     def chat_prompt(self, body):
@@ -585,6 +602,31 @@ class Qwen4App(qs.QwenApp):
                         except ValueError:
                             raise o.ApiError(400, "tool_calls[].function.arguments must be a JSON object string", param="messages")
             messages.append(mm)
+        t0, good_items = time.time(), {}
+        if media:
+            loaded = self._load_media_safe(media, body)
+            failed = {}
+            for idx, (it, err) in enumerate(loaded):
+                if it is not None:
+                    good_items[idx] = it
+                else:
+                    failed[idx] = err
+            if failed:
+                for msg in messages:
+                    c = msg.get("content")
+                    if not isinstance(c, list):
+                        continue
+                    new_parts = []
+                    for p in c:
+                        if isinstance(p, dict) and "_mm" in p and p["_mm"] in failed:
+                            label = "Video" if p.get("type") == "video" else "Image"
+                            note = o._omitted_media_text(label, failed[p["_mm"]])
+                            if new_parts and new_parts[-1].get("type") == "text" and new_parts[-1].get("text") and not new_parts[-1]["text"].endswith("\n"):
+                                note = "\n" + note
+                            new_parts.append({"type": "text", "text": note})
+                            continue
+                        new_parts.append(p)
+                    msg["content"] = new_parts
         tools = body.get("tools") if body.get("tool_choice", "auto") != "none" else None
         if tools is not None and (not isinstance(tools, list) or not all(isinstance(t, dict) for t in tools)):
             raise o.ApiError(400, "tools must be a list of objects", param="tools")
@@ -598,21 +640,20 @@ class Qwen4App(qs.QwenApp):
         reasoning = bool(agp) and bool(ids) and ids[-1] == CONTROL_IDS["<think>"]
         body["_qwen4"] = {"effort": effort, "thinking": effort != "off"}
         _tl.effort, _tl.notes = effort, notes
-        if not media:
+        if not good_items:
             return ids, reasoning, [], ids
-        return self._media_prompt(ids, reasoning, messages, media, preserve, body)
+        return self._media_prompt(ids, reasoning, messages, good_items, preserve, t0)
 
-    def _media_prompt(self, ids, reasoning, messages, media, preserve, body):
+    def _media_prompt(self, ids, reasoning, messages, good_items, preserve, t0):
         """The encoder's ids with one pad per media part -> (engine ids with salted runs, reasoning, media specs, plain ids):
-        media in the order of the encoder's own message view (as the official processor harvests them), loaded / resized
-        (mm.Media, mm_qwen4 geometry) and expanded (mm_qwen.expand)."""
-        t0 = time.time()
+        media in the order of the encoder's own message view (as the official processor harvests them), already loaded /
+        resized (mm.Media, mm_qwen4 geometry) and expanded (mm_qwen.expand)."""
         order = [p["_mm"] for m in self.enc.normalize_messages(messages, preserve_thinking=preserve)
                  for p in (m.get("content") if isinstance(m.get("content"), list) else []) if isinstance(p, dict) and "_mm" in p]
         n_pads = sum(1 for t in ids if t in (o.media_mod.IMAGE_TOKEN, o.media_mod.VIDEO_TOKEN))
-        if sorted(order) != list(range(len(media))) or n_pads != len(media):
-            raise o.ApiError(400, f"the encoder rendered {n_pads} media placeholders for {len(media)} media parts", param="messages")
-        items = self._load_media([media[i] for i in order], body)
+        if sorted(order) != sorted(good_items.keys()) or n_pads != len(good_items):
+            raise o.ApiError(400, f"the encoder rendered {n_pads} media placeholders for {len(good_items)} media parts", param="messages")
+        items = [good_items[i] for i in order]
         try:
             ids, specs, plain = o.media_mod.expand(ids, items, lambda t: self.tok.tokenize_segment(t, allow_special=True))
         except o.media_mod.MediaError as e:

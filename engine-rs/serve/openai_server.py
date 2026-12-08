@@ -37,6 +37,16 @@ EOS = [154820, 154827, 154829]
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
 VERSION = "spark-engine glm-5.3-flash (openai-compatible front end)"
 MAX_BODY_BYTES = int(os.environ.get("SPARK_MAX_BODY_BYTES", str(256 << 20)))
+# Default resilient mode: unsupported/corrupted media parts degrade to a text note instead of bricking a session with 415/400.
+# Set SPARK_MM_STRICT=1 to reject bad media with HTTP 4xx (for strict contract tests).
+MM_STRICT = os.environ.get("SPARK_MM_STRICT", "0") == "1"
+
+
+def _omitted_media_text(label, reason):
+    msg = " ".join(str(reason or "unsupported media").split())
+    if len(msg) > 200:
+        msg = msg[:197] + "..."
+    return f"[{label} omitted: {msg}]"
 
 
 def _reject_nonfinite(const):
@@ -622,10 +632,15 @@ class App:
             return content
         parts = []
         for p in content:
-            if isinstance(p, dict) and p.get("type") in ("text", "input_text"):
+            if isinstance(p, str):
+                parts.append(p)
+            elif isinstance(p, dict) and p.get("type") in ("text", "input_text"):
                 parts.append(p.get("text", ""))
             elif isinstance(p, dict):
-                raise ApiError(400, f"content part type {p.get('type')!r} is not supported (text only)")
+                if MM_STRICT:
+                    raise ApiError(400, f"content part type {p.get('type')!r} is not supported (text only)")
+                note = _omitted_media_text("Attachment", f"unsupported content type {p.get('type')!r}")
+                parts.append(("\n" + note) if parts and parts[-1] and not parts[-1].endswith("\n") else note)
         return "".join(parts)
 
     def _content(self, content, media, mm_nonce=None):
@@ -636,7 +651,7 @@ class App:
         if content is None or isinstance(content, str) or not any(
                 isinstance(p, dict) and media_mod is not None and media_mod.part_kind(p) for p in content):
             return self._text(content)
-        parts = []
+        parts, has_media = [], False
         for p in content:
             if isinstance(p, str):
                 parts.append({"type": "text", "text": p})
@@ -648,18 +663,35 @@ class App:
                 parts.append({"type": "text", "text": p.get("text", "")})
             elif kind in ("image", "video"):
                 if self.media is None:
-                    raise ApiError(400, "image/video input is disabled on this server (--vision off)")
+                    if MM_STRICT:
+                        raise ApiError(400, "image/video input is disabled on this server (--vision off)")
+                    note = _omitted_media_text(kind.capitalize(), "vision is disabled on this server (--vision off)")
+                    if parts and parts[-1].get("type") == "text" and parts[-1].get("text") and not parts[-1]["text"].endswith("\n"):
+                        note = "\n" + note
+                    parts.append({"type": "text", "text": note})
+                    continue
                 idx = len(media)
                 media.append(p)
                 part = {"type": kind}
                 if mm_nonce is not None:
                     part["_mm_tag"] = f"\x1fMM:{mm_nonce}:{idx}\x1f"
                 parts.append(part)
+                has_media = True
             elif kind == "audio":
-                raise ApiError(400, "this model has no audio encoder; audio input is not supported")
+                if MM_STRICT:
+                    raise ApiError(400, "this model has no audio encoder; audio input is not supported")
+                note = _omitted_media_text("Audio", "this model has no audio encoder")
+                if parts and parts[-1].get("type") == "text" and parts[-1].get("text") and not parts[-1]["text"].endswith("\n"):
+                    note = "\n" + note
+                parts.append({"type": "text", "text": note})
             else:
-                raise ApiError(400, f"content part type {t!r} is not supported")
-        return parts
+                if MM_STRICT:
+                    raise ApiError(400, f"content part type {t!r} is not supported")
+                note = _omitted_media_text("Attachment", f"unsupported content type {t!r}")
+                if parts and parts[-1].get("type") == "text" and parts[-1].get("text") and not parts[-1]["text"].endswith("\n"):
+                    note = "\n" + note
+                parts.append({"type": "text", "text": note})
+        return parts if has_media else self._text(parts)
 
     def _load_media(self, parts, body):
         kw = dict(body.get("mm_processor_kwargs") or {})
@@ -671,6 +703,27 @@ class App:
         except media_mod.MediaError as e:
             raise ApiError(e.code, e.message, param="messages")
         return items
+
+    def _load_media_safe(self, parts, body):
+        """Load media parts in parallel -> list of (Item, None) or (None, error_message).
+        In strict mode (SPARK_MM_STRICT=1), raises ApiError on the first failure."""
+        kw = dict(body.get("mm_processor_kwargs") or {})
+        futs = [self.media_pool.submit(self.media.load, p, kw) for p in parts]
+        out = []
+        for idx, f in enumerate(futs):
+            try:
+                out.append((f.result(), None))
+            except media_mod.MediaError as e:
+                if MM_STRICT:
+                    raise ApiError(e.code, e.message, param="messages")
+                print(f"[mm] omitted media[{idx}] ({e.code}): {e.message}", flush=True)
+                out.append((None, e.message))
+            except Exception as e:
+                if MM_STRICT:
+                    raise ApiError(415, f"cannot decode media: {e}", param="messages")
+                print(f"[mm] omitted media[{idx}] (unexpected {type(e).__name__}): {e}", flush=True)
+                out.append((None, f"cannot decode media: {e}"))
+        return out
 
     def chat_prompt(self, body):
         """-> (engine ids, reasoning, media specs, plain ids). Media placeholders are salted in the engine ids
@@ -701,6 +754,36 @@ class App:
                     calls.append(tc)
                 mm["tool_calls"] = calls
             messages.append(mm)
+        t0, good_items = time.time(), {}
+        if media:
+            loaded = self._load_media_safe(media, body)
+            failed = {}
+            for idx, (it, err) in enumerate(loaded):
+                if it is not None:
+                    good_items[idx] = it
+                else:
+                    failed[idx] = err
+            if failed:
+                tag_prefix = f"\x1fMM:{mm_nonce}:"
+                for msg in messages:
+                    c = msg.get("content")
+                    if not isinstance(c, list):
+                        continue
+                    new_parts, has_media = [], False
+                    for p in c:
+                        tag = p.get("_mm_tag") if isinstance(p, dict) else None
+                        if tag and tag.startswith(tag_prefix) and tag.endswith("\x1f"):
+                            idx = int(tag[len(tag_prefix):-1])
+                            if idx in failed:
+                                label = "Video" if p.get("type") == "video" else "Image"
+                                note = _omitted_media_text(label, failed[idx])
+                                if new_parts and new_parts[-1].get("type") == "text" and new_parts[-1].get("text") and not new_parts[-1]["text"].endswith("\n"):
+                                    note = "\n" + note
+                                new_parts.append({"type": "text", "text": note})
+                                continue
+                            has_media = True
+                        new_parts.append(p)
+                    msg["content"] = new_parts if has_media else self._text(new_parts)
         kwargs = dict(body.get("chat_template_kwargs") or {})
         thinking = kwargs.pop("enable_thinking", kwargs.pop("thinking", True))
         if body.get("reasoning_effort") and "reasoning_effort" not in kwargs:
@@ -712,20 +795,22 @@ class App:
             raise ApiError(400, f"chat template error: {e}")
         if thinking is False and text.endswith(THINK_OPEN):
             text += THINK_CLOSE               # this template always opens <think>
-        if media:
+        if good_items:
             pat = re.compile(rf"\x1fMM:{mm_nonce}:(\d+)\x1f")
             order = [int(m.group(1)) for m in pat.finditer(text)]
             if order:
                 text = pat.sub("", text)
-                if sorted(order) != list(range(len(media))):
+                if sorted(order) != sorted(good_items.keys()):
                     raise ApiError(400, "the chat template dropped or duplicated a media part", param="messages")
-                media = [media[i] for i in order]
+                items = [good_items[i] for i in order]
+            else:
+                items = [good_items[i] for i in sorted(good_items.keys())]
+        else:
+            items = []
         reasoning = text.endswith(THINK_OPEN)
         ids = self.tok.encode(text, add_special_tokens=False).ids
-        if not media:
+        if not items:
             return ids, reasoning, [], ids
-        t0 = time.time()
-        items = self._load_media(media, body)
         try:
             ids, specs, plain = media_mod.expand(ids, items, lambda t: self.tok.encode(t, add_special_tokens=False).ids)
         except media_mod.MediaError as e:

@@ -210,13 +210,27 @@ def fetch(src, pol, max_bytes):
     return b
 
 
+_RASTER_MAGICS = (
+    b"\x89PNG\r\n\x1a\n",               # PNG (may embed C2PA/XMP XML/SVG inside metadata chunks)
+    b"\xff\xd8\xff",                    # JPEG
+    b"GIF87a", b"GIF89a",               # GIF
+    b"II*\x00", b"MM\x00*",             # TIFF
+    b"\x00\x00\x01\x00",                # ICO
+    b"\x00\x00\x02\x00",                # CUR
+    b"8BPS",                            # PSD
+    b"qoif",                            # QOI
+    b"\xff\x0a",                        # JPEG XL codestream
+    b"\x00\x00\x00\x0cjP  \r\n\x87\n",  # JPEG 2000
+    b"\x00\x00\x00\x0cJXL \r\n\x87\n",  # JPEG XL container
+)
+
+
 def sniff(b):
     """Coarse container type from magic bytes: image | video | svg | pdf | audio | unknown."""
     h = b[:64]
-    if h.startswith(b"%PDF"):
-        return "pdf"
-    if h.lstrip()[:5] in (b"<?xml", b"<svg ") or b"<svg" in b[:512]:
-        return "svg"
+    if h.startswith(_RASTER_MAGICS) or (h.startswith(b"RIFF") and h[8:12] == b"WEBP") \
+            or (h.startswith(b"BM") and len(b) >= 14 and b[6:10] == b"\x00\x00\x00\x00"):
+        return "image"
     if h[4:8] == b"ftyp":
         brand = h[8:12]
         if brand in (b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"avif", b"avis"):
@@ -224,28 +238,38 @@ def sniff(b):
         if brand in (b"M4A ", b"M4B "):
             return "audio"
         return "video"
+    if h.startswith(b"%PDF"):
+        return "pdf"
     ts = len(b) > 376 and b[0] == 0x47 and b[188] == 0x47 and b[376] == 0x47      # MPEG-TS sync bytes (not GIF's "G")
     if h.startswith(b"\x1aE\xdf\xa3") or h.startswith(b"FLV") or (h.startswith(b"RIFF") and h[8:12] == b"AVI ") \
             or h.startswith(b"\x00\x00\x01\xba") or h.startswith(b"\x00\x00\x01\xb3") or ts:
         return "video"
     if h.startswith(b"ID3") or h.startswith(b"fLaC") or h.startswith(b"OggS") or (h.startswith(b"RIFF") and h[8:12] == b"WAVE"):
         return "audio"
+    # SVG is XML/text: never match binary payloads (e.g. C2PA/XMP chunks inside raster images).
+    head = b[:512].lstrip(b" \t\r\n\xef\xbb\xbf")
+    if head and b"\x00" not in head[:64]:
+        low = head.lower()
+        if low.startswith((b"<svg", b"<!doctype svg")) \
+                or (low.startswith(b"<?xml") and (b"<svg" in low or b"<svg" in b[:2048].lower())) \
+                or (low.startswith(b"<") and b"<svg" in low):
+            return "svg"
     return "image"
 
 
 def open_image(b):
     """HF load_image: EXIF orientation, then RGB (first frame of animations)."""
-    kind = sniff(b)
-    if kind in ("svg", "pdf", "audio"):
-        raise MediaError(415, f"unsupported image type ({kind})")
     try:
         img = Image.open(io.BytesIO(b))
         img.load()
+        img = ImageOps.exif_transpose(img)
+        return img.convert("RGB")
     except Exception as e:
+        kind = sniff(b)
+        if kind in ("svg", "pdf", "audio", "video"):
+            raise MediaError(415, f"unsupported image type ({kind})")
         hint = "" if HEIF else " (HEIC needs pillow-heif)"
         raise MediaError(415, f"cannot decode image: {e}{hint}")
-    img = ImageOps.exif_transpose(img)
-    return img.convert("RGB")
 
 
 # ----------------------------------------------------------------------------- items
