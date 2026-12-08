@@ -1,13 +1,40 @@
 #!/usr/bin/env bash
-# One engine rank of the DeepSeek-V4.1-Flash server (three DGX Sparks). Usage: ds41-rank.sh RANK SOCKET MASTER_ADDR
-# Every rank reads the same spark.env, so all three run with the same DS41_* settings (the prefix cache requires it).
+# One engine rank of the DeepSeek-V4.1-Flash server (two or three DGX Sparks). Usage: ds41-rank.sh RANK SOCKET MASTER_ADDR [WORLD]
+# Every rank reads the same spark.env, so all ranks run with the same DS41_* settings (the prefix cache requires it).
 set -euo pipefail
 for v in ${!GLM53_@}; do unset "$v"; done
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-rank=${1:?rank 0, 1 or 2}; socket=${2:?socket path}; master=${3:?address of rank 0}
+rank=${1:?rank 0, 1 or 2}; socket=${2:?socket path}; master=${3:?address of rank 0}; world=${4:-${DS41_WORLD:-3}}
+[[ $world == 2 || $world == 3 ]] || { echo "DS41_WORLD must be 2 or 3 (got $world)" >&2; exit 1; }
 export SPARK_PYTHON=$py
 source "$SPARK_HOME/scripts/env.sh"
-export GLM53_TP_RANK=$rank GLM53_TP_WORLD=3 GLM53_MASTER_ADDR=$master GLM53_MASTER_PORT=${DS41_MASTER_PORT:-29961}
+export GLM53_TP_RANK=$rank GLM53_TP_WORLD=$world GLM53_MASTER_ADDR=$master GLM53_MASTER_PORT=${DS41_MASTER_PORT:-29961}
+# TP2 mode enables cold-expert NVMe S2 streaming cache + split prefill/verify + 1M KV headroom by default;
+# TP3 keeps all routed experts RAM-resident unless DS41_EXPERT_CACHE=1 is explicitly set in spark.env.
+if [[ $world == 2 ]]; then
+  shards=${DS41_SHARDS_TP2:-${DS41_SHARDS:?}}
+  export DS41_EXPERT_CACHE=${DS41_EXPERT_CACHE:-1} \
+    DS41_EXPERT_CACHE_S2=${DS41_EXPERT_CACHE_S2:-1} \
+    DS41_EXPERT_IO_URING=${DS41_EXPERT_IO_URING:-0} \
+    DS41_EXPERT_COACT=${DS41_EXPERT_COACT:-0} \
+    DS41_EXPERT_PREFETCH=${DS41_EXPERT_PREFETCH:-1} \
+    DS41_EXPERT_PREFETCH_K1=${DS41_EXPERT_PREFETCH_K1:-3} \
+    DS41_EXPERT_PREFETCH_KV=${DS41_EXPERT_PREFETCH_KV:-8} \
+    DS41_EXPERT_PREFETCH_S1=${DS41_EXPERT_PREFETCH_S1:-1} \
+    DS41_EXPERT_PREFETCH_S2=${DS41_EXPERT_PREFETCH_S2:-0} \
+    DS41_EXPERT_PREFETCH_L2=${DS41_EXPERT_PREFETCH_L2:-0} \
+    DS41_EXPERT_PREFETCH_MIN_W=${DS41_EXPERT_PREFETCH_MIN_W:-0.06} \
+    DS41_EXPERT_PIECE_KB=${DS41_EXPERT_PIECE_KB:-1024} \
+    DS41_EXPERT_SPLIT_PREFILL=${DS41_EXPERT_SPLIT_PREFILL:-1} \
+    DS41_EXPERT_SPLIT_VERIFY=${DS41_EXPERT_SPLIT_VERIFY:-1} \
+    DS41_CACHE_MID_GRAPH=${DS41_CACHE_MID_GRAPH:-0} \
+    DS41_EXPERT_IO_THREADS=${DS41_EXPERT_IO_THREADS:-16} \
+    DS41_EXPERT_CACHE_HEADROOM_GB=${DS41_EXPERT_CACHE_HEADROOM_GB:-9.0} \
+    DS41_SPEC_COST=${DS41_SPEC_COST:-28.0,0.5,4.5} \
+    DS41_KV_TOKENS=${DS41_KV_TOKENS:-1100000}
+else
+  shards=${DS41_SHARDS:?}
+fi
 # transport: every collective goes over the engine's N-way RDMA (subnet-paired links); no NCCL group (GLM53_TP_NCCL=0:
 # the ranks meet at rank 0's TCP store over the direct links). GLM53_TP_NCCL=1 (debugging) needs SPARK_TP3_IFNAME.
 export GLM53_TP_NCCL=${GLM53_TP_NCCL:-0} NCCL_IB_DISABLE=1 GLM53_RDMA_ARN_INIT=1 GLM53_RDMA_AR=1
@@ -35,4 +62,4 @@ export CUDA_VISIBLE_DEVICES=0
 for kv in ${DS41_EXTRA_ENV:-}; do export "$kv"; done   # diagnostics / overrides, e.g. DS41_EXTRA_ENV="DS41_STEP_STATS=1"
 [[ $DS41_PCACHE == 0 ]] || mkdir -p "$DS41_PCACHE_DIR"
 cd "$SPARK_HOME"
-exec "$SPARK_BIN" ds41-serve "${DS41_SHARDS:?}/rank$rank" "$socket" "${DS41_ENGRAM_HASH:?}"
+exec "$SPARK_BIN" ds41-serve "$shards/rank$rank" "$socket" "${DS41_ENGRAM_HASH:?}"

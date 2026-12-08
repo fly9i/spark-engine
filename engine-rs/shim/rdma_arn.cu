@@ -434,8 +434,8 @@ struct Comb { const void* out; const int* pairmap; const float* add; int topk; i
 __device__ __forceinline__ float comb1(const Comb& cb,long long g){
   const long long r=g/cb.hcols;const int c=(int)(g%cb.hcols);
   float acc=cb.add?cb.add[g]:0.f,s=0.f;
-  if(cb.b16)for(int k=0;k<cb.topk;++k)s+=__bfloat162float(static_cast<const __nv_bfloat16*>(cb.out)[(long long)cb.pairmap[r*cb.topk+k]*cb.hcols+c]);
-  else for(int k=0;k<cb.topk;++k)s+=static_cast<const float*>(cb.out)[(long long)cb.pairmap[r*cb.topk+k]*cb.hcols+c];
+  if(cb.b16)for(int k=0;k<cb.topk;++k){const int pm=cb.pairmap[r*cb.topk+k];if(pm>=0)s+=__bfloat162float(static_cast<const __nv_bfloat16*>(cb.out)[(long long)pm*cb.hcols+c]);}
+  else for(int k=0;k<cb.topk;++k){const int pm=cb.pairmap[r*cb.topk+k];if(pm>=0)s+=static_cast<const float*>(cb.out)[(long long)pm*cb.hcols+c];}
   return acc+s;
 }
 // comb1 of the 8 elements [g, g + 8) (one row: hcols % 8 == 0, g % 8 == 0), each with comb1's adds in its order: one
@@ -448,7 +448,9 @@ __device__ __forceinline__ uint4 comb8_bf16(const Comb& cb,long long g){
   else for(int e=0;e<8;++e)acc[e]=0.f;
   for(int e=0;e<8;++e)s[e]=0.f;
   for(int k=0;k<cb.topk;++k){
-    const long long o=(long long)cb.pairmap[r*cb.topk+k]*cb.hcols+c;
+    const int pm=cb.pairmap[r*cb.topk+k];
+    if(pm<0)continue;
+    const long long o=(long long)pm*cb.hcols+c;
     if(cb.b16){const uint4 u=*reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(cb.out)+o);const unsigned w[4]={u.x,u.y,u.z,u.w};
       for(int e=0;e<4;++e){const float2 f=__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[e]));s[2*e]+=f.x;s[2*e+1]+=f.y;}}
     else{const float4 a=*reinterpret_cast<const float4*>(static_cast<const float*>(cb.out)+o),b=*reinterpret_cast<const float4*>(static_cast<const float*>(cb.out)+o+4);

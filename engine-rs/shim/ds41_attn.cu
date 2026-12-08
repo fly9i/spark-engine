@@ -92,7 +92,8 @@ __device__ __forceinline__ void token_barrier(int t, int S) {
 // (rewritten before every replay of a captured graph), with each row's K and split count (the grid has MAXSPLIT splits)
 template <int MT, int MODE, bool CACHE = false, bool MULTI = false, bool DEVM = false, bool MTP = false>
 __global__ __launch_bounds__(WARPS * 32, 1) void sparse_attn_kernel(const __nv_bfloat16* __restrict__ q, Pools pl0, const int64_t* __restrict__ idx, const float* __restrict__ sink, __nv_bfloat16* __restrict__ out, int H, int K0, float scale,
-    float* __restrict__ pmx, float* __restrict__ pden, float* __restrict__ po, const __grid_constant__ Multi mt) {
+    float* __restrict__ pmx, float* __restrict__ pden, float* __restrict__ po, const __grid_constant__ Multi mt, int H_stride = 0) {
+  if (H_stride <= 0) H_stride = H;
   pdl_entry();
   extern __shared__ __align__(16) unsigned char smem[];
   __nv_bfloat16* kvs = reinterpret_cast<__nv_bfloat16*>(smem);          // [TILE][DP]
@@ -124,7 +125,7 @@ __global__ __launch_bounds__(WARPS * 32, 1) void sparse_attn_kernel(const __nv_b
   const long long pt = pl.W ? pl.pos[t] : 0;
   for (int i = threadIdx.x; i < H * D / 8; i += blockDim.x) {
     const int h = i / (D / 8), c = (i % (D / 8)) * 8;
-    cp16(qs + h * DP + c, q + ((long long)t * H + h) * D + c, true);
+    cp16(qs + h * DP + c, q + ((long long)t * H_stride + h) * D + c, true);
   }
   const int ntiles_all = (K + TILE - 1) / TILE, per = (ntiles_all + S - 1) / S;
   const int tl0 = MODE ? sp_id * per : 0, ntiles = MODE ? min(ntiles_all, tl0 + per) : ntiles_all;
@@ -420,7 +421,7 @@ __global__ __launch_bounds__(WARPS * 32, 1) void sparse_attn_kernel(const __nv_b
 #pragma unroll
       for (int sp = 0; sp < MAXSPLIT; ++sp) if (sp < S) { a.x += v[sp].x; a.y += v[sp].y; }
       const float den = red[j];
-      *reinterpret_cast<__nv_bfloat162*>(out + ((long long)t * H + h) * D + d) = __floats2bfloat162_rn(a.x / den, a.y / den);
+      *reinterpret_cast<__nv_bfloat162*>(out + ((long long)t * H_stride + h) * D + d) = __floats2bfloat162_rn(a.x / den, a.y / den);
     }
     return;
   }
@@ -429,7 +430,7 @@ __global__ __launch_bounds__(WARPS * 32, 1) void sparse_attn_kernel(const __nv_b
       const int h = m * 16 + hh * 8 + g;
       if (h >= H) continue;
       const float dn = mxs[h];
-      __nv_bfloat16* orow = out + ((long long)t * H + h) * D + warp * 64 + 2 * qd;
+      __nv_bfloat16* orow = out + ((long long)t * H_stride + h) * D + warp * 64 + 2 * qd;
       for (int n = 0; n < 8; ++n)
         *reinterpret_cast<__nv_bfloat162*>(orow + n * 8) = __floats2bfloat162_rn(o[m][n][hh * 2] / dn, o[m][n][hh * 2 + 1] / dn);
     }
@@ -440,7 +441,8 @@ __global__ __launch_bounds__(WARPS * 32, 1) void sparse_attn_kernel(const __nv_b
 template <bool MULTI = false, bool DEVM = false>
 __global__ void attn_fin_kernel(const float* __restrict__ pmx, const float* __restrict__ pden, const float* __restrict__ po,
                                 const float* __restrict__ sink, __nv_bfloat16* __restrict__ out, int H, int S0, const __grid_constant__ Multi mt,
-                                const Multi* __restrict__ md) {
+                                const Multi* __restrict__ md, int H_stride = 0) {
+  if (H_stride <= 0) H_stride = H;
   pdl_entry();
   const int t = blockIdx.x, h = blockIdx.y;
   const int S = MULTI ? (DEVM ? md->S[t] : mt.S[t]) : S0, SS = MULTI ? MAXSPLIT : S0;
@@ -451,7 +453,7 @@ __global__ void attn_fin_kernel(const float* __restrict__ pmx, const float* __re
   for (int d = threadIdx.x * 2; d < D; d += blockDim.x * 2) {
     float2 a = make_float2(0.f, 0.f);
     for (int sp = 0; sp < S; ++sp) { const float2 v = *reinterpret_cast<const float2*>(po + (((long long)t * SS + sp) * H + h) * D + d); a.x += v.x; a.y += v.y; }
-    *reinterpret_cast<__nv_bfloat162*>(out + ((long long)t * H + h) * D + d) = __floats2bfloat162_rn(a.x / den, a.y / den);
+    *reinterpret_cast<__nv_bfloat162*>(out + ((long long)t * H_stride + h) * D + d) = __floats2bfloat162_rn(a.x / den, a.y / den);
   }
 }
 
@@ -692,7 +694,7 @@ inline size_t smem_bytes(int H) { return (size_t)(TILE * DP + H * DP + 32 * TP) 
 } // namespace
 
 // shared memory needed for H heads (the caller falls back to the libtorch path when the device cannot give it)
-extern "C" size_t ds41_sparse_attn_smem(int H) { return smem_bytes(H); }
+extern "C" size_t ds41_sparse_attn_smem(int H) { return smem_bytes(H > 24 ? 16 : H); }
 // workspace for the split path (T <= 16): T * 16 * (64 + H * 512) floats; ws = null disables the split
 extern "C" size_t ds41_sparse_attn_ws_bytes(int T, int H) { return T <= 16 ? (size_t)T * 16 * (64 + (size_t)H * D) * 4 : 0; }
 // pools a / b / c with na / nb rows (b, c may be null), W window keys per query from `pos` / `start` (0: none), idx
@@ -710,7 +712,7 @@ extern "C" int ds41_sparse_attn(const void* q, const void* a, int na, const void
   static const bool pipe_on = !(std::getenv("DS41_ATTN_PIPE") && std::getenv("DS41_ATTN_PIPE")[0] == '0');
   pl.pipe = pipe_on;
   if (T < 1 || H < 1 || H > 32 || K < 1) return 1;
-  const size_t sm = smem_bytes(H);
+  const size_t sm = smem_bytes(H > 24 ? 16 : H);
   const int tiles = (K + TILE - 1) / TILE;
   const int S = (T <= 16 && ws) ? (tiles < 16 ? tiles : 16) : 1;
   float* pmx = (float*)ws; float* pden = pmx + (size_t)T * S * 32; float* po = pden + (size_t)T * S * 32;
@@ -720,7 +722,7 @@ extern "C" int ds41_sparse_attn(const void* q, const void* a, int na, const void
   static const bool fused_on = !(std::getenv("DS41_ATTN_FUSED") && std::getenv("DS41_ATTN_FUSED")[0] == '0');
   const bool fused = fused_on && T <= MAXTOK && T * S <= sms;
   static const Multi none{};
-#define DS41_ATTN_LAUNCH(MT) do { \
+#define DS41_ATTN_LAUNCH(MT, Qq, sk, Oo, Hh, Hs) do { \
     static size_t set[3] = {0, 0, 0}; \
     if (sm > set[0]) { \
       if (cudaFuncSetAttribute(sparse_attn_kernel<MT, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) || \
@@ -729,13 +731,19 @@ extern "C" int ds41_sparse_attn(const void* q, const void* a, int na, const void
           cudaFuncSetAttribute(sparse_attn_kernel<MT, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) || \
           cudaFuncSetAttribute(sparse_attn_kernel<MT, 3, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm)) { cudaGetLastError(); return 2; } \
       set[0] = sm; } \
-    if (S > 1 && fused && (tiles + S - 1) / S <= MAXT) pdl_launch((sparse_attn_kernel<MT, 3, true>), dim3(dim3(S, T)), dim3(WARPS * 32), sm, st, Q, pl, idx, sink, O, H, K, scale, pmx, pden, po, none); \
-    else if (S == 1 && tiles <= MAXT) pdl_launch((sparse_attn_kernel<MT, 0, true>), dim3(T), dim3(WARPS * 32), sm, st, Q, pl, idx, sink, O, H, K, scale, nullptr, nullptr, nullptr, none); \
-    else if (S == 1) pdl_launch((sparse_attn_kernel<MT, 0>), dim3(T), dim3(WARPS * 32), sm, st, Q, pl, idx, sink, O, H, K, scale, nullptr, nullptr, nullptr, none); \
-    else { pdl_launch((sparse_attn_kernel<MT, 1>), dim3(dim3(T, S)), dim3(WARPS * 32), sm, st, Q, pl, idx, sink, O, H, K, scale, pmx, pden, po, none); \
-           pdl_launch((sparse_attn_kernel<MT, 2>), dim3(dim3(T, S)), dim3(WARPS * 32), sm, st, Q, pl, idx, sink, O, H, K, scale, pmx, pden, po, none); \
-           pdl_launch(attn_fin_kernel<false>, dim3(dim3(T, H)), dim3(128), 0, st, pmx, pden, po, sink, O, H, S, none, (const Multi*)nullptr); } } while (0)
-  if (H <= 16) DS41_ATTN_LAUNCH(1); else DS41_ATTN_LAUNCH(2);
+    if (S > 1 && fused && (tiles + S - 1) / S <= MAXT) pdl_launch((sparse_attn_kernel<MT, 3, true>), dim3(dim3(S, T)), dim3(WARPS * 32), sm, st, Qq, pl, idx, sk, Oo, Hh, K, scale, pmx, pden, po, none, Hs); \
+    else if (S == 1 && tiles <= MAXT) pdl_launch((sparse_attn_kernel<MT, 0, true>), dim3(T), dim3(WARPS * 32), sm, st, Qq, pl, idx, sk, Oo, Hh, K, scale, nullptr, nullptr, nullptr, none, Hs); \
+    else if (S == 1) pdl_launch((sparse_attn_kernel<MT, 0>), dim3(T), dim3(WARPS * 32), sm, st, Qq, pl, idx, sk, Oo, Hh, K, scale, nullptr, nullptr, nullptr, none, Hs); \
+    else { pdl_launch((sparse_attn_kernel<MT, 1>), dim3(dim3(T, S)), dim3(WARPS * 32), sm, st, Qq, pl, idx, sk, Oo, Hh, K, scale, pmx, pden, po, none, Hs); \
+           pdl_launch((sparse_attn_kernel<MT, 2>), dim3(dim3(T, S)), dim3(WARPS * 32), sm, st, Qq, pl, idx, sk, Oo, Hh, K, scale, pmx, pden, po, none, Hs); \
+           pdl_launch(attn_fin_kernel<false>, dim3(dim3(T, Hh)), dim3(128), 0, st, pmx, pden, po, sk, Oo, Hh, S, none, (const Multi*)nullptr, Hs); } } while (0)
+  if (H > 24) {
+    for (int h0 = 0; h0 < H; h0 += 16) {
+      const int hs = (H - h0 < 16) ? (H - h0) : 16;
+      DS41_ATTN_LAUNCH(1, Q + (long long)h0 * D, sink + h0, O + (long long)h0 * D, hs, H);
+    }
+  } else if (H <= 16) DS41_ATTN_LAUNCH(1, Q, sink, O, H, H);
+  else DS41_ATTN_LAUNCH(2, Q, sink, O, H, H);
 #undef DS41_ATTN_LAUNCH
   return (int)cudaGetLastError();
 }
@@ -776,11 +784,11 @@ static int sparse_attn_multi_impl(const void* q, const Ds41AttnSeq* seqs, int ns
   for (int i = 0; i < T; ++i) { const int tiles = (mt.K[i] + TILE - 1) / TILE; fused = fused && (tiles + mt.S[i] - 1) / mt.S[i] <= MAXT; }
   // host_out: 0, or 1 when some row's tiles per split exceed MAXT (a graph captured with the fused launch no longer applies)
   if (host_out) { memcpy(host_out, &mt, sizeof(Multi)); for (int i = 0; i < T; ++i) if ((((mt.K[i] + TILE - 1) / TILE) + mt.S[i] - 1) / mt.S[i] > MAXT) return 1; return 0; }
-  const size_t sm = smem_bytes(H);
+  const size_t sm = smem_bytes(H > 24 ? 16 : H);
   float* pmx = (float*)ws; float* pden = pmx + (size_t)T * MAXSPLIT * 32; float* po = pden + (size_t)T * MAXSPLIT * 32;
   const __nv_bfloat16* Q = (const __nv_bfloat16*)q; __nv_bfloat16* O = (__nv_bfloat16*)out;
   const Pools none{};
-#define DS41_ATTN_MULTI(MT) do { \
+#define DS41_ATTN_MULTI(MT, Qq, sk, Oo, Hh, Hs) do { \
     static size_t set = 0; \
     if (sm > set) { \
       if (cudaFuncSetAttribute(sparse_attn_kernel<MT, 3, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) || \
@@ -797,16 +805,22 @@ static int sparse_attn_multi_impl(const void* q, const Ds41AttnSeq* seqs, int ns
       const int64_t* MD = (const int64_t*)md_dev; \
       const bool fd = T * MAXSPLIT <= sms && fused && !force3; \
       if (fused_out) *fused_out = fd; \
-      if (fd) pdl_launch((sparse_attn_kernel<MT, 3, true, true, true>), dim3(dim3(MAXSPLIT, T)), dim3(WARPS * 32), sm, st, Q, none, MD, sink, O, H, 0, scale, pmx, pden, po, mt); \
-      else { pdl_launch((sparse_attn_kernel<MT, 1, false, true, true>), dim3(dim3(T, MAXSPLIT)), dim3(WARPS * 32), sm, st, Q, none, MD, sink, O, H, 0, scale, pmx, pden, po, mt); \
-             pdl_launch((sparse_attn_kernel<MT, 2, false, true, true>), dim3(dim3(T, MAXSPLIT)), dim3(WARPS * 32), sm, st, Q, none, MD, sink, O, H, 0, scale, pmx, pden, po, mt); \
-             pdl_launch((attn_fin_kernel<true, true>), dim3(dim3(T, H)), dim3(128), 0, st, pmx, pden, po, sink, O, H, 0, mt, (const Multi*)md_dev); } \
+      if (fd) pdl_launch((sparse_attn_kernel<MT, 3, true, true, true>), dim3(dim3(MAXSPLIT, T)), dim3(WARPS * 32), sm, st, Qq, none, MD, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs); \
+      else { pdl_launch((sparse_attn_kernel<MT, 1, false, true, true>), dim3(dim3(T, MAXSPLIT)), dim3(WARPS * 32), sm, st, Qq, none, MD, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs); \
+             pdl_launch((sparse_attn_kernel<MT, 2, false, true, true>), dim3(dim3(T, MAXSPLIT)), dim3(WARPS * 32), sm, st, Qq, none, MD, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs); \
+             pdl_launch((attn_fin_kernel<true, true>), dim3(dim3(T, Hh)), dim3(128), 0, st, pmx, pden, po, sk, Oo, Hh, 0, mt, (const Multi*)md_dev, Hs); } \
       break; } \
-    if (fused) pdl_launch((sparse_attn_kernel<MT, 3, true, true>), dim3(dim3(smax, T)), dim3(WARPS * 32), sm, st, Q, none, (const int64_t*)nullptr, sink, O, H, 0, scale, pmx, pden, po, mt); \
-    else { pdl_launch((sparse_attn_kernel<MT, 1, false, true>), dim3(dim3(T, smax)), dim3(WARPS * 32), sm, st, Q, none, (const int64_t*)nullptr, sink, O, H, 0, scale, pmx, pden, po, mt); \
-           pdl_launch((sparse_attn_kernel<MT, 2, false, true>), dim3(dim3(T, smax)), dim3(WARPS * 32), sm, st, Q, none, (const int64_t*)nullptr, sink, O, H, 0, scale, pmx, pden, po, mt); \
-           pdl_launch(attn_fin_kernel<true>, dim3(dim3(T, H)), dim3(128), 0, st, pmx, pden, po, sink, O, H, 0, mt, (const Multi*)nullptr); } } while (0)
-  if (H <= 16) DS41_ATTN_MULTI(1); else DS41_ATTN_MULTI(2);
+    if (fused) pdl_launch((sparse_attn_kernel<MT, 3, true, true>), dim3(dim3(smax, T)), dim3(WARPS * 32), sm, st, Qq, none, (const int64_t*)nullptr, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs); \
+    else { pdl_launch((sparse_attn_kernel<MT, 1, false, true>), dim3(dim3(T, smax)), dim3(WARPS * 32), sm, st, Qq, none, (const int64_t*)nullptr, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs); \
+           pdl_launch((sparse_attn_kernel<MT, 2, false, true>), dim3(dim3(T, smax)), dim3(WARPS * 32), sm, st, Qq, none, (const int64_t*)nullptr, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs); \
+           pdl_launch(attn_fin_kernel<true>, dim3(dim3(T, Hh)), dim3(128), 0, st, pmx, pden, po, sk, Oo, Hh, 0, mt, (const Multi*)nullptr, Hs); } } while (0)
+  if (H > 24) {
+    for (int h0 = 0; h0 < H; h0 += 16) {
+      const int hs = (H - h0 < 16) ? (H - h0) : 16;
+      DS41_ATTN_MULTI(1, Q + (long long)h0 * D, sink + h0, O + (long long)h0 * D, hs, H);
+    }
+  } else if (H <= 16) DS41_ATTN_MULTI(1, Q, sink, O, H, H);
+  else DS41_ATTN_MULTI(2, Q, sink, O, H, H);
 #undef DS41_ATTN_MULTI
   return (int)cudaGetLastError();
 }
@@ -845,7 +859,7 @@ extern "C" int ds41_mtp_window_attn_causal(const void* q, const void* kv, const 
   if (bsz < 1 || bsz > MTP_MAX_B || blk < 1 || H < 1 || H > 32 || (W + blk + TILE - 1) / TILE > MAXT) return 2;
   const int T = bsz * blk;
   const int tiles_max = (W + blk + TILE - 1) / TILE;
-  const size_t sm = smem_bytes(H);
+  const size_t sm = smem_bytes(H > 24 ? 16 : H);
   static int sms = 0; if (!sms) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0);
   static const bool fused_on = !(std::getenv("DS41_ATTN_FUSED") && std::getenv("DS41_ATTN_FUSED")[0] == '0');
   static const bool pipe_on = !(std::getenv("DS41_ATTN_PIPE") && std::getenv("DS41_ATTN_PIPE")[0] == '0');
@@ -856,15 +870,21 @@ extern "C" int ds41_mtp_window_attn_causal(const void* q, const void* kv, const 
   const __nv_bfloat16* Q = (const __nv_bfloat16*)q; __nv_bfloat16* O = (__nv_bfloat16*)out;
   const int64_t* D_DEV = (const int64_t*)desc_dev;
   float* pmx = (float*)ws; float* pden = pmx ? pmx + (size_t)T * S * 32 : nullptr; float* po = pden ? pden + (size_t)T * S * 32 : nullptr;
-#define DS41_MTP_ATTN_LAUNCH(MT) do { \
+#define DS41_MTP_ATTN_LAUNCH(MT, Qq, sk, Oo, Hh, Hs) do { \
     static size_t set = 0; \
     if (sm > set) { \
       if (cudaFuncSetAttribute(sparse_attn_kernel<MT, 0, true, false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) || \
           cudaFuncSetAttribute(sparse_attn_kernel<MT, 3, true, false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm)) { cudaGetLastError(); return 2; } \
       set = sm; } \
-    if (S > 1) pdl_launch((sparse_attn_kernel<MT, 3, true, false, false, true>), dim3(S, T), dim3(WARPS * 32), sm, st, Q, pl, D_DEV, sink, O, H, blk, scale, pmx, pden, po, none); \
-    else pdl_launch((sparse_attn_kernel<MT, 0, true, false, false, true>), dim3(T), dim3(WARPS * 32), sm, st, Q, pl, D_DEV, sink, O, H, blk, scale, nullptr, nullptr, nullptr, none); } while (0)
-  if (H <= 16) DS41_MTP_ATTN_LAUNCH(1); else DS41_MTP_ATTN_LAUNCH(2);
+    if (S > 1) pdl_launch((sparse_attn_kernel<MT, 3, true, false, false, true>), dim3(S, T), dim3(WARPS * 32), sm, st, Qq, pl, D_DEV, sk, Oo, Hh, blk, scale, pmx, pden, po, none, Hs); \
+    else pdl_launch((sparse_attn_kernel<MT, 0, true, false, false, true>), dim3(T), dim3(WARPS * 32), sm, st, Qq, pl, D_DEV, sk, Oo, Hh, blk, scale, nullptr, nullptr, nullptr, none, Hs); } while (0)
+  if (H > 24) {
+    for (int h0 = 0; h0 < H; h0 += 16) {
+      const int hs = (H - h0 < 16) ? (H - h0) : 16;
+      DS41_MTP_ATTN_LAUNCH(1, Q + (long long)h0 * D, sink + h0, O + (long long)h0 * D, hs, H);
+    }
+  } else if (H <= 16) DS41_MTP_ATTN_LAUNCH(1, Q, sink, O, H, H);
+  else DS41_MTP_ATTN_LAUNCH(2, Q, sink, O, H, H);
 #undef DS41_MTP_ATTN_LAUNCH
   return (int)cudaGetLastError();
 }

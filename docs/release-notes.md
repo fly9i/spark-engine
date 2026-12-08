@@ -1,3 +1,30 @@
+spark-engine v0.3.20 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
+
+Changes since v0.3.19: **Unified single-binary TP2 + TP3 support for DeepSeek-V4.1-Flash**, enabling full **2× DGX Spark (TP2)** serving with a lossless 2-bit `S2` cold-expert NVMe cache, Split-MoE prefill & multi-row DSpark verify, full **1,048,576-token (1M) in-RAM KV pool**, Vision encoder, and DSpark speculative decoding — switched purely by configuration (`DS41_WORLD=2|3` or `start.sh ds41-tp2` / `start.sh ds41`). TP3, Qwen, and GLM paths remain unchanged with zero regression.
+
+### DeepSeek-V4.1-Flash unified TP2 + TP3 (single binary, config-driven)
+
+- **32-head sparse attention SMEM split (`shim/ds41_attn.cu`)**: when `H > 24` (TP2 has 32 heads/rank), automatically splits into two 16-head SMEM passes (`H_stride = H`) to stay within GB10's 99 KiB shared memory limit while leaving TP3 (`H <= 24`) on the single-pass kernel.
+- **Lossless 2-bit `S2` GPU expert cache (`src/ds41/expert_cache.rs`, `shim/ds41_mx.cu`, `scripts/ds41_experts_s2.cpp`)**:
+  - Supports both raw E8M0 (`ds41-shard-experts-mx` → `experts_mx.bin`, `8.96 MiB/expert`) and lossless 2-bit `S2` (`scripts/ds41_experts_s2.cpp` → `experts_mx_s2.bin`, `8.58 MiB/expert`, ~2.0 MiB/rank global raw fallback, auto-loaded when `DS41_EXPERT_CACHE_S2=1`).
+  - Holds `~10,080–10,286 / 15,360` routed experts (**65.6%–67.0%**) in unified memory alongside a full **1,100,032-token KV pool (`max_model_len = 1,048,576`)**, Vision, and DSpark (`DS41_EXPERT_CACHE_HEADROOM_GB=9.0`), pre-warmed in ~10.4 s at `8.1–8.6 GiB/s` (**~97.5% hit rate**).
+- **Split-MoE prefill & multi-row DSpark verify (`DS41_EXPERT_SPLIT_PREFILL=1`, `DS41_EXPERT_SPLIT_VERIFY=1`)**:
+  - `group_kernel` / `combine_kernel` (`shim/ds41_mx.cu`) and `comb1` / `comb8_bf16` (`shim/rdma_arn.cu`) skip negative slots (`slot < 0`) so GPU executes cached hot experts immediately while 16 `O_DIRECT` worker threads (`1 MiB` cooperative-cancellable pieces) stream cold misses in parallel, fusing the cold-pass combine into RDMA reduce-scatter.
+  - Stage-1 `ffn_norm`-corrected next-layer prediction with probability-sum gating (`K1=3`, `KV=8`, `MIN_W=0.06`) hides cold-expert latency with zero extra per-layer GPU→CPU sync.
+- **Optional zero-dependency Linux `io_uring` backend (`shim/ds41_uring.cpp`, `DS41_EXPERT_IO_URING=0|1`)**: raw `<linux/io_uring.h>` syscall backend with fixed file registration and capped prefetch concurrency; kept opt-in (`0` default) because 1 MiB `pread-pool` wins TTFT, `c2`, and `4K–16K` prefill by 13%–17%, while `DS41_EXPERT_IO_URING=1` is available for peak single-stream `c1` decode.
+- **Unified serving scripts (`engine-rs/serve/start-ds41.sh`, `ds41-rank.sh`, `start.sh`, `spark.env.example`)**: `DS41_WORLD=3` (default TP3) or `DS41_WORLD=2` / `start.sh ds41-tp2` launch from the same binary.
+- **Measured (2× DGX Spark, TP2, 1M KV + Vision + DSpark, `DS41_BATCH_INVARIANT=1`)**:
+  - Default (`pread-pool`, `S2=1`, `SPLIT_PREFILL=1`, `SPLIT_VERIFY=1`):
+    - Decode `c1` (`prose / structured / code`): **`42.7 / 84.1 / 61.7 tok/s`** (TTFT `442 / 482 / 880 ms`).
+    - Decode `c2` aggregate: **`61.6 / 142.7 / 79.4 tok/s`** (up to `145.3 tok/s` structured).
+    - Prefill (`4K / 8K / 16K`): **`1,146 / 1,880 / 2,476 tok/s`**.
+  - Opt-in `DS41_EXPERT_IO_URING=1`: `c1` **`43.0 / 85.4 / 63.1 tok/s`**; `c2` **`59.6 / 144.2 / 79.1 tok/s`**.
+  - Correctness: `serve_test.py` **9/9 PASS** (including 7K long-context prefix cache), `vision_e2e.py` **ALL PASS**.
+- **TP3 zero-regression verification (3× DGX Spark, unified binary, `DS41_WORLD=3`)**:
+  - `58/58` unit tests pass; `serve_test.py` **9/9 PASS**; `vision_e2e.py` **ALL PASS**; `c4` decode **`137.7 / 262.9 / 200.2 tok/s`** (matching v0.3.19).
+
+---
+
 spark-engine v0.3.19 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
 
 Changes since v0.3.18: **DeepSeek-V4.1-Flash (TP3) L0/L2 decode optimizations** (100% bitwise-identical main-model outputs across greedy, fixed-seed sampled, multi-stream, and 3K/18K long-context checks) and **Qwen4-35B-A3B documentation updated for the official 2026-12-07 MTP weights** (`Qwen/Qwen4-35B-A3B-FP8` rev `96ea0a85`). Qwen and GLM binaries/outputs are unchanged from v0.3.18.

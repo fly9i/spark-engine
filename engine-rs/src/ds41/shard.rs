@@ -114,3 +114,79 @@ pub fn shard_pack(dir: &Path) {
         eprintln!("[ds41-shard-pack] {file}: {} blocks packed ({:.0}s)", prefixes.len(), t0.elapsed().as_secs_f64());
     }
 }
+
+/// `ds41-shard-experts-mx <shard_dir>`: converts the routed experts of a packed shard directory (`layer00..39.safetensors`)
+/// into a single 4 KiB-aligned MX-tile-packed binary store (`experts_mx.bin` + `experts_mx.json`) for O_DIRECT cold-expert
+/// streaming (TP2 `DS41_EXPERT_CACHE=1`). Each expert `(l, e)` is stored contiguously as `[w1|s1|w3|s3|w2|s2]` in the
+/// exact layout `shim/ds41_mx.cu` reads (`kern::moe_pack_mx` + raw tile-packed E8M0 scales), requiring zero runtime repack.
+pub fn shard_experts_mx(dir: &Path) {
+    use std::io::{BufWriter, Write};
+    let _g = tch::no_grad_guard();
+    let t0 = std::time::Instant::now();
+    let dev = if tch::Cuda::is_available() { Device::Cuda(0) } else { Device::Cpu };
+    let c = Cfg::load(dir);
+    let ip = dir.join("model.safetensors.index.json");
+    let idx: serde_json::Value = serde_json::from_reader(std::fs::File::open(&ip).expect("shard index")).unwrap();
+    let meta = &idx["metadata"]["ds41_shard"];
+    let rank = meta["rank"].as_u64().expect("shard rank") as usize;
+    let world = meta["world"].as_u64().expect("shard world") as usize;
+    let i0 = meta["inter"][0].as_i64().expect("inter[0]");
+    let i1 = meta["inter"][1].as_i64().expect("inter[1]");
+    let il = i1 - i0;
+    let ne = c.n_experts as usize;
+    let bw = (il as usize) * (c.dim as usize) / 2;
+    let bs = (il as usize) * (c.dim as usize) / 32;
+    let expert_bytes = 3 * (bw + bs);
+    let stride_bytes = expert_bytes.div_ceil(4096) * 4096;
+    let pad_bytes = stride_bytes - expert_bytes;
+    let ck = Checkpoint::open(dir, dev);
+    let tmp = dir.join("experts_mx.bin.tmp");
+    let f = std::fs::File::create(&tmp).expect("create experts_mx.bin.tmp");
+    let mut out = BufWriter::with_capacity(16 << 20, f);
+    let mut buf = vec![0u8; stride_bytes];
+    for l in 0..c.n_layers {
+        let p = format!("layers.{l}.ffn.experts.packed");
+        let w1 = super::kern::moe_pack_mx(&ck.get(&format!("{p}.w1"), Kind::Uint8)).to_device(Device::Cpu).contiguous();
+        let s1 = ck.get(&format!("{p}.w1s"), Kind::Uint8).to_device(Device::Cpu).contiguous();
+        let w3 = super::kern::moe_pack_mx(&ck.get(&format!("{p}.w3"), Kind::Uint8)).to_device(Device::Cpu).contiguous();
+        let s3 = ck.get(&format!("{p}.w3s"), Kind::Uint8).to_device(Device::Cpu).contiguous();
+        let w2 = super::kern::moe_pack_mx(&ck.get(&format!("{p}.w2"), Kind::Uint8)).to_device(Device::Cpu).contiguous();
+        let s2 = ck.get(&format!("{p}.w2s"), Kind::Uint8).to_device(Device::Cpu).contiguous();
+        assert_eq!(w1.numel(), ne * bw); assert_eq!(s1.numel(), ne * bs);
+        assert_eq!(w3.numel(), ne * bw); assert_eq!(s3.numel(), ne * bs);
+        assert_eq!(w2.numel(), ne * bw); assert_eq!(s2.numel(), ne * bs);
+        let b_w1 = unsafe { std::slice::from_raw_parts(w1.data_ptr() as *const u8, ne * bw) };
+        let b_s1 = unsafe { std::slice::from_raw_parts(s1.data_ptr() as *const u8, ne * bs) };
+        let b_w3 = unsafe { std::slice::from_raw_parts(w3.data_ptr() as *const u8, ne * bw) };
+        let b_s3 = unsafe { std::slice::from_raw_parts(s3.data_ptr() as *const u8, ne * bs) };
+        let b_w2 = unsafe { std::slice::from_raw_parts(w2.data_ptr() as *const u8, ne * bw) };
+        let b_s2 = unsafe { std::slice::from_raw_parts(s2.data_ptr() as *const u8, ne * bs) };
+        for e in 0..ne {
+            let mut off = 0;
+            buf[off..off + bw].copy_from_slice(&b_w1[e * bw..(e + 1) * bw]); off += bw;
+            buf[off..off + bs].copy_from_slice(&b_s1[e * bs..(e + 1) * bs]); off += bs;
+            buf[off..off + bw].copy_from_slice(&b_w3[e * bw..(e + 1) * bw]); off += bw;
+            buf[off..off + bs].copy_from_slice(&b_s3[e * bs..(e + 1) * bs]); off += bs;
+            buf[off..off + bw].copy_from_slice(&b_w2[e * bw..(e + 1) * bw]); off += bw;
+            buf[off..off + bs].copy_from_slice(&b_s2[e * bs..(e + 1) * bs]); off += bs;
+            if pad_bytes > 0 { buf[off..stride_bytes].fill(0); }
+            out.write_all(&buf).expect("write experts_mx.bin");
+        }
+        if l % 8 == 7 || l + 1 == c.n_layers {
+            eprintln!("[ds41-shard-experts-mx] rank{rank}/{world} layers ..{} written ({:.1}s)", l + 1, t0.elapsed().as_secs_f64());
+        }
+    }
+    ck.finish_prefetch();
+    out.flush().expect("flush experts_mx.bin");
+    drop(out);
+    std::fs::rename(&tmp, dir.join("experts_mx.bin")).expect("rename experts_mx.bin");
+    let info = json!({
+        "n_layers": c.n_layers, "n_experts": ne, "inter": il, "dim": c.dim,
+        "bw": bw, "bs": bs, "expert_bytes": expert_bytes, "stride_bytes": stride_bytes,
+        "rank": rank, "world": world, "format": "mx_raw_e8m0_v1"
+    });
+    std::fs::write(dir.join("experts_mx.json"), serde_json::to_string_pretty(&info).unwrap()).unwrap();
+    eprintln!("[ds41-shard-experts-mx] done in {:.1}s -> {} ({:.2} GiB, stride {} B)",
+              t0.elapsed().as_secs_f64(), dir.join("experts_mx.bin").display(),
+              (c.n_layers * ne * stride_bytes) as f64 / (1u64 << 30) as f64, stride_bytes);
+}

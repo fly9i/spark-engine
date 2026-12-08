@@ -1,0 +1,2520 @@
+//! TP2 cold-expert NVMe streaming cache (`DS41_EXPERT_CACHE=1`):
+//!
+//! Keeps hot routed experts in a single global GPU cache pool `[S, ...]` shared across all 40 layers, and streams cold
+//! experts on demand from `experts_mx.bin` (4 KiB-aligned, pre-packed in `shim/ds41_mx.cu` MX-tile layout with raw E8M0
+//! scales, zero runtime repacking).
+//!
+//! Key design points:
+//! - Deterministic lockstep cache state across TP ranks: `S = min_rank(slots)` is synced once at load; eviction uses a
+//!   deterministic windowed decayed-LFU clock hand driven solely by the identical `(idx, rw)` routing on every rank, so
+//!   all TP ranks hold the exact same set of experts with zero inter-node cache traffic.
+//! - Multi-threaded O_DIRECT I/O coordinator (default 12 workers): splits each expert (~9.40 MiB in TP2) into 2 MiB
+//!   aligned pieces (5 pieces/expert) so even a single cache miss reads across 5 NVMe queue entries in parallel, and
+//!   multiple misses saturate the full ~11.5 GiB/s PCIe 5.0 NVMe throughput without touching the OS page cache.
+//! - Two-tier priority queue (`Demand` > `Prefetch`, prefetch capped at half the workers) + full settlement on layer
+//!   arrival (hit / promote / cancel / abandon / drop-without-polluting-GPU-slot).
+//! - GB10 zero-stall GPU scatter copy (`ds41_scatter_expert_slots`): copies landed experts directly from 4 KiB-aligned
+//!   `PageBuf` staging buffers into the GPU cache pool in one async kernel launch (~50 us/expert).
+
+use crate::readahead::{PageBuf, ALIGN, O_DIRECT};
+use std::collections::{HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+use tch::{Device, Kind, Tensor};
+
+const N_STAGE: usize = 80;          // 80 x 9.4 MiB ≈ 716 MiB reusable PageBuf staging pool
+const EVICT_WINDOW: usize = 64;     // deterministic clock-hand scan window
+const DECAY_BASE: f32 = 0.9985;     // per-step exponential decay factor for LFU score
+const DECAY_LUT_LEN: usize = 2048;
+
+fn piece_bytes() -> usize {
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        let kb: usize = std::env::var("DS41_EXPERT_PIECE_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+        let b = (kb.clamp(256, 4096) << 10) & !(ALIGN - 1);
+        b.max(ALIGN)
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ExpertCopyDesc {
+    src: u64,
+    slot: i32,
+    pad: i32,
+}
+
+extern "C" {
+    fn ds41_scatter_expert_slots(
+        descs: *const std::ffi::c_void,
+        n: i32,
+        w1: *mut std::ffi::c_void,
+        s1: *mut std::ffi::c_void,
+        w3: *mut std::ffi::c_void,
+        s3: *mut std::ffi::c_void,
+        w2: *mut std::ffi::c_void,
+        s2: *mut std::ffi::c_void,
+        bw: usize,
+        bs: usize,
+        st: *mut std::ffi::c_void,
+    ) -> i32;
+    fn ds41_scatter_expert_slots_s2(
+        descs: *const std::ffi::c_void,
+        n: i32,
+        w1: *mut std::ffi::c_void,
+        d1: *mut std::ffi::c_void,
+        c1: *mut std::ffi::c_void,
+        w3: *mut std::ffi::c_void,
+        d3: *mut std::ffi::c_void,
+        c3: *mut std::ffi::c_void,
+        w2: *mut std::ffi::c_void,
+        d2: *mut std::ffi::c_void,
+        c2: *mut std::ffi::c_void,
+        bw: usize,
+        d1_b: usize,
+        c1_b: usize,
+        d2_b: usize,
+        c2_b: usize,
+        st: *mut std::ffi::c_void,
+    ) -> i32;
+    fn ds41_uring_open(path: *const std::ffi::c_char, stride_bytes: usize, piece_bytes: usize, sq_entries: i32) -> *mut std::ffi::c_void;
+    fn ds41_uring_submit_expert(ctx: *mut std::ffi::c_void, key: u64, buf: *mut std::ffi::c_void, tag: u32) -> i32;
+    fn ds41_uring_flush(ctx: *mut std::ffi::c_void) -> i32;
+    fn ds41_uring_poll(ctx: *mut std::ffi::c_void, out_tags: *mut u32, max_out: i32, wait_min_cqe: i32) -> i32;
+    fn ds41_uring_close(ctx: *mut std::ffi::c_void);
+    fn rs_current_stream() -> *mut std::ffi::c_void;
+}
+
+/// Whether cold-expert NVMe streaming cache is enabled (`DS41_EXPERT_CACHE=1`).
+pub fn enabled() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_CACHE").as_deref() == Ok("1"))
+}
+
+/// Whether next-layer router lookahead prefetching is enabled (`DS41_EXPERT_PREFETCH`, default 1 when cache is on).
+pub fn prefetch_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_PREFETCH").map_or(true, |v| v != "0"))
+}
+
+/// Stage-1 prefetch (from previous layer `s3a` with next layer's `ffn_norm`).
+pub fn prefetch_s1_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| prefetch_on() && std::env::var("DS41_EXPERT_PREFETCH_S1").map_or(true, |v| v != "0"))
+}
+
+/// Stage-2 refined prefetch (default 0: A/B showed extra per-layer GPU sync outweighed I/O savings).
+pub fn prefetch_s2_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| prefetch_on() && std::env::var("DS41_EXPERT_PREFETCH_S2").as_deref() == Ok("1"))
+}
+
+/// Split-MoE prefill (run cached hot experts on GPU first while NVMe reads cold experts in parallel).
+pub fn split_prefill_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_SPLIT_PREFILL").map_or(true, |v| v != "0"))
+}
+
+/// Lossless 2-bit S2 scale compression for the expert cache pool (`DS41_EXPERT_CACHE_S2`, default 1 if s2 store exists).
+pub fn cache_s2_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_CACHE_S2").map_or(true, |v| v != "0"))
+}
+
+/// Linux io_uring O_DIRECT backend (`DS41_EXPERT_IO_URING`, default 0; 1 enables io_uring for peak c1 decode).
+pub fn io_uring_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_IO_URING").map_or(false, |v| v == "1"))
+}
+
+/// Online cross-layer co-activation transition prior `P(e_{L+1} | e_L)` fused with router prediction (`DS41_EXPERT_COACT`, default 0).
+pub fn coact_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| prefetch_on() && std::env::var("DS41_EXPERT_COACT").map_or(false, |v| v == "1"))
+}
+
+fn coact_alpha() -> f32 {
+    static A: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *A.get_or_init(|| std::env::var("DS41_EXPERT_COACT_ALPHA").ok().and_then(|v| v.parse().ok()).unwrap_or(0.20))
+}
+
+/// Idle-window L+2 lookahead prefetch (`DS41_EXPERT_PREFETCH_L2`, default 0).
+pub fn prefetch_l2_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| prefetch_on() && std::env::var("DS41_EXPERT_PREFETCH_L2").map_or(false, |v| v == "1"))
+}
+
+/// Split-MoE during multi-row speculative verify (`DS41_EXPERT_SPLIT_VERIFY`, default 1; 0 keeps pure graph s3b).
+pub fn split_verify_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_SPLIT_VERIFY").map_or(true, |v| v != "0"))
+}
+
+fn prefetch_min_w() -> f32 {
+    static W: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var("DS41_EXPERT_PREFETCH_MIN_W").ok().and_then(|v| v.parse().ok()).unwrap_or(0.06))
+}
+
+fn prefetch_rank_cap() -> usize {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("DS41_EXPERT_PREFETCH_RANK_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(1))
+}
+
+fn log_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_CACHE_LOG").as_deref() == Ok("1"))
+}
+
+fn io_threads() -> usize {
+    std::env::var("DS41_EXPERT_IO_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(12).clamp(1, 32)
+}
+
+fn max_prefetch_experts(verify_rows: i64) -> usize {
+    if verify_rows <= 1 {
+        std::env::var("DS41_EXPERT_PREFETCH_K1").ok().and_then(|v| v.parse().ok()).unwrap_or(3)
+    } else {
+        std::env::var("DS41_EXPERT_PREFETCH_KV").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
+    }
+}
+
+fn mem_available() -> i64 {
+    let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    s.lines()
+        .find(|l| l.starts_with("MemAvailable:"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0)
+        * 1024
+}
+
+#[derive(Clone, Debug)]
+pub struct ExpertsMxMeta {
+    pub is_s2: bool,
+    pub n_layers: usize,
+    pub n_experts: usize,
+    pub inter: i64,
+    pub dim: i64,
+    pub bw: usize,
+    pub bs: usize,
+    pub d1: usize,
+    pub c1: usize,
+    pub d2: usize,
+    pub c2: usize,
+    pub raw1_bytes: usize,
+    pub raw3_bytes: usize,
+    pub raw2_bytes: usize,
+    pub expert_bytes: usize,
+    pub stride_bytes: usize,
+}
+
+impl ExpertsMxMeta {
+    pub fn load(dir: &Path) -> Self {
+        let s2_p = dir.join("experts_mx_s2.json");
+        if cache_s2_on() && s2_p.exists() {
+            let v: serde_json::Value = serde_json::from_reader(
+                File::open(&s2_p).unwrap_or_else(|e| panic!("open {}: {e}", s2_p.display())),
+            )
+            .expect("parse experts_mx_s2.json");
+            return Self {
+                is_s2: true,
+                n_layers: v["n_layers"].as_u64().unwrap() as usize,
+                n_experts: v["n_experts"].as_u64().unwrap() as usize,
+                inter: v["inter"].as_i64().unwrap(),
+                dim: v["dim"].as_i64().unwrap(),
+                bw: v["bw"].as_u64().unwrap() as usize,
+                bs: 0,
+                d1: v["d1"].as_u64().unwrap() as usize,
+                c1: v["c1"].as_u64().unwrap() as usize,
+                d2: v["d2"].as_u64().unwrap() as usize,
+                c2: v["c2"].as_u64().unwrap() as usize,
+                raw1_bytes: v["raw1_bytes"].as_u64().unwrap() as usize,
+                raw3_bytes: v["raw3_bytes"].as_u64().unwrap() as usize,
+                raw2_bytes: v["raw2_bytes"].as_u64().unwrap() as usize,
+                expert_bytes: v["expert_bytes"].as_u64().unwrap() as usize,
+                stride_bytes: v["stride_bytes"].as_u64().unwrap() as usize,
+            };
+        }
+        let p = dir.join("experts_mx.json");
+        let v: serde_json::Value = serde_json::from_reader(
+            File::open(&p).unwrap_or_else(|e| panic!("open {}: {e} (run `spark-engine ds41-shard-experts-mx {}` first)", p.display(), dir.display())),
+        )
+        .expect("parse experts_mx.json");
+        Self {
+            is_s2: false,
+            n_layers: v["n_layers"].as_u64().unwrap() as usize,
+            n_experts: v["n_experts"].as_u64().unwrap() as usize,
+            inter: v["inter"].as_i64().unwrap(),
+            dim: v["dim"].as_i64().unwrap(),
+            bw: v["bw"].as_u64().unwrap() as usize,
+            bs: v["bs"].as_u64().unwrap() as usize,
+            d1: 0,
+            c1: 0,
+            d2: 0,
+            c2: 0,
+            raw1_bytes: 0,
+            raw3_bytes: 0,
+            raw2_bytes: 0,
+            expert_bytes: v["expert_bytes"].as_u64().unwrap() as usize,
+            stride_bytes: v["stride_bytes"].as_u64().unwrap() as usize,
+        }
+    }
+}
+
+// ---- Multi-thread O_DIRECT I/O Coordinator ----
+
+struct InFlightReq {
+    key: usize,
+    buf_id: usize,
+    buf_ptr: usize,
+    is_demand: bool,
+    abandoned: bool,
+    next_piece: usize,
+    in_flight: usize,
+    completed_pieces: usize,
+}
+
+struct IoState {
+    shutdown: bool,
+    reqs: HashMap<usize, InFlightReq>,
+    demand_q: VecDeque<usize>,
+    prefetch_q: VecDeque<usize>,
+    completed: HashMap<usize, usize>, // key -> buf_id
+    freed_abandoned: Vec<usize>,
+    prefetch_active: usize,
+    max_prefetch_active: usize,
+    prefetch_full: bool,
+    n_pieces: usize,
+}
+
+struct UringCtx(*mut std::ffi::c_void);
+unsafe impl Send for UringCtx {}
+unsafe impl Sync for UringCtx {}
+impl Drop for UringCtx {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ds41_uring_close(self.0); }
+        }
+    }
+}
+
+struct UringReq {
+    buf_id: usize,
+    is_demand: bool,
+    abandoned: bool,
+}
+
+struct UringState {
+    ctx: UringCtx,
+    in_flight: HashMap<usize, UringReq>,
+    buf_key: Vec<Option<usize>>,
+    completed: HashMap<usize, usize>,
+}
+
+struct IoCoordinator {
+    file: Arc<File>,
+    stride_bytes: usize,
+    n_pieces: usize,
+    uring: Option<UringState>,
+    state: Arc<(Mutex<IoState>, Condvar, Condvar)>, // (lock, cv_work, cv_done)
+    workers: Vec<std::thread::JoinHandle<()>>,
+    stage_bufs: Vec<PageBuf>,
+    stage_ptrs: Vec<usize>,
+    free_bufs: VecDeque<(usize, Option<super::kern::Event>)>,
+}
+
+impl IoCoordinator {
+    fn new(path: &Path, stride_bytes: usize, n_workers: usize) -> Self {
+        assert_eq!(stride_bytes % ALIGN, 0, "experts_mx.bin stride must be 4 KiB aligned");
+        let file = Arc::new(
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(O_DIRECT)
+                .open(path)
+                .unwrap_or_else(|e| panic!("open O_DIRECT {}: {e}", path.display())),
+        );
+        let pb = piece_bytes();
+        let n_pieces = stride_bytes.div_ceil(pb);
+        let max_prefetch_active = (n_workers / 2).max(1);
+        let uring = if io_uring_on() {
+            let cpath = std::ffi::CString::new(path.to_str().expect("utf8 path")).unwrap();
+            let ctx = unsafe { ds41_uring_open(cpath.as_ptr(), stride_bytes, pb, 512) };
+            if !ctx.is_null() {
+                Some(UringState {
+                    ctx: UringCtx(ctx),
+                    in_flight: HashMap::new(),
+                    buf_key: vec![None; N_STAGE],
+                    completed: HashMap::new(),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let state = Arc::new((
+            Mutex::new(IoState {
+                shutdown: false,
+                reqs: HashMap::new(),
+                demand_q: VecDeque::new(),
+                prefetch_q: VecDeque::new(),
+                completed: HashMap::new(),
+                freed_abandoned: Vec::new(),
+                prefetch_active: 0,
+                max_prefetch_active,
+                prefetch_full: false,
+                n_pieces,
+            }),
+            Condvar::new(),
+            Condvar::new(),
+        ));
+        let mut stage_bufs = Vec::with_capacity(N_STAGE);
+        let mut stage_ptrs = Vec::with_capacity(N_STAGE);
+        let mut free_bufs = VecDeque::with_capacity(N_STAGE);
+        for id in 0..N_STAGE {
+            let mut pb = PageBuf::new(stride_bytes);
+            // Touch pages once on startup so THP faults do not happen on hot O_DIRECT path
+            for off in (0..stride_bytes).step_by(2 << 20) {
+                pb.as_mut()[off] = 0;
+            }
+            let ptr = pb.as_mut().as_ptr() as usize;
+            stage_bufs.push(pb);
+            stage_ptrs.push(ptr);
+            free_bufs.push_back((id, None));
+        }
+        let mut workers = Vec::new();
+        if uring.is_none() {
+            workers.reserve(n_workers);
+            for wid in 0..n_workers {
+                let st = Arc::clone(&state);
+                let f = Arc::clone(&file);
+                workers.push(
+                    std::thread::Builder::new()
+                        .name(format!("ds41-exio-{wid}"))
+                        .spawn(move || Self::worker_loop(st, f, stride_bytes))
+                        .expect("spawn expert I/O worker"),
+                );
+            }
+        }
+        Self { file, stride_bytes, n_pieces, uring, state, workers, stage_bufs, stage_ptrs, free_bufs }
+    }
+
+    fn backend_label(&self) -> &'static str {
+        if self.uring.is_some() { "io_uring" } else { "pread-pool" }
+    }
+
+    fn poll_uring(&mut self, wait_min_cqe: i32) {
+        let Some(ur) = self.uring.as_mut() else { return; };
+        let mut tags = [0u32; 64];
+        loop {
+            let n = unsafe { ds41_uring_poll(ur.ctx.0, tags.as_mut_ptr(), 64, wait_min_cqe) };
+            for &t in &tags[..(n.max(0) as usize)] {
+                let buf_id = t as usize;
+                if let Some(k) = ur.buf_key[buf_id].take() {
+                    if let Some(r) = ur.in_flight.remove(&k) {
+                        if r.abandoned {
+                            self.free_bufs.push_back((buf_id, None));
+                        } else {
+                            ur.completed.insert(k, buf_id);
+                        }
+                    } else {
+                        self.free_bufs.push_back((buf_id, None));
+                    }
+                }
+            }
+            if n < 64 || wait_min_cqe > 0 {
+                break;
+            }
+        }
+    }
+
+    fn worker_loop(st: Arc<(Mutex<IoState>, Condvar, Condvar)>, file: Arc<File>, stride_bytes: usize) {
+        let (lk, cv_work, cv_done) = &*st;
+        loop {
+            let task = {
+                let mut g = lk.lock().unwrap();
+                loop {
+                    if g.shutdown {
+                        return;
+                    }
+                    let n_pieces = g.n_pieces;
+                    // 1. Strict priority: Demand queue first
+                    let mut picked: Option<(usize, usize, usize, bool)> = None;
+                    while let Some(&k) = g.demand_q.front() {
+                        let pop_front;
+                        if let Some(r) = g.reqs.get_mut(&k) {
+                            if !r.abandoned && r.next_piece < n_pieces {
+                                let p = r.next_piece;
+                                r.next_piece += 1;
+                                r.in_flight += 1;
+                                pop_front = r.next_piece >= n_pieces;
+                                picked = Some((k, p, r.buf_ptr, false));
+                            } else {
+                                pop_front = true;
+                            }
+                        } else {
+                            pop_front = true;
+                        }
+                        if pop_front {
+                            g.demand_q.pop_front();
+                        }
+                        if picked.is_some() {
+                            break;
+                        }
+                    }
+                    // 2. Prefetch queue (only when no demand piece queued AND under concurrency cap; prefill allows full throttle)
+                    if picked.is_none() && (g.prefetch_full || g.prefetch_active < g.max_prefetch_active) {
+                        while let Some(&k) = g.prefetch_q.front() {
+                            let pop_front;
+                            if let Some(r) = g.reqs.get_mut(&k) {
+                                if !r.abandoned && !r.is_demand && r.next_piece < n_pieces {
+                                    let p = r.next_piece;
+                                    r.next_piece += 1;
+                                    r.in_flight += 1;
+                                    pop_front = r.next_piece >= n_pieces;
+                                    picked = Some((k, p, r.buf_ptr, true));
+                                } else {
+                                    pop_front = true;
+                                }
+                            } else {
+                                pop_front = true;
+                            }
+                            if pop_front {
+                                g.prefetch_q.pop_front();
+                            }
+                            if picked.is_some() {
+                                g.prefetch_active += 1;
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(t) = picked {
+                        break t;
+                    }
+                    g = cv_work.wait(g).unwrap();
+                }
+            };
+            let (key, piece, buf_ptr, was_prefetch) = task;
+            let pb = piece_bytes();
+            let off = piece * pb;
+            let len = pb.min(stride_bytes - off);
+            let file_off = (key as u64) * (stride_bytes as u64) + (off as u64);
+            let dst = unsafe { std::slice::from_raw_parts_mut((buf_ptr + off) as *mut u8, len) };
+            let mut done = 0usize;
+            while done < len {
+                let n = file.read_at(&mut dst[done..], file_off + done as u64).expect("O_DIRECT expert read");
+                assert!(n > 0, "unexpected EOF reading experts_mx.bin key={key} piece={piece}");
+                done += n;
+            }
+            let mut g = lk.lock().unwrap();
+            let n_pieces = g.n_pieces;
+            if was_prefetch {
+                g.prefetch_active -= 1;
+            }
+            let mut finished_key = false;
+            if let Some(r) = g.reqs.get_mut(&key) {
+                r.in_flight -= 1;
+                r.completed_pieces += 1;
+                if r.abandoned {
+                    if r.in_flight == 0 {
+                        let r = g.reqs.remove(&key).unwrap();
+                        g.freed_abandoned.push(r.buf_id);
+                        finished_key = true;
+                    }
+                } else if r.completed_pieces == n_pieces {
+                    let r = g.reqs.remove(&key).unwrap();
+                    g.completed.insert(r.key, r.buf_id);
+                    finished_key = true;
+                }
+            }
+            if finished_key {
+                cv_done.notify_all();
+            }
+            if !g.demand_q.is_empty() || (!g.prefetch_q.is_empty() && (g.prefetch_full || g.prefetch_active < g.max_prefetch_active)) {
+                cv_work.notify_one();
+            }
+        }
+    }
+
+    fn reclaim_abandoned(&mut self) {
+        let mut g = self.state.0.lock().unwrap();
+        for id in g.freed_abandoned.drain(..) {
+            self.free_bufs.push_back((id, None));
+        }
+    }
+
+    fn try_alloc_buf(&mut self) -> Option<usize> {
+        self.reclaim_abandoned();
+        let (id, ev) = self.free_bufs.pop_front()?;
+        if let Some(e) = ev {
+            e.sync();
+        }
+        Some(id)
+    }
+
+    fn submit_locked(&self, g: &mut IoState, key: usize, buf_id: usize, is_demand: bool) {
+        let req = InFlightReq {
+            key,
+            buf_id,
+            buf_ptr: self.stage_ptrs[buf_id],
+            is_demand,
+            abandoned: false,
+            next_piece: 0,
+            in_flight: 0,
+            completed_pieces: 0,
+        };
+        g.reqs.insert(key, req);
+        if is_demand {
+            g.demand_q.push_back(key);
+        } else {
+            g.prefetch_q.push_back(key);
+        }
+    }
+
+    fn free_buf_count(&mut self) -> usize {
+        if self.uring.is_some() {
+            self.poll_uring(0);
+            return self.free_bufs.len();
+        }
+        self.reclaim_abandoned();
+        self.free_bufs.len()
+    }
+
+    fn is_in_flight(&self, key: usize) -> bool {
+        if let Some(ur) = &self.uring {
+            return ur.in_flight.contains_key(&key);
+        }
+        let g = self.state.0.lock().unwrap();
+        g.reqs.contains_key(&key)
+    }
+
+    /// Submit predicted misses for a future layer (best-effort; skips if already in flight/completed or no free staging buffer).
+    fn enqueue_prefetch(&mut self, keys: &[usize], full_throttle: bool) -> usize {
+        if keys.is_empty() {
+            return 0;
+        }
+        if self.uring.is_some() {
+            self.poll_uring(0);
+            // Cap in-flight io_uring prefetches so un-cancelable kernel SQEs never clog demand reads!
+            let max_pf_inflight = if full_throttle { 16 } else { 2 };
+            let mut cur_pf = self.uring.as_ref().unwrap().in_flight.values().filter(|r| !r.is_demand).count();
+            let mut submitted = 0usize;
+            for &k in keys {
+                if cur_pf >= max_pf_inflight {
+                    break;
+                }
+                {
+                    let ur = self.uring.as_ref().unwrap();
+                    if ur.in_flight.contains_key(&k) || ur.completed.contains_key(&k) {
+                        continue;
+                    }
+                }
+                if self.free_bufs.len() <= 8 {
+                    break;
+                }
+                let (buf_id, ev) = self.free_bufs.pop_front().unwrap();
+                if let Some(e) = ev {
+                    e.sync();
+                }
+                let ptr = self.stage_ptrs[buf_id] as *mut std::ffi::c_void;
+                let ur = self.uring.as_mut().unwrap();
+                ur.buf_key[buf_id] = Some(k);
+                ur.in_flight.insert(k, UringReq { buf_id, is_demand: false, abandoned: false });
+                unsafe { ds41_uring_submit_expert(ur.ctx.0, k as u64, ptr, buf_id as u32); }
+                submitted += 1;
+                cur_pf += 1;
+            }
+            if submitted > 0 {
+                let ur = self.uring.as_ref().unwrap();
+                unsafe { ds41_uring_flush(ur.ctx.0); }
+            }
+            return submitted;
+        }
+        self.reclaim_abandoned();
+        let mut submitted = 0usize;
+        let mut g = self.state.0.lock().unwrap();
+        g.prefetch_full = full_throttle;
+        for &k in keys {
+            if g.reqs.contains_key(&k) || g.completed.contains_key(&k) {
+                continue;
+            }
+            // Leave at least 8 staging buffers reserved for demand reads so prefetches never starve demand
+            if self.free_bufs.len() <= 8 {
+                break;
+            }
+            let (buf_id, ev) = self.free_bufs.pop_front().unwrap();
+            if let Some(e) = ev {
+                drop(g);
+                e.sync();
+                g = self.state.0.lock().unwrap();
+                if g.reqs.contains_key(&k) || g.completed.contains_key(&k) {
+                    self.free_bufs.push_front((buf_id, None));
+                    continue;
+                }
+            }
+            self.submit_locked(&mut g, k, buf_id, false);
+            submitted += 1;
+        }
+        if submitted > 0 {
+            self.state.1.notify_all();
+        }
+        submitted
+    }
+
+    /// Cancel/abandon all pending prefetches NOT in `needed` (preserving `keep_future_layer` for L+2 lookahead),
+    /// promote those IN `needed` to Demand.
+    /// Returns `(already_completed_hits, promoted_in_flight, canceled, abandoned, dropped_landed)`.
+    fn settle_for_demand(
+        &mut self,
+        needed: &[usize],
+        keep_future_layer: Option<(usize, usize)>, // (target_layer, n_experts)
+    ) -> (Vec<(usize, usize)>, usize, usize, usize, usize) {
+        let keep_future = |k: usize| -> bool {
+            keep_future_layer.map_or(false, |(tl, ne)| k / ne == tl)
+        };
+        if self.uring.is_some() {
+            self.poll_uring(0);
+            let mut ready = Vec::new();
+            let mut promoted = 0usize;
+            let mut abandoned = 0usize;
+            let mut dropped = 0usize;
+            let ur = self.uring.as_mut().unwrap();
+            let comp_keys: Vec<usize> = ur.completed.keys().copied().collect();
+            for k in comp_keys {
+                if needed.contains(&k) {
+                    let buf_id = ur.completed.remove(&k).unwrap();
+                    ready.push((k, buf_id));
+                } else if !keep_future(k) {
+                    let buf_id = ur.completed.remove(&k).unwrap();
+                    self.free_bufs.push_back((buf_id, None));
+                    dropped += 1;
+                }
+            }
+            for (&k, r) in ur.in_flight.iter_mut() {
+                if needed.contains(&k) {
+                    if !r.is_demand || r.abandoned {
+                        r.is_demand = true;
+                        r.abandoned = false;
+                        promoted += 1;
+                    }
+                } else if !r.is_demand && !r.abandoned && !keep_future(k) {
+                    r.abandoned = true;
+                    abandoned += 1;
+                }
+            }
+            return (ready, promoted, 0, abandoned, dropped);
+        }
+        let mut ready = Vec::new();
+        let mut promoted = 0usize;
+        let mut canceled = 0usize;
+        let mut abandoned = 0usize;
+        let mut dropped = 0usize;
+        let mut g = self.state.0.lock().unwrap();
+        g.prefetch_full = false;
+        for id in g.freed_abandoned.drain(..) {
+            self.free_bufs.push_back((id, None));
+        }
+        // 1. Settle completed prefetches
+        let comp_keys: Vec<usize> = g.completed.keys().copied().collect();
+        for k in comp_keys {
+            if needed.contains(&k) {
+                let buf_id = g.completed.remove(&k).unwrap();
+                ready.push((k, buf_id));
+            } else if !keep_future(k) {
+                let buf_id = g.completed.remove(&k).unwrap();
+                // Wrong prediction that landed: drop staging buffer immediately without polluting GPU cache!
+                self.free_bufs.push_back((buf_id, None));
+                dropped += 1;
+            }
+        }
+        // 2. Settle in-flight prefetches
+        let mut to_cancel = Vec::new();
+        let mut to_promote = Vec::new();
+        for (&k, r) in g.reqs.iter_mut() {
+            if needed.contains(&k) {
+                if !r.is_demand || r.abandoned {
+                    r.is_demand = true;
+                    r.abandoned = false;
+                    if r.next_piece < self.n_pieces {
+                        to_promote.push(k);
+                    }
+                    promoted += 1;
+                }
+            } else if !r.is_demand && !r.abandoned && !keep_future(k) {
+                if r.in_flight == 0 {
+                    to_cancel.push(k);
+                    canceled += 1;
+                } else {
+                    r.abandoned = true;
+                    abandoned += 1;
+                }
+            }
+        }
+        for k in to_cancel {
+            if let Some(r) = g.reqs.remove(&k) {
+                self.free_bufs.push_back((r.buf_id, None));
+            }
+        }
+        for &k in &to_promote {
+            g.demand_q.push_back(k);
+        }
+        if !to_promote.is_empty() {
+            self.state.1.notify_all();
+        }
+        (ready, promoted, canceled, abandoned, dropped)
+    }
+
+    /// Stage-2 prefetch refinement: keep prefetches still in `wanted`, cancel/abandon stale guesses, enqueue new ones.
+    fn refine_prefetch(&mut self, wanted: &[usize]) -> (usize, usize, usize, usize) {
+        self.reclaim_abandoned();
+        let mut canceled = 0usize;
+        let mut abandoned = 0usize;
+        let mut dropped = 0usize;
+        let mut submitted = 0usize;
+        let mut g = self.state.0.lock().unwrap();
+        let comp_keys: Vec<usize> = g.completed.keys().copied().collect();
+        for k in comp_keys {
+            if !wanted.contains(&k) {
+                if let Some(buf_id) = g.completed.remove(&k) {
+                    self.free_bufs.push_back((buf_id, None));
+                    dropped += 1;
+                }
+            }
+        }
+        let mut to_cancel = Vec::new();
+        for (&k, r) in g.reqs.iter_mut() {
+            if !r.is_demand && !r.abandoned && !wanted.contains(&k) {
+                if r.in_flight == 0 {
+                    to_cancel.push(k);
+                    canceled += 1;
+                } else {
+                    r.abandoned = true;
+                    abandoned += 1;
+                }
+            }
+        }
+        for k in to_cancel {
+            if let Some(r) = g.reqs.remove(&k) {
+                self.free_bufs.push_back((r.buf_id, None));
+            }
+        }
+        for &k in wanted {
+            if g.reqs.contains_key(&k) || g.completed.contains_key(&k) {
+                continue;
+            }
+            if self.free_bufs.len() <= 8 {
+                break;
+            }
+            let (buf_id, ev) = self.free_bufs.pop_front().unwrap();
+            if let Some(e) = ev {
+                drop(g);
+                e.sync();
+                g = self.state.0.lock().unwrap();
+                if g.reqs.contains_key(&k) || g.completed.contains_key(&k) {
+                    self.free_bufs.push_front((buf_id, None));
+                    continue;
+                }
+            }
+            self.submit_locked(&mut g, k, buf_id, false);
+            submitted += 1;
+        }
+        if submitted > 0 {
+            self.state.1.notify_all();
+        }
+        (submitted, canceled, abandoned, dropped)
+    }
+
+    /// Blocking read of a batch of demanded keys (size <= available staging buffers) into staging buffers.
+    fn fetch_demand_batch(&mut self, keys: &[usize], already_ready: &mut Vec<(usize, usize)>) {
+        let pending = self.submit_demand_batch(keys, already_ready);
+        self.wait_demand_batch(pending, already_ready);
+    }
+
+    /// Submit a batch of demanded keys asynchronously (returns the keys still in flight).
+    /// Always wakes workers before waiting for any in-flight/abandoned buffer so it can never deadlock.
+    fn submit_demand_batch(&mut self, keys: &[usize], already_ready: &mut Vec<(usize, usize)>) -> Vec<usize> {
+        let mut pending = Vec::new();
+        if keys.is_empty() {
+            return pending;
+        }
+        if self.uring.is_some() {
+            self.poll_uring(0);
+            let mut submitted = 0usize;
+            for &k in keys {
+                if let Some(buf_id) = self.uring.as_mut().unwrap().completed.remove(&k) {
+                    already_ready.push((k, buf_id));
+                    continue;
+                }
+                if let Some(r) = self.uring.as_mut().unwrap().in_flight.get_mut(&k) {
+                    r.is_demand = true;
+                    r.abandoned = false;
+                    pending.push(k);
+                    continue;
+                }
+                let buf_id = loop {
+                    if let Some((id, ev)) = self.free_bufs.pop_front() {
+                        if let Some(e) = ev {
+                            e.sync();
+                        }
+                        break id;
+                    }
+                    // Flush any submitted SQEs and wait for at least 1 abandoned CQE to free a buffer
+                    {
+                        let ur = self.uring.as_ref().unwrap();
+                        unsafe { ds41_uring_flush(ur.ctx.0); }
+                    }
+                    assert!(!self.uring.as_ref().unwrap().in_flight.is_empty(), "uring staging pool exhausted with no in-flight I/O");
+                    self.poll_uring(1);
+                };
+                let ptr = self.stage_ptrs[buf_id] as *mut std::ffi::c_void;
+                let ur = self.uring.as_mut().unwrap();
+                ur.buf_key[buf_id] = Some(k);
+                ur.in_flight.insert(k, UringReq { buf_id, is_demand: true, abandoned: false });
+                unsafe { ds41_uring_submit_expert(ur.ctx.0, k as u64, ptr, buf_id as u32); }
+                pending.push(k);
+                submitted += 1;
+            }
+            if submitted > 0 {
+                let ur = self.uring.as_ref().unwrap();
+                unsafe { ds41_uring_flush(ur.ctx.0); }
+            }
+            return pending;
+        }
+        let mut g = self.state.0.lock().unwrap();
+        for id in g.freed_abandoned.drain(..) {
+            self.free_bufs.push_back((id, None));
+        }
+        for &k in keys {
+            if let Some(buf_id) = g.completed.remove(&k) {
+                already_ready.push((k, buf_id));
+                continue;
+            }
+            if let Some(r) = g.reqs.get_mut(&k) {
+                if !r.is_demand || r.abandoned {
+                    r.is_demand = true;
+                    r.abandoned = false;
+                    if r.next_piece < self.n_pieces {
+                        g.demand_q.push_back(k);
+                    }
+                }
+                pending.push(k);
+                continue;
+            }
+            let buf_id = loop {
+                if let Some((id, ev)) = self.free_bufs.pop_front() {
+                    if let Some(e) = ev {
+                        drop(g);
+                        e.sync();
+                        g = self.state.0.lock().unwrap();
+                    }
+                    break id;
+                }
+                for id in g.freed_abandoned.drain(..) {
+                    self.free_bufs.push_back((id, None));
+                }
+                if !self.free_bufs.is_empty() {
+                    continue;
+                }
+                // Wake workers in case already-submitted keys haven't been notified yet!
+                self.state.1.notify_all();
+                assert!(!g.reqs.is_empty(), "expert_cache staging pool exhausted with no in-flight I/O");
+                g = self.state.2.wait(g).unwrap();
+            };
+            self.submit_locked(&mut g, k, buf_id, true);
+            pending.push(k);
+            // Notify workers promptly so they start reading while we submit the rest
+            self.state.1.notify_one();
+        }
+        if !pending.is_empty() {
+            self.state.1.notify_all();
+        }
+        pending
+    }
+
+    fn wait_demand_batch(&mut self, mut pending: Vec<usize>, already_ready: &mut Vec<(usize, usize)>) {
+        if pending.is_empty() {
+            return;
+        }
+        if self.uring.is_some() {
+            while !pending.is_empty() {
+                self.poll_uring(0);
+                let mut i = 0;
+                while i < pending.len() {
+                    let k = pending[i];
+                    if let Some(buf_id) = self.uring.as_mut().unwrap().completed.remove(&k) {
+                        already_ready.push((k, buf_id));
+                        pending.swap_remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !pending.is_empty() {
+                    self.poll_uring(1);
+                }
+            }
+            return;
+        }
+        let mut g = self.state.0.lock().unwrap();
+        while !pending.is_empty() {
+            let mut i = 0;
+            while i < pending.len() {
+                let k = pending[i];
+                if let Some(buf_id) = g.completed.remove(&k) {
+                    already_ready.push((k, buf_id));
+                    pending.swap_remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            if !pending.is_empty() {
+                g = self.state.2.wait(g).unwrap();
+            }
+        }
+    }
+
+    fn release_bufs(&mut self, buf_ids: &[usize], ev: super::kern::Event) {
+        // Attach the single batch CUDA event to the last buffer (others only need sync if popped before it;
+        // attaching to all via Arc or syncing only when popped: since Event isn't Clone, wait on last or create lightweight check).
+        // Even simpler: attach `ev` to the FIRST buffer pushed? No, FIFO pops first! Attach `ev` to the FIRST buffer pushed,
+        // and once that first buffer is popped and synced, ALL buffers from this batch are already complete!
+        let mut ev = Some(ev);
+        for &id in buf_ids {
+            self.free_bufs.push_back((id, ev.take()));
+        }
+    }
+}
+
+impl Drop for IoCoordinator {
+    fn drop(&mut self) {
+        self.uring = None;
+        {
+            let mut g = self.state.0.lock().unwrap();
+            g.shutdown = true;
+            self.state.1.notify_all();
+        }
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+        let _ = &self.stage_bufs;
+    }
+}
+
+// ---- Lightweight Cross-Layer Co-Activation Table P(e_{L+1} | e_L) ----
+
+const COACT_K: usize = 8;
+
+struct CoactTable {
+    n_layers: usize,
+    n_experts: usize,
+    /// For each `(layer, expert)` in `0..(n_layers-1)*n_experts`, top-8 `(next_expert, count)` pairs.
+    entries: Vec<[(u16, u16); COACT_K]>,
+    prev_layer: Option<usize>,
+    prev_active: Vec<usize>,
+    path: Option<PathBuf>,
+}
+
+impl CoactTable {
+    fn load_or_new(dir: &Path, n_layers: usize, n_experts: usize) -> Self {
+        let total = n_layers.saturating_sub(1) * n_experts;
+        let path = dir.join("coact_table.bin");
+        let mut entries = vec![[(0u16, 0u16); COACT_K]; total];
+        if let Ok(bytes) = std::fs::read(&path) {
+            if bytes.len() == total * COACT_K * 4 {
+                for (i, slot) in entries.iter_mut().enumerate() {
+                    let base = i * COACT_K * 4;
+                    for j in 0..COACT_K {
+                        let o = base + j * 4;
+                        let e = u16::from_le_bytes([bytes[o], bytes[o + 1]]);
+                        let c = u16::from_le_bytes([bytes[o + 2], bytes[o + 3]]);
+                        slot[j] = (e, c);
+                    }
+                }
+            }
+        }
+        Self { n_layers, n_experts, entries, prev_layer: None, prev_active: Vec::new(), path: Some(path) }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else { return; };
+        let tmp = path.with_extension("bin.tmp");
+        let mut bytes = Vec::with_capacity(self.entries.len() * COACT_K * 4);
+        for slot in &self.entries {
+            for &(e, c) in slot {
+                bytes.extend_from_slice(&e.to_le_bytes());
+                bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    /// Observe `cur_active` on `layer` (only updates during decode/verify where `cur_active.len() <= 64`).
+    fn observe(&mut self, layer: usize, cur_active: &[usize]) {
+        if !coact_on() || cur_active.len() > 64 {
+            self.prev_layer = None;
+            return;
+        }
+        if let Some(pl) = self.prev_layer {
+            if pl + 1 == layer && pl + 1 < self.n_layers && !self.prev_active.is_empty() && self.prev_active.len() <= 64 {
+                let ne = self.n_experts;
+                // Cap cross-product work on large verify batches so CPU cost stays < 3 us!
+                let src_lim = self.prev_active.len().min(16);
+                let dst_lim = cur_active.len().min(16);
+                for &pe in &self.prev_active[..src_lim] {
+                    let row = &mut self.entries[pl * ne + pe];
+                    for &ce in &cur_active[..dst_lim] {
+                        let ce16 = ce as u16;
+                        let mut found = false;
+                        let mut min_idx = 0usize;
+                        let mut min_c = u16::MAX;
+                        for (j, &(e, c)) in row.iter().enumerate() {
+                            if c > 0 && e == ce16 {
+                                row[j].1 = c.saturating_add(1);
+                                if row[j].1 >= 4096 {
+                                    for item in row.iter_mut() { item.1 >>= 1; }
+                                }
+                                found = true;
+                                break;
+                            }
+                            if c < min_c {
+                                min_c = c;
+                                min_idx = j;
+                            }
+                        }
+                        if !found {
+                            if min_c == 0 {
+                                row[min_idx] = (ce16, 1);
+                            } else if row[min_idx].1 > 0 {
+                                // Frequent-items SpaceSaving decrement-or-replace
+                                row[min_idx].1 -= 1;
+                                if row[min_idx].1 == 0 {
+                                    row[min_idx] = (ce16, 1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.prev_layer = Some(layer);
+        self.prev_active.clear();
+        self.prev_active.extend_from_slice(cur_active);
+    }
+
+    /// Add normalized co-activation boost to `scores[e_next]` for uncached experts of `layer + 1`.
+    fn boost_next(&self, layer: usize, cur_active: &[usize], scores: &mut [f32; 384], cands: &mut Vec<usize>, slot_of_key: &[i32]) {
+        if !coact_on() || layer + 1 >= self.n_layers || cur_active.is_empty() || cur_active.len() > 64 {
+            return;
+        }
+        let alpha = coact_alpha();
+        if alpha <= 0.0 {
+            return;
+        }
+        let ne = self.n_experts;
+        let nbase = (layer + 1) * ne;
+        let mut raw_boost = [0.0f32; 384];
+        let mut max_b = 0.0f32;
+        for &pe in cur_active.iter().take(24) {
+            let row = &self.entries[layer * ne + pe];
+            let sum_c: u32 = row.iter().map(|&(_, c)| c as u32).sum();
+            if sum_c < 8 {
+                continue;
+            }
+            let inv = 1.0 / (sum_c as f32);
+            for &(e16, c) in row {
+                if c >= 2 {
+                    let eu = e16 as usize;
+                    if eu < ne && slot_of_key[nbase + eu] < 0 {
+                        let b = (c as f32) * inv;
+                        raw_boost[eu] += b;
+                        if raw_boost[eu] > max_b {
+                            max_b = raw_boost[eu];
+                        }
+                    }
+                }
+            }
+        }
+        if max_b <= 0.0 {
+            return;
+        }
+        let scale = alpha / max_b;
+        for eu in 0..ne {
+            if raw_boost[eu] > 0.0 {
+                let add = raw_boost[eu] * scale;
+                // Boost router candidates, or promote very strong co-activations (>= 0.65 * alpha) directly
+                if scores[eu] > 0.0 || add >= alpha * 0.65 {
+                    if scores[eu] == 0.0 {
+                        cands.push(eu);
+                    }
+                    scores[eu] += add;
+                }
+            }
+        }
+    }
+}
+
+enum PoolStorage {
+    Raw {
+        w1: Tensor, s1: Tensor,
+        w3: Tensor, s3: Tensor,
+        w2: Tensor, s2: Tensor,
+    },
+    S2 {
+        w1: Tensor, d1: Tensor, c1: Tensor, r1: Tensor,
+        w3: Tensor, d3: Tensor, c3: Tensor, r3: Tensor,
+        w2: Tensor, d2: Tensor, c2: Tensor, r2: Tensor,
+    },
+}
+
+// ---- Global GPU Expert Cache ----
+
+pub struct ExpertCacheStats {
+    pub calls: u64,
+    pub total_lookups: u64,
+    pub cache_hits: u64,
+    pub demand_misses: u64,
+    pub prefetch_issued: u64,
+    pub prefetch_landed_hits: u64,
+    pub prefetch_promoted: u64,
+    pub prefetch_canceled: u64,
+    pub prefetch_abandoned: u64,
+    pub prefetch_dropped: u64,
+    pub io_wait_us: u64,
+}
+
+struct CacheInner {
+    io: IoCoordinator,
+    slot_of_key: Vec<i32>,
+    key_of_slot: Vec<i32>,
+    slot_score: Vec<f32>,
+    slot_stamp: Vec<u64>,
+    pin_stamp: Vec<u64>,
+    free_slots: Vec<i32>,
+    clock: u64,
+    pin_gen: u64,
+    evict_cursor: usize,
+    decay_lut: Vec<f32>,
+    /// Ring of PageBufs holding `ExpertCopyDesc` arrays for async GPU scatter launches
+    desc_ring: Vec<PageBuf>,
+    desc_events: Vec<Option<super::kern::Event>>,
+    desc_cur: usize,
+    /// Per-layer pinned host staging buffer for `slot_of_e[384]` (1.5 KiB each)
+    slot_hosts: Vec<super::kern::HostBuf>,
+    /// Auxiliary host staging buffers for Split-MoE prefill (`[0]=hot`, `[1]=cold`)
+    slot_hosts_aux: [super::kern::HostBuf; 2],
+    /// Cached copy of last uploaded `slot_of_e[l]` so we skip redundant uploads if unchanged
+    slot_shadow: Vec<Vec<i32>>,
+    /// Cumulative hit counts per `(layer, expert)` persisted to `hot_experts.bin` for instant warm restarts
+    key_hits: Vec<u32>,
+    /// Online cross-layer co-activation transition table `P(e_{L+1} | e_L)`
+    coact: CoactTable,
+    stats: ExpertCacheStats,
+}
+
+pub struct ExpertCache {
+    pub meta: ExpertsMxMeta,
+    pub slots: usize,
+    pub dev: Device,
+    /// Global GPU pool storage (Raw E8M0 scales or lossless 2-bit S2 scales)
+    pool: PoolStorage,
+    /// Per-layer device `slot_of_e` `[n_experts]` Int32 (fixed address for CUDA graphs!)
+    slot_devs: Vec<Tensor>,
+    /// Auxiliary device `slot_of_e` tensors for Split-MoE (`[0]=hot`, `[1]=cold`)
+    slot_devs_aux: [Tensor; 2],
+    inner: Mutex<CacheInner>,
+    hot_path: Option<PathBuf>,
+}
+
+impl ExpertCache {
+    /// Opens `dir/experts_mx[_s2].bin`, auto-sizes `S` from remaining unified memory (synced to min across TP ranks),
+    /// allocates the global GPU cache pool, and pre-warms `S` experts at full NVMe bandwidth.
+    pub fn open(dir: &Path, rank: usize, world: usize, dev: Device) -> Self {
+        let t0 = Instant::now();
+        let meta = ExpertsMxMeta::load(dir);
+        let bin_path = dir.join(if meta.is_s2 { "experts_mx_s2.bin" } else { "experts_mx.bin" });
+        let total_experts = meta.n_layers * meta.n_experts;
+
+        // Determine target slot count from remaining memory after resident weights + DSpark + Vision + C12
+        let my_slots = if let Ok(v) = std::env::var("DS41_EXPERT_CACHE_SLOTS") {
+            v.parse::<usize>().expect("DS41_EXPERT_CACHE_SLOTS").min(total_experts)
+        } else if let Ok(v) = std::env::var("DS41_EXPERT_CACHE_GB") {
+            let gb: f64 = v.parse().expect("DS41_EXPERT_CACHE_GB");
+            ((gb * (1u64 << 30) as f64) as usize / meta.expert_bytes).min(total_experts)
+        } else {
+            let avail = mem_available();
+            let kv_tokens: i64 = std::env::var("DS41_KV_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(1_100_000);
+            // DS4.1 compressed KV: 819200 B per 256 tokens ≈ 3.125 GiB per 1M tokens + 0.6 GiB VMM slack
+            let kv_bytes = ((kv_tokens + 255) / 256) * 819_200 + (640 << 20);
+            let margin_gb: f64 = std::env::var("DS41_MEM_MARGIN_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(5.0);
+            // Headroom for warm-up eager workspace + deferred graphs + host anon + staging pool + allocator margin
+            let headroom_gb: f64 = std::env::var("DS41_EXPERT_CACHE_HEADROOM_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(9.0);
+            let raw_reserve = (meta.raw1_bytes + meta.raw3_bytes + meta.raw2_bytes) as i64;
+            let reserve = kv_bytes + raw_reserve + ((margin_gb + headroom_gb) * (1u64 << 30) as f64) as i64;
+            let budget = (avail - reserve).max(meta.n_experts as i64 * meta.expert_bytes as i64);
+            (budget as usize / meta.expert_bytes).min(total_experts)
+        };
+
+        // Synchronize exact slot count S across TP ranks so lockstep eviction is 100% identical
+        let slots = if world > 1 {
+            let t = Tensor::zeros([world as i64], (Kind::Float, dev));
+            let _ = t.get(rank as i64).fill_(my_slots as f64);
+            crate::tp::allreduce(&t);
+            let v: Vec<f32> = Vec::<f32>::try_from(t.to_device(Device::Cpu)).unwrap();
+            v.iter().fold(f32::MAX, |a, &b| a.min(b)) as usize
+        } else {
+            my_slots
+        };
+        assert!(slots >= meta.n_experts, "expert cache slots {slots} < one layer ({})", meta.n_experts);
+
+        let io = IoCoordinator::new(&bin_path, meta.stride_bytes, io_threads());
+        let pool_gib = (slots * meta.expert_bytes) as f64 / (1u64 << 30) as f64;
+        eprintln!(
+            "[ds41-excache] rank{rank}/{world}: allocating {slots}/{total_experts} slots ({:.1}% of routed experts, {:.2} GiB, {:.2} MiB/expert, fmt={}, io={}, prefetch={}, coact={}, l2={})",
+            100.0 * slots as f64 / total_experts as f64,
+            pool_gib,
+            meta.expert_bytes as f64 / (1u64 << 20) as f64,
+            if meta.is_s2 { "S2" } else { "raw" },
+            io.backend_label(),
+            if prefetch_on() { "on" } else { "off" },
+            if coact_on() { "on" } else { "off" },
+            if prefetch_l2_on() { "on" } else { "off" },
+        );
+
+        let s64 = slots as i64;
+        let opts = (Kind::Uint8, dev);
+        let pool = if meta.is_s2 {
+            let raw_bytes = std::fs::read(dir.join("experts_mx_s2_raw.bin")).expect("read experts_mx_s2_raw.bin");
+            assert_eq!(raw_bytes.len(), meta.raw1_bytes + meta.raw3_bytes + meta.raw2_bytes, "experts_mx_s2_raw.bin size mismatch");
+            let upload_raw = |slice: &[u8]| -> Tensor {
+                if slice.is_empty() {
+                    Tensor::zeros([16], opts)
+                } else {
+                    Tensor::from_slice(slice).to_device(dev).contiguous()
+                }
+            };
+            let o1 = meta.raw1_bytes;
+            let o3 = o1 + meta.raw3_bytes;
+            PoolStorage::S2 {
+                w1: Tensor::empty([s64, meta.bw as i64], opts),
+                d1: Tensor::empty([s64, meta.d1 as i64], opts),
+                c1: Tensor::empty([s64, meta.c1 as i64], opts),
+                r1: upload_raw(&raw_bytes[..o1]),
+                w3: Tensor::empty([s64, meta.bw as i64], opts),
+                d3: Tensor::empty([s64, meta.d1 as i64], opts),
+                c3: Tensor::empty([s64, meta.c1 as i64], opts),
+                r3: upload_raw(&raw_bytes[o1..o3]),
+                w2: Tensor::empty([s64, meta.bw as i64], opts),
+                d2: Tensor::empty([s64, meta.d2 as i64], opts),
+                c2: Tensor::empty([s64, meta.c2 as i64], opts),
+                r2: upload_raw(&raw_bytes[o3..]),
+            }
+        } else {
+            PoolStorage::Raw {
+                w1: Tensor::empty([s64, meta.bw as i64], opts),
+                s1: Tensor::empty([s64, meta.bs as i64], opts),
+                w3: Tensor::empty([s64, meta.bw as i64], opts),
+                s3: Tensor::empty([s64, meta.bs as i64], opts),
+                w2: Tensor::empty([s64, meta.bw as i64], opts),
+                s2: Tensor::empty([s64, meta.bs as i64], opts),
+            }
+        };
+
+        let mut slot_devs = Vec::with_capacity(meta.n_layers);
+        let mut slot_hosts = Vec::with_capacity(meta.n_layers);
+        let mut slot_shadow = Vec::with_capacity(meta.n_layers);
+        for _ in 0..meta.n_layers {
+            slot_devs.push(Tensor::full([meta.n_experts as i64], -1i64, (Kind::Int, dev)));
+            slot_hosts.push(super::kern::HostBuf::new(meta.n_experts * 4));
+            slot_shadow.push(vec![-1i32; meta.n_experts]);
+        }
+
+        let slot_devs_aux = [
+            Tensor::full([meta.n_experts as i64], -1i64, (Kind::Int, dev)),
+            Tensor::full([meta.n_experts as i64], -1i64, (Kind::Int, dev)),
+        ];
+        let slot_hosts_aux = [
+            super::kern::HostBuf::new(meta.n_experts * 4),
+            super::kern::HostBuf::new(meta.n_experts * 4),
+        ];
+
+        let coact = CoactTable::load_or_new(dir, meta.n_layers, meta.n_experts);
+        let mut decay_lut = Vec::with_capacity(DECAY_LUT_LEN);
+        let mut d = 1.0f32;
+        for _ in 0..DECAY_LUT_LEN {
+            decay_lut.push(d);
+            d *= DECAY_BASE;
+        }
+        let desc_ring = (0..16).map(|_| PageBuf::new(4096)).collect();
+        let desc_events = (0..16).map(|_| None).collect();
+        let free_slots: Vec<i32> = (0..slots as i32).rev().collect();
+
+        let inner = CacheInner {
+            io,
+            slot_of_key: vec![-1; total_experts],
+            key_of_slot: vec![-1; slots],
+            slot_score: vec![0.0; slots],
+            slot_stamp: vec![0; slots],
+            pin_stamp: vec![0; slots],
+            free_slots,
+            clock: 1,
+            pin_gen: 1,
+            evict_cursor: 0,
+            decay_lut,
+            desc_ring,
+            desc_events,
+            desc_cur: 0,
+            slot_hosts,
+            slot_hosts_aux,
+            slot_shadow,
+            key_hits: vec![0u32; total_experts],
+            coact,
+            stats: ExpertCacheStats {
+                calls: 0,
+                total_lookups: 0,
+                cache_hits: 0,
+                demand_misses: 0,
+                prefetch_issued: 0,
+                prefetch_landed_hits: 0,
+                prefetch_promoted: 0,
+                prefetch_canceled: 0,
+                prefetch_abandoned: 0,
+                prefetch_dropped: 0,
+                io_wait_us: 0,
+            },
+        };
+
+        let hot_path = Some(dir.join("hot_experts.bin"));
+        let cache = Self {
+            meta,
+            slots,
+            dev,
+            pool,
+            slot_devs,
+            slot_devs_aux,
+            inner: Mutex::new(inner),
+            hot_path,
+        };
+
+        // Pre-warm cache at full pipelined O_DIRECT NVMe speed (~7-8s): uses persisted hot-expert list if both ranks agree!
+        if std::env::var("DS41_EXPERT_PREWARM").map_or(true, |v| v != "0") {
+            let from_hot = cache.prewarm_pipelined(rank, world);
+            eprintln!(
+                "[ds41-excache] rank{rank}: pre-warmed {slots} slots ({}) in {:.1}s ({:.2} GiB/s)",
+                if from_hot { "hot-list" } else { "balanced" },
+                t0.elapsed().as_secs_f64(),
+                pool_gib / t0.elapsed().as_secs_f64().max(1e-3)
+            );
+        }
+        cache
+    }
+
+    fn load_hot_hits(&self, total: usize) -> Option<(Vec<u32>, u32)> {
+        let path = self.hot_path.as_ref()?;
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.len() != total * 4 {
+            return None;
+        }
+        let mut hits = vec![0u32; total];
+        let mut csum = 0u32;
+        for (i, ch) in bytes.chunks_exact(4).enumerate() {
+            let v = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            hits[i] = v;
+            csum = csum.wrapping_mul(16777619).wrapping_add(v ^ (i as u32));
+        }
+        if hits.iter().all(|&v| v == 0) {
+            return None;
+        }
+        Some((hits, csum))
+    }
+
+    fn save_hot_hits_locked(&self, hits: &[u32]) {
+        let Some(path) = self.hot_path.as_ref() else { return };
+        let tmp = path.with_extension("bin.tmp");
+        let mut bytes = Vec::with_capacity(hits.len() * 4);
+        for &v in hits {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    /// Pipelined startup pre-warm: double-buffers 20-expert batches so the 12 O_DIRECT workers stay 100% saturated
+    /// while GPU scatters completed batches in parallel. Uses persisted `hot_experts.bin` when all ranks agree on its
+    /// checksum; keys are sorted in ascending disk offset order for pure sequential ~11.5 GiB/s NVMe reads.
+    fn prewarm_pipelined(&self, rank: usize, world: usize) -> bool {
+        let total = self.meta.n_layers * self.meta.n_experts;
+        let local_hot = self.load_hot_hits(total);
+        // Agree across TP ranks so both ranks load the exact same hot expert set
+        let use_hot = if world > 1 {
+            let ok = f32::from(local_hot.is_some());
+            let cs = local_hot.as_ref().map_or(0u32, |(_, c)| *c);
+            let t = Tensor::zeros([world as i64, 3], (Kind::Float, self.dev));
+            let _ = t.get(rank as i64).get(0).fill_(ok as f64);
+            let _ = t.get(rank as i64).get(1).fill_((cs & 0xFFFF) as f64);
+            let _ = t.get(rank as i64).get(2).fill_(((cs >> 16) & 0xFFFF) as f64);
+            crate::tp::allreduce(&t);
+            let v: Vec<f32> = Vec::<f32>::try_from(t.to_device(Device::Cpu).view(-1)).unwrap();
+            let all_ok = (0..world).all(|r| v[r * 3] > 0.5);
+            let same_cs = (1..world).all(|r| v[r * 3 + 1] == v[1] && v[r * 3 + 2] == v[2]);
+            all_ok && same_cs
+        } else {
+            local_hot.is_some()
+        };
+
+        let (mut keys, init_scores): (Vec<usize>, Option<Vec<u32>>) = if use_hot {
+            let (hits, _) = local_hot.unwrap();
+            let mut order: Vec<usize> = (0..total).collect();
+            order.sort_unstable_by(|&a, &b| hits[b].cmp(&hits[a]).then_with(|| a.cmp(&b)));
+            order.truncate(self.slots);
+            // Sort selected hot keys by ascending disk offset for peak sequential NVMe throughput!
+            order.sort_unstable();
+            (order, Some(hits))
+        } else {
+            let per_layer = self.slots / self.meta.n_layers;
+            let rem = self.slots % self.meta.n_layers;
+            let mut ks = Vec::with_capacity(self.slots);
+            for l in 0..self.meta.n_layers {
+                let n = (per_layer + usize::from(l < rem)).min(self.meta.n_experts);
+                for e in 0..n {
+                    ks.push(l * self.meta.n_experts + e);
+                }
+            }
+            (ks, None)
+        };
+        keys.truncate(self.slots);
+
+        let mut g = self.inner.lock().unwrap();
+        if let Some(ref hits) = init_scores {
+            g.key_hits.copy_from_slice(hits);
+        }
+        // Double-buffered pipelined pre-warm (20 experts per batch x 2 in flight = 40 of 48 staging buffers)
+        const BATCH: usize = 20;
+        let chunks: Vec<&[usize]> = keys.chunks(BATCH).collect();
+        let mut next_ready: Vec<(usize, usize)> = Vec::with_capacity(BATCH);
+        let mut next_pending: Vec<usize> = if !chunks.is_empty() {
+            g.io.submit_demand_batch(chunks[0], &mut next_ready)
+        } else {
+            Vec::new()
+        };
+        for ci in 0..chunks.len() {
+            let mut cur_ready = std::mem::take(&mut next_ready);
+            let cur_pending = std::mem::take(&mut next_pending);
+            // Wait for current batch while next batch hasn't taken its buffers yet -> wait first, then immediately submit next BEFORE scatter!
+            g.io.wait_demand_batch(cur_pending, &mut cur_ready);
+            if ci + 1 < chunks.len() {
+                next_pending = g.io.submit_demand_batch(chunks[ci + 1], &mut next_ready);
+            }
+            cur_ready.sort_unstable_by_key(|&(k, _)| k);
+            let mut copies = Vec::with_capacity(cur_ready.len());
+            let mut bufs = Vec::with_capacity(cur_ready.len());
+            for (k, buf_id) in cur_ready {
+                let slot = g.free_slots.pop().expect("prewarm free slot") as usize;
+                g.slot_of_key[k] = slot as i32;
+                g.key_of_slot[slot] = k as i32;
+                g.slot_score[slot] = init_scores.as_ref().map_or(1.0, |h| 1.0 + (h[k] as f32).ln_1p());
+                g.slot_stamp[slot] = g.clock;
+                let l = k / self.meta.n_experts;
+                let e = k % self.meta.n_experts;
+                g.slot_shadow[l][e] = slot as i32;
+                copies.push((buf_id, slot as i32));
+                bufs.push(buf_id);
+            }
+            self.scatter_batch_locked(&mut g, &copies);
+            let ev = super::kern::Event::new();
+            ev.record();
+            g.io.release_bufs(&bufs, ev);
+        }
+        // Upload initial slot_of_e tables for every layer
+        for l in 0..self.meta.n_layers {
+            self.upload_layer_slots_locked(&mut g, l);
+        }
+        tch::Cuda::synchronize(0);
+        use_hot
+    }
+
+    pub fn pool_ptrs(&self) -> super::kern::CachePoolPtrs {
+        match &self.pool {
+            PoolStorage::Raw { w1, s1, w3, s3, w2, s2 } => super::kern::CachePoolPtrs::Raw([
+                w1.data_ptr(), s1.data_ptr(), w3.data_ptr(), s3.data_ptr(), w2.data_ptr(), s2.data_ptr(),
+            ]),
+            PoolStorage::S2 { w1, d1, c1, r1, w3, d3, c3, r3, w2, d2, c2, r2 } => super::kern::CachePoolPtrs::S2 {
+                w1: w1.data_ptr(), d1: d1.data_ptr(), c1: c1.data_ptr(), r1: r1.data_ptr(),
+                w3: w3.data_ptr(), d3: d3.data_ptr(), c3: c3.data_ptr(), r3: r3.data_ptr(),
+                w2: w2.data_ptr(), d2: d2.data_ptr(), c2: c2.data_ptr(), r2: r2.data_ptr(),
+            },
+        }
+    }
+
+    pub fn slot_dev(&self, layer: usize) -> &Tensor {
+        &self.slot_devs[layer]
+    }
+
+    fn scatter_batch_locked(&self, g: &mut CacheInner, copies: &[(usize, i32)]) {
+        if copies.is_empty() {
+            return;
+        }
+        let di = g.desc_cur;
+        g.desc_cur = (g.desc_cur + 1) % g.desc_ring.len();
+        if let Some(ev) = g.desc_events[di].take() {
+            ev.sync();
+        }
+        let desc_buf = g.desc_ring[di].as_mut();
+        let descs = unsafe { std::slice::from_raw_parts_mut(desc_buf.as_mut_ptr() as *mut ExpertCopyDesc, copies.len()) };
+        for (i, &(buf_id, slot)) in copies.iter().enumerate() {
+            descs[i] = ExpertCopyDesc { src: g.io.stage_ptrs[buf_id] as u64, slot, pad: 0 };
+        }
+        let rc = unsafe {
+            match &self.pool {
+                PoolStorage::Raw { w1, s1, w3, s3, w2, s2 } => ds41_scatter_expert_slots(
+                    descs.as_ptr().cast(),
+                    copies.len() as i32,
+                    w1.data_ptr(), s1.data_ptr(), w3.data_ptr(), s3.data_ptr(), w2.data_ptr(), s2.data_ptr(),
+                    self.meta.bw, self.meta.bs, rs_current_stream(),
+                ),
+                PoolStorage::S2 { w1, d1, c1, w3, d3, c3, w2, d2, c2, .. } => ds41_scatter_expert_slots_s2(
+                    descs.as_ptr().cast(),
+                    copies.len() as i32,
+                    w1.data_ptr(), d1.data_ptr(), c1.data_ptr(),
+                    w3.data_ptr(), d3.data_ptr(), c3.data_ptr(),
+                    w2.data_ptr(), d2.data_ptr(), c2.data_ptr(),
+                    self.meta.bw, self.meta.d1, self.meta.c1, self.meta.d2, self.meta.c2, rs_current_stream(),
+                ),
+            }
+        };
+        assert_eq!(rc, 0, "ds41_scatter_expert_slots");
+        let ev = super::kern::Event::new();
+        ev.record();
+        g.desc_events[di] = Some(ev);
+    }
+
+    fn upload_layer_slots_locked(&self, g: &mut CacheInner, layer: usize) {
+        let bytes = self.meta.n_experts * 4;
+        let dst = &mut g.slot_hosts[layer].bytes()[..bytes];
+        let src = unsafe { std::slice::from_raw_parts(g.slot_shadow[layer].as_ptr() as *const u8, bytes) };
+        dst.copy_from_slice(src);
+        super::kern::h2d(self.slot_devs[layer].data_ptr(), dst);
+    }
+
+    fn alloc_or_evict_slot(g: &mut CacheInner, slots: usize, n_experts: usize) -> usize {
+        if let Some(s) = g.free_slots.pop() {
+            return s as usize;
+        }
+        let clock = g.clock;
+        let pin = g.pin_gen;
+        let mut best_slot = usize::MAX;
+        let mut best_score = f32::MAX;
+        let mut best_stamp = u64::MAX;
+        let mut scanned = 0usize;
+        let mut idx = g.evict_cursor;
+        let mut steps = 0usize;
+        while scanned < EVICT_WINDOW && steps < slots {
+            if g.pin_stamp[idx] != pin {
+                let age = clock.saturating_sub(g.slot_stamp[idx]).min((DECAY_LUT_LEN - 1) as u64) as usize;
+                let eff = g.slot_score[idx] * g.decay_lut[age];
+                if eff < best_score || (eff == best_score && g.slot_stamp[idx] < best_stamp) {
+                    best_score = eff;
+                    best_stamp = g.slot_stamp[idx];
+                    best_slot = idx;
+                }
+                scanned += 1;
+            }
+            idx += 1;
+            if idx >= slots {
+                idx = 0;
+            }
+            steps += 1;
+        }
+        g.evict_cursor = idx;
+        assert!(best_slot < slots, "all {slots} expert cache slots are pinned");
+        let old_key = g.key_of_slot[best_slot];
+        if old_key >= 0 {
+            let ok = old_key as usize;
+            g.slot_of_key[ok] = -1;
+            g.slot_shadow[ok / n_experts][ok % n_experts] = -1;
+        }
+        best_slot
+    }
+
+    /// Issue low-priority background prefetch for predicted experts of `next_layer` (typically `layer + 1`).
+    /// `experts` should be ordered by priority (most likely first); already-cached experts are skipped.
+    pub fn prefetch_layer_experts(&self, next_layer: usize, experts: &[i64], max_k: usize) {
+        if !prefetch_on() || next_layer >= self.meta.n_layers || experts.is_empty() || max_k == 0 {
+            return;
+        }
+        let base = next_layer * self.meta.n_experts;
+        let mut g = self.inner.lock().unwrap();
+        let mut keys = Vec::with_capacity(max_k);
+        for &e in experts {
+            if e < 0 || e as usize >= self.meta.n_experts {
+                continue;
+            }
+            let k = base + e as usize;
+            if g.slot_of_key[k] < 0 && !keys.contains(&k) {
+                keys.push(k);
+                if keys.len() >= max_k {
+                    break;
+                }
+            }
+        }
+        if !keys.is_empty() {
+            let n = g.io.enqueue_prefetch(&keys, false);
+            g.stats.prefetch_issued += n as u64;
+        }
+    }
+
+    /// Prefill helper: prefetch all currently uncached experts of `next_layer` (bounded by `max_k`) while current layer computes.
+    pub fn prefetch_layer_missing(&self, next_layer: usize, max_k: usize) {
+        if !prefetch_on() || next_layer >= self.meta.n_layers || max_k == 0 {
+            return;
+        }
+        let base = next_layer * self.meta.n_experts;
+        let mut g = self.inner.lock().unwrap();
+        let mut keys = Vec::with_capacity(max_k);
+        for e in 0..self.meta.n_experts {
+            let k = base + e;
+            if g.slot_of_key[k] < 0 {
+                keys.push(k);
+                if keys.len() >= max_k {
+                    break;
+                }
+            }
+        }
+        if !keys.is_empty() {
+            let n = g.io.enqueue_prefetch(&keys, true);
+            g.stats.prefetch_issued += n as u64;
+        }
+    }
+
+    fn upload_aux_slots_locked(&self, g: &mut CacheInner, idx: usize, slots: &[i32]) {
+        let bytes = self.meta.n_experts * 4;
+        let dst = &mut g.slot_hosts_aux[idx].bytes()[..bytes];
+        let src = unsafe { std::slice::from_raw_parts(slots.as_ptr() as *const u8, bytes) };
+        dst.copy_from_slice(src);
+        super::kern::h2d(self.slot_devs_aux[idx].data_ptr(), dst);
+    }
+
+    fn select_prefetch_keys_locked(
+        &self,
+        g: &CacheInner,
+        nl: usize,
+        pred: &[i64],
+        wts: Option<&[f32]>,
+        rows: i64,
+        lim_override: Option<usize>,
+        min_w_floor: f32,
+        cur_layer_active: Option<(usize, &[usize])>,
+    ) -> Vec<usize> {
+        let ne = self.meta.n_experts;
+        if nl >= self.meta.n_layers || pred.is_empty() {
+            return Vec::new();
+        }
+        let nbase = nl * ne;
+        let lim = lim_override.unwrap_or_else(|| max_prefetch_experts(rows));
+        if lim == 0 {
+            return Vec::new();
+        }
+        let r = (rows as usize).max(1);
+        let k_per_row = (pred.len() / r).max(1);
+        let rcap = prefetch_rank_cap().min(k_per_row);
+        let min_w = prefetch_min_w().max(min_w_floor);
+        let mut scores = [0.0f32; 384];
+        let mut cands: Vec<usize> = Vec::with_capacity(32);
+        for rr in 0..r {
+            for kk in 0..rcap {
+                let idx = rr * k_per_row + kk;
+                let e = pred[idx];
+                if e < 0 || e as usize >= ne {
+                    continue;
+                }
+                let eu = e as usize;
+                let k = nbase + eu;
+                if g.slot_of_key[k] >= 0 {
+                    continue;
+                }
+                let w = match wts {
+                    Some(ws) if idx < ws.len() => ws[idx],
+                    _ => 1.0 / (kk as f32 + 1.0),
+                };
+                if w < min_w {
+                    continue;
+                }
+                if scores[eu] == 0.0 {
+                    cands.push(eu);
+                }
+                scores[eu] += w;
+            }
+        }
+        if let Some((cl, active)) = cur_layer_active {
+            if cl + 1 == nl {
+                g.coact.boost_next(cl, active, &mut scores, &mut cands, &g.slot_of_key);
+            }
+        }
+        cands.sort_unstable_by(|&a, &b| {
+            scores[b]
+                .partial_cmp(&scores[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(&b))
+        });
+        cands.truncate(lim);
+        cands.into_iter().map(|eu| nbase + eu).collect()
+    }
+
+    /// Stage-2 refined prefetch called during `s1` -> `run_mid` overlap using true post-MoE + post-Engram residual.
+    pub fn refine_prefetch(&self, layer: usize, pred: &[i64], wts: &[f32], rows: i64) {
+        if !prefetch_s2_on() || layer >= self.meta.n_layers || pred.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap();
+        let wanted = self.select_prefetch_keys_locked(&g, layer, pred, Some(wts), rows, None, 0.0, None);
+        let (submitted, canceled, abandoned, dropped) = g.io.refine_prefetch(&wanted);
+        g.stats.prefetch_issued += submitted as u64;
+        g.stats.prefetch_canceled += canceled as u64;
+        g.stats.prefetch_abandoned += abandoned as u64;
+        g.stats.prefetch_dropped += dropped as u64;
+    }
+
+    /// Ensures every expert in `active_experts` (slice of expert IDs in `0..384` for `layer`) is resident in the GPU
+    /// cache pool, settles any pending prefetches, uploads `slot_devs[layer]` if changed, and returns `&self.slot_devs[layer]`.
+    /// Optional `next_pred` issues L+1 predicted reads (fused with CoactTable), and optional `next2_pred` fills idle
+    /// NVMe slots with high-confidence L+2 predictions when L+1 has spare headroom!
+    pub fn ensure_layer(
+        &self,
+        layer: usize,
+        active_experts: &[i64],
+        next_pred: Option<(usize, &[i64], Option<&[f32]>, i64)>,
+        next2_pred: Option<(usize, &[i64], Option<&[f32]>, i64)>,
+    ) -> &Tensor {
+        let t0 = Instant::now();
+        let ne = self.meta.n_experts;
+        let base = layer * ne;
+        // Deduplicate active experts in deterministic ascending order (identical across TP ranks!)
+        let mut seen = [false; 384];
+        let mut uniq = Vec::with_capacity(active_experts.len().min(ne));
+        for &e in active_experts {
+            let eu = e as usize;
+            if eu < ne && !seen[eu] {
+                seen[eu] = true;
+                uniq.push(eu);
+            }
+        }
+        uniq.sort_unstable();
+
+        let mut g = self.inner.lock().unwrap();
+        g.coact.observe(layer, &uniq);
+        g.clock += 1;
+        g.pin_gen += 1;
+        let clock = g.clock;
+        let pin = g.pin_gen;
+        g.stats.calls += 1;
+        g.stats.total_lookups += uniq.len() as u64;
+
+        let mut misses = Vec::new();
+        for &e in &uniq {
+            let k = base + e;
+            g.key_hits[k] = g.key_hits[k].saturating_add(1);
+            let s = g.slot_of_key[k];
+            if s >= 0 {
+                let su = s as usize;
+                let age = clock.saturating_sub(g.slot_stamp[su]).min((DECAY_LUT_LEN - 1) as u64) as usize;
+                g.slot_score[su] = g.slot_score[su] * g.decay_lut[age] + 1.0;
+                g.slot_stamp[su] = clock;
+                g.pin_stamp[su] = pin;
+                g.stats.cache_hits += 1;
+            } else {
+                misses.push(k);
+            }
+        }
+
+        // Settle in-flight prefetches for this layer (preserve L+1 prefetches if L+2 lookahead is enabled!)
+        let keep_future = (prefetch_l2_on() && layer + 1 < self.meta.n_layers).then_some((layer + 1, ne));
+        let (mut ready, promoted, canceled, abandoned, dropped) = g.io.settle_for_demand(&misses, keep_future);
+        g.stats.prefetch_landed_hits += ready.len() as u64;
+        g.stats.prefetch_promoted += promoted as u64;
+        g.stats.prefetch_canceled += canceled as u64;
+        g.stats.prefetch_abandoned += abandoned as u64;
+        g.stats.prefetch_dropped += dropped as u64;
+        g.stats.demand_misses += misses.len() as u64;
+
+        let mut dirty = false;
+        if !misses.is_empty() {
+            // Helper closure to scatter-copy all currently ready staged experts into GPU slots and recycle their buffers
+            let flush_ready = |g: &mut CacheInner, ready: &mut Vec<(usize, usize)>, dirty: &mut bool| {
+                if ready.is_empty() {
+                    return;
+                }
+                // Deterministic slot assignment in ascending key order so TP ranks stay 100% lockstep!
+                ready.sort_unstable_by_key(|&(k, _)| k);
+                let mut copies = Vec::with_capacity(ready.len());
+                let mut bufs = Vec::with_capacity(ready.len());
+                for (k, buf_id) in ready.drain(..) {
+                    let slot = Self::alloc_or_evict_slot(g, self.slots, ne);
+                    g.slot_of_key[k] = slot as i32;
+                    g.key_of_slot[slot] = k as i32;
+                    g.slot_score[slot] = 1.0;
+                    g.slot_stamp[slot] = clock;
+                    g.pin_stamp[slot] = pin;
+                    g.slot_shadow[layer][k - base] = slot as i32;
+                    copies.push((buf_id, slot as i32));
+                    bufs.push(buf_id);
+                    *dirty = true;
+                }
+                self.scatter_batch_locked(g, &copies);
+                let ev = super::kern::Event::new();
+                ev.record();
+                g.io.release_bufs(&bufs, ev);
+            };
+            // Collect keys still needing I/O BEFORE flushing `ready` (since `ready` already landed from prefetch).
+            // Put promoted in-flight keys first so they finish soonest and release their staging buffers immediately!
+            let mut remaining: Vec<usize> = misses.iter().copied().filter(|k| !ready.iter().any(|(rk, _)| rk == k)).collect();
+            remaining.sort_by_key(|&k| if g.io.is_in_flight(k) { 0u8 } else { 1u8 });
+            // Flush prefetch hits immediately so their staging buffers return to `free_bufs` before demand submission!
+            flush_ready(&mut g, &mut ready, &mut dirty);
+            // Double-buffered pipelined batches (<= 20 each): submit NEXT batch only up to currently free buffers
+            // so NVMe queue depth stays saturated across batches without ever deadlocking on staging buffers!
+            const BATCH: usize = 20;
+            if !remaining.is_empty() {
+                let take = remaining.len().min(BATCH);
+                let batch: Vec<usize> = remaining.drain(..take).collect();
+                let mut cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
+                loop {
+                    let next_pending = if !remaining.is_empty() {
+                        let avail = g.io.free_buf_count();
+                        let take = remaining.len().min(BATCH).min(avail);
+                        if take > 0 {
+                            let nb: Vec<usize> = remaining.drain(..take).collect();
+                            g.io.submit_demand_batch(&nb, &mut ready)
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    g.io.wait_demand_batch(cur_pending, &mut ready);
+                    flush_ready(&mut g, &mut ready, &mut dirty);
+                    if !next_pending.is_empty() {
+                        cur_pending = next_pending;
+                    } else if !remaining.is_empty() {
+                        let take = remaining.len().min(BATCH);
+                        let batch: Vec<usize> = remaining.drain(..take).collect();
+                        cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Upload layer's updated slot_of_e table (1.5 KiB) when any slot changed
+        if dirty {
+            self.upload_layer_slots_locked(&mut g, layer);
+        }
+
+        // Issue L+1 predicted misses (fused with CoactTable), and if L+1 leaves spare NVMe slots,
+        // fill remaining slots with high-confidence L+2 lookahead predictions!
+        let mut pkeys: Vec<usize> = Vec::new();
+        if let Some((nl, pred, wts, rows)) = next_pred {
+            if prefetch_s1_on() && nl < self.meta.n_layers && !pred.is_empty() {
+                pkeys = self.select_prefetch_keys_locked(&g, nl, pred, wts, rows, None, 0.0, Some((layer, &uniq)));
+            }
+            let lim = max_prefetch_experts(rows);
+            if prefetch_l2_on() && pkeys.len() < lim {
+                if let Some((nl2, pred2, wts2, rows2)) = next2_pred {
+                    if nl2 < self.meta.n_layers && !pred2.is_empty() {
+                        let spare = lim - pkeys.len();
+                        let p2 = self.select_prefetch_keys_locked(&g, nl2, pred2, wts2, rows2, Some(spare), 0.12, None);
+                        pkeys.extend(p2);
+                    }
+                }
+            }
+        }
+        if !pkeys.is_empty() {
+            let n = g.io.enqueue_prefetch(&pkeys, false);
+            g.stats.prefetch_issued += n as u64;
+        }
+
+        g.stats.io_wait_us += t0.elapsed().as_micros() as u64;
+        if g.stats.calls % 16000 == 0 {
+            self.save_hot_hits_locked(&g.key_hits);
+            g.coact.save();
+        }
+        if log_on() && g.stats.calls % 4000 == 0 {
+            let s = &g.stats;
+            let hr = 100.0 * s.cache_hits as f64 / s.total_lookups.max(1) as f64;
+            eprintln!(
+                "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
+                s.calls, s.total_lookups, hr, s.demand_misses,
+                s.prefetch_issued, s.prefetch_landed_hits, s.prefetch_promoted, s.prefetch_canceled, s.prefetch_abandoned, s.prefetch_dropped,
+                s.io_wait_us as f64 / 1e3
+            );
+        }
+        &self.slot_devs[layer]
+    }
+
+    /// Split-MoE prefill phase 1: pins all currently-cached hot experts (+ any already-landed prefetches),
+    /// uploads `slot_hot` (`-1` for cold experts), kicks off NVMe demand reads for cold experts asynchronously,
+    /// and returns `(Some((slot_hot, state)), None)` so GPU can immediately run hot experts in parallel with SSD I/O!
+    /// Falls back to `(None, Some(slot_all))` when split is disabled or hot/cold counts are too small.
+    pub fn begin_layer_split(&self, layer: usize, active_experts: &[i64]) -> (Option<(&Tensor, SplitPrefill)>, Option<&Tensor>) {
+        if !split_prefill_on() {
+            return (None, Some(self.ensure_layer(layer, active_experts, None, None)));
+        }
+        let t0 = Instant::now();
+        let ne = self.meta.n_experts;
+        let base = layer * ne;
+        let mut seen = [false; 384];
+        let mut uniq = Vec::with_capacity(active_experts.len().min(ne));
+        for &e in active_experts {
+            let eu = e as usize;
+            if eu < ne && !seen[eu] {
+                seen[eu] = true;
+                uniq.push(eu);
+            }
+        }
+        uniq.sort_unstable();
+
+        let mut g = self.inner.lock().unwrap();
+        g.clock += 1;
+        g.pin_gen += 1;
+        let clock = g.clock;
+        let pin = g.pin_gen;
+        g.stats.calls += 1;
+        g.stats.total_lookups += uniq.len() as u64;
+
+        let mut hot_count = 0usize;
+        let mut misses = Vec::new();
+        for &e in &uniq {
+            let k = base + e;
+            g.key_hits[k] = g.key_hits[k].saturating_add(1);
+            let s = g.slot_of_key[k];
+            if s >= 0 {
+                let su = s as usize;
+                let age = clock.saturating_sub(g.slot_stamp[su]).min((DECAY_LUT_LEN - 1) as u64) as usize;
+                g.slot_score[su] = g.slot_score[su] * g.decay_lut[age] + 1.0;
+                g.slot_stamp[su] = clock;
+                g.pin_stamp[su] = pin;
+                g.stats.cache_hits += 1;
+                hot_count += 1;
+            } else {
+                misses.push(k);
+            }
+        }
+
+        let (mut ready, promoted, canceled, abandoned, dropped) = g.io.settle_for_demand(&misses, None);
+        g.stats.prefetch_landed_hits += ready.len() as u64;
+        g.stats.prefetch_promoted += promoted as u64;
+        g.stats.prefetch_canceled += canceled as u64;
+        g.stats.prefetch_abandoned += abandoned as u64;
+        g.stats.prefetch_dropped += dropped as u64;
+        g.stats.demand_misses += misses.len() as u64;
+
+        let mut remaining: Vec<usize> = misses.iter().copied().filter(|k| !ready.iter().any(|(rk, _)| rk == k)).collect();
+        remaining.sort_by_key(|&k| if g.io.is_in_flight(k) { 0u8 } else { 1u8 });
+
+        let mut dirty = false;
+        if !ready.is_empty() {
+            ready.sort_unstable_by_key(|&(k, _)| k);
+            let mut copies = Vec::with_capacity(ready.len());
+            let mut bufs = Vec::with_capacity(ready.len());
+            for (k, buf_id) in ready.drain(..) {
+                let slot = Self::alloc_or_evict_slot(&mut g, self.slots, ne);
+                g.slot_of_key[k] = slot as i32;
+                g.key_of_slot[slot] = k as i32;
+                g.slot_score[slot] = 1.0;
+                g.slot_stamp[slot] = clock;
+                g.pin_stamp[slot] = pin;
+                g.slot_shadow[layer][k - base] = slot as i32;
+                copies.push((buf_id, slot as i32));
+                bufs.push(buf_id);
+                hot_count += 1;
+                dirty = true;
+            }
+            self.scatter_batch_locked(&mut g, &copies);
+            let ev = super::kern::Event::new();
+            ev.record();
+            g.io.release_bufs(&bufs, ev);
+        }
+
+        // If no split is worthwhile, finish synchronously on the normal path
+        if hot_count < 16 || remaining.len() < 16 {
+            const BATCH: usize = 20;
+            if !remaining.is_empty() {
+                let take = remaining.len().min(BATCH);
+                let batch: Vec<usize> = remaining.drain(..take).collect();
+                let mut cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
+                loop {
+                    let next_pending = if !remaining.is_empty() {
+                        let avail = g.io.free_buf_count();
+                        let take = remaining.len().min(BATCH).min(avail);
+                        if take > 0 {
+                            let nb: Vec<usize> = remaining.drain(..take).collect();
+                            g.io.submit_demand_batch(&nb, &mut ready)
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    g.io.wait_demand_batch(cur_pending, &mut ready);
+                    if !ready.is_empty() {
+                        ready.sort_unstable_by_key(|&(k, _)| k);
+                        let mut copies = Vec::with_capacity(ready.len());
+                        let mut bufs = Vec::with_capacity(ready.len());
+                        for (k, buf_id) in ready.drain(..) {
+                            let slot = Self::alloc_or_evict_slot(&mut g, self.slots, ne);
+                            g.slot_of_key[k] = slot as i32;
+                            g.key_of_slot[slot] = k as i32;
+                            g.slot_score[slot] = 1.0;
+                            g.slot_stamp[slot] = clock;
+                            g.pin_stamp[slot] = pin;
+                            g.slot_shadow[layer][k - base] = slot as i32;
+                            copies.push((buf_id, slot as i32));
+                            bufs.push(buf_id);
+                            dirty = true;
+                        }
+                        self.scatter_batch_locked(&mut g, &copies);
+                        let ev = super::kern::Event::new();
+                        ev.record();
+                        g.io.release_bufs(&bufs, ev);
+                    }
+                    if !next_pending.is_empty() {
+                        cur_pending = next_pending;
+                    } else if !remaining.is_empty() {
+                        let take = remaining.len().min(BATCH);
+                        let batch: Vec<usize> = remaining.drain(..take).collect();
+                        cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if dirty {
+                self.upload_layer_slots_locked(&mut g, layer);
+            }
+            g.stats.io_wait_us += t0.elapsed().as_micros() as u64;
+            return (None, Some(&self.slot_devs[layer]));
+        }
+
+        // Upload `slot_hot` (`aux[0]`): hot + landed experts have slot >= 0, remaining cold experts have -1!
+        let hot_snap = g.slot_shadow[layer].clone();
+        self.upload_aux_slots_locked(&mut g, 0, &hot_snap);
+        // Kick off first batch of cold expert reads asynchronously BEFORE returning so NVMe overlaps Pass 1 immediately!
+        const BATCH: usize = 20;
+        let take = remaining.len().min(BATCH);
+        let batch: Vec<usize> = remaining.drain(..take).collect();
+        let cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
+        (
+            Some((
+                &self.slot_devs_aux[0],
+                SplitPrefill { layer, remaining, cur_pending, ready, clock, pin, t0 },
+            )),
+            None,
+        )
+    }
+
+    /// Split-MoE prefill phase 2: completes all cold expert NVMe reads while Pass 1 runs on GPU,
+    /// scatters them into unpinned cache slots, uploads `slot_cold` (`aux[1]`, ONLY newly-loaded cold experts >= 0)
+    /// + full `slot_devs[layer]`, and starts full-throttle next-layer prefetch!
+    pub fn finish_layer_split(&self, mut sp: SplitPrefill, prefetch_next: usize) -> &Tensor {
+        let ne = self.meta.n_experts;
+        let layer = sp.layer;
+        let base = layer * ne;
+        let mut cold_slots = vec![-1i32; ne];
+        let mut g = self.inner.lock().unwrap();
+        let mut flush_cold = |g: &mut CacheInner, ready: &mut Vec<(usize, usize)>| {
+            if ready.is_empty() {
+                return;
+            }
+            ready.sort_unstable_by_key(|&(k, _)| k);
+            let mut copies = Vec::with_capacity(ready.len());
+            let mut bufs = Vec::with_capacity(ready.len());
+            for (k, buf_id) in ready.drain(..) {
+                let slot = Self::alloc_or_evict_slot(g, self.slots, ne);
+                g.slot_of_key[k] = slot as i32;
+                g.key_of_slot[slot] = k as i32;
+                g.slot_score[slot] = 1.0;
+                g.slot_stamp[slot] = sp.clock;
+                g.pin_stamp[slot] = sp.pin;
+                let e = k - base;
+                g.slot_shadow[layer][e] = slot as i32;
+                cold_slots[e] = slot as i32;
+                copies.push((buf_id, slot as i32));
+                bufs.push(buf_id);
+            }
+            self.scatter_batch_locked(g, &copies);
+            let ev = super::kern::Event::new();
+            ev.record();
+            g.io.release_bufs(&bufs, ev);
+        };
+        const BATCH: usize = 20;
+        let mut cur_pending = sp.cur_pending;
+        loop {
+            let next_pending = if !sp.remaining.is_empty() {
+                let avail = g.io.free_buf_count();
+                let take = sp.remaining.len().min(BATCH).min(avail);
+                if take > 0 {
+                    let nb: Vec<usize> = sp.remaining.drain(..take).collect();
+                    g.io.submit_demand_batch(&nb, &mut sp.ready)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            g.io.wait_demand_batch(cur_pending, &mut sp.ready);
+            flush_cold(&mut g, &mut sp.ready);
+            if !next_pending.is_empty() {
+                cur_pending = next_pending;
+            } else if !sp.remaining.is_empty() {
+                let take = sp.remaining.len().min(BATCH);
+                let batch: Vec<usize> = sp.remaining.drain(..take).collect();
+                cur_pending = g.io.submit_demand_batch(&batch, &mut sp.ready);
+            } else {
+                break;
+            }
+        }
+        self.upload_aux_slots_locked(&mut g, 1, &cold_slots);
+        self.upload_layer_slots_locked(&mut g, layer);
+        g.stats.io_wait_us += sp.t0.elapsed().as_micros() as u64;
+        if g.stats.calls % 16000 == 0 {
+            self.save_hot_hits_locked(&g.key_hits);
+            g.coact.save();
+        }
+        if log_on() && g.stats.calls % 4000 == 0 {
+            let s = &g.stats;
+            let hr = 100.0 * s.cache_hits as f64 / s.total_lookups.max(1) as f64;
+            eprintln!(
+                "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
+                s.calls, s.total_lookups, hr, s.demand_misses,
+                s.prefetch_issued, s.prefetch_landed_hits, s.prefetch_promoted, s.prefetch_canceled, s.prefetch_abandoned, s.prefetch_dropped,
+                s.io_wait_us as f64 / 1e3
+            );
+        }
+        drop(g);
+        if prefetch_next > 0 {
+            self.prefetch_layer_missing(layer + 1, prefetch_next);
+        }
+        &self.slot_devs_aux[1]
+    }
+
+    /// Multi-row Verify Split-MoE phase 1: if `rows >= 4` and at least 2 cold experts need NVMe I/O (with >= 8 hot experts),
+    /// returns `Some((slot_hot, sp))` so GPU computes hot experts while NVMe reads cold experts in parallel.
+    /// Otherwise completes synchronously (fast path when 0-1 misses) and returns `None` (caller runs captured `s3b` graph!).
+    pub fn begin_verify_split(
+        &self,
+        layer: usize,
+        active_experts: &[i64],
+        rows: i64,
+        next_pred: Option<(usize, &[i64], Option<&[f32]>, i64)>,
+        next2_pred: Option<(usize, &[i64], Option<&[f32]>, i64)>,
+    ) -> Option<(&Tensor, SplitVerify)> {
+        if !split_verify_on() || rows < 4 {
+            let _ = self.ensure_layer(layer, active_experts, next_pred, next2_pred);
+            return None;
+        }
+        let t0 = Instant::now();
+        let ne = self.meta.n_experts;
+        let base = layer * ne;
+        let mut seen = [false; 384];
+        let mut uniq = Vec::with_capacity(active_experts.len().min(ne));
+        for &e in active_experts {
+            let eu = e as usize;
+            if eu < ne && !seen[eu] {
+                seen[eu] = true;
+                uniq.push(eu);
+            }
+        }
+        uniq.sort_unstable();
+
+        let mut g = self.inner.lock().unwrap();
+        g.coact.observe(layer, &uniq);
+        g.clock += 1;
+        g.pin_gen += 1;
+        let clock = g.clock;
+        let pin = g.pin_gen;
+        g.stats.calls += 1;
+        g.stats.total_lookups += uniq.len() as u64;
+
+        let mut hot_count = 0usize;
+        let mut misses = Vec::new();
+        for &e in &uniq {
+            let k = base + e;
+            g.key_hits[k] = g.key_hits[k].saturating_add(1);
+            let s = g.slot_of_key[k];
+            if s >= 0 {
+                let su = s as usize;
+                let age = clock.saturating_sub(g.slot_stamp[su]).min((DECAY_LUT_LEN - 1) as u64) as usize;
+                g.slot_score[su] = g.slot_score[su] * g.decay_lut[age] + 1.0;
+                g.slot_stamp[su] = clock;
+                g.pin_stamp[su] = pin;
+                g.stats.cache_hits += 1;
+                hot_count += 1;
+            } else {
+                misses.push(k);
+            }
+        }
+
+        let keep_future = (prefetch_l2_on() && layer + 1 < self.meta.n_layers).then_some((layer + 1, ne));
+        let (mut ready, promoted, canceled, abandoned, dropped) = g.io.settle_for_demand(&misses, keep_future);
+        g.stats.prefetch_landed_hits += ready.len() as u64;
+        g.stats.prefetch_promoted += promoted as u64;
+        g.stats.prefetch_canceled += canceled as u64;
+        g.stats.prefetch_abandoned += abandoned as u64;
+        g.stats.prefetch_dropped += dropped as u64;
+        g.stats.demand_misses += misses.len() as u64;
+
+        let mut remaining: Vec<usize> = misses.iter().copied().filter(|k| !ready.iter().any(|(rk, _)| rk == k)).collect();
+        remaining.sort_by_key(|&k| if g.io.is_in_flight(k) { 0u8 } else { 1u8 });
+
+        let mut dirty = false;
+        if !ready.is_empty() {
+            ready.sort_unstable_by_key(|&(k, _)| k);
+            let mut copies = Vec::with_capacity(ready.len());
+            let mut bufs = Vec::with_capacity(ready.len());
+            for (k, buf_id) in ready.drain(..) {
+                let slot = Self::alloc_or_evict_slot(&mut g, self.slots, ne);
+                g.slot_of_key[k] = slot as i32;
+                g.key_of_slot[slot] = k as i32;
+                g.slot_score[slot] = 1.0;
+                g.slot_stamp[slot] = clock;
+                g.pin_stamp[slot] = pin;
+                g.slot_shadow[layer][k - base] = slot as i32;
+                copies.push((buf_id, slot as i32));
+                bufs.push(buf_id);
+                hot_count += 1;
+                dirty = true;
+            }
+            self.scatter_batch_locked(&mut g, &copies);
+            let ev = super::kern::Event::new();
+            ev.record();
+            g.io.release_bufs(&bufs, ev);
+        }
+
+        // Fast path: 0-1 cold misses -> finish synchronously so caller runs zero-overhead captured graph s3b!
+        if hot_count < 8 || remaining.len() < 2 {
+            if !remaining.is_empty() {
+                g.io.fetch_demand_batch(&remaining, &mut ready);
+                if !ready.is_empty() {
+                    ready.sort_unstable_by_key(|&(k, _)| k);
+                    let mut copies = Vec::with_capacity(ready.len());
+                    let mut bufs = Vec::with_capacity(ready.len());
+                    for (k, buf_id) in ready.drain(..) {
+                        let slot = Self::alloc_or_evict_slot(&mut g, self.slots, ne);
+                        g.slot_of_key[k] = slot as i32;
+                        g.key_of_slot[slot] = k as i32;
+                        g.slot_score[slot] = 1.0;
+                        g.slot_stamp[slot] = clock;
+                        g.pin_stamp[slot] = pin;
+                        g.slot_shadow[layer][k - base] = slot as i32;
+                        copies.push((buf_id, slot as i32));
+                        bufs.push(buf_id);
+                        dirty = true;
+                    }
+                    self.scatter_batch_locked(&mut g, &copies);
+                    let ev = super::kern::Event::new();
+                    ev.record();
+                    g.io.release_bufs(&bufs, ev);
+                }
+            }
+            if dirty {
+                self.upload_layer_slots_locked(&mut g, layer);
+            }
+            let mut pkeys = Vec::new();
+            if let Some((nl, pred, wts, rows)) = next_pred {
+                if prefetch_s1_on() && nl < self.meta.n_layers && !pred.is_empty() {
+                    pkeys = self.select_prefetch_keys_locked(&g, nl, pred, wts, rows, None, 0.0, Some((layer, &uniq)));
+                }
+                let lim = max_prefetch_experts(rows);
+                if prefetch_l2_on() && pkeys.len() < lim {
+                    if let Some((nl2, pred2, wts2, rows2)) = next2_pred {
+                        if nl2 < self.meta.n_layers && !pred2.is_empty() {
+                            let spare = lim - pkeys.len();
+                            pkeys.extend(self.select_prefetch_keys_locked(&g, nl2, pred2, wts2, rows2, Some(spare), 0.12, None));
+                        }
+                    }
+                }
+            }
+            if !pkeys.is_empty() {
+                let n = g.io.enqueue_prefetch(&pkeys, false);
+                g.stats.prefetch_issued += n as u64;
+            }
+            g.stats.io_wait_us += t0.elapsed().as_micros() as u64;
+            if g.stats.calls % 16000 == 0 {
+                self.save_hot_hits_locked(&g.key_hits);
+                g.coact.save();
+            }
+            if log_on() && g.stats.calls % 4000 == 0 {
+                let s = &g.stats;
+                let hr = 100.0 * s.cache_hits as f64 / s.total_lookups.max(1) as f64;
+                eprintln!(
+                    "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
+                    s.calls, s.total_lookups, hr, s.demand_misses,
+                    s.prefetch_issued, s.prefetch_landed_hits, s.prefetch_promoted, s.prefetch_canceled, s.prefetch_abandoned, s.prefetch_dropped,
+                    s.io_wait_us as f64 / 1e3
+                );
+            }
+            return None;
+        }
+
+        // Split path: upload slot_hot (aux[0]) and kick off cold NVMe reads asynchronously!
+        let hot_snap = g.slot_shadow[layer].clone();
+        self.upload_aux_slots_locked(&mut g, 0, &hot_snap);
+        const BATCH: usize = 20;
+        let take = remaining.len().min(BATCH);
+        let batch: Vec<usize> = remaining.drain(..take).collect();
+        let cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
+        Some((
+            &self.slot_devs_aux[0],
+            SplitVerify { layer, uniq, remaining, cur_pending, ready, clock, pin, t0 },
+        ))
+    }
+
+    pub fn finish_verify_split(
+        &self,
+        mut sv: SplitVerify,
+        next_pred: Option<(usize, &[i64], Option<&[f32]>, i64)>,
+        next2_pred: Option<(usize, &[i64], Option<&[f32]>, i64)>,
+    ) -> &Tensor {
+        let ne = self.meta.n_experts;
+        let layer = sv.layer;
+        let base = layer * ne;
+        let mut cold_slots = vec![-1i32; ne];
+        let mut g = self.inner.lock().unwrap();
+        let mut flush_cold = |g: &mut CacheInner, ready: &mut Vec<(usize, usize)>| {
+            if ready.is_empty() {
+                return;
+            }
+            ready.sort_unstable_by_key(|&(k, _)| k);
+            let mut copies = Vec::with_capacity(ready.len());
+            let mut bufs = Vec::with_capacity(ready.len());
+            for (k, buf_id) in ready.drain(..) {
+                let slot = Self::alloc_or_evict_slot(g, self.slots, ne);
+                g.slot_of_key[k] = slot as i32;
+                g.key_of_slot[slot] = k as i32;
+                g.slot_score[slot] = 1.0;
+                g.slot_stamp[slot] = sv.clock;
+                g.pin_stamp[slot] = sv.pin;
+                let e = k - base;
+                g.slot_shadow[layer][e] = slot as i32;
+                cold_slots[e] = slot as i32;
+                copies.push((buf_id, slot as i32));
+                bufs.push(buf_id);
+            }
+            self.scatter_batch_locked(g, &copies);
+            let ev = super::kern::Event::new();
+            ev.record();
+            g.io.release_bufs(&bufs, ev);
+        };
+        const BATCH: usize = 20;
+        let mut cur_pending = sv.cur_pending;
+        loop {
+            let next_pending = if !sv.remaining.is_empty() {
+                let avail = g.io.free_buf_count();
+                let take = sv.remaining.len().min(BATCH).min(avail);
+                if take > 0 {
+                    let nb: Vec<usize> = sv.remaining.drain(..take).collect();
+                    g.io.submit_demand_batch(&nb, &mut sv.ready)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            g.io.wait_demand_batch(cur_pending, &mut sv.ready);
+            flush_cold(&mut g, &mut sv.ready);
+            if !next_pending.is_empty() {
+                cur_pending = next_pending;
+            } else if !sv.remaining.is_empty() {
+                let take = sv.remaining.len().min(BATCH);
+                let batch: Vec<usize> = sv.remaining.drain(..take).collect();
+                cur_pending = g.io.submit_demand_batch(&batch, &mut sv.ready);
+            } else {
+                break;
+            }
+        }
+        self.upload_aux_slots_locked(&mut g, 1, &cold_slots);
+        self.upload_layer_slots_locked(&mut g, layer);
+        let mut pkeys = Vec::new();
+        if let Some((nl, pred, wts, rows)) = next_pred {
+            if prefetch_s1_on() && nl < self.meta.n_layers && !pred.is_empty() {
+                pkeys = self.select_prefetch_keys_locked(&g, nl, pred, wts, rows, None, 0.0, Some((layer, &sv.uniq)));
+            }
+            let lim = max_prefetch_experts(rows);
+            if prefetch_l2_on() && pkeys.len() < lim {
+                if let Some((nl2, pred2, wts2, rows2)) = next2_pred {
+                    if nl2 < self.meta.n_layers && !pred2.is_empty() {
+                        let spare = lim - pkeys.len();
+                        pkeys.extend(self.select_prefetch_keys_locked(&g, nl2, pred2, wts2, rows2, Some(spare), 0.12, None));
+                    }
+                }
+            }
+        }
+        if !pkeys.is_empty() {
+            let n = g.io.enqueue_prefetch(&pkeys, false);
+            g.stats.prefetch_issued += n as u64;
+        }
+        g.stats.io_wait_us += sv.t0.elapsed().as_micros() as u64;
+        if g.stats.calls % 16000 == 0 {
+            self.save_hot_hits_locked(&g.key_hits);
+            g.coact.save();
+        }
+        if log_on() && g.stats.calls % 4000 == 0 {
+            let s = &g.stats;
+            let hr = 100.0 * s.cache_hits as f64 / s.total_lookups.max(1) as f64;
+            eprintln!(
+                "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
+                s.calls, s.total_lookups, hr, s.demand_misses,
+                s.prefetch_issued, s.prefetch_landed_hits, s.prefetch_promoted, s.prefetch_canceled, s.prefetch_abandoned, s.prefetch_dropped,
+                s.io_wait_us as f64 / 1e3
+            );
+        }
+        &self.slot_devs_aux[1]
+    }
+
+    pub fn print_stats(&self, tag: &str) {
+        let g = self.inner.lock().unwrap();
+        let s = &g.stats;
+        let hr = 100.0 * s.cache_hits as f64 / s.total_lookups.max(1) as f64;
+        eprintln!(
+            "[ds41-excache:{tag}] calls={} lookups={} hit={:.2}% miss={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
+            s.calls, s.total_lookups, hr, s.demand_misses,
+            s.prefetch_issued, s.prefetch_landed_hits, s.prefetch_promoted, s.prefetch_canceled, s.prefetch_abandoned, s.prefetch_dropped,
+            s.io_wait_us as f64 / 1e3
+        );
+    }
+}
+
+pub struct SplitPrefill {
+    layer: usize,
+    remaining: Vec<usize>,
+    cur_pending: Vec<usize>,
+    ready: Vec<(usize, usize)>,
+    clock: u64,
+    pin: u64,
+    t0: Instant,
+}
+
+pub struct SplitVerify {
+    layer: usize,
+    uniq: Vec<usize>,
+    remaining: Vec<usize>,
+    cur_pending: Vec<usize>,
+    ready: Vec<(usize, usize)>,
+    clock: u64,
+    pin: u64,
+    t0: Instant,
+}
+
+impl Drop for ExpertCache {
+    fn drop(&mut self) {
+        if let Ok(g) = self.inner.lock() {
+            if g.stats.calls > 0 {
+                self.save_hot_hits_locked(&g.key_hits);
+                g.coact.save();
+            }
+        }
+    }
+}

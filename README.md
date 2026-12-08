@@ -9,8 +9,9 @@ models through one OpenAI-compatible API, with speculative decoding and 1M-token
 
 - **GLM-5.3-Flash** (EXL3 4-bit) across **two or three DGX Sparks** (tensor parallel over the ConnectX-7 RoCE links),
   with the DFlash2 drafter;
-- **DeepSeek-V4.1-Flash** (the official MXFP4/FP8 checkpoint, `-1017`) across **three DGX Sparks**, with DSpark
-  speculative decoding, Engram tables streamed from NVMe and image input;
+- **DeepSeek-V4.1-Flash** (the official MXFP4/FP8 checkpoint, `-1017`) across **two or three DGX Sparks** (TP3 all-in-RAM,
+  or TP2 with lossless 2-bit `S2` cold-expert NVMe caching and 1M in-RAM KV), with DSpark speculative decoding, Engram
+  tables streamed from NVMe and image input;
 - **Qwen3.8-Flash-Next** (EXL3 4-bit) on **one DGX Spark**, with native MTP drafting, image/video input and the full
   hybrid stack;
 - **Qwen4-35B-A3B** (the official FP8 checkpoint, or the 6-bit / 4-bit EXL3 recipes `E6AH-X6` / `E4AH-X6`) on **one DGX
@@ -19,7 +20,7 @@ models through one OpenAI-compatible API, with speculative decoding and 1M-token
 Everything that matters for performance is the project's own code — the EXL3 GEMM/MoE kernels, the GDN/KDA linear-attention
 and sparse-attention kernels, the speculative-decoding state machine, the RDMA all-reduce, FP8 KV, the NVMe prefix cache
 and the serving front end. It links only PyTorch's libtorch (tensor plumbing, cuBLAS, NCCL) and the EXL3 dequant kernels.
-One binary runs every model; `start.sh glm|glm3|ds41|qwen|qwen4` picks one.
+One binary runs every model; `start.sh glm|glm3|ds41|ds41-tp2|ds41-tp3|qwen|qwen4` picks one.
 
 ## At a glance
 
@@ -37,7 +38,7 @@ clock sampled every second, no throttling recorded); GLM's column is older (DGX 
 
 | | **GLM-5.3-Flash** | **DeepSeek-V4.1-Flash** | **Qwen3.8-Flash-Next** |
 | --- | --- | --- | --- |
-| Hardware | 2× DGX Spark (TP2, RoCE); 3× also supported | 3× DGX Spark (TP3, RoCE mesh) | 1× DGX Spark |
+| Hardware | 2× DGX Spark (TP2, RoCE); 3× also supported | 3× DGX Spark (TP3, RoCE mesh); 2× (TP2) also supported | 1× DGX Spark |
 | Architecture | 45 layers: KDA linear-attn + MLA/DSA sparse-attn, 288-expert MoE | 40 layers (20 encoder + 20 decoder): compressed sparse attention with a hierarchical indexer, 384-expert top-6 MoE, Engram n-gram tables, mHC | 48 layers: gated-DeltaNet + QSA sparse-attn, 512-expert top-10 MoE, per-layer n-gram |
 | **Decode — prose, greedy, thinking off** (1/2/3/4 streams) | 52.9 / 66.5 / 73.3 / 82.9 tok/s | 67.4 / 92.8 / 109.3 / 124.7 tok/s | 68.4 / 98.0 / 122.4 / 139.2 tok/s |
 | **Decode — structured, greedy, thinking off** (1/2/3/4 streams) | 92.5 / 119.1 / 158.0 / 168.0 tok/s | 126.6 / 181.9 / 194.8 / 226.0 tok/s | 157.8 / 230.7 / 280.1 / 310.3 tok/s |
@@ -77,6 +78,19 @@ earlier 12-04 numbers were sampled at T = 0.7 with thinking on. Setting `QWEN4_P
 prefill regression, −1.4–3.1% decode on official FP8). Because 128 GB unified memory fits the official FP8 weights, the
 default path puts fidelity first (bitwise-exact L0 optimizations on by default, rounding-order L1 tweaks opt-in with KL,
 and lossy recipes opt-in with published costs; see [Quality stance](docs/qwen4.md#6-quality-stance)).
+
+### DeepSeek-V4.1-Flash TP2 (2× DGX Spark) on v0.3.20 (2026-12-09)
+
+The same single `spark-engine` binary now serves **DeepSeek-V4.1-Flash** on either **three DGX Sparks (TP3, default)** or **two DGX Sparks (TP2)** via `DS41_WORLD=2` / `start.sh ds41-tp2` ([docs/ds41.md](docs/ds41.md#9-two-spark-tp2-mode-cold-expert-nvme-s2-cache)). TP3 stays 100% unchanged and zero-regression (`137.7 / 262.9 / 200.2 tok/s` c4, 9/9 `serve_test` + Vision PASS).
+
+In TP2 mode, the 32-head sparse attention kernel automatically splits into two 16-head SMEM passes (`H > 24`), a lossless 2-bit `S2` GPU expert cache (`DS41_EXPERT_CACHE_S2=1`) keeps **~66.8% of routed experts** (`~10,260 / 15,360` slots, **~97.5% hit rate**) hot in unified memory while preserving the full **1,048,576-token (1M) in-RAM KV pool**, Vision encoder, and DSpark speculative decoding, and cold misses stream over 16-thread 1 MiB `O_DIRECT` `pread` workers with Split-MoE prefill (`DS41_EXPERT_SPLIT_PREFILL=1`) and multi-row Split-MoE verify (`DS41_EXPERT_SPLIT_VERIFY=1`):
+
+| TP2 (2× DGX Spark, 1M KV + Vision + DSpark, v0.3.20) | Prose | Structured | Code |
+| --- | ---: | ---: | ---: |
+| 1 stream (`c1`, `pread-pool` default, TTFT 442 / 482 / 880 ms) | **42.7 tok/s** | **84.1 tok/s** | **61.7 tok/s** |
+| 2 streams (`c2`, aggregate) | **61.6 tok/s** | **142.7 tok/s** | **79.4 tok/s** |
+| 1 stream (`DS41_EXPERT_IO_URING=1` opt-in) | **43.0 tok/s** | **85.4 tok/s** | **63.1 tok/s** |
+| Prefill (`4K / 8K / 16K`, `pread-pool` default) | **1,146 tok/s** (4K) | **1,880 tok/s** (8K) | **2,476 tok/s** (16K) |
 
 ### DeepSeek-V4.1-Flash on v0.3.19 (2026-12-08)
 

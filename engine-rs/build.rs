@@ -82,7 +82,7 @@ fn main() {
     let nvcc = format!("{cuda}/bin/nvcc");
     let kernels = ["mhc","kda","gemv","latent","fp8","dataflow","kda_conv_chain","kda_correction","dsa_index","draft_selector","draft_conv","shared_gu","rdma_ar","rdma_arn","rdma_big","fp8_big","l2pf","c12","draft_head4","draft_q4","qwen_exl3","qwen_gdn","qwen_qsa","qwen_moe","qwen_hc","qwen_hcx","qwen_ple","qwen_f16","qwen_q8","glm_moe","ablate","spx","ds41","ds41_moe","ds41_hc","ds41_attn","ds41_ops","ds41_mx","bf16_gemv","fp8_b128","bf16_gemm","sampling","vit_attn"];
     let mut jobs: Vec<(String, Vec<String>, String, String)> = Vec::new();
-    for src in ["shim/shim.cpp", "shim/lt.cpp", "shim/host_pin.cpp", "shim/vmm.cpp"] {
+    for src in ["shim/shim.cpp", "shim/lt.cpp", "shim/host_pin.cpp", "shim/vmm.cpp", "shim/ds41_uring.cpp"] {
         jobs.push(("c++".into(), cxx.clone(), src.into(), cached_object(src, &cxx, hh)));
     }
     // ds41_mx*: the block-scaled tensor-core MMA (mma ... kind::mxf8f6f4.block_scale) needs the arch-specific target (sm_121a)
@@ -94,9 +94,9 @@ fn main() {
         jobs.push((nvcc.clone(), flags.clone(), src, obj));
     }
     compile_all(&jobs);
-    cc::Build::new().object(&jobs[0].3).object(&jobs[1].3).object(&jobs[2].3).object(&jobs[3].3).compile("exl3shim");
+    cc::Build::new().object(&jobs[0].3).object(&jobs[1].3).object(&jobs[2].3).object(&jobs[3].3).object(&jobs[4].3).compile("exl3shim");
     for (i, k) in kernels.iter().enumerate() {
-        cc::Build::new().object(&jobs[4 + i].3).compile(&format!("{k}cuda"));
+        cc::Build::new().object(&jobs[5 + i].3).compile(&format!("{k}cuda"));
         println!("cargo:rerun-if-changed=shim/{k}.cu");
     }
     println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib:{exl3}");

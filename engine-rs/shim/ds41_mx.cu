@@ -93,12 +93,16 @@ __device__ __forceinline__ uint32_t s_word(const SSrc& c, int s) {
 struct Item { int e, off, n, pad; };
 
 __global__ __launch_bounds__(1024) void group_kernel(const int64_t* __restrict__ idx, int P, int GR, int E, int* __restrict__ G,
-                                                    Item* __restrict__ items, int* __restrict__ pairmap, int* __restrict__ prow) {
+                                                    Item* __restrict__ items, int* __restrict__ pairmap, int* __restrict__ prow,
+                                                    const int32_t* __restrict__ slot_of_e) {
   pdl_entry();
   __shared__ int cnt[EMAX], fill[EMAX], eoff[EMAX];
   for (int e = threadIdx.x; e < E; e += blockDim.x) { cnt[e] = 0; fill[e] = 0; }
   __syncthreads();
-  for (int p = threadIdx.x; p < P; p += blockDim.x) atomicAdd(&cnt[(int)idx[p]], 1);
+  for (int p = threadIdx.x; p < P; p += blockDim.x) {
+    const int e = (int)idx[p];
+    if (!slot_of_e || slot_of_e[e] >= 0) atomicAdd(&cnt[e], 1);
+  }
   __syncthreads();
   {
     typedef cub::BlockScan<int, 1024> Scan;
@@ -111,16 +115,103 @@ __global__ __launch_bounds__(1024) void group_kernel(const int64_t* __restrict__
     Scan(tmp).ExclusiveSum(ni, gi, total);
     if (e < E) {
       eoff[e] = off;
-      for (int j = 0; j < ni; ++j) items[gi + j] = Item{e, off + j * GR, min(GR, c - j * GR), 0};
+      const int se = slot_of_e ? slot_of_e[e] : e;
+      for (int j = 0; j < ni; ++j) items[gi + j] = Item{se, off + j * GR, min(GR, c - j * GR), 0};
     }
     if (e == 0) *G = total;
   }
   __syncthreads();
   for (int p = threadIdx.x; p < P; p += blockDim.x) {
     const int e = (int)idx[p];
-    const int pos = eoff[e] + atomicAdd(&fill[e], 1);
-    pairmap[p] = pos;
-    prow[pos] = p;
+    if (slot_of_e && slot_of_e[e] < 0) {
+      pairmap[p] = -1;
+    } else {
+      const int pos = eoff[e] + atomicAdd(&fill[e], 1);
+      pairmap[p] = pos;
+      prow[pos] = p;
+    }
+  }
+}
+
+// Batched scatter copy of staged experts (GB10 PageBuf contiguous [w1|s1|w3|s3|w2|s2]) into global GPU cache pool slots.
+// Each block copies one chunk of `uint4` (16 B) across all `n` staged experts in one launch.
+struct ExpertCopyDesc {
+  const uint4* src;
+  int32_t slot;
+  int32_t pad;
+};
+__global__ void scatter_expert_slots_kernel(
+    const ExpertCopyDesc* __restrict__ descs, int n,
+    uint4* __restrict__ w1, uint4* __restrict__ s1,
+    uint4* __restrict__ w3, uint4* __restrict__ s3,
+    uint4* __restrict__ w2, uint4* __restrict__ s2,
+    size_t bw16, size_t bs16) {
+  const int ei = blockIdx.y;
+  if (ei >= n) return;
+  const uint4* src = descs[ei].src;
+  const size_t slot = (size_t)descs[ei].slot;
+  const size_t total = 3 * (bw16 + bs16);
+  const size_t off_s1 = bw16;
+  const size_t off_w3 = off_s1 + bs16;
+  const size_t off_s3 = off_w3 + bw16;
+  const size_t off_w2 = off_s3 + bs16;
+  const size_t off_s2 = off_w2 + bw16;
+  uint4* d_w1 = w1 + slot * bw16;
+  uint4* d_s1 = s1 + slot * bs16;
+  uint4* d_w3 = w3 + slot * bw16;
+  uint4* d_s3 = s3 + slot * bs16;
+  uint4* d_w2 = w2 + slot * bw16;
+  uint4* d_s2 = s2 + slot * bs16;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
+    const uint4 v = src[i];
+    if (i < off_s1) d_w1[i] = v;
+    else if (i < off_w3) d_s1[i - off_s1] = v;
+    else if (i < off_s3) d_w3[i - off_w3] = v;
+    else if (i < off_w2) d_s3[i - off_s3] = v;
+    else if (i < off_s2) d_w2[i - off_w2] = v;
+    else d_s2[i - off_s2] = v;
+  }
+}
+
+__global__ void scatter_expert_slots_s2_kernel(
+    const ExpertCopyDesc* __restrict__ descs, int n,
+    uint4* __restrict__ w1, uint4* __restrict__ d1, uint4* __restrict__ c1,
+    uint4* __restrict__ w3, uint4* __restrict__ d3, uint4* __restrict__ c3,
+    uint4* __restrict__ w2, uint4* __restrict__ d2, uint4* __restrict__ c2,
+    size_t bw16, size_t d1_16, size_t c1_16, size_t d2_16, size_t c2_16) {
+  const int ei = blockIdx.y;
+  if (ei >= n) return;
+  const uint4* src = descs[ei].src;
+  const size_t slot = (size_t)descs[ei].slot;
+  const size_t o_d1 = bw16;
+  const size_t o_c1 = o_d1 + d1_16;
+  const size_t o_w3 = o_c1 + c1_16;
+  const size_t o_d3 = o_w3 + bw16;
+  const size_t o_c3 = o_d3 + d1_16;
+  const size_t o_w2 = o_c3 + c1_16;
+  const size_t o_d2 = o_w2 + bw16;
+  const size_t o_c2 = o_d2 + d2_16;
+  const size_t total = o_c2 + c2_16;
+  uint4* pw1 = w1 + slot * bw16;
+  uint4* pd1 = d1 + slot * d1_16;
+  uint4* pc1 = c1 + slot * c1_16;
+  uint4* pw3 = w3 + slot * bw16;
+  uint4* pd3 = d3 + slot * d1_16;
+  uint4* pc3 = c3 + slot * c1_16;
+  uint4* pw2 = w2 + slot * bw16;
+  uint4* pd2 = d2 + slot * d2_16;
+  uint4* pc2 = c2 + slot * c2_16;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
+    const uint4 v = src[i];
+    if (i < o_d1) pw1[i] = v;
+    else if (i < o_c1) pd1[i - o_d1] = v;
+    else if (i < o_w3) pc1[i - o_c1] = v;
+    else if (i < o_d3) pw3[i - o_w3] = v;
+    else if (i < o_c3) pd3[i - o_d3] = v;
+    else if (i < o_w2) pc3[i - o_c3] = v;
+    else if (i < o_d2) pw2[i - o_w2] = v;
+    else if (i < o_c2) pd2[i - o_d2] = v;
+    else pc2[i - o_c2] = v;
   }
 }
 
@@ -309,7 +400,9 @@ __global__ void combine_kernel(const P* __restrict__ out, const int* __restrict_
   float4 acc = add ? *reinterpret_cast<const float4*>(add + (long long)r * H + c) : make_float4(0.f, 0.f, 0.f, 0.f);
   float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
   for (int k = 0; k < topk; ++k) {
-    const float4 v = ld_pair4(out + (long long)pairmap[r * topk + k] * hn + (c - c0));
+    const int pm = pairmap[r * topk + k];
+    if (pm < 0) continue;
+    const float4 v = ld_pair4(out + (long long)pm * hn + (c - c0));
     s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
   }
   acc.x += s.x; acc.y += s.y; acc.z += s.z; acc.w += s.w;
@@ -1732,13 +1825,77 @@ size_t ds41_moe_mx_ws_bytes(int R, int I, int topk, int E) {
   const size_t P = (size_t)R * topk;
   return al(16) + al(sizeof(Item) * gmax_of(R, topk, E)) + 2 * al(4 * P) + al(P * I) + al(P * I / 32) + al(pair_bytes(R, topk, E) * P * H / col_passes(R, topk, E));
 }
+int ds41_d2h(void* dst, const void* src, size_t n, cudaStream_t st) {
+  return (int)cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToHost, st);
+}
+int ds41_scatter_expert_slots(const void* descs, int n, void* w1, void* s1, void* w3, void* s3, void* w2, void* s2,
+                              size_t bw, size_t bs, cudaStream_t st) {
+  if (n <= 0) return 0;
+  if ((bw & 15) || (bs & 15)) return 1;
+  const size_t bw16 = bw >> 4, bs16 = bs >> 4;
+  const unsigned gx = n == 1 ? 128u : (n <= 4 ? 64u : 32u);
+  scatter_expert_slots_kernel<<<dim3(gx, (unsigned)n), 256, 0, st>>>(
+      (const ExpertCopyDesc*)descs, n, (uint4*)w1, (uint4*)s1, (uint4*)w3, (uint4*)s3, (uint4*)w2, (uint4*)s2, bw16, bs16);
+  return (int)cudaGetLastError();
+}
+int ds41_scatter_expert_slots_s2(const void* descs, int n,
+                                 void* w1, void* d1, void* c1,
+                                 void* w3, void* d3, void* c3,
+                                 void* w2, void* d2, void* c2,
+                                 size_t bw, size_t d1_b, size_t c1_b, size_t d2_b, size_t c2_b, cudaStream_t st) {
+  if (n <= 0) return 0;
+  if ((bw & 15) || (d1_b & 15) || (c1_b & 15) || (d2_b & 15) || (c2_b & 15)) return 1;
+  const unsigned gx = n == 1 ? 128u : (n <= 4 ? 64u : 32u);
+  scatter_expert_slots_s2_kernel<<<dim3(gx, (unsigned)n), 256, 0, st>>>(
+      (const ExpertCopyDesc*)descs, n,
+      (uint4*)w1, (uint4*)d1, (uint4*)c1,
+      (uint4*)w3, (uint4*)d3, (uint4*)c3,
+      (uint4*)w2, (uint4*)d2, (uint4*)c2,
+      bw >> 4, d1_b >> 4, c1_b >> 4, d2_b >> 4, c2_b >> 4);
+  return (int)cudaGetLastError();
+}
+// Lossless 2-bit S2 scale variant of ds41_moe_mx_slot: desc/code live in the per-slot GPU pool [S, ...],
+// while the tiny global raw fallback tables (r1/r3/r2, ~1-2 MiB for all 15360 experts) stay permanently resident.
+int ds41_moe_mx_slot_s2(const void* xq, const void* xs, int R, const int64_t* idx, const float* rw,
+                        const void* w1, const void* d1, const void* c1, const void* r1,
+                        const void* w3, const void* d3, const void* c3, const void* r3,
+                        const void* w2, const void* d2, const void* c2, const void* r2,
+                        const int32_t* slot_of_e, int I, const float* add, float* y, void* ws,
+                        int topk, int E, int skip_combine, cudaStream_t st) {
+  if (R < 1 || I % 128 != 0 || E > EMAX || topk < 1) return 1;
+  const int P = R * topk, GR = gr_of(R, topk, E), Gm = gmax_of(R, topk, E);
+  const int np = col_passes(R, topk, E), hn = H / np;
+  if (skip_combine && np > 1) return 1;
+  char* p = (char*)ws;
+  int* G = (int*)p; p += al(16);
+  Item* items = (Item*)p; p += al(sizeof(Item) * Gm);
+  int* pairmap = (int*)p; p += al(4 * (size_t)P);
+  int* prow = (int*)p; p += al(4 * (size_t)P);
+  uint8_t* hq = (uint8_t*)p; p += al((size_t)P * I);
+  uint8_t* hs = (uint8_t*)p; p += al((size_t)P * I / 32);
+  float* out = (float*)p;
+  pdl_launch(group_kernel, dim3(1), dim3(1024), 0, st, idx, P, GR, E, G, items, pairmap, prow, slot_of_e);
+  const uint8_t *X = (const uint8_t*)xq, *XS = (const uint8_t*)xs;
+  const ScaleV S1{ (const uint8_t*)r1, (const uint8_t*)c1, (const uint4*)d1 };
+  const ScaleV S3{ (const uint8_t*)r3, (const uint8_t*)c3, (const uint4*)d3 };
+  const ScaleV S2{ (const uint8_t*)r2, (const uint8_t*)c2, (const uint4*)d2 };
+  const int lrc = moe_launch<true>(X, XS, R, rw, (const uint8_t*)w1, S1, (const uint8_t*)w3, S3, (const uint8_t*)w2, S2, I,
+                                   add, y, topk, GR, Gm, np, hn, G, items, pairmap, prow, hq, hs, out, pair_b16(R, topk, E), st);
+  if (lrc) return lrc;
+  if (skip_combine || np > 1) return (int)cudaGetLastError();
+  const long long n4 = (long long)R * (H / 4);
+  if (pair_b16(R, topk, E)) pdl_launch(combine_kernel<__nv_bfloat16>, dim3((unsigned)((n4 + 255) / 256)), dim3(256), 0, st, (const __nv_bfloat16*)(const void*)out, (const int*)pairmap, add, y, R, topk, 0, H);
+  else pdl_launch(combine_kernel<float>, dim3((unsigned)((n4 + 255) / 256)), dim3(256), 0, st, (const float*)out, (const int*)pairmap, add, y, R, topk, 0, H);
+  return (int)cudaGetLastError();
+}
 // xq [R, H] E4M3 bytes + xs [R, H/32] UE8M0 (act_quant of x), idx / rw [R, topk], weights in the mx tile layout,
-// add [R, H] FP32 or null; y [R, H] FP32.
+// slot_of_e: optional int32[E] indirection table into a global expert cache pool (nullptr = direct 0..E-1, uses g_s2;
+// non-null = raw E8M0 scales in the cache pool), add [R, H] FP32 or null; y [R, H] FP32.
 // skip_combine: everything but the final combine (ds41_moe_mx_combine runs it later, e.g. after the shared expert ran
 // on a parallel stream)
-int ds41_moe_mx_ex(const void* xq, const void* xs, int R, const int64_t* idx, const float* rw, const void* w1, const void* s1, const void* w3,
-                   const void* s3, const void* w2, const void* s2, int I, const float* add, float* y, void* ws, int topk, int E, int skip_combine,
-                   cudaStream_t st) {
+int ds41_moe_mx_slot(const void* xq, const void* xs, int R, const int64_t* idx, const float* rw, const void* w1, const void* s1, const void* w3,
+                     const void* s3, const void* w2, const void* s2, const int32_t* slot_of_e, int I, const float* add, float* y, void* ws,
+                     int topk, int E, int skip_combine, cudaStream_t st) {
   if (R < 1 || I % 128 != 0 || E > EMAX || topk < 1) return 1;
   const int P = R * topk, GR = gr_of(R, topk, E), Gm = gmax_of(R, topk, E);
   const int np = col_passes(R, topk, E), hn = H / np;   // (column passes combine as they go)
@@ -1751,11 +1908,12 @@ int ds41_moe_mx_ex(const void* xq, const void* xs, int R, const int64_t* idx, co
   uint8_t* hq = (uint8_t*)p; p += al((size_t)P * I);
   uint8_t* hs = (uint8_t*)p; p += al((size_t)P * I / 32);
   float* out = (float*)p;
-  pdl_launch(group_kernel, dim3(1), dim3(1024), 0, st, idx, P, GR, E, G, items, pairmap, prow);
+  pdl_launch(group_kernel, dim3(1), dim3(1024), 0, st, idx, P, GR, E, G, items, pairmap, prow, slot_of_e);
   const uint8_t *X = (const uint8_t*)xq, *XS = (const uint8_t*)xs;
-  const ScaleV S1 = scale_v(s1, g_s2, (long long)E * I / 8, H / 128), S3 = scale_v(s3, g_s2, (long long)E * I / 8, H / 128);
-  const ScaleV S2 = scale_v(s2, g_s2, (long long)E * H / 8, I / 128);
-  const int lrc = (g_s2 ? moe_launch<true> : moe_launch<false>)(X, XS, R, rw, (const uint8_t*)w1, S1, (const uint8_t*)w3, S3, (const uint8_t*)w2, S2, I,
+  const bool use_s2 = g_s2 && (slot_of_e == nullptr);
+  const ScaleV S1 = scale_v(s1, use_s2, (long long)E * I / 8, H / 128), S3 = scale_v(s3, use_s2, (long long)E * I / 8, H / 128);
+  const ScaleV S2 = scale_v(s2, use_s2, (long long)E * H / 8, I / 128);
+  const int lrc = (use_s2 ? moe_launch<true> : moe_launch<false>)(X, XS, R, rw, (const uint8_t*)w1, S1, (const uint8_t*)w3, S3, (const uint8_t*)w2, S2, I,
                                                              add, y, topk, GR, Gm, np, hn, G, items, pairmap, prow, hq, hs, out, pair_b16(R, topk, E), st);
   if (lrc) return lrc;
   if (skip_combine || np > 1) return (int)cudaGetLastError();
@@ -1763,6 +1921,11 @@ int ds41_moe_mx_ex(const void* xq, const void* xs, int R, const int64_t* idx, co
   if (pair_b16(R, topk, E)) pdl_launch(combine_kernel<__nv_bfloat16>, dim3((unsigned)((n4 + 255) / 256)), dim3(256), 0, st, (const __nv_bfloat16*)(const void*)out, (const int*)pairmap, add, y, R, topk, 0, H);
   else pdl_launch(combine_kernel<float>, dim3((unsigned)((n4 + 255) / 256)), dim3(256), 0, st, (const float*)out, (const int*)pairmap, add, y, R, topk, 0, H);
   return (int)cudaGetLastError();
+}
+int ds41_moe_mx_ex(const void* xq, const void* xs, int R, const int64_t* idx, const float* rw, const void* w1, const void* s1, const void* w3,
+                   const void* s3, const void* w2, const void* s2, int I, const float* add, float* y, void* ws, int topk, int E, int skip_combine,
+                   cudaStream_t st) {
+  return ds41_moe_mx_slot(xq, xs, R, idx, rw, w1, s1, w3, s3, w2, s2, nullptr, I, add, y, ws, topk, E, skip_combine, st);
 }
 int ds41_moe_mx(const void* xq, const void* xs, int R, const int64_t* idx, const float* rw, const void* w1, const void* s1, const void* w3,
                 const void* s3, const void* w2, const void* s2, int I, const float* add, float* y, void* ws, int topk, int E, cudaStream_t st) {

@@ -8,14 +8,14 @@
 MoE 模型，带投机解码、支持 1M token 上下文：
 
 - **GLM-5.3-Flash**（EXL3 4-bit）：**两台或三台 DGX Spark**（经 ConnectX-7 RoCE 链路做张量并行），配 DFlash2 草稿器；
-- **DeepSeek-V4.1-Flash**（官方 MXFP4/FP8 检查点，`-1017`）：**三台 DGX Spark**，DSpark 投机解码、Engram 表从 NVMe
-  流式读取、图片输入；
+- **DeepSeek-V4.1-Flash**（官方 MXFP4/FP8 检查点，`-1017`）：**两台或三台 DGX Spark**（TP3 全内存常驻，或 TP2 无损
+  2-bit `S2` 冷专家 NVMe 缓存 + 1M 内存 KV），DSpark 投机解码、Engram 表从 NVMe 流式读取、图片输入；
 - **Qwen3.8-Flash-Next**（EXL3 4-bit）：**单台 DGX Spark**，原生 MTP 草稿、图片/视频输入、完整混合架构；
 - **Qwen4-35B-A3B**(官方 FP8 检查点,或 6 bit / 4 bit EXL3 配方 `E6AH-X6` / `E4AH-X6`):**单台 DGX Spark**,MTP 草稿、图片/视频输入、官方提示编码([docs/qwen4.zh-CN.md](docs/qwen4.zh-CN.md))。
 
 所有影响性能的部分都是本项目自研代码——EXL3 的 GEMM/MoE 内核、GDN/KDA 线性注意力与稀疏注意力内核、投机解码状态机、
 RDMA all-reduce、FP8 KV、NVMe 前缀缓存、服务前端。只链接 PyTorch 的 libtorch（张量胶水、cuBLAS、NCCL）和 EXL3 反量化
-内核。一个二进制跑所有模型，`start.sh glm|glm3|ds41|qwen|qwen4` 选一个。
+内核。一个二进制跑所有模型，`start.sh glm|glm3|ds41|ds41-tp2|ds41-tp3|qwen|qwen4` 选一个。
 
 ## 概览
 
@@ -28,7 +28,7 @@ DeepSeek 预填 2026-10-30，Qwen 预填 2026-10-29，启动 2026-10-28。更多
 
 | | **GLM-5.3-Flash** | **DeepSeek-V4.1-Flash** | **Qwen3.8-Flash-Next** |
 | --- | --- | --- | --- |
-| 硬件 | 2× DGX Spark（TP2，RoCE）；也支持 3× | 3× DGX Spark（TP3，RoCE 全互连） | 1× DGX Spark |
+| 硬件 | 2× DGX Spark（TP2，RoCE）；也支持 3× | 3× DGX Spark（TP3，RoCE 全互连）；也支持 2×（TP2） | 1× DGX Spark |
 | 架构 | 45 层：KDA 线性注意力 + MLA/DSA 稀疏注意力，288 专家 MoE | 40 层（20 编码器 + 20 解码器）：带分层 indexer 的压缩稀疏注意力，384 专家 top-6 MoE，Engram n-gram 表，mHC | 48 层：门控 DeltaNet + QSA 稀疏注意力，512 专家 top-10 MoE，逐层 n-gram |
 | **解码 — prose，贪心、关思考**（1/2/3/4 路） | 52.9 / 66.5 / 73.3 / 82.9 tok/s | 67.4 / 92.8 / 109.3 / 124.7 tok/s | 68.4 / 98.0 / 122.4 / 139.2 tok/s |
 | **解码 — structured，贪心、关思考**（1/2/3/4 路） | 92.5 / 119.1 / 158.0 / 168.0 tok/s | 126.6 / 181.9 / 194.8 / 226.0 tok/s | 157.8 / 230.7 / 280.1 / 310.3 tok/s |
@@ -57,6 +57,19 @@ v0.3.17+ 支持单台 DGX Spark 运行 **Qwen4-35B-A3B**：默认运行官方 FP
 | 思考关生成类任务对 FP8 的合并差（95% CI） | — | −0.87 pp [−1.50, −0.25] | −0.83 pp [−1.55, −0.11] |
 
 1207 新版 MTP 吞吐为 `decode_bench.py`（256 tokens，T = 1.0 开思考采样 + 散文 T = 0.0 贪心）；旧版 12-04 数据为 T = 0.7 开思考采样。开启 `QWEN4_PLE_NVME=1` 可将 20.48 GB FP8 n-gram 表留在 NVMe 上以 `O_DIRECT` 按需读（输出逐位不变，省 19.1 GiB、启动快约 2.3 s、预填不退、官方解码慢 1.4–3.1%）。因 128 GB 统一内存放得下官方 FP8 权重，本项目默认路径以保真为先（默认只开逐位不变的 L0 优化，舍入级 L1 与有损配方均为可选并附 KL 与代价，详见 [质量取向](docs/qwen4.zh-CN.md#6-质量取向)）。
+
+### DeepSeek-V4.1-Flash 双机 TP2 模式：v0.3.20（2026-12-09）
+
+同一个 `spark-engine` 二进制现已同时支持 **三台 DGX Spark（TP3，默认）** 与 **两台 DGX Spark（TP2）**，仅通过配置（`DS41_WORLD=2` 或 `start.sh ds41-tp2`）切换（[docs/ds41.zh-CN.md](docs/ds41.zh-CN.md#9-双机-tp2-模式冷专家-nvme-s2-缓存)）。TP3 路径完全不变、零回退（4 路实测 `137.7 / 262.9 / 200.2 tok/s`，`serve_test` 9/9 + Vision 全通过）。
+
+TP2 模式下，32-head 稀疏注意力内核自动按 `H > 24` 拆成两趟 16-head SMEM 通道，无损 2-bit `S2` 专家缓存池（`DS41_EXPERT_CACHE_S2=1`）在统一内存中常驻 **约 66.8% 路由专家**（约 `10,260 / 15,360` 槽位、命中率 **~97.5%**），同时完整保留 **1,048,576 token（1M）内存 KV 池**、视觉编码器与 DSpark 投机解码；冷专家由 16 线程 1 MiB `O_DIRECT` 池并发加载，并结合 Split-MoE prefill（`DS41_EXPERT_SPLIT_PREFILL=1`）与多行投机校验 Split-MoE（`DS41_EXPERT_SPLIT_VERIFY=1`）将 NVMe 读盘与热专家计算完全重叠：
+
+| TP2（2× DGX Spark，1M KV + Vision + DSpark，v0.3.20） | prose | structured | code |
+| --- | ---: | ---: | ---: |
+| 1 路（`c1`，默认 `pread-pool`，TTFT 442 / 482 / 880 ms） | **42.7 tok/s** | **84.1 tok/s** | **61.7 tok/s** |
+| 2 路（`c2`，聚合） | **61.6 tok/s** | **142.7 tok/s** | **79.4 tok/s** |
+| 1 路（可选 `DS41_EXPERT_IO_URING=1`） | **43.0 tok/s** | **85.4 tok/s** | **63.1 tok/s** |
+| Prefill（`4K / 8K / 16K`，默认 `pread-pool`） | **1,146 tok/s**（4K） | **1,880 tok/s**（8K） | **2,476 tok/s**（16K） |
 
 ### DeepSeek-V4.1-Flash：v0.3.19（2026-12-08）
 

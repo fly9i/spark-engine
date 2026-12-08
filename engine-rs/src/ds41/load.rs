@@ -52,7 +52,8 @@ fn elt(dtype: &str) -> usize {
 }
 
 impl Checkpoint {
-    pub fn open(dir: &Path, dev: Device) -> Self {
+    pub fn open(dir: &Path, dev: Device) -> Self { Self::open_opt(dir, dev, true) }
+    pub fn open_opt(dir: &Path, dev: Device, allow_prefetch: bool) -> Self {
         let idx: Value = serde_json::from_reader(File::open(dir.join("model.safetensors.index.json")).expect("index")).unwrap();
         let mut files: Vec<String> = idx["weight_map"].as_object().unwrap().values().map(|v| v.as_str().unwrap().to_string()).collect();
         files.sort();
@@ -82,7 +83,7 @@ impl Checkpoint {
                 std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(&path).ok()
             } else { None });
         }
-        if use_direct && std::env::var("DS41_LOAD_PREFETCH").map_or(true, |v| v != "0") {
+        if allow_prefetch && use_direct && std::env::var("DS41_LOAD_PREFETCH").map_or(true, |v| v != "0") {
             *ck.prefetch.borrow_mut() = Some(Prefetch::start(&ck.files, dev));
         }
         ck
