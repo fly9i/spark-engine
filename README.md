@@ -51,28 +51,45 @@ clock sampled every second, no throttling recorded); GLM's column is older (DGX 
 "Prose" = a long explanation (lower draft acceptance); "structured" = counting 1–200 (high acceptance). Decode speed depends on the text
 because of speculation.
 
-### Qwen4-35B-A3B on v0.3.17 (2026-12-07)
+### Qwen4-35B-A3B on v0.3.17–v0.3.19 (updated 2026-12-08 for official 1207 MTP weights)
 
-New in v0.3.17: **Qwen4-35B-A3B** on one DGX Spark — the official FP8 checkpoint by default, or one of two recommended
+New in v0.3.17+: **Qwen4-35B-A3B** on one DGX Spark — the official FP8 checkpoint by default, or one of two recommended
 quantized recipes, **`E6AH-X6`** (6-bit trunk + 6-bit routed experts) and **`E4AH-X6`** (4-bit trunk + 6-bit routed
-experts), assembled from the official checkpoint plus overlay files on Hugging Face. Same binary, one DGX Spark, the
-official FP8 directory as the baseline (full tables, method and costs: [docs/qwen4.md](docs/qwen4.md)):
+experts), assembled from the official checkpoint plus overlay files on Hugging Face. On 2026-12-07 Qwen updated the
+official MTP weights (`Qwen/Qwen4-35B-A3B-FP8` rev `96ea0a85`, shards 31–33; main weights unchanged); existing EXL3
+overlays skip MTP and inherit the speedup automatically once the official FP8 base is updated. Same binary, one DGX
+Spark (full tables, pre-1207 baseline, method and costs: [docs/qwen4.md](docs/qwen4.md)):
 
 | | official FP8 (default) | `E6AH-X6` | `E4AH-X6` |
 | --- | ---: | ---: | ---: |
-| Served tok/s, 1 stream: prose / structured / code / greedy | 54.8 / 68.4 / 61.3 / 58.9 | 78.8 / 97.4 / 87.4 / 86.1 | 91.3 / 106.8 / 97.6 / 99.1 |
-| Served tok/s, 4 streams: prose / structured / code / greedy | 124.8 / 181.0 / 128.8 / 127.4 | 168.0 / 242.0 / 170.8 / 180.0 | 178.1 / 256.9 / 183.1 / 186.8 |
+| Served tok/s, 1 stream (1207 MTP): prose / structured / code / greedy | **60.3 / 98.6 / 85.7 / 69.2** | **95.7 / 134.3 / 119.1 / 96.9** | **103.9 / 152.0 / 127.6 / 109.5** |
+| Served tok/s, 4 streams (1207 MTP): prose / structured / code / greedy | **129.4 / 190.4 / 163.3 / 142.7** | **176.5 / 248.9 / 197.3 / 193.1** | **187.4 / 266.4 / 224.5 / 196.5** |
+| Served tok/s, 1 stream (earlier 12-04 MTP) | 54.8 / 68.4 / 61.3 / 58.9 | 78.8 / 97.4 / 87.4 / 86.1 | 91.3 / 106.8 / 97.6 / 99.1 |
 | Prefill tok/s at 4K / 16K / 64K | 2723 / 2790 / 2659 | 2964 / 2873 / 2750 | 2994 / 3050 / 2892 |
 | Resident memory (1M-token KV, vision on) | 84.2 GiB | 74.4 GiB | 73.9 GiB |
 | Perplexity wikitext-2 / Chinese Wikipedia (original BF16: 6.5667 / 12.9297) | 6.5655 / 12.968 | 6.5702 / 12.986 | 6.6077 / 13.077 |
 | Held-out KL vs original BF16 | 0.0277 | 0.0249 | 0.0526 |
 | Pooled task difference vs FP8, generation tasks with thinking off (95% CI) | — | −0.87 pp [−1.50, −0.25] | −0.83 pp [−1.55, −0.11] |
 
-Served tok/s: sampled at T 0.7 with thinking on, plus the prose prompt greedy. Setting `QWEN4_PLE_NVME=1` keeps the
+1207 MTP served tok/s: `decode_bench.py`, 256 tokens, sampled at T = 1.0 (thinking on) plus greedy prose (T = 0.0);
+earlier 12-04 numbers were sampled at T = 0.7 with thinking on. Setting `QWEN4_PLE_NVME=1` keeps the
 20.48 GB FP8 n-gram table on NVMe via `O_DIRECT` (bitwise identical outputs, −19.1 GiB resident, −2.3 s start, no
 prefill regression, −1.4–3.1% decode on official FP8). Because 128 GB unified memory fits the official FP8 weights, the
 default path puts fidelity first (bitwise-exact L0 optimizations on by default, rounding-order L1 tweaks opt-in with KL,
 and lossy recipes opt-in with published costs; see [Quality stance](docs/qwen4.md#6-quality-stance)).
+
+### DeepSeek-V4.1-Flash on v0.3.19 (2026-12-08)
+
+Strict ABBA (`A1 → B1 → B2 → A2`, warm Engram page cache, `DS41_BATCH_INVARIANT=1`, greedy, thinking off, `DS41_GLOBAL_LOOKUP=0` for clean cold-prompt measurement) on three DGX Sparks (TP3) comparing v0.3.18 → **v0.3.19** (256 tokens per stream, 100% bitwise-identical outputs across `T = 0`, `T = 1.0`, `c4`, and 3K/18K long contexts):
+
+| Decode, aggregate tok/s (v0.3.18 → **v0.3.19**) | Prose | Structured | Code |
+| --- | --- | --- | --- |
+| 1 stream (`DS41_GLOBAL_LOOKUP=0`) | 70.3 → **72.3** (+2.9%) | 127.1 → **144.2** (+13.4%) | 111.3 → **117.5** (+5.6%) |
+| 4 streams (`DS41_GLOBAL_LOOKUP=0`) | 130.6 → **137.6** (+5.3%) | 251.3 → **262.1** (+4.3%) | 187.6 → **198.8** (+6.0%) |
+| 1 stream (default `DS41_GLOBAL_LOOKUP=1`) | 71.1 → **72.1** (+1.4%) | 129.2 → **144.5** (+11.8%) | 111.6 → **119.4** (+7.0%) |
+| 4 streams (default `DS41_GLOBAL_LOOKUP=1`) | 132.4 → **135.7** (+2.5%) | 255.2 → **265.3** (+4.0%) | 191.9 → **212.4** (+10.7%) |
+
+New defaults in v0.3.19 (all L0/L2, main-model outputs 100% bit-exact): short-context indexer bypass (`DS41_INDEX_BYPASS=1`), certified Per-row FP8 Tensor Core verify head with cross-rank `global_lb` (`DS41_VERIFY_HEAD_COARSE=1`, 221 MB vs. 331 MB C12, `m=1..32` ~1.08 ms), `MidGraph` for `<= 11` rows (`DS41_MID_GRAPH=1`, `DS41_MID_GRAPH_MAX=11`) + stacked `mtp_seed` `wkv` (`DS41_MTP_WKV_STACK=1`), and adaptive 2-block DSpark chaining on confident `c1` spans (`DS41_DSPARK_CHAIN2=1`, `MIN_P=0.88`, `MAX_D=8`, causal prefix mask).
 
 ### DeepSeek-V4.1-Flash on v0.3.16 (2026-11-28)
 

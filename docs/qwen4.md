@@ -139,13 +139,17 @@ same name, which is then not loaded (expert weights resident: 24.3 GB instead of
 
 Same binary, one DGX Spark, official FP8 directory as the baseline.
 
+> **2026-12-07 official MTP update (`Qwen/Qwen4-35B-A3B-FP8` rev `96ea0a85`, shards 31–33)**: Qwen updated only the MTP speculative layers (main weights, `config.json`, and `model.safetensors.index.json` are unchanged). Because `E6AH-X6` and `E4AH-X6` keep MTP in the official FP8 shards, updating those three shards immediately accelerates all recipes with no re-quantization needed (1207 MTP measured with `decode_bench.py`, 256 tokens, T = 1.0 sampled + T = 0.0 greedy prose; earlier 12-04 numbers retained below for reference).
+
 **`E6AH-X6`** (6-bit trunk + 6-bit routed experts):
 
 | | official FP8 | `E6AH-X6` |
 |---|---:|---:|
 | Decode step, no speculation, 1 row / 4 rows | 27.8 / 35.9 ms | 18.0 / 24.2 ms (−35% / −33%) |
-| Served tok/s, 1 stream: prose / structured / code / greedy | 54.8 / 68.4 / 61.3 / 58.9 | 78.8 / 97.4 / 87.4 / 86.1 (+42–46%) |
-| Served tok/s, 4 streams: prose / structured / code / greedy | 124.8 / 181.0 / 128.8 / 127.4 | 168.0 / 242.0 / 170.8 / 180.0 (+33–41%) |
+| Served tok/s, 1 stream (1207 MTP): prose / structured / code / greedy | **60.3 / 98.6 / 85.7 / 69.2** | **95.7 / 134.3 / 119.1 / 96.9** (+36–59%) |
+| Served tok/s, 4 streams (1207 MTP): prose / structured / code / greedy | **129.4 / 190.4 / 163.3 / 142.7** | **176.5 / 248.9 / 197.3 / 193.1** (+21–36%) |
+| Served tok/s, 1 stream (earlier 12-04 MTP) | 54.8 / 68.4 / 61.3 / 58.9 | 78.8 / 97.4 / 87.4 / 86.1 (+42–46%) |
+| Served tok/s, 4 streams (earlier 12-04 MTP) | 124.8 / 181.0 / 128.8 / 127.4 | 168.0 / 242.0 / 170.8 / 180.0 (+33–41%) |
 | Prefill tok/s at 4K / 16K / 64K | 2723 / 2790 / 2659 | 2964 / 2873 / 2750 |
 | Resident memory (1M-token KV pool, vision on) | 84.2 GiB | 74.4 GiB |
 | Cold / warm start to ready | 9.8 / 8.5 s | 11.0 / 9.5 s |
@@ -160,8 +164,10 @@ Same binary, one DGX Spark, official FP8 directory as the baseline.
 | | official FP8 | `E4AH-X6` |
 |---|---:|---:|
 | Decode step, no speculation, 1 row / 4 rows | 27.8 / 35.9 ms | 15.1 / 21.3 ms (−46% / −41%) |
-| Served tok/s, 1 stream: prose / structured / code / greedy | 54.8 / 68.4 / 61.3 / 58.9 | 91.3 / 106.8 / 97.6 / 99.1 (+56–68%) |
-| Served tok/s, 4 streams: prose / structured / code / greedy | 124.8 / 181.0 / 128.8 / 127.4 | 178.1 / 256.9 / 183.1 / 186.8 (+42–47%) |
+| Served tok/s, 1 stream (1207 MTP): prose / structured / code / greedy | **60.3 / 98.6 / 85.7 / 69.2** | **103.9 / 152.0 / 127.6 / 109.5** (+49–72%) |
+| Served tok/s, 4 streams (1207 MTP): prose / structured / code / greedy | **129.4 / 190.4 / 163.3 / 142.7** | **187.4 / 266.4 / 224.5 / 196.5** (+37–45%) |
+| Served tok/s, 1 stream (earlier 12-04 MTP) | 54.8 / 68.4 / 61.3 / 58.9 | 91.3 / 106.8 / 97.6 / 99.1 (+56–68%) |
+| Served tok/s, 4 streams (earlier 12-04 MTP) | 124.8 / 181.0 / 128.8 / 127.4 | 178.1 / 256.9 / 183.1 / 186.8 (+42–47%) |
 | Prefill tok/s at 4K / 16K / 64K | 2723 / 2790 / 2659 | 2994 / 3050 / 2892 |
 | Resident memory (1M-token KV pool, vision on) | 84.2 GiB | 73.9 GiB |
 | Cold / warm start to ready | 9.8 / 8.5 s | 11.0 / 9.5 s |

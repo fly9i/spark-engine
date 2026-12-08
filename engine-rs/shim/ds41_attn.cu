@@ -110,7 +110,10 @@ __global__ __launch_bounds__(WARPS * 32, 1) void sparse_attn_kernel(const __nv_b
   const int mtp_nwin = MTP ? mtp_d->nwin[mtp_b] : 0;
   Pools pl = MULTI ? (DEVM ? md->pl[t] : mt.pl[t]) : pl0;
   if constexpr (MTP) { pl.a = mtp_d->win[mtp_b]; pl.b = pl0.b + (long long)mtp_b * K0 * D; }
-  const int K = MTP ? (mtp_nwin + K0) : (MULTI ? (DEVM ? md->K[t] : mt.K[t]) : K0);
+  const int mtp_r = MTP ? (t % K0) : 0;
+  const int mtp_k_self = (MTP && pl.lo > 0 && mtp_r < (int)pl.lo) ? (mtp_r + 1)
+                       : (MTP && pl.lo < 0 && mtp_r < (int)(-pl.lo)) ? (int)(-pl.lo) : K0;
+  const int K = MTP ? (mtp_nwin + mtp_k_self) : (MULTI ? (DEVM ? md->K[t] : mt.K[t]) : K0);
   const int S = MULTI ? (DEVM ? md->S[t] : mt.S[t]) : MODE == 3 ? gridDim.x : gridDim.y;
   if (MULTI && sp_id >= S) return;                                       // (the grid has the batch's largest split)
   const int SS = MULTI ? MAXSPLIT : S;                                   // workspace slots per token
@@ -837,8 +840,8 @@ extern "C" size_t ds41_mtp_window_attn_ws_bytes(int bsz, int blk, int H, int W) 
   const int T = bsz * blk, tiles = (W + blk + TILE - 1) / TILE, S = tiles < 16 ? tiles : 16;
   return (T > 0 && T <= MAXBAR && S > 1) ? (size_t)T * S * (64 + (size_t)H * D) * 4 : 0;
 }
-extern "C" int ds41_mtp_window_attn(const void* q, const void* kv, const void* desc_dev, const float* sink, void* out,
-                                    int bsz, int blk, int H, int W, float scale, void* ws, cudaStream_t st) {
+extern "C" int ds41_mtp_window_attn_causal(const void* q, const void* kv, const void* desc_dev, const float* sink, void* out,
+                                           int bsz, int blk, int H, int W, float scale, void* ws, int prefix, cudaStream_t st) {
   if (bsz < 1 || bsz > MTP_MAX_B || blk < 1 || H < 1 || H > 32 || (W + blk + TILE - 1) / TILE > MAXT) return 2;
   const int T = bsz * blk;
   const int tiles_max = (W + blk + TILE - 1) / TILE;
@@ -848,7 +851,7 @@ extern "C" int ds41_mtp_window_attn(const void* q, const void* kv, const void* d
   static const bool pipe_on = !(std::getenv("DS41_ATTN_PIPE") && std::getenv("DS41_ATTN_PIPE")[0] == '0');
   const int max_s = (fused_on && ws && T <= MAXBAR && tiles_max > 1) ? (sms / T) : 1;
   const int S = max_s > 1 ? (tiles_max < max_s ? tiles_max : max_s) : 1;
-  Pools pl{nullptr, (const __nv_bfloat16*)kv, nullptr, W, blk, 0, 0, nullptr, 0, pipe_on};
+  Pools pl{nullptr, (const __nv_bfloat16*)kv, nullptr, W, blk, 0, 0, nullptr, (long long)prefix, pipe_on};
   static const Multi none{};
   const __nv_bfloat16* Q = (const __nv_bfloat16*)q; __nv_bfloat16* O = (__nv_bfloat16*)out;
   const int64_t* D_DEV = (const int64_t*)desc_dev;
@@ -864,6 +867,10 @@ extern "C" int ds41_mtp_window_attn(const void* q, const void* kv, const void* d
   if (H <= 16) DS41_MTP_ATTN_LAUNCH(1); else DS41_MTP_ATTN_LAUNCH(2);
 #undef DS41_MTP_ATTN_LAUNCH
   return (int)cudaGetLastError();
+}
+extern "C" int ds41_mtp_window_attn(const void* q, const void* kv, const void* desc_dev, const float* sink, void* out,
+                                    int bsz, int blk, int H, int W, float scale, void* ws, cudaStream_t st) {
+  return ds41_mtp_window_attn_causal(q, kv, desc_dev, sink, out, bsz, blk, H, W, scale, ws, 0, st);
 }
 extern "C" int ds41_h2d(void* dst, const void* src, size_t n, cudaStream_t st) { return (int)cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, st); }
 // staging-buffer fences (DS41_MID_GRAPH): an event recorded after a call's uploads; the host waits on it before

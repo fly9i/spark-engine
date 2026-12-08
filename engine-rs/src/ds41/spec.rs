@@ -38,6 +38,7 @@ pub struct Mtp {
     markov_head: Tensor,    // [v1 - v0, rank] BF16, this rank's vocabulary rows
     markov_fp4: Option<(Tensor, Tensor)>, // optional L2 MXFP4 [v1 - v0, 128] + [v1 - v0, 8]
     conf: Tensor,           // [dim + rank] FP32
+    wkv_all: Option<Fp8W>,  // stacked [n_mtp * head_dim, dim] FP8 for single-launch mtp_seed
 }
 
 impl Mtp {
@@ -71,6 +72,13 @@ impl Mtp {
             eprintln!("[ds41] rank{} markov_head MXFP4: {:.1} MB (vs {:.1} MB BF16)", sp.rank, (wq.numel() + ws.numel()) as f64 / 1e6, (markov_head.numel() * 2) as f64 / 1e6);
             (wq, ws)
         });
+        let wkv_stack_on = std::env::var("DS41_MTP_WKV_STACK").map_or(true, |v| v != "0");
+        let wkv_all = (wkv_stack_on && dev.is_cuda() && layers.len() > 1
+            && layers.iter().all(|l| l.attn.wkv.fp4.is_none() && l.attn.wkv.n() % 32 == 0)).then(|| {
+            let ws: Vec<Tensor> = layers.iter().map(|l| l.attn.wkv.w.shallow_clone()).collect();
+            let ss: Vec<Tensor> = layers.iter().map(|l| l.attn.wkv.s.shallow_clone()).collect();
+            Fp8W { w: Tensor::cat(&ws, 0).contiguous(), s: Tensor::cat(&ss, 0).contiguous(), fp4: None }
+        });
         Mtp {
             layers,
             main_proj,
@@ -81,6 +89,7 @@ impl Mtp {
             markov_head,
             markov_fp4,
             conf: ck.get(&format!("mtp.{last}.confidence_head.proj.weight"), Kind::Float).view(-1),
+            wkv_all,
         }
     }
 }
@@ -211,6 +220,54 @@ impl Model {
         assert!(temps.len() == r && keys.len() == r);
         (0..r).step_by(64).flat_map(|a| { let n = 64.min(r - a); self.sample_split(&local.narrow(0, a as i64, n as i64), &temps[a..a + n], &keys[a..a + n]) }).collect()
     }
+    /// Certified L0 coarse-to-fine verify head + fused Gumbel-max argmax from final hidden states `x [R, dim]` BF16.
+    /// Produces 100% bitwise-identical tokens to `sample_rows(&self.logits_local(x), temps, keys)` at both T == 0 and T > 0.
+    pub fn sample_rows_from_x(&self, x: &Tensor, temps: &[f32], keys: &[u64]) -> Vec<i64> {
+        let Some(c6) = self.head_c6.as_ref() else {
+            return self.sample_rows(&self.logits_local(x), temps, keys);
+        };
+        let r = x.size()[0] as usize;
+        assert!(temps.len() == r && keys.len() == r);
+        let world = self.sp.world as i64;
+        let rank = self.sp.rank as i64;
+        let mut ws_ref = self.head_ws.borrow_mut();
+        let ws = ws_ref.get_or_insert_with(|| super::kern::HeadCoarseWs::new(c6.v, world, self.dev));
+        let mut out = Vec::with_capacity(r);
+        for a in (0..r).step_by(32) {
+            let n = 32.min(r - a);
+            let xc = x.narrow(0, a as i64, n as i64);
+            let Some(pkt) = super::kern::c12_head_coarse_argmax(&xc, &self.head, c6, ws, self.sp.v0, &temps[a..a + n], &keys[a..a + n], world, rank) else {
+                out.extend(self.sample_rows(&self.logits_local(&xc), &temps[a..a + n], &keys[a..a + n]));
+                continue;
+            };
+            if world > 1 { crate::tp::allreduce(&pkt); }
+            let host: Vec<f32> = Vec::<f32>::try_from(pkt.to_device(Device::Cpu).view(-1)).unwrap();
+            for row in 0..n {
+                let mut best = (host[row * 2], host[row * 2 + 1] as i64);
+                for k in 1..world as usize {
+                    let (val, id) = (host[(k * n + row) * 2], host[(k * n + row) * 2 + 1] as i64);
+                    if (val.is_nan() && !best.0.is_nan()) || (!best.0.is_nan() && val > best.0) { best = (val, id); }
+                }
+                out.push(best.1);
+            }
+            static STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *STATS.get_or_init(|| std::env::var("DS41_VERIFY_HEAD_STATS").as_deref() == Ok("1")) && rank == 0 {
+                let cnts: Vec<i32> = Vec::<i32>::try_from(ws.cnt.narrow(0, 0, n as i64).to_device(Device::Cpu)).unwrap();
+                let ovf: i32 = ws.overflow.int64_value(&[0]) as i32;
+                static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let c = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if c <= 20 || c % 50 == 0 {
+                    eprintln!("[ds41-head-c6] call {c} m={n} cand={cnts:?} ovf={ovf}");
+                }
+            }
+        }
+        static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *CHECK.get_or_init(|| std::env::var("DS41_VERIFY_HEAD_CHECK").as_deref() == Ok("1")) {
+            let exact = self.sample_rows(&self.logits_local(x), temps, keys);
+            assert_eq!(out, exact, "DS41_VERIFY_HEAD_CHECK: coarse verify head diverged from exact C12 head!");
+        }
+        out
+    }
     fn sample_split(&self, lg: &Tensor, temps: &[f32], keys: &[u64]) -> Vec<i64> {
         extern "C" { fn rs_gumbel_noise(out: *mut f32, stride: i64, rows: i32, cols: i32, col_offset: i64, temps: *const f32, keys: *const u64) -> i32; }
         let b = lg.size()[0];
@@ -267,10 +324,17 @@ impl Model {
         let (hidden, pos0) = (hidden.narrow(0, n - keep, keep), pos0 + n - keep);
         let pos = Tensor::arange_start(pos0, pos0 + keep, (Kind::Int64, self.dev));
         let main_x = rmsn(&self.mtp_main_proj(&mt.main_proj, &hidden), &mt.main_norm, c.norm_eps);
+        let slot = pos.remainder(c.window);
+        let kv_all = mt.wkv_all.as_ref().map(|w| w.mm(&main_x));
+        let mut off_col = 0i64;
         for (i, layer) in mt.layers.iter().enumerate() {
             let a = &layer.attn;
-            let kv = super::kern::act_quant(&rot(&rmsn(&a.wkv.mm(&main_x), &a.kv_norm, c.norm_eps), &a.rope, &pos, c.rope_dim, false));
-            let _ = seq.mtp_win[i].index_copy_(0, &pos.remainder(c.window), &kv);
+            let proj = match &kv_all {
+                Some(all) => { let d = a.wkv.n(); let s = all.narrow(1, off_col, d); off_col += d; s }
+                None => a.wkv.mm(&main_x),
+            };
+            let kv = super::kern::act_quant(&rot(&rmsn(&proj, &a.kv_norm, c.norm_eps), &a.rope, &pos, c.rope_dim, false));
+            let _ = seq.mtp_win[i].index_copy_(0, &slot, &kv);
         }
     }
 
@@ -312,9 +376,15 @@ impl Model {
         let pos = super::kern::upload_i64(&posv, self.dev);
         let main_x = rmsn(&self.mtp_main_proj(&mt.main_proj, &hid_cat), &mt.main_norm, c.norm_eps);
         let slot_all = pos.remainder(c.window);
+        let kv_all = mt.wkv_all.as_ref().map(|w| w.mm(&main_x));
+        let mut off_col = 0i64;
         for (i, layer) in mt.layers.iter().enumerate() {
             let a = &layer.attn;
-            let kv = super::kern::act_quant(&rot(&rmsn(&a.wkv.mm(&main_x), &a.kv_norm, c.norm_eps), &a.rope, &pos, c.rope_dim, false));
+            let proj = match &kv_all {
+                Some(all) => { let d = a.wkv.n(); let s = all.narrow(1, off_col, d); off_col += d; s }
+                None => a.wkv.mm(&main_x),
+            };
+            let kv = super::kern::act_quant(&rot(&rmsn(&proj, &a.kv_norm, c.norm_eps), &a.rope, &pos, c.rope_dim, false));
             let mut off = 0i64;
             for (s, &keep) in seqs.iter_mut().zip(&keeps) {
                 if keep > 0 {
@@ -591,7 +661,7 @@ impl Model {
             let qloc = (rs_on() || stats_on() || ranks_on()).then(|| Tensor::zeros([blk as i64, bsz as i64, self.sp.v1 - self.sp.v0], (Kind::Float, dev)));
             tch::Cuda::synchronize(0);
             begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
-            let out = self.markov_steps(&g.xf, &g.logits, &prev, &tbuf, &kbuf, &rows, qloc.as_ref());
+            let out = self.markov_steps(&g.xf, &g.logits, &prev, &tbuf, &kbuf, &rows, qloc.as_ref(), true);
             end().expect("capture end");
             let mut keep = rows;
             keep.push(g.xf.shallow_clone());
@@ -653,7 +723,7 @@ impl Model {
     /// pending tokens, temps [64] and keys [block * 64] the Gumbel rows per draft, rows[j] the block rows of draft j.
     /// -> [block, B, 2] FP32 (token id, confidence) or [block, B, 6] FP32 with top-2 + alt0 continuation (DS41_SPEC_TREE);
     /// ids below 2^24 are exact. qloc [block, B, v1 - v0]: also keeps every draft's logits (DS41_SPEC_RS).
-    fn markov_steps(&self, xf: &Tensor, logits: &Tensor, prev: &Tensor, temps: &Tensor, keys: &Tensor, rows: &[Tensor], qloc: Option<&Tensor>) -> Tensor {
+    fn markov_steps(&self, xf: &Tensor, logits: &Tensor, prev: &Tensor, temps: &Tensor, keys: &Tensor, rows: &[Tensor], qloc: Option<&Tensor>, allow_tree: bool) -> Tensor {
         extern "C" { fn rs_gumbel_argmax_packet(values: *const f32, rows: i32, width: i32, start: i64, temps: *const f32, keys: *const u64,
                                                 part_v: *mut f32, part_i: *mut i32, packet: *mut f32, world: i32, rank: i32) -> i32; }
         let mt = self.mtp.as_ref().unwrap();
@@ -663,7 +733,7 @@ impl Model {
         let conf_x = mt.conf.narrow(0, 0, c.dim);
         let conf_m = mt.conf.narrow(0, c.dim, c.dspark_markov_rank);
         // DS41_SPEC_TREE (b <= tree_max_batch): capture top-2 at every step plus alt0 and alt1 continuation chains in the same C12 weight pass.
-        if super::tree::spec_tree_on() && qloc.is_none() && super::kern::markov_fused_on() && b <= super::tree::tree_max_batch() as i64 {
+        if allow_tree && super::tree::spec_tree_on() && qloc.is_none() && super::kern::markov_fused_on() && b <= super::tree::tree_max_batch() as i64 {
             let alt1_on = super::tree::alt1_chain_on() && 3 * b <= 8;
             let mut prev_m = prev.shallow_clone();
             let mut prev_a = prev.shallow_clone();
@@ -974,6 +1044,168 @@ impl Model {
         graphs.insert(bsz, MtpGraph { pos, h0, s1, s3, fin: Some(fin), single: None, mid, obuf, xf, logits, _keep: keep, mk: None });
         super::mem::occupy();
         out
+    }
+
+    /// Adaptive 2-block DSpark chaining (L2, DS41_DSPARK_CHAIN2): runs a 2nd DSpark block on
+    /// `[tok, d1..d5, NOISE x (blk - 1)]` (2 * blk rows per sequence) through the 3 MTP layers with causal/block-causal
+    /// prefix attention and `draft_head` + top-1 Markov steps on only the last `blk` rows, producing `d6..d10` and their
+    /// confidence logits. Pure draft-side L2 optimization: main-model verification remains 100% bit-exact.
+    pub fn mtp_draft_chain2(
+        &self, seqs: &[&mut Seq], toks: &[i64], d1: &[Vec<i64>], temps: &[f32], seeds: &[u64],
+    ) -> (Vec<Vec<i64>>, Vec<Vec<f32>>) {
+        use crate::tp::graph::{begin_pool, end, Owned};
+        let _g = tch::no_grad_guard();
+        let mt = self.mtp.as_ref().unwrap();
+        let c = &self.c;
+        let dev = self.dev;
+        let (bsz, blk) = (seqs.len(), c.dspark_block as usize);
+        let blk2 = 2 * blk;
+        if bsz == 0 || bsz > 3 || !graph_on() || !draft_graph_on() || !mtp_single_graph_on() || !attn_fused()
+            || (c.window + blk2 as i64 + 63) / 64 > 10 || mt.layers.is_empty() || mt.layers[0].attn.sink.size()[0] > 32
+        {
+            return (vec![Vec::new(); bsz], vec![Vec::new(); bsz]);
+        }
+        let scaled: Vec<f32> = temps.iter().map(|&t| t * draft_tscale()).collect();
+        let temps = &scaled[..];
+        let mut ids = Vec::with_capacity(bsz * blk2);
+        let mut posv = Vec::with_capacity(bsz * blk2);
+        let mut prev_d5 = Vec::with_capacity(bsz);
+        for b in 0..bsz {
+            assert!(d1[b].len() >= blk, "chain2 requires full block-1 drafts");
+            ids.push(toks[b]);
+            ids.extend_from_slice(&d1[b][..blk]);
+            ids.extend(std::iter::repeat(c.dspark_noise).take(blk - 1));
+            posv.extend(seqs[b].pos..seqs[b].pos + blk2 as i64);
+            prev_d5.push(d1[b][blk - 1]);
+        }
+        let pos_now = super::kern::upload_i64(&posv, dev);
+        let e = self.embed(&super::kern::upload_i64(&ids, dev));
+        let r = (bsz * blk2) as i64;
+
+        let prefix: i32 = match std::env::var("DS41_CHAIN2_MASK").as_deref() {
+            Ok("block") => -(blk as i32),
+            Ok("full") => 0,
+            _ => blk as i32,
+        };
+
+        let mut graphs = self.mtp_chain2_graphs.borrow_mut();
+        if let Some(g) = graphs.get_mut(&bsz) {
+            let sg = g.single.as_ref().expect("chain2 single graph");
+            let cur = sg.calls.get() % 2;
+            sg.fence[cur].sync();
+            let buf = sg.host[cur].bytes();
+            for i in 0..mt.layers.len() {
+                let wins: Vec<&Tensor> = seqs.iter().map(|s| &s.mtp_win[i]).collect();
+                let nwins: Vec<i32> = seqs.iter().map(|s| s.pos.min(c.window) as i32).collect();
+                super::kern::mtp_mid_desc_fill(&wins, &nwins, &mut buf[i * sg.slot..(i + 1) * sg.slot]);
+            }
+            super::kern::h2d(sg.desc_dev.data_ptr(), buf);
+            sg.fence[cur].record();
+            let _ = g.pos.copy_(&pos_now);
+            let _ = g.h0.copy_(&e.unsqueeze(1).expand([r, c.hc, c.dim], false));
+            sg.g.replay();
+            sg.calls.set(sg.calls.get() + 1);
+        } else {
+            super::mem::release();
+            let pos = pos_now.copy();
+            let h0 = e.unsqueeze(1).repeat([1, c.hc, 1]).contiguous();
+            let pre0 = Tensor::zeros([r, c.hc], (Kind::Float, dev));
+            let _ = pre0.narrow(1, 0, 1).fill_(1.0);
+            let mut keep = vec![pre0.shallow_clone()];
+            let slot = super::kern::mtp_mid_desc_bytes();
+            let n_mtp = mt.layers.len();
+            let desc_dev = Tensor::empty([(n_mtp * slot) as i64], (Kind::Uint8, dev));
+            let host = [super::kern::HostBuf::new(n_mtp * slot), super::kern::HostBuf::new(n_mtp * slot)];
+            let fence = [super::kern::Event::new(), super::kern::Event::new()];
+            {
+                let buf = host[0].bytes();
+                for i in 0..n_mtp {
+                    let wins: Vec<&Tensor> = seqs.iter().map(|s| &s.mtp_win[i]).collect();
+                    let nwins: Vec<i32> = seqs.iter().map(|s| s.pos.min(c.window) as i32).collect();
+                    super::kern::mtp_mid_desc_fill(&wins, &nwins, &mut buf[i * slot..(i + 1) * slot]);
+                }
+                super::kern::h2d(desc_dev.data_ptr(), buf);
+                fence[0].record();
+            }
+            let tail_idx: Vec<i64> = (0..bsz as i64).flat_map(|b| (b * blk2 as i64 + blk as i64)..((b + 1) * blk2 as i64)).collect();
+            let tail_t = Tensor::from_slice(&tail_idx).to_device(dev);
+            keep.push(tail_t.shallow_clone());
+            tch::Cuda::synchronize(0);
+            let scale = (c.head_dim as f64).powf(-0.5);
+            let wsb = super::kern::mtp_window_attn_ws_bytes(bsz as i64, blk2 as i64, mt.layers[0].attn.sink.size()[0], c.window);
+            let ws = (wsb > 0).then(|| Tensor::empty([wsb], (Kind::Uint8, dev)));
+            if let Some(w) = &ws { keep.push(w.shallow_clone()); }
+            let (mut h, mut pre_mix) = (h0.shallow_clone(), pre0.shallow_clone());
+            begin_pool(super::mem::GRAPH_POOL).expect("chain2 capture begin");
+            for (i, layer) in mt.layers.iter().enumerate() {
+                let (a_pre, a_post, a_comb) = self.hc_mixes(&h, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base);
+                let x = rmsn(&Self::hc_pre(&h, &pre_mix), &layer.attn_norm, c.norm_eps);
+                let (_qr, q, kv) = self.attn_in(layer, &x, &pos);
+                let o = Tensor::empty_like(&q);
+                let desc_i = unsafe { (desc_dev.data_ptr() as *const u8).add(i * slot) }.cast();
+                assert!(super::kern::mtp_window_attn_causal_dev(&q, &kv, desc_i, &layer.attn.sink, &o, bsz as i64, blk2 as i64, c.window, scale, ws.as_ref(), prefix), "mtp_window_attn_causal_dev");
+                let y = self.attn_out(layer, &o, &pos);
+                let h2 = Self::hc_post(&y, &h, &a_post, &a_comb);
+                let (f_pre, f_post, f_comb) = self.hc_mixes(&h2, &layer.hc.ffn_fn, &layer.hc.ffn_scale, &layer.hc.ffn_base);
+                let x2 = rmsn(&Self::hc_pre(&h2, &a_pre), &layer.ffn_norm, c.norm_eps);
+                let m = self.moe(&layer.moe, &x2);
+                h = Self::hc_post(&m, &h2, &f_post, &f_comb);
+                pre_mix = f_pre;
+            }
+            let xf_all = Self::hc_pre(&h, &pre_mix);
+            let xf = if bsz == 1 { xf_all.narrow(0, blk as i64, blk as i64).contiguous() } else { xf_all.index_select(0, &tail_t) };
+            let logits = self.draft_head(&rmsn(&xf, &mt.norm, c.norm_eps));
+            end().expect("chain2 capture end");
+            let sg = Owned::take();
+            sg.replay();
+            graphs.insert(bsz, MtpGraph {
+                pos, h0, s1: Vec::new(), s3: Vec::new(), fin: None,
+                single: Some(MtpSingleGraph { g: sg, desc_dev, slot, host, fence, calls: std::cell::Cell::new(1) }),
+                mid: Vec::new(), obuf: Vec::new(), xf, logits, _keep: keep, mk: None,
+            });
+            super::mem::occupy();
+        }
+        let g = graphs.get_mut(&bsz).expect("chain2 graph");
+        if g.mk.is_none() {
+            super::mem::release();
+            let prev = Tensor::zeros([bsz as i64], (Kind::Int64, dev));
+            let tbuf = Tensor::zeros([64], (Kind::Float, dev));
+            let kbuf = Tensor::zeros([blk as i64 * 64], (Kind::Int64, dev));
+            let rows: Vec<Tensor> = (0..blk as i64).map(|j| Tensor::from_slice(&(0..bsz as i64).map(|b| b * blk as i64 + j).collect::<Vec<_>>()).to_device(dev)).collect();
+            tch::Cuda::synchronize(0);
+            begin_pool(super::mem::GRAPH_POOL).expect("chain2 markov capture begin");
+            let out = self.markov_steps(&g.xf, &g.logits, &prev, &tbuf, &kbuf, &rows, None, false);
+            end().expect("chain2 markov capture end");
+            let mut keep = rows;
+            keep.push(g.xf.shallow_clone());
+            keep.push(g.logits.shallow_clone());
+            g.mk = Some(MarkovGraph { prev, temps: tbuf, keys: kbuf, out, qloc: None, g: Owned::take(), _keep: keep });
+            super::mem::occupy();
+        }
+        let mut tv = vec![0f32; 64];
+        tv[..bsz].copy_from_slice(temps);
+        let mut kv = vec![0i64; blk * 64];
+        for j in 0..blk {
+            for (b, s) in seqs.iter().enumerate() {
+                kv[j * 64 + b] = crate::sampling::key(draft_seed(seeds[b], temps[b], s.pos), (s.pos + blk as i64 + j as i64 + 1) as u64) as i64;
+            }
+        }
+        let mk = g.mk.as_mut().unwrap();
+        super::kern::upload_into(&mk.prev, &prev_d5);
+        super::kern::upload_into(&mk.temps, &tv);
+        super::kern::upload_into(&mk.keys, &kv);
+        mk.g.replay();
+        let host: Vec<f32> = Vec::<f32>::try_from(mk.out.to_device(Device::Cpu).view(-1)).unwrap();
+        let mut drafts = vec![Vec::with_capacity(blk); bsz];
+        let mut confs = vec![Vec::with_capacity(blk); bsz];
+        for j in 0..blk {
+            for b in 0..bsz {
+                let base = (j * bsz + b) * 2;
+                drafts[b].push(host[base] as i64);
+                confs[b].push(host[base + 1]);
+            }
+        }
+        (drafts, confs)
     }
 
     /// Runs ids (the pending token and the drafts) as one chunk of `seq`; returns (logits [n, vocab], target hidden

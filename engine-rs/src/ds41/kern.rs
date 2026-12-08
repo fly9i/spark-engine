@@ -279,6 +279,166 @@ pub fn markov_fp4_argmax(
     true
 }
 
+/// DS41_VERIFY_HEAD_COARSE (L0, default on; 0 off): certified exact Per-64 INT6 coarse verify lm_head +
+/// exact C12 candidate rescore + fused Gumbel-max argmax (100% bitwise equal to full C12 head + sample_rows).
+pub fn verify_head_coarse_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_VERIFY_HEAD_COARSE").map_or(true, |v| v != "0"))
+}
+
+pub struct HeadC6 {
+    pub lo4: Tensor,
+    pub _hi2: Tensor,
+    pub sc: Tensor,
+    pub bnd: Tensor,
+    pub v: i64,
+    pub k: i64,
+}
+
+impl HeadC6 {
+    pub fn bytes(&self) -> i64 {
+        (self.lo4.numel() + self.sc.numel() * 4 + self.bnd.numel() * 4) as i64
+    }
+}
+
+pub struct HeadCoarseWs {
+    pub ub: Tensor,
+    pub cand: Tensor,
+    pub cnt: Tensor,
+    pub xn: Tensor,
+    pub lb: Tensor,
+    pub glb: Tensor,
+    pub lb_all: Tensor,
+    pub top1_row: Tensor,
+    pub top1_key: Tensor,
+    pub overflow: Tensor,
+    pub part_v: Tensor,
+    pub part_i: Tensor,
+    pub temps: Tensor,
+    pub keys: Tensor,
+    pub packet: Tensor,
+}
+
+impl HeadCoarseWs {
+    pub fn new(v: i64, world: i64, dev: tch::Device) -> Self {
+        const MAX_M: i64 = 32;
+        const CMAX: i64 = 4096;
+        const MAX_NB: i64 = 64;
+        Self {
+            ub: Tensor::empty([MAX_M, v], (Kind::Float, dev)),
+            cand: Tensor::empty([MAX_M, CMAX], (Kind::Int, dev)),
+            cnt: Tensor::empty([MAX_M], (Kind::Int, dev)),
+            xn: Tensor::empty([MAX_M, 2], (Kind::Float, dev)),
+            lb: Tensor::empty([MAX_M], (Kind::Float, dev)),
+            glb: Tensor::empty([MAX_M], (Kind::Float, dev)),
+            lb_all: Tensor::empty([world * MAX_M], (Kind::Float, dev)),
+            top1_row: Tensor::empty([MAX_M], (Kind::Int, dev)),
+            top1_key: Tensor::empty([MAX_M], (Kind::Int64, dev)),
+            overflow: Tensor::empty([1], (Kind::Int, dev)),
+            part_v: Tensor::empty([MAX_M * MAX_NB], (Kind::Float, dev)),
+            part_i: Tensor::empty([MAX_M * MAX_NB], (Kind::Int, dev)),
+            temps: Tensor::empty([MAX_M], (Kind::Float, dev)),
+            keys: Tensor::empty([MAX_M], (Kind::Int64, dev)),
+            packet: Tensor::empty([world * MAX_M * 2], (Kind::Float, dev)),
+        }
+    }
+}
+
+pub fn head_c6_encode(w: &Tensor) -> Option<HeadC6> {
+    if !verify_head_coarse_on() || !c12_on() || !w.device().is_cuda() || w.kind() != Kind::BFloat16 || w.dim() != 2 || !w.is_contiguous() {
+        return None;
+    }
+    let (v, k) = (w.size()[0], w.size()[1]);
+    if v % 16 != 0 || k % 256 != 0 { return None; }
+    let dev = w.device();
+    let lo4 = Tensor::empty([v, k], (Kind::Uint8, dev));
+    let hi2 = Tensor::empty([1], (Kind::Uint8, dev));
+    let sc = Tensor::empty([v], (Kind::Float, dev));
+    let bnd = Tensor::empty([v, 2], (Kind::Float, dev));
+    extern "C" {
+        fn glm53_c6_head_encode_cuda(
+            w: *const std::ffi::c_void, v: i32, k: i32,
+            lo4: *mut std::ffi::c_void, hi2: *mut std::ffi::c_void, sc: *mut std::ffi::c_void, bnd: *mut f32,
+            st: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    assert_eq!(unsafe {
+        glm53_c6_head_encode_cuda(w.data_ptr(), v as i32, k as i32, lo4.data_ptr(), hi2.data_ptr(), sc.data_ptr(), bnd.data_ptr().cast(), rs_current_stream())
+    }, 0, "c6_head_encode");
+    Some(HeadC6 { lo4, _hi2: hi2, sc, bnd, v, k })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn c12_head_coarse_argmax(
+    x: &Tensor, w: &Tensor, c6: &HeadC6, ws: &HeadCoarseWs,
+    col_offset: i64, temps: &[f32], keys: &[u64], world: i64, rank: i64,
+) -> Option<Tensor> {
+    let c = c12_lookup(w)?;
+    let x = x.to_kind(Kind::BFloat16).contiguous();
+    let (m, k) = (x.size()[0], x.size()[1]);
+    if !(1..=32).contains(&m) || k != c6.k { return None; }
+    assert_eq!(temps.len(), m as usize);
+    assert_eq!(keys.len(), m as usize);
+    upload_into(&ws.temps.narrow(0, 0, m), temps);
+    let keys_i64: Vec<i64> = keys.iter().map(|&k| k as i64).collect();
+    upload_into(&ws.keys.narrow(0, 0, m), &keys_i64);
+    let lb_all = ws.lb_all.narrow(0, 0, world * m);
+    let pkt = ws.packet.narrow(0, 0, world * m * 2).view([world, m, 2]);
+    extern "C" {
+        fn glm53_c12_head_coarse_part1_cuda(
+            x: *const std::ffi::c_void, m: i32, v: i32, k: i32,
+            q: *const std::ffi::c_void, sc: *const std::ffi::c_void, bnd: *const f32,
+            m8: *const std::ffi::c_void, e4: *const std::ffi::c_void, eb: *const std::ffi::c_void,
+            ptr: *const i32, col: *const i32, val: *const std::ffi::c_void,
+            col_offset: i64, temps: *const f32, keys: *const u64,
+            world: i32, rank: i32,
+            ub: *mut f32, cnt: *mut i32, xn: *mut f32, lb_local: *mut f32, top1_row: *mut i32,
+            top1_key: *mut u64, overflow: *mut i32,
+            lb_all: *mut f32, packet: *mut f32, pdl: i32, st: *mut std::ffi::c_void,
+        ) -> i32;
+        fn glm53_c12_head_coarse_part2_cuda(
+            x: *const std::ffi::c_void, m: i32, v: i32, k: i32,
+            m8: *const std::ffi::c_void, e4: *const std::ffi::c_void, eb: *const std::ffi::c_void,
+            ptr: *const i32, col: *const i32, val: *const std::ffi::c_void,
+            col_offset: i64, temps: *const f32, keys: *const u64,
+            world: i32, rank: i32,
+            ub: *const f32, lb_all: *const f32, glb: *mut f32, lb_local: *const f32, top1_row: *const i32,
+            cand: *mut i32, cnt: *mut i32, overflow: *mut i32,
+            part_v: *mut f32, part_i: *mut i32, packet: *mut f32, st: *mut std::ffi::c_void,
+        ) -> i32;
+        fn ds41_pdl_enabled() -> i32;
+    }
+    assert_eq!(unsafe {
+        glm53_c12_head_coarse_part1_cuda(
+            x.data_ptr(), m as i32, c6.v as i32, c6.k as i32,
+            c6.lo4.data_ptr(), c6.sc.data_ptr(), c6.bnd.data_ptr().cast(),
+            c[0].data_ptr(), c[1].data_ptr(), c[2].data_ptr(), c[3].data_ptr().cast(), c[4].data_ptr().cast(), c[5].data_ptr(),
+            col_offset, ws.temps.data_ptr().cast(), ws.keys.data_ptr().cast(),
+            world as i32, rank as i32,
+            ws.ub.data_ptr().cast(), ws.cnt.data_ptr().cast(),
+            ws.xn.data_ptr().cast(), ws.lb.data_ptr().cast(), ws.top1_row.data_ptr().cast(),
+            ws.top1_key.data_ptr().cast(), ws.overflow.data_ptr().cast(),
+            lb_all.data_ptr().cast(), pkt.data_ptr().cast(),
+            ds41_pdl_enabled(), rs_current_stream(),
+        )
+    }, 0, "c12_head_coarse_part1");
+    if world > 1 { crate::tp::allreduce(&lb_all); }
+    assert_eq!(unsafe {
+        glm53_c12_head_coarse_part2_cuda(
+            x.data_ptr(), m as i32, c6.v as i32, c6.k as i32,
+            c[0].data_ptr(), c[1].data_ptr(), c[2].data_ptr(), c[3].data_ptr().cast(), c[4].data_ptr().cast(), c[5].data_ptr(),
+            col_offset, ws.temps.data_ptr().cast(), ws.keys.data_ptr().cast(),
+            world as i32, rank as i32,
+            ws.ub.data_ptr().cast(), lb_all.data_ptr().cast(), ws.glb.data_ptr().cast(),
+            ws.lb.data_ptr().cast(), ws.top1_row.data_ptr().cast(),
+            ws.cand.data_ptr().cast(), ws.cnt.data_ptr().cast(), ws.overflow.data_ptr().cast(),
+            ws.part_v.data_ptr().cast(), ws.part_i.data_ptr().cast(), pkt.data_ptr().cast(),
+            rs_current_stream(),
+        )
+    }, 0, "c12_head_coarse_part2");
+    Some(pkt)
+}
+
 /// Fused Markov head MXFP4 GEMV (K = 256) + logits add + Gumbel top-2 argmax (L2: drafter only).
 #[allow(clippy::too_many_arguments)]
 pub fn markov_fp4_top2(
@@ -617,8 +777,8 @@ extern "C" {
     fn ds41_mtp_mid_desc_bytes() -> usize;
     fn ds41_mtp_mid_desc_fill(wins: *const *const std::ffi::c_void, nwins: *const i32, bsz: i32, host_out: *mut std::ffi::c_void) -> i32;
     fn ds41_mtp_window_attn_ws_bytes(bsz: i32, blk: i32, h: i32, w: i32) -> usize;
-    fn ds41_mtp_window_attn(q: *const std::ffi::c_void, kv: *const std::ffi::c_void, desc_dev: *const std::ffi::c_void, sink: *const f32,
-                            out: *mut std::ffi::c_void, bsz: i32, blk: i32, h: i32, w: i32, scale: f32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_mtp_window_attn_causal(q: *const std::ffi::c_void, kv: *const std::ffi::c_void, desc_dev: *const std::ffi::c_void, sink: *const f32,
+                                   out: *mut std::ffi::c_void, bsz: i32, blk: i32, h: i32, w: i32, scale: f32, ws: *mut std::ffi::c_void, prefix: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_h2d(dst: *mut std::ffi::c_void, src: *const std::ffi::c_void, n: usize, st: *mut std::ffi::c_void) -> i32;
     fn ds41_event_new() -> *mut std::ffi::c_void;
     fn ds41_event_record(e: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
@@ -644,18 +804,24 @@ pub fn mtp_window_attn_ws_bytes(bsz: i64, blk: i64, h: i64, w: i64) -> i64 {
     unsafe { ds41_mtp_window_attn_ws_bytes(bsz as i32, blk as i32, h as i32, w as i32) as i64 }
 }
 /// Single-launch MTP window attention reading per-sequence (win_ptr, nwin) from device descriptor `desc_dev`.
+/// `prefix`: 0 = full bidirectional within `blk`; > 0 = causal on `[0..prefix)`, full on `[prefix..blk)`;
+/// < 0 = block-causal on `[0..-prefix)`, full on `[-prefix..blk)`.
 #[allow(clippy::too_many_arguments)]
-pub fn mtp_window_attn_dev(q: &Tensor, kv: &Tensor, desc_dev: *const std::ffi::c_void, sink: &Tensor, out: &Tensor, bsz: i64, blk: i64, w: i64, scale: f64, ws: Option<&Tensor>) -> bool {
+pub fn mtp_window_attn_causal_dev(q: &Tensor, kv: &Tensor, desc_dev: *const std::ffi::c_void, sink: &Tensor, out: &Tensor, bsz: i64, blk: i64, w: i64, scale: f64, ws: Option<&Tensor>, prefix: i32) -> bool {
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
     if t != bsz * blk || d != 512 || h > 32 || !q.is_contiguous() || q.kind() != Kind::BFloat16 || !kv.is_contiguous() || kv.kind() != Kind::BFloat16 || !out.is_contiguous() || out.kind() != Kind::BFloat16 {
         return false;
     }
     let sink = sink.to_kind(Kind::Float).contiguous();
     let wsp = ws.map_or(std::ptr::null_mut(), |w| w.data_ptr());
-    let rc = unsafe { ds41_mtp_window_attn(q.data_ptr(), kv.data_ptr(), desc_dev, sink.data_ptr() as *const f32, out.data_ptr(), bsz as i32, blk as i32, h as i32, w as i32, scale as f32, wsp, rs_current_stream()) };
+    let rc = unsafe { ds41_mtp_window_attn_causal(q.data_ptr(), kv.data_ptr(), desc_dev, sink.data_ptr() as *const f32, out.data_ptr(), bsz as i32, blk as i32, h as i32, w as i32, scale as f32, wsp, prefix, rs_current_stream()) };
     if rc == 2 { return false; }
-    assert_eq!(rc, 0, "ds41_mtp_window_attn");
+    assert_eq!(rc, 0, "ds41_mtp_window_attn_causal");
     true
+}
+#[allow(clippy::too_many_arguments)]
+pub fn mtp_window_attn_dev(q: &Tensor, kv: &Tensor, desc_dev: *const std::ffi::c_void, sink: &Tensor, out: &Tensor, bsz: i64, blk: i64, w: i64, scale: f64, ws: Option<&Tensor>) -> bool {
+    mtp_window_attn_causal_dev(q, kv, desc_dev, sink, out, bsz, blk, w, scale, ws, 0)
 }
 /// The descriptor sparse_attn_multi would pass for these sequences, written into `out` (host bytes for the device copy
 /// a captured sparse_attn_multi_dev reads). None: not supported (as sparse_attn_multi); Some(false): written, but a

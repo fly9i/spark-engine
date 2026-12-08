@@ -255,12 +255,15 @@ fn ar_prefill(y: &Tensor) {
     prof("allreduce", || crate::tp::allreduce(y));
 }
 /// DS41_ENGRAM_JIT (default on; 0 off): decode graphs upload an engram layer's rows right before its first segment.
-/// DS41_MID_GRAPH=1 (default off): the decode / verify graphs include the attention middle of the layers that are
-/// neither KV nor index sources (MidGraph), up to 16 rows. Bitwise the default path (golden suite, 32-step batched
-/// decode), but no measured gain (2026-10-27: ds41-spec p2 59.5 vs 59.6 tok/s, decode B=1 26.33 vs 26.36 ms, service
-/// prose c1 59.5 vs 59.7): the rounds are GPU-bound, the idle left sits at the eight source layers, whose middle
-/// (compressor, indexer) stays eager; kept for when that part takes device-side lengths too.
-fn mid_graph_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_MID_GRAPH").is_ok_and(|v| v == "1")) }
+/// DS41_MID_GRAPH (L0, default on; 0 off): the decode / verify graphs include the attention middle of the layers that are
+/// neither KV nor index sources (MidGraph), up to DS41_MID_GRAPH_MAX rows (default 11: covers c1 including 2-block
+/// chaining, wins on c1 and saves ~1.5 GiB graph RAM while keeping c4 12..=24 on the faster eager-middle path).
+fn mid_graph_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_MID_GRAPH").map_or(true, |v| v != "0")) }
+fn mid_graph_max() -> i64 { static N: std::sync::OnceLock<i64> = std::sync::OnceLock::new(); *N.get_or_init(|| std::env::var("DS41_MID_GRAPH_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(11).clamp(0, 16)) }
+/// DS41_INDEX_BYPASS (L0, default on; 0 off): when all compressed keys fit in index_topk (clen <= 512), top-k selects
+/// every reachable key in ascending order regardless of scores, so skip index_q + score + topk; similarly skip
+/// candidate block selection when all blocks fit in candidate_topk_blocks (clen <= 16384).
+fn index_bypass_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_INDEX_BYPASS").map_or(true, |v| v != "0")) }
 fn engram_jit_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_ENGRAM_JIT").map_or(true, |v| v != "0")) }
 /// DS41_QAKV_SPLIT (default on; 0 off): decode-sized joint q / kv projections split by rows over the ranks plus an
 /// all-gather (Attn::qakv_mine) instead of every rank projecting all rows.
@@ -478,6 +481,9 @@ pub struct Model {
     pub(super) head8: Option<Fp8W>,
     /// Optional L2 MXFP4 copy of this rank's draft head (DS41_DRAFT_HEAD_FP4=1): 149 MB vs 280 MB FP8.
     pub(super) head4: Option<Mxfp4W>,
+    /// Optional L0 Per-row FP8 Tensor Core certified coarse verify head (DS41_VERIFY_HEAD_COARSE, default on): 221 MB vs 331 MB C12.
+    pub(super) head_c6: Option<super::kern::HeadC6>,
+    pub(super) head_ws: std::cell::RefCell<Option<super::kern::HeadCoarseWs>>,
     /// The last forward's DSpark target hidden rows (mean over the hc copies of the attention input of the target
     /// layers, concatenated) for its last min(window, T) positions, when the MTP stages are loaded.
     pub last_hidden: std::cell::RefCell<Option<Tensor>>,
@@ -487,6 +493,7 @@ pub struct Model {
     /// set by mtp_draft when a sequence samples (T > 0) under DS41_SPEC_RS, read by rs_tokens
     pub draft_q: std::cell::RefCell<Option<Tensor>>,
     pub(super) mtp_graphs: std::cell::RefCell<HashMap<usize, super::spec::MtpGraph>>,
+    pub(super) mtp_chain2_graphs: std::cell::RefCell<HashMap<usize, super::spec::MtpGraph>>,
 }
 
 // Decode of one token for each of B sequences as CUDA graphs (one set per B): per layer S1 (Engram mix, mHC mix/pre, norm, Q / window KV projections) and
@@ -578,15 +585,22 @@ fn pinned_bytes(b: &super::kern::HostBuf) -> &mut [u8] { b.bytes() }
 pub struct DecodeGraph {
     mg: Option<MidGraph>,
     pos: Tensor, h0: Tensor, rows: HashMap<usize, Tensor>,
-    s1: Vec<crate::tp::graph::Owned>, s3: Vec<crate::tp::graph::Owned>, fin: crate::tp::graph::Owned,
+    s1: Vec<crate::tp::graph::Owned>, s3: Vec<crate::tp::graph::Owned>,
+    fin_x: crate::tp::graph::Owned, fin_head: crate::tp::graph::Owned,
     mid: Vec<[Tensor; 4]>,   // S1 outputs read by the middle: x, qr, q, kv
     obuf: Vec<Tensor>,
     hs: Vec<[Tensor; 5]>,    // each layer's attention output, h2, FFN input, MoE output, output (DS41_DEBUG_ROWS)
+    x_out: Tensor,
     logits: Tensor,
     hid: Option<Tensor>,
     used: u64,
     _keep: Vec<Tensor>,
 }
+thread_local! {
+    /// When set around a verify forward, skip `fin_head` and return final hidden states `x_out` for certified coarse argmax.
+    static SKIP_HEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn skip_head() -> bool { SKIP_HEAD.with(|f| f.get()) }
 /// DS41_TOPK=0: the indexer's selection by libtorch topk + sort instead of the fused kernel.
 fn topk_fused() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_TOPK").map_or(true, |v| v != "0")) }
 /// DS41_ATTN_MULTI=0: decode / verify batches run the sparse attention sequence by sequence (else one launch for all).
@@ -700,9 +714,15 @@ impl Model {
             let (a, _) = crate::tp::graph::memory();
             eprintln!("[ds41] rank{rank} C12 codings: {:.0} MB in {:.1}s (allocated {:.1} GiB)", bytes as f64 / 1e6, t1.elapsed().as_secs_f64(), a as f64 / (1u64 << 30) as f64);
         }
+        let head_c6 = super::kern::head_c6_encode(&head).map(|h| {
+            eprintln!("[ds41] rank{rank} verify_head FP8-row: {:.1} MB (vs {:.1} MB C12)", h.bytes() as f64 / 1e6, head.numel() as f64 * 1.5 / 1e6);
+            h
+        });
         (Model { c, sp, ck, tables, dev, embed, head, norm, layers, hash, fp4, graph: std::cell::RefCell::new(HashMap::new()), graph_clock: std::cell::Cell::new(0), mtp, head8, head4,
+                head_c6, head_ws: std::cell::RefCell::new(None),
                 last_hidden: std::cell::RefCell::new(None), draft_debug: std::cell::RefCell::new(None), draft_q: std::cell::RefCell::new(None),
-                mtp_graphs: std::cell::RefCell::new(HashMap::new()) }, side_out)
+                mtp_graphs: std::cell::RefCell::new(HashMap::new()),
+                mtp_chain2_graphs: std::cell::RefCell::new(HashMap::new()) }, side_out)
     }
 
     /// The fused kernel's tile layout of the routed experts (the checkpoint layout dropped).
@@ -1305,15 +1325,28 @@ impl Model {
         let (lg, hid) = self.forward_rows_local(seqs, ids);
         (self.logits_full(&lg), hid)
     }
+    /// Whether certified coarse verify head (`DS41_VERIFY_HEAD_COARSE`) is available for this model.
+    pub fn head_c6_ready(&self) -> bool { self.head_c6.is_some() && !debug_rows() }
+
+    /// Run `f` skipping `fin_head` so `forward_trees_local` / `forward_rows_local` returns final hidden `x_out [R, dim]`
+    /// instead of `[R, v1 - v0]` logits (paired with `sample_rows_from_x`).
+    pub fn with_skip_head<T>(&self, f: impl FnOnce() -> T) -> T {
+        let old = SKIP_HEAD.with(|c| c.replace(true));
+        let r = f();
+        SKIP_HEAD.with(|c| c.set(old));
+        r
+    }
+
     /// forward_rows with this rank's vocabulary slice of the logits [R, v1 - v0] (Model::sample_rows samples from it with
     /// every rank taking part; logits_full assembles the full rows). The decode / verify graphs end with the slice.
     pub fn forward_rows_local(&self, seqs: &mut [&mut Seq], ids: &[Vec<i64>]) -> (Tensor, Option<Tensor>) {
         if graph_on() && !parity() && dump_layers().is_empty() { return self.rows_graph(seqs, ids); }
         let mut lg = Vec::new();
         let mut hid = Vec::new();
+        let skip = skip_head();
         for (s, r) in seqs.iter_mut().zip(ids) {
             let x = self.forward(s, r, None);
-            lg.push(self.logits_local(&x));
+            lg.push(if skip { x } else { self.logits_local(&x) });
             if let Some(h) = self.last_hidden.borrow_mut().take() { hid.push(h); }
         }
         (Tensor::cat(&lg, 0), (!hid.is_empty()).then(|| Tensor::cat(&hid, 0)))
@@ -1447,7 +1480,11 @@ impl Model {
             // several sequences: each one's compressor / indexer, then the sparse attention of all rows in one launch
             if let (Some(ob), true) = (obuf, seqs.len() > 1 && attn_fused() && attn_multi_on()) {
                 let mut preps = Vec::new();
-                let iq = c.is_index_source(layer.id).then(|| self.index_q(layer, x, qr, pos));
+                let need_iq = c.is_index_source(layer.id) && (!index_bypass_on() || parity() || {
+                    let ratio = c.compress[layer.id];
+                    ratio <= 0 || starts.iter().zip(&key).any(|(&st, &n)| (st + n as i64) / ratio > c.index_topk)
+                });
+                let iq = need_iq.then(|| self.index_q(layer, x, qr, pos));
                 let cp = (c.is_kv_source(layer.id) && c.compress[layer.id] > 0 && !sh.iter().any(|s| s.skip_compress)).then(|| self.comp_proj(layer, x));
                 for (b, seq) in seqs.iter_mut().enumerate() {
                     let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
@@ -1526,10 +1563,12 @@ impl Model {
                 mg.fence[cur].record();
                 mg.calls.set(mg.calls.get() + 1);
                 for i in 0..self.layers.len() { rows_dbg(i, &mid[i], &obuf[i], &hs[i]); }
-                prof("graph.fin", || g.fin.replay());
-                if debug_rows() { ROWS_DBG.with(|d| d.borrow_mut().push(("logits".into(), self.logits_full(&g.logits).narrow(0, 0, 1).to_device(Device::Cpu)))); }
+                prof("graph.fin_x", || g.fin_x.replay());
+                let skip = skip_head();
+                if !skip { prof("graph.fin", || g.fin_head.replay()); }
+                if !skip && debug_rows() { ROWS_DBG.with(|d| d.borrow_mut().push(("logits".into(), self.logits_full(&g.logits).narrow(0, 0, 1).to_device(Device::Cpu)))); }
                 for (s, &n) in seqs.iter_mut().zip(&key) { s.advance(n as i64); }
-                return (g.logits.copy(), g.hid.as_ref().map(|h| h.copy()));
+                return (if skip { g.x_out.copy() } else { g.logits.copy() }, g.hid.as_ref().map(|h| h.copy()));
             }
             for (i, layer) in self.layers.iter().enumerate() {
                 if jit { upload(layer.id, &mut g.rows); }
@@ -1538,10 +1577,12 @@ impl Model {
                 prof("graph.s3", || g.s3[i].replay());
                 rows_dbg(i, &g.mid[i], &g.obuf[i], &g.hs[i]);
             }
-            prof("graph.fin", || g.fin.replay());
-            if debug_rows() { ROWS_DBG.with(|d| d.borrow_mut().push(("logits".into(), self.logits_full(&g.logits).narrow(0, 0, 1).to_device(Device::Cpu)))); }
+            prof("graph.fin_x", || g.fin_x.replay());
+            let skip = skip_head();
+            if !skip { prof("graph.fin", || g.fin_head.replay()); }
+            if !skip && debug_rows() { ROWS_DBG.with(|d| d.borrow_mut().push(("logits".into(), self.logits_full(&g.logits).narrow(0, 0, 1).to_device(Device::Cpu)))); }
             for (s, &n) in seqs.iter_mut().zip(&key) { s.advance(n as i64); }
-            return (g.logits.copy(), g.hid.as_ref().map(|h| h.copy()));
+            return (if skip { g.x_out.copy() } else { g.logits.copy() }, g.hid.as_ref().map(|h| h.copy()));
         }
         // first use of this row signature: capture each static segment, replay it at once (a capture computes
         // nothing), run the middle (the memory budget's occupation is returned first and retaken after). Every
@@ -1563,7 +1604,7 @@ impl Model {
         let (mut h, mut pre_mix) = (h0.shallow_clone(), pre0.shallow_clone());
         let mut sh: Vec<Shared> = (0..seqs.len()).map(|_| Shared::default()).collect();
         let mut hid_parts = Vec::new();
-        if mid_graph_on() && total <= 16 && attn_fused() && attn_multi_on() && ops_fused() && !parity() && graph_on() {
+        if mid_graph_on() && total <= mid_graph_max() && attn_fused() && attn_multi_on() && ops_fused() && !parity() && graph_on() {
             // DS41_MID_GRAPH: one capture per segment (see MidGraph); a captured middle's descriptor for this step is
             // filled while capturing and uploaded before the segment's first replay
             let mb = super::kern::attn_multi_bytes();
@@ -1648,20 +1689,24 @@ impl Model {
             for i in 0..mid.len() { rows_dbg(i, &mid[i], &obuf[i], &hs[i]); }
             begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
             let x = crate::ablate::clamp_final(rmsn(&Self::hc_pre(&h, &pre_mix), &self.norm, c.norm_eps));
-            let logits = self.logits_local(&x);
             let hid = (!hid_parts.is_empty()).then(|| Tensor::cat(&hid_parts, 1));
             end().expect("capture end");
-            let fin = Owned::take();
-            fin.replay();
-            if debug_rows() { ROWS_DBG.with(|d| d.borrow_mut().push(("logits".into(), self.logits_full(&logits).narrow(0, 0, 1).to_device(Device::Cpu)))); }
-            keep.push(x);
+            let fin_x = Owned::take();
+            fin_x.replay();
+            begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
+            let logits = self.logits_local(&x);
+            end().expect("capture end");
+            let fin_head = Owned::take();
+            let skip = skip_head();
+            if !skip { fin_head.replay(); }
+            if !skip && debug_rows() { ROWS_DBG.with(|d| d.borrow_mut().push(("logits".into(), self.logits_full(&logits).narrow(0, 0, 1).to_device(Device::Cpu)))); }
             keep.extend(hid_parts);
             for (s, &n) in seqs.iter_mut().zip(&key) { s.advance(n as i64); }
-            let out = (logits.copy(), hid.as_ref().map(|h| h.copy()));
+            let out = (if skip { x.copy() } else { logits.copy() }, hid.as_ref().map(|h| h.copy()));
             let fence = [super::kern::Event::new(), super::kern::Event::new()];
             fence[0].record();
             let mg = MidGraph { eager, segs, seg_layers, seg_eng, desc, slot, rings_at, fence, host: pinned, calls: std::cell::Cell::new(1) };
-            graphs.insert(gkey, DecodeGraph { mg: Some(mg), pos, h0, rows, s1: Vec::new(), s3: Vec::new(), fin, mid, obuf, hs, logits, hid, used: self.graph_clock.get(), _keep: keep });
+            graphs.insert(gkey, DecodeGraph { mg: Some(mg), pos, h0, rows, s1: Vec::new(), s3: Vec::new(), fin_x, fin_head, mid, obuf, hs, x_out: x, logits, hid, used: self.graph_clock.get(), _keep: keep });
             super::mem::occupy();
             return out;
         }
@@ -1709,17 +1754,21 @@ impl Model {
         }
         begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
         let x = crate::ablate::clamp_final(rmsn(&Self::hc_pre(&h, &pre_mix), &self.norm, c.norm_eps));
-        let logits = self.logits_local(&x);
         let hid = (!hid_parts.is_empty()).then(|| Tensor::cat(&hid_parts, 1));
         end().expect("capture end");
-        let fin = Owned::take();
-        fin.replay();
-        if debug_rows() { ROWS_DBG.with(|d| d.borrow_mut().push(("logits".into(), self.logits_full(&logits).narrow(0, 0, 1).to_device(Device::Cpu)))); }
-        keep.push(x);
+        let fin_x = Owned::take();
+        fin_x.replay();
+        begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
+        let logits = self.logits_local(&x);
+        end().expect("capture end");
+        let fin_head = Owned::take();
+        let skip = skip_head();
+        if !skip { fin_head.replay(); }
+        if !skip && debug_rows() { ROWS_DBG.with(|d| d.borrow_mut().push(("logits".into(), self.logits_full(&logits).narrow(0, 0, 1).to_device(Device::Cpu)))); }
         keep.extend(hid_parts);
         for (s, &n) in seqs.iter_mut().zip(&key) { s.advance(n as i64); }
-        let out = (logits.copy(), hid.as_ref().map(|h| h.copy()));
-        graphs.insert(gkey, DecodeGraph { mg: None, pos, h0, rows, s1, s3, fin, mid, obuf, hs, logits, hid, used: self.graph_clock.get(), _keep: keep });
+        let out = (if skip { x.copy() } else { logits.copy() }, hid.as_ref().map(|h| h.copy()));
+        graphs.insert(gkey, DecodeGraph { mg: None, pos, h0, rows, s1, s3, fin_x, fin_head, mid, obuf, hs, x_out: x, logits, hid, used: self.graph_clock.get(), _keep: keep });
         super::mem::occupy();
         out
     }
@@ -1899,7 +1948,8 @@ impl Model {
                     }
                     mg.fence[cur].record();
                     mg.calls.set(mg.calls.get() + 1);
-                    prof("graph.fin", || g.fin.replay());
+                    prof("graph.fin_x", || g.fin_x.replay());
+                    if !skip_head() { prof("graph.fin", || g.fin_head.replay()); }
                 } else {
                     for (i, layer) in self.layers.iter().enumerate() {
                         if jit { upload(layer.id, &mut g.rows); }
@@ -1907,7 +1957,8 @@ impl Model {
                         let _ = run_mid_tree(layer, &g.mid[i], &g.pos, Some(&g.obuf[i]), &mut sh, seqs, &mut tstates);
                         prof("graph.s3", || g.s3[i].replay());
                     }
-                    prof("graph.fin", || g.fin.replay());
+                    prof("graph.fin_x", || g.fin_x.replay());
+                    if !skip_head() { prof("graph.fin", || g.fin_head.replay()); }
                 }
                 for b in 0..seqs.len() {
                     if let Some(ts) = tstates[b].as_mut() {
@@ -1916,7 +1967,7 @@ impl Model {
                         seqs[b].advance(key[b] as i64);
                     }
                 }
-                return (g.logits.copy(), g.hid.as_ref().map(|h| h.copy()), tstates);
+                return (if skip_head() { g.x_out.copy() } else { g.logits.copy() }, g.hid.as_ref().map(|h| h.copy()), tstates);
             }
         }
         drop(graphs);
@@ -1949,12 +2000,12 @@ impl Model {
             pre_mix = f_pre;
         }
         let xf = crate::ablate::clamp_final(rmsn(&Self::hc_pre(&h, &pre_mix), &self.norm, c.norm_eps));
-        let logits = self.logits_local(&xf);
+        let out0 = if skip_head() { xf } else { self.logits_local(&xf) };
         let hid = (!hid_parts.is_empty()).then(|| Tensor::cat(&hid_parts, 1));
         for b in 0..seqs.len() {
             if tstates[b].is_none() { seqs[b].advance(key[b] as i64); }
         }
-        (logits, hid, tstates)
+        (out0, hid, tstates)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2192,8 +2243,8 @@ impl Model {
             if is_cand { sh.candidates = None; }
             return Tensor::full([n, 0], -1, (Kind::Int64, self.dev));
         }
-        let (q, wts) = self.index_q(layer, x, qr, pos);
-        let k_pool = seq.ikv[&src].narrow(0, 0, clen_tmp.max(1));
+        let bypass = index_bypass_on() && !parity();
+        let cand_all = bypass && max_clen <= c.candidate_topk_blocks * c.candidate_block;
         let t_true = max_clen - base;
         if m > 0 && t_true > 0 && !ts.idx_maps.contains_key(&src) {
             let tmap = &ts.tail_map[&src];
@@ -2220,15 +2271,36 @@ impl Model {
             Some((g, s, v)) => (Some(g.shallow_clone()), Some(s.shallow_clone()), Some(v.shallow_clone())),
             None => (None, None, None),
         };
-        let cand_tmp = if use_cand {
-            let cand_true = sh.candidates.as_ref().expect("candidate source not run");
-            if let (Some(si), Some(vt)) = (&scatter_idx, &valid_true) {
-                let c_tail = Tensor::zeros([n, m + 1], (Kind::Bool, self.dev))
-                    .scatter(1, si, &cand_true.narrow(1, base, t_true).logical_and(vt))
-                    .narrow(1, 0, m);
-                Some(if base > 0 { Tensor::cat(&[cand_true.narrow(1, 0, base), c_tail], 1) } else { c_tail })
+        if bypass && max_clen <= c.index_topk {
+            if is_cand { sh.candidates = None; }
+            let lens = (pos + 1).floor_divide_scalar(ratio);
+            let ar = Tensor::arange(k_top, (Kind::Int64, self.dev)).unsqueeze(0);
+            let ids_true = ar.expand([n, k_top], false).masked_fill(&ar.ge_tensor(&lens.unsqueeze(-1)), -1);
+            return if let Some(gi) = &gather_idx {
+                let is_tail = ids_true.ge(base);
+                let rel = (ids_true.clamp_min(base) - base).clamp_max(t_true - 1);
+                let mapped = gi.gather(1, &rel, false) + base;
+                let ids_local = mapped.where_self(&is_tail, &ids_true);
+                (&ids_local + offset).masked_fill(&ids_true.lt(0), -1)
             } else {
-                Some(cand_true.narrow(1, 0, clen_tmp))
+                (&ids_true + offset).masked_fill(&ids_true.lt(0), -1)
+            };
+        }
+        let (q, wts) = self.index_q(layer, x, qr, pos);
+        let k_pool = seq.ikv[&src].narrow(0, 0, clen_tmp.max(1));
+        let cand_tmp = if use_cand {
+            if cand_all && sh.candidates.is_none() {
+                None
+            } else {
+                let cand_true = sh.candidates.as_ref().expect("candidate source not run");
+                if let (Some(si), Some(vt)) = (&scatter_idx, &valid_true) {
+                    let c_tail = Tensor::zeros([n, m + 1], (Kind::Bool, self.dev))
+                        .scatter(1, si, &cand_true.narrow(1, base, t_true).logical_and(vt))
+                        .narrow(1, 0, m);
+                    Some(if base > 0 { Tensor::cat(&[cand_true.narrow(1, 0, base), c_tail], 1) } else { c_tail })
+                } else {
+                    Some(cand_true.narrow(1, 0, clen_tmp))
+                }
             }
         } else {
             None
@@ -2261,7 +2333,7 @@ impl Model {
         };
         let lens = (pos + 1).floor_divide_scalar(ratio);
         if is_cand {
-            sh.candidates = Some(prof("idx.cand_sel", || select_candidate_blocks(&score_true, &lens, c.candidate_topk_blocks, c.candidate_block)));
+            sh.candidates = if cand_all { None } else { Some(prof("idx.cand_sel", || select_candidate_blocks(&score_true, &lens, c.candidate_topk_blocks, c.candidate_block))) };
         }
         let ids_true = if ops_fused() && topk_fused() {
             prof("idx.topk", || super::kern::topk_idx(&score_true, pos, ratio, k_top, 0))
@@ -3513,11 +3585,22 @@ impl Model {
     fn indexer(&self, layer: &Layer, x: &Tensor, qr: &Tensor, seq: &Seq, pos: &Tensor, src: usize, ratio: i64, clen: i64, offset: i64, sh: &mut Shared) -> Tensor {
         let c = &self.c;
         let t = x.size()[0];
-        let k = seq.ikv[&src].narrow(0, 0, clen.max(1));                                                          // [Tc, id]
         let k_top = c.index_topk.min(clen);
         let l = layer.id as i64;
         let is_cand = l == c.candidate_source;
         let use_cand = !is_cand && c.candidate_source >= 0 && c.candidate_source < l;
+        let bypass = index_bypass_on() && !parity();
+        if bypass && clen <= c.index_topk {
+            let _ = sh.index_q.take();
+            if is_cand { sh.candidates = None; sh.cand_rows = None; }
+            if k_top == 0 { return Tensor::full([t, 0], -1, (Kind::Int64, self.dev)); }
+            let lens = (pos + 1).floor_divide_scalar(ratio);
+            let ar = Tensor::arange(k_top, (Kind::Int64, self.dev)).unsqueeze(0);
+            return (&ar + offset).expand([t, k_top], false).masked_fill(&ar.ge_tensor(&lens.unsqueeze(-1)), -1);
+        }
+        let cand_all = bypass && clen <= c.candidate_topk_blocks * c.candidate_block;
+        let need_cand = is_cand && !cand_all;
+        let k = seq.ikv[&src].narrow(0, 0, clen.max(1));                                                          // [Tc, id]
         // prefill chunks: the ranks split the rows (the indexer is replicated, every row computed alone) and gather the
         // selections with one exact FP32 sum (indices < 2^24, every element from one rank) (DS41_INDEX_SPLIT_ROWS: least
         // rows, 256; 0 off). The candidate source splits too (DS41_INDEX_SPLIT_CAND, default on): the later index layers
@@ -3527,17 +3610,19 @@ impl Model {
         static SPLIT_CAND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let split_cand = *SPLIT_CAND.get_or_init(|| std::env::var("DS41_INDEX_SPLIT_CAND").map_or(true, |v| v != "0"));
         let (rank, world) = (self.sp.rank as i64, self.sp.world as i64);
-        if world > 1 && split_rows > 0 && t >= split_rows && (!is_cand || split_cand) && k_top > 0 && !crate::tp::graph::capturing() {
+        if world > 1 && split_rows > 0 && t >= split_rows && (!need_cand || split_cand) && k_top > 0 && !crate::tp::graph::capturing() {
             let (r0, r1) = (t * rank / world, t * (rank + 1) / world);
             let n = r1 - r0;
             let r = |v: &Tensor| v.narrow(0, r0, n);
             let (q, wts) = match sh.index_q.take() { Some((q, w)) => (r(&q), r(&w)), None => self.index_q(layer, &r(x), &r(qr), &r(pos)) };
-            let cand = use_cand.then(|| {
-                let c = sh.candidates.as_ref().expect("candidate source not run");
-                if sh.cand_rows.is_some() { assert_eq!(sh.cand_rows, Some((r0, n)), "candidate rows split differently"); c.shallow_clone() } else { r(c) }
-            });
-            let (mine, cand_out) = self.index_blocks(&q, &wts, &k, &r(pos), ratio, clen, k_top, offset, is_cand, cand.as_ref());
-            if is_cand { sh.candidates = cand_out; sh.cand_rows = Some((r0, n)); }
+            let cand = if use_cand {
+                if cand_all && sh.candidates.is_none() { None } else {
+                    let c = sh.candidates.as_ref().expect("candidate source not run");
+                    Some(if sh.cand_rows.is_some() { assert_eq!(sh.cand_rows, Some((r0, n)), "candidate rows split differently"); c.shallow_clone() } else { r(c) })
+                }
+            } else { None };
+            let (mine, cand_out) = self.index_blocks(&q, &wts, &k, &r(pos), ratio, clen, k_top, offset, need_cand, cand.as_ref());
+            if is_cand { sh.candidates = cand_out; sh.cand_rows = need_cand.then_some((r0, n)); }
             let all = Tensor::zeros([t, k_top], (Kind::Float, self.dev));
             let _ = all.narrow(0, r0, n).copy_(&mine);
             crate::tp::allreduce(&all);
@@ -3550,11 +3635,11 @@ impl Model {
         let key_split = *KSPLIT.get_or_init(|| std::env::var("DS41_INDEX_KEY_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(65536));
         if world > 1 && Self::rdma_arn_on() && key_split > 0 && clen >= key_split.max(world * 4 * k_top) && t <= 16 && !use_cand && k_top > 0
             && !crate::tp::graph::capturing() && attn_fused() && c.index_heads == 32 && c.index_dim == 128 && ops_fused() && topk_fused() {
-            let (ids, cand_out) = prof("idx.key_split", || self.index_key_split(&q, &wts, &k, pos, ratio, clen, k_top, offset, is_cand));
+            let (ids, cand_out) = prof("idx.key_split", || self.index_key_split(&q, &wts, &k, pos, ratio, clen, k_top, offset, need_cand));
             // DS41_INDEX_KEY_SPLIT_CHECK=1: also the replicated selection, asserted equal (indices and candidate blocks)
             static KCHK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *KCHK.get_or_init(|| std::env::var("DS41_INDEX_KEY_SPLIT_CHECK").as_deref() == Ok("1")) {
-                let (ri, rc) = self.index_blocks(&q, &wts, &k, pos, ratio, clen, k_top, offset, is_cand, None);
+                let (ri, rc) = self.index_blocks(&q, &wts, &k, pos, ratio, clen, k_top, offset, need_cand, None);
                 assert!(ri.equal(&ids), "index key split: indices differ (layer {l}, clen {clen})");
                 if let (Some(a), Some(b)) = (&rc, &cand_out) { assert!(a.equal(b), "index key split: candidate blocks differ (layer {l})"); }
                 static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -3565,8 +3650,10 @@ impl Model {
             return ids;
         }
         assert!(!use_cand || sh.cand_rows.is_none(), "candidate blocks hold one rank's rows only");
-        let cand = use_cand.then(|| sh.candidates.as_ref().expect("candidate source not run").shallow_clone());
-        let (ids, cand_out) = self.index_blocks(&q, &wts, &k, pos, ratio, clen, k_top, offset, is_cand, cand.as_ref());
+        let cand = if use_cand {
+            if cand_all && sh.candidates.is_none() { None } else { Some(sh.candidates.as_ref().expect("candidate source not run").shallow_clone()) }
+        } else { None };
+        let (ids, cand_out) = self.index_blocks(&q, &wts, &k, pos, ratio, clen, k_top, offset, need_cand, cand.as_ref());
         if is_cand { sh.candidates = cand_out; sh.cand_rows = None; }
         ids
     }

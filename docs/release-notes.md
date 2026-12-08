@@ -1,3 +1,29 @@
+spark-engine v0.3.19 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
+
+Changes since v0.3.18: **DeepSeek-V4.1-Flash (TP3) L0/L2 decode optimizations** (100% bitwise-identical main-model outputs across greedy, fixed-seed sampled, multi-stream, and 3K/18K long-context checks) and **Qwen4-35B-A3B documentation updated for the official 2026-12-07 MTP weights** (`Qwen/Qwen4-35B-A3B-FP8` rev `96ea0a85`). Qwen and GLM binaries/outputs are unchanged from v0.3.18.
+
+### DeepSeek-V4.1-Flash TP3 decode optimizations (all on by default, rollback switches included)
+
+- **L0 indexer bypass (`DS41_INDEX_BYPASS=1`)**: when `clen <= index_topk` (512), `topk_idx_kernel` deterministically selects every reachable compressed key in ascending order regardless of scores, so the 8 index-source layers skip `index_q` (8 × 5.24 MB + 48 eager launches), `index_score`, `select_candidate_blocks`, and `topk_idx`; when `clen <= 16384`, candidate-block selection at layer 20 and candidate masking at layers 24–36 are skipped.
+- **L0 certified Per-row FP8 Tensor Core verify head with cross-rank `global_lb` (`DS41_VERIFY_HEAD_COARSE=1`)**: encodes the per-rank LM head (`[43136, 5120]`) to Per-row FP8 (221.4 MB vs. 331.3 MB C12) and runs `fp8_head_coarse_mma` (`m = 1..32` flat at 1.05–1.10 ms, 200–210 GB/s) to compute exact per-row L2 upper bounds, reduces each rank's exact C12 top-1 lower bound across TP ranks (`72 B` all-reduce → `global_lb`, pruning non-winning ranks to ~0 candidates on JSON/ASCII spans), and rescores only surviving candidates in exact C12 with fused Gumbel-max argmax. Mathematically 100% bit-exact at both `T = 0` and all `T > 0`.
+- **L0 `MidGraph` up to 11 rows + stacked `mtp_seed` `wkv` (`DS41_MID_GRAPH=1`, `DS41_MID_GRAPH_MAX=11`, `DS41_MTP_WKV_STACK=1`)**: paired with `DS41_INDEX_BYPASS=1`, capturing the 32 non-source attention middles speeds up `c1` (`<= 11` rows) and saves ~1.5 GiB graph RAM while keeping `c4` (`12–24` rows) on the faster eager-middle path; `mtp_seed` fuses the 3 MTP `wkv` projections into one FP8 GEMV.
+- **L2 adaptive 2-block DSpark chaining (`DS41_DSPARK_CHAIN2=1`, `DS41_CHAIN2_MIN_P=0.88`, `DS41_CHAIN2_CONF_BIAS=1.0`, `DS41_CHAIN2_MAX_D=8`, `DS41_CHAIN2_MAX_BATCH=1`, `DS41_CHAIN2_MASK=causal`)**: on single-stream `c1`, whenever Block 1's calibrated survival probability reaches ≥ 0.88, runs a captured 10-row single-graph 2nd DSpark pass (causal on prefix `0..4`, bidirectional on Block 2 `5..9`, `draft_head` + top-1 Markov on only the last 5 rows) to extend drafts to `d6..d8` (zero overhead when inactive; diverse 5-prompt prose suite flat at 48.41 vs. 48.56 tok/s).
+- **Measured (three DGX Sparks, TP3, `DS41_BATCH_INVARIANT=1`, strict ABBA `A1 → B1 → B2 → A2`, warm Engram page cache, `DS41_GLOBAL_LOOKUP=0`, 100% bit-exact SHAs vs. v0.3.18)**:
+  - 1 stream (`prose / structured / code`): `70.30 / 127.11 / 111.28` → **`72.34 / 144.20 / 117.51 tok/s`** (**+2.9% / +13.4% / +5.6%**).
+  - 4 streams (`prose / structured / code`): `130.60 / 251.29 / 187.60` → **`137.58 / 262.11 / 198.81 tok/s`** (**+5.3% / +4.3% / +6.0%**).
+  - Production default (`DS41_GLOBAL_LOOKUP=1`): 1 stream **`72.09 / 144.46 / 119.40 tok/s`** (+1.4% / +11.8% / +7.0%); 4 streams **`135.67 / 265.34 / 212.43 tok/s`** (+2.5% / +4.0% / +10.7%).
+- **Bit-exact gates**: 58/58 unit tests pass; `DS41_VERIFY_HEAD_CHECK=1 DS41_CTRL_CHECK=1` matches v0.3.18 100% bit-for-bit across `T = 0.0`, `T = 1.0`, `c4 T = 1.0`, and long contexts (`2,704` and `18,843` prompt tokens).
+
+### Qwen4-35B-A3B: official 2026-12-07 MTP weights (docs updated; engine already compatible)
+
+- Qwen updated the MTP layers in `Qwen/Qwen4-35B-A3B` (`e45bb952` / `c93e56b8`) and `Qwen/Qwen4-35B-A3B-FP8` (`aeea6b31` / `96ea0a85`) across shards `model-00031..00033-of-00033.safetensors` without changing main-model weights, `config.json`, or `model.safetensors.index.json`. Existing Hugging Face EXL3 overlays (`E6AH-X6`, `E4AH-X6`) skip MTP and inherit the speedup automatically once the official FP8 shards are updated—no re-quantization needed.
+- **Measured (one DGX Spark, `decode_bench.py`, 256 tokens, T = 1.0 sampled + T = 0.0 greedy prose, `spark-engine v0.3.19`)**:
+  - Official FP8: 1 stream **`60.3 / 98.6 / 85.7 / 69.2 tok/s`** (+10%–44% vs. 12-04 MTP); 4 streams **`129.4 / 190.4 / 163.3 / 142.7 tok/s`**.
+  - `E6AH-X6`: 1 stream **`95.7 / 134.3 / 119.1 / 96.9 tok/s`** (+13%–38%); 4 streams **`176.5 / 248.9 / 197.3 / 193.1 tok/s`**.
+  - `E4AH-X6`: 1 stream **`103.9 / 152.0 / 127.6 / 109.5 tok/s`** (+11%–42%); 4 streams **`187.4 / 266.4 / 224.5 / 196.5 tok/s`**.
+
+---
+
 spark-engine v0.3.18 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
 
 Changes since v0.3.17: **conditional clamp abliteration** (`SPARK_ABLATE_CLAMP` / `SPARK_ABLATE_CLAMP_MIN`, opt-in and

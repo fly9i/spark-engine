@@ -101,12 +101,70 @@ fn spec_draft(m: &Model, stores: &mut [Store], sidx: &[usize], toks: &[i64], tem
     m.engram_early(&seqs, toks);
     m.mtp_draft(&seqs, toks, temps, seeds)
 }
+/// DS41_DSPARK_CHAIN2 (L2, default on; 0 off): run a 2nd DSpark draft block (d6..d8) whenever Block 1's
+/// calibrated survival probability >= DS41_CHAIN2_MIN_P (0.88), extending drafts up to DS41_CHAIN2_MAX_D (8).
+fn dspark_chain2_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_DSPARK_CHAIN2").map_or(true, |v| v != "0"))
+}
+fn chain2_min_p() -> f64 {
+    static P: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("DS41_CHAIN2_MIN_P").ok().and_then(|v| v.parse().ok()).unwrap_or(0.88))
+}
+fn chain2_max_d() -> usize {
+    static D: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *D.get_or_init(|| std::env::var("DS41_CHAIN2_MAX_D").ok().and_then(|v| v.parse().ok()).unwrap_or(8).clamp(6, 10))
+}
+fn chain2_max_batch() -> usize {
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("DS41_CHAIN2_MAX_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 4))
+}
+fn chain2_conf_bias() -> f32 {
+    static B: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("DS41_CHAIN2_CONF_BIAS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
+}
 fn spec_draft_branches(
     m: &Model, stores: &mut [Store], sidx: &[usize], toks: &[i64], temps: &[f32], seeds: &[u64],
 ) -> (Vec<Vec<i64>>, Vec<Vec<f32>>, Vec<Option<super::tree::DraftBranch>>) {
-    let seqs = seqs_of(stores, sidx);
-    m.engram_early(&seqs, toks);
-    m.mtp_draft_branches(&seqs, toks, temps, seeds)
+    let (mut drafts, mut confs, branches) = {
+        let seqs = seqs_of(stores, sidx);
+        m.engram_early(&seqs, toks);
+        m.mtp_draft_branches(&seqs, toks, temps, seeds)
+    };
+    let diag = super::spec::rs_on() || super::spec::stats_on() || super::spec::ranks_on();
+    let blk = m.c.dspark_block as usize;
+    if dspark_chain2_on() && !diag && sidx.len() <= chain2_max_batch() && blk > 0 {
+        let min_p = chain2_min_p();
+        let max_extra = chain2_max_d().saturating_sub(blk);
+        let bias = chain2_conf_bias();
+        let mut qidx = Vec::new();
+        for b in 0..sidx.len() {
+            if drafts[b].len() != blk || confs[b].len() != blk { continue; }
+            let st = &stores[sidx[b]].seq;
+            if st.pos + (2 * blk + 1) as i64 > st.cap { continue; }
+            let (a, bb) = spec_calib(temps[b]);
+            let mut p_surv = 1.0f64;
+            for &cf in &confs[b] {
+                p_surv *= 1.0 / (1.0 + (-(a * cf as f64 + bb)).exp());
+            }
+            if p_surv >= min_p { qidx.push(b); }
+        }
+        for chunk in qidx.chunks(2) {
+            let sub_sidx: Vec<usize> = chunk.iter().map(|&b| sidx[b]).collect();
+            let sub_toks: Vec<i64> = chunk.iter().map(|&b| toks[b]).collect();
+            let sub_d1: Vec<Vec<i64>> = chunk.iter().map(|&b| drafts[b].clone()).collect();
+            let sub_temps: Vec<f32> = chunk.iter().map(|&b| temps[b]).collect();
+            let sub_seeds: Vec<u64> = chunk.iter().map(|&b| seeds[b]).collect();
+            let sub_seqs = seqs_of(stores, &sub_sidx);
+            let (d2, c2) = m.mtp_draft_chain2(&sub_seqs, &sub_toks, &sub_d1, &sub_temps, &sub_seeds);
+            for (ci, &b) in chunk.iter().enumerate() {
+                let take = max_extra.min(d2[ci].len()).min(c2[ci].len());
+                drafts[b].extend_from_slice(&d2[ci][..take]);
+                confs[b].extend(c2[ci][..take].iter().map(|&x| x + bias));
+            }
+        }
+    }
+    (drafts, confs, branches)
 }
 /// Apply deterministic Prompt Lookup extension/override (identical on every rank) and build verification trees.
 #[allow(clippy::too_many_arguments)]
@@ -149,6 +207,7 @@ fn spec_verify(m: &Model, stores: &mut [Store], sidx: &[usize], rows: &[Vec<i64>
     let trees: Vec<super::tree::VerifyTree> = rows.iter().cloned().map(super::tree::VerifyTree::chain).collect();
     spec_verify_trees(m, stores, sidx, &trees)
 }
+fn use_coarse_verify(m: &Model) -> bool { !verify_need_full() && m.head_c6_ready() }
 fn spec_verify_trees(m: &Model, stores: &mut [Store], sidx: &[usize], trees: &[super::tree::VerifyTree]) -> (Tensor, SpecPending) {
     let rbs: Vec<_> = sidx.iter().zip(trees).map(|(&i, t)| {
         let n = if t.is_chain() { t.len() as i64 } else { (t.max_depth() + 1) as i64 };
@@ -156,7 +215,14 @@ fn spec_verify_trees(m: &Model, stores: &mut [Store], sidx: &[usize], trees: &[s
     }).collect();
     let p0: Vec<i64> = sidx.iter().map(|&i| stores[i].seq.pos).collect();
     let hlen: Vec<usize> = sidx.iter().map(|&i| stores[i].history.len()).collect();
-    let (lg, hid, tstates) = { let mut seqs = seqs_of(stores, sidx); m.forward_trees_local(&mut seqs, trees) };
+    let (lg, hid, tstates) = {
+        let mut seqs = seqs_of(stores, sidx);
+        if use_coarse_verify(m) {
+            m.with_skip_head(|| m.forward_trees_local(&mut seqs, trees))
+        } else {
+            m.forward_trees_local(&mut seqs, trees)
+        }
+    };
     for (&i, t) in sidx.iter().zip(trees) {
         if t.is_chain() { stores[i].history.extend_from_slice(&t.ids); }
     }
@@ -177,7 +243,11 @@ fn verify_tokens(m: &Model, local: &Tensor, sp: &SpecPending, _nrows: &[usize], 
             k.push(crate::sampling::key(seeds[b], (sp.p0[b] + d as i64 + 1) as u64));
         }
     }
-    m.sample_rows(local, &t, &k)
+    if use_coarse_verify(m) {
+        m.sample_rows_from_x(local, &t, &k)
+    } else {
+        m.sample_rows(local, &t, &k)
+    }
 }
 /// DS41_CTRL_LOCAL (default on; 0: rank 0 sends each round's rows and accepted counts): every rank makes a speculative
 /// round's decisions itself from bitwise-identical inputs (drafts, confidences and sampled rows are the same on every
@@ -431,7 +501,7 @@ impl Ctrl {
 
 /// One row-graph / draft-graph warm-up item (DS41_WARM_DEFER: the batched shapes captured after the engine is ready).
 #[derive(Clone)]
-enum Warm { Draft(usize), Rows(Vec<usize>) }
+enum Warm { Draft(usize), Chain2(usize), Rows(Vec<usize>) }
 /// The tokens the warm-up feeds store i.
 fn warm_toks(n: usize) -> Vec<i64> { (0..n as i64).map(|i| 1234 + i).collect() }
 /// Runs `w` on `stores` (the warm-up's stores, or the small private ones of the deferred items): the draft of B stores,
@@ -442,6 +512,14 @@ fn warm_run(m: &Model, stores: &mut [Store], w: &Warm, spec: bool) -> usize {
         Warm::Draft(b) => {
             let sidx: Vec<usize> = (0..*b).collect();
             spec_draft(m, stores, &sidx, &toks[..*b], &vec![0.0; *b], &vec![0; *b]).0[0].len()
+        }
+        Warm::Chain2(b) => {
+            let sidx: Vec<usize> = (0..*b).collect();
+            let blk = m.c.dspark_block as usize;
+            let d1: Vec<Vec<i64>> = (0..*b).map(|i| (0..blk as i64).map(|j| toks[i] + j + 1).collect()).collect();
+            let seqs = seqs_of(stores, &sidx);
+            let _ = m.mtp_draft_chain2(&seqs, &toks[..*b], &d1, &vec![0.0; *b], &vec![0; *b]);
+            0
         }
         Warm::Rows(lens) => {
             let b = lens.len();
@@ -641,8 +719,11 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             v.push(Warm::Rows(vec![1; b]));
             if !warm_graphs { return v; }
             if b == 1 {
-                for k in 2..=8 { v.push(Warm::Rows(vec![k])); }
+                let top = if spec_b && dspark_chain2_on() { (chain2_max_d() + 1).max(8) } else { 8 };
+                if spec_b && dspark_chain2_on() { v.push(Warm::Chain2(1)); }
+                for k in 2..=top { v.push(Warm::Rows(vec![k])); }
             } else if spec_b {
+                if dspark_chain2_on() && b == 2 && chain2_max_batch() >= 2 { v.push(Warm::Chain2(2)); }
                 // totals b + 1 ..= b (nd + 1), at most max_rows (choose_drafts): the extra rows spread over the stores
                 for extra in 1..=(b * nd).min(max_rows.saturating_sub(b)) { v.push(Warm::Rows((0..b).map(|i| 1 + extra / b + usize::from(i < extra % b)).collect())); }
             }
@@ -659,7 +740,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
         // the graphs those items will capture: a draft graph per batch size, a row graph per new total row count (the
         // row graphs are keyed by the total; the startup items captured 1..=8)
         let mut seen: std::collections::HashSet<usize> = plan_b(1, nd).iter().filter_map(|w| match w { Warm::Rows(l) => Some(l.iter().sum()), _ => None }).collect();
-        deferred_graphs = deferred.iter().filter(|w| match w { Warm::Draft(_) => true, Warm::Rows(l) => seen.insert(l.iter().sum()) }).count();
+        deferred_graphs = deferred.iter().filter(|w| match w { Warm::Draft(_) | Warm::Chain2(_) => true, Warm::Rows(l) => seen.insert(l.iter().sum()) }).count();
         let _ = step(&m, &mut stores, 0, &ids, true, true, &[], None);
         for st in stores.iter_mut() { st.seq = m.new_seq_fixed(); st.history.clear(); }
         tch::Cuda::synchronize(0);

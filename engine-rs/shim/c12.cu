@@ -5,6 +5,7 @@
 #include "gumbel.cuh"
 #include "q8.cuh"
 #include "q4d.cuh"
+#include <cuda_fp8.h>
 
 extern "C" int glm53_c12_stats_cuda(const void* w,int n,int k,void* eb,int* cnt,cudaStream_t s){
   if(n<1||k<1)return int(cudaErrorInvalidValue);
@@ -922,5 +923,531 @@ extern "C" int glm53_markov_fp4_top2_cuda(
     default:pdl_launch_if(p,markov_fp4_top2_part<8>,g,b,0,st,xx,q,s,n,logits,blk,step_j,b_mod,start,temps,keys,m,pv1,pi1,pv2,pi2);break;
   }
   c12_markov_top2_fin<<<1,256,0,st>>>(pv1,pi1,pv2,pi2,nb,m,world,rank,start,packet2);
+  return int(cudaGetLastError());
+}
+
+// ---- DS41 L0 Certified Coarse-to-Fine Verify lm_head (Per-64 INT6 coarse + exact C12 rescore argmax) ----
+// Guarantees 100% bitwise identical (best_val, best_id) to full c12_gemv_f32 + rs_gumbel_noise + max_dim
+// for both T == 0 and T > 0 (Gumbel-max key coupling).
+namespace {
+constexpr int C6_CMAX = 4096;
+constexpr int C6_RESCORE_NB = 32;
+constexpr int C6_FALLBACK_NB = 64;
+
+__device__ __forceinline__ uint32_t c6_float_to_ord(float f) {
+  if (f != f) return 0xffffffffu;
+  const uint32_t u = __float_as_uint(f);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// Exact same FMA sequence and warp reduction as c12_gemv_f32 for a single (x_row, weight_row).
+__device__ __forceinline__ float c12_row_exact_warp(const __nv_bfloat16* __restrict__ xr, const C12View w, int row) {
+  const int lane = threadIdx.x & 31, K = w.k, t = lane & 3, iters = K >> 8;
+  const uint8_t* mr = w.m8 + (size_t)row * K;
+  const uint8_t* er = w.e4 + (size_t)row * (K >> 1);
+  const uint32_t eb = w.eb[row];
+  float acc = 0.f;
+  for (int i = 0; i < iters; ++i) {
+    const int c = i * 256 + lane * 8;
+    const uint2 mm = __ldg(reinterpret_cast<const uint2*>(mr + ((c >> 6) * 4 + t) * 16 + ((c >> 5) & 1) * 8));
+    const uint32_t ee = __ldg(reinterpret_cast<const uint32_t*>(er + ((c >> 7) * 4 + t) * 16 + ((c >> 5) & 3) * 4));
+    float wv[8];
+    c12_dec8_f32(mm, ee, eb, w, row, c, wv);
+    const uint4 xp = *reinterpret_cast<const uint4*>(xr + c);
+    const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xp);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f = __bfloat1622float2(xb[j]);
+      acc = __fmaf_rn(f.x, wv[2 * j], acc);
+      acc = __fmaf_rn(f.y, wv[2 * j + 1], acc);
+    }
+  }
+  for (int o = 16; o; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+  return acc;
+}
+
+__device__ __forceinline__ void c6_mma_f16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ uint32_t c6_e4m3x2_f16(uint32_t two) {
+  const __half2_raw r = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)two, __NV_E4M3);
+  return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+__device__ __forceinline__ uint32_t c6_bf16x2_f16(uint32_t b2) {
+  const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b2));
+  const half2 h = __floats2half2_rn(f.x, f.y);
+  return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+// Per-row FP8 E4M3 copy of BF16 W [V, K] + exact FP64 Cauchy-Schwarz two-term error bound b [V, 2].
+__global__ void __launch_bounds__(256) fp8_head_encode_kernel(
+    const __nv_bfloat16* __restrict__ W, int V, int K,
+    uint8_t* __restrict__ q_out, float* __restrict__ sc_out, float2* __restrict__ bnd_out) {
+  const int row = blockIdx.x;
+  if (row >= V) return;
+  const __nv_bfloat16* wr = W + (size_t)row * K;
+  __shared__ float smax[8];
+  __shared__ double sd[3][8];
+  float m = 0.f;
+  for (int k = threadIdx.x; k < K; k += blockDim.x) m = fmaxf(m, fabsf(__bfloat162float(wr[k])));
+  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+  if ((threadIdx.x & 31) == 0) smax[threadIdx.x >> 5] = m;
+  __syncthreads();
+  m = 0.f;
+  for (int i = 0; i < 8; ++i) m = fmaxf(m, smax[i]);
+  const float s = m > 0.f ? (m / 448.f) : 1.f;
+  double e2 = 0.0, w2 = 0.0, q2 = 0.0;
+  for (int k = threadIdx.x; k < K; k += blockDim.x) {
+    const float v = __bfloat162float(wr[k]);
+    const __nv_fp8_storage_t c = __nv_cvt_float_to_fp8(v / s, __NV_SATFINITE, __NV_E4M3);
+    q_out[(size_t)row * K + k] = (uint8_t)c;
+    const __half_raw hr = __nv_cvt_fp8_to_halfraw(c, __NV_E4M3);
+    const double d = (double)__half2float(*reinterpret_cast<const __half*>(&hr)) * (double)s;
+    const double diff = (double)v - d;
+    e2 += diff * diff;
+    w2 += (double)v * (double)v;
+    q2 += d * d;
+  }
+  for (int o = 16; o; o >>= 1) {
+    e2 += __shfl_xor_sync(0xffffffffu, e2, o);
+    w2 += __shfl_xor_sync(0xffffffffu, w2, o);
+    q2 += __shfl_xor_sync(0xffffffffu, q2, o);
+  }
+  if ((threadIdx.x & 31) == 0) {
+    sd[0][threadIdx.x >> 5] = e2;
+    sd[1][threadIdx.x >> 5] = w2;
+    sd[2][threadIdx.x >> 5] = q2;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    e2 = w2 = q2 = 0.0;
+    for (int i = 0; i < 8; ++i) { e2 += sd[0][i]; w2 += sd[1][i]; q2 += sd[2][i]; }
+    const double bb = sqrt(e2) + ldexp(1.0, -11) * sqrt(fmax(w2, q2));
+    sc_out[row] = s;
+    bnd_out[row] = make_float2(
+        (float)(bb * (1.0 + 1e-5)) * (1.0f + 1e-5f),
+        (float)(sqrt(q2) * (1.0 + 1e-3)) * (1.0f + 1e-5f));
+  }
+}
+
+__global__ void __launch_bounds__(256) fp8_head_prep_kernel(
+    const __nv_bfloat16* __restrict__ x, int m, int K, int world,
+    float2* __restrict__ xn, int* __restrict__ cnt, unsigned long long* __restrict__ top1_key,
+    int* __restrict__ overflow, float* __restrict__ packet) {
+  const int r = blockIdx.x;
+  if (r >= m) return;
+  const __nv_bfloat16* xr = x + (long long)r * K;
+  double a = 0.0, e = 0.0;
+  int bad = 0;
+  for (int k = threadIdx.x; k < K; k += blockDim.x) {
+    const float v = __bfloat162float(xr[k]);
+    if (!isfinite(v)) bad = 1;
+    const float h = __half2float(__float2half_rn(v));
+    if (!isfinite(h)) bad = 1;
+    const double d = (double)v - (double)h;
+    a += (double)v * (double)v;
+    e += d * d;
+  }
+  __shared__ double sd[2][8];
+  __shared__ int sbad[8];
+  for (int o = 16; o; o >>= 1) {
+    a += __shfl_xor_sync(0xffffffffu, a, o);
+    e += __shfl_xor_sync(0xffffffffu, e, o);
+    bad |= __shfl_xor_sync(0xffffffffu, bad, o);
+  }
+  if ((threadIdx.x & 31) == 0) {
+    sd[0][threadIdx.x >> 5] = a;
+    sd[1][threadIdx.x >> 5] = e;
+    sbad[threadIdx.x >> 5] = bad;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    double ta = 0.0, te = 0.0;
+    int any_bad = 0;
+    for (int i = 0; i < 8; ++i) { ta += sd[0][i]; te += sd[1][i]; any_bad |= sbad[i]; }
+    xn[r] = make_float2(
+        (float)(sqrt(ta) * (1.0 + 1e-3)) * (1.0f + 1e-5f),
+        (float)(sqrt(te) * (1.0 + 1e-5)) * (1.0f + 1e-5f));
+    cnt[r] = 0;
+    top1_key[r] = 0ULL;
+    if (r == 0) *overflow = 0;
+    if (any_bad) atomicExch(overflow, 1);
+  }
+  if (r == 0) {
+    const int npack = world * m * 2;
+    for (int i = threadIdx.x; i < npack; i += blockDim.x) packet[i] = 0.f;
+  }
+}
+
+template <int MT8>
+__global__ __launch_bounds__(128) void fp8_head_coarse_mma(
+    const __nv_bfloat16* __restrict__ x, int m, int V, int K,
+    const uint8_t* __restrict__ q, const float* __restrict__ sc, const float2* __restrict__ bnd,
+    const float2* __restrict__ xn, long long col_offset,
+    const float* __restrict__ temps, const unsigned long long* __restrict__ keys,
+    float* __restrict__ ub_out, unsigned long long* __restrict__ top1_key) {
+  __shared__ unsigned long long sk[MT8 * 8][4];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int n0 = (blockIdx.x * 4 + warp) * 32;
+  if (n0 >= V) return;
+  float c[2][MT8][4];
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+    for (int nt = 0; nt < MT8; ++nt) c[mt][nt][0] = c[mt][nt][1] = c[mt][nt][2] = c[mt][nt][3] = 0.f;
+  int wrow[4];
+  bool wv[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int row = n0 + (i >> 1) * 16 + (i & 1) * 8 + g;
+    wv[i] = row < V;
+    wrow[i] = wv[i] ? row : 0;
+  }
+  const __nv_bfloat16* xr[MT8];
+  bool xv_ok[MT8];
+#pragma unroll
+  for (int nt = 0; nt < MT8; ++nt) {
+    const int r = nt * 8 + g;
+    xv_ok[nt] = r < m;
+    xr[nt] = x + (long long)(xv_ok[nt] ? r : 0) * K + 16 * t;
+  }
+  constexpr int PF = MT8 <= 2 ? 4 : 2;
+  uint4 wn[PF][4];
+  auto ldw = [&](int kc, uint4 (&d)[4]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      d[i] = wv[i] && kc < K ? __ldcs(reinterpret_cast<const uint4*>(q + (size_t)wrow[i] * K + kc + 16 * t)) : make_uint4(0u, 0u, 0u, 0u);
+    }
+  };
+#pragma unroll
+  for (int d = 0; d < PF; ++d) ldw(64 * d, wn[d]);
+  for (int kb = 0; kb < K; kb += 64 * PF) {
+#pragma unroll
+    for (int d = 0; d < PF; ++d) {
+      const int kc = kb + 64 * d;
+      if (kc >= K) break;
+      uint4 wq[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) wq[i] = wn[d][i];
+      ldw(kc + 64 * PF, wn[d]);
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        uint4 wa[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const uint32_t lo = h ? wq[i].z : wq[i].x, hi = h ? wq[i].w : wq[i].y;
+          wa[i] = make_uint4(c6_e4m3x2_f16(lo & 0xffffu), c6_e4m3x2_f16(lo >> 16), c6_e4m3x2_f16(hi & 0xffffu), c6_e4m3x2_f16(hi >> 16));
+        }
+#pragma unroll
+        for (int nt = 0; nt < MT8; ++nt) {
+          if (nt * 8 >= m) break;
+          const uint4 xb = xv_ok[nt] ? __ldg(reinterpret_cast<const uint4*>(xr[nt] + kc + 8 * h)) : make_uint4(0u, 0u, 0u, 0u);
+          const uint32_t xh[4] = {c6_bf16x2_f16(xb.x), c6_bf16x2_f16(xb.y), c6_bf16x2_f16(xb.z), c6_bf16x2_f16(xb.w)};
+#pragma unroll
+          for (int mt = 0; mt < 2; ++mt) {
+            const uint32_t a0[4] = {wa[2 * mt].x, wa[2 * mt + 1].x, wa[2 * mt].y, wa[2 * mt + 1].y};
+            const uint32_t a1[4] = {wa[2 * mt].z, wa[2 * mt + 1].z, wa[2 * mt].w, wa[2 * mt + 1].w};
+            c6_mma_f16(c[mt][nt], a0, xh[0], xh[1]);
+            c6_mma_f16(c[mt][nt], a1, xh[2], xh[3]);
+          }
+        }
+      }
+    }
+  }
+  unsigned long long bestk[MT8][2];
+#pragma unroll
+  for (int nt = 0; nt < MT8; ++nt) { bestk[nt][0] = 0ULL; bestk[nt][1] = 0ULL; }
+  float s_r[4];
+  float2 b_r[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    s_r[i] = wv[i] ? __ldg(sc + wrow[i]) : 0.f;
+    b_r[i] = wv[i] ? __ldg(bnd + wrow[i]) : make_float2(0.f, 0.f);
+  }
+#pragma unroll
+  for (int nt = 0; nt < MT8; ++nt) {
+    const int r0 = nt * 8 + 2 * t, r1 = r0 + 1;
+    const float tr0 = r0 < m ? temps[r0] : 0.f;
+    const float tr1 = r1 < m ? temps[r1] : 0.f;
+    const unsigned long long ky0 = r0 < m ? keys[r0] : 0ULL;
+    const unsigned long long ky1 = r1 < m ? keys[r1] : 0ULL;
+    const float2 xn0 = r0 < m ? xn[r0] : make_float2(0.f, 0.f);
+    const float2 xn1 = r1 < m ? xn[r1] : make_float2(0.f, 0.f);
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int wi = 2 * mt + (i >= 2 ? 1 : 0);
+        const int row = n0 + mt * 16 + g + (i >= 2 ? 8 : 0);
+        const int is_r1 = i & 1;
+        const int r = is_r1 ? r1 : r0;
+        if (row < V && r < m) {
+          const float tr = is_r1 ? tr1 : tr0;
+          float g_val = 0.f, geps = 0.f;
+          if (tr > 0.f) {
+            g_val = gumbel_estimate(is_r1 ? ky1 : ky0, (long long)row + col_offset, tr);
+            geps = isfinite(g_val) ? (tr * 2e-4f + 2e-5f * fabsf(g_val)) : INFINITY;
+          }
+          const float sc_m = c[mt][nt][i] * s_r[wi] + g_val;
+          const float2 xx = is_r1 ? xn1 : xn0;
+          ub_out[(long long)r * V + row] = sc_m + xx.x * b_r[wi].x + xx.y * b_r[wi].y + geps;
+          const unsigned long long k = ((unsigned long long)c6_float_to_ord(sc_m) << 32) | (unsigned long long)(0xffffffffu - (uint32_t)row);
+          if (k > bestk[nt][is_r1]) bestk[nt][is_r1] = k;
+        }
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      unsigned long long bk = bestk[nt][p];
+      unsigned long long o4 = __shfl_xor_sync(0xffffffffu, bk, 4); if (o4 > bk) bk = o4;
+      unsigned long long o8 = __shfl_xor_sync(0xffffffffu, bk, 8); if (o8 > bk) bk = o8;
+      unsigned long long o16 = __shfl_xor_sync(0xffffffffu, bk, 16); if (o16 > bk) bk = o16;
+      if (g == 0) sk[nt * 8 + 2 * t + p][warp] = bk;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < (unsigned)m) {
+    const int r = (int)threadIdx.x;
+    unsigned long long bk = 0ULL;
+#pragma unroll
+    for (int w0 = 0; w0 < 4; ++w0) {
+      if (sk[r][w0] > bk) bk = sk[r][w0];
+    }
+    if (bk > top1_key[r]) atomicMax(&top1_key[r], bk);
+  }
+}
+
+__global__ void __launch_bounds__(32) c12_head_top1_lb_kernel(
+    const __nv_bfloat16* __restrict__ x, const C12View w, int m,
+    long long col_offset, const float* __restrict__ temps, const unsigned long long* __restrict__ keys,
+    const unsigned long long* __restrict__ top1_key, float* __restrict__ lb_out,
+    int* __restrict__ top1_row_out, int* __restrict__ overflow,
+    int world, int rank, float* __restrict__ lb_all) {
+  const int r = blockIdx.x;
+  if (r >= m) return;
+  const unsigned long long k = top1_key[r];
+  int row = (int)(0xffffffffu - (uint32_t)(k & 0xffffffffULL));
+  if (row < 0 || row >= w.n) row = 0;
+  const float val = c12_row_exact_warp(x + (long long)r * w.k, w, row);
+  if ((threadIdx.x & 31) == 0) {
+    const float tr = temps[r];
+    const float sc = val + ((tr > 0.f) ? gumbel_exact(keys[r], (long long)row + col_offset, tr) : 0.f);
+    lb_out[r] = sc;
+    top1_row_out[r] = row;
+    for (int w0 = 0; w0 < world; ++w0) lb_all[w0 * m + r] = (w0 == rank) ? sc : 0.f;
+    if (!isfinite(sc)) atomicExch(overflow, 1);
+  }
+}
+
+__global__ void __launch_bounds__(32) c12_head_global_lb_kernel(
+    const float* __restrict__ lb_all, int world, int m, float* __restrict__ glb_out, int* __restrict__ overflow) {
+  const int r = threadIdx.x;
+  if (r >= m) return;
+  float best = -INFINITY;
+  for (int w0 = 0; w0 < world; ++w0) {
+    const float v = lb_all[w0 * m + r];
+    if (!isfinite(v)) { atomicExch(overflow, 1); best = -INFINITY; break; }
+    if (v > best) best = v;
+  }
+  glb_out[r] = best;
+}
+
+__global__ void __launch_bounds__(256) c6_head_filter_kernel(
+    const float* __restrict__ ub, const float* __restrict__ lb, int V, int m,
+    int* __restrict__ cand, int* __restrict__ cnt, int* __restrict__ overflow) {
+  if (*overflow != 0) return;
+  const int r = blockIdx.y;
+  const int row = blockIdx.x * blockDim.x + threadIdx.x;
+  const float l = lb[r];
+  bool keep = false;
+  if (row < V) {
+    const float u = ub[(long long)r * V + row];
+    keep = !(u < l);  // catches u >= l and NaN
+  }
+  const unsigned mask = __ballot_sync(0xffffffffu, keep);
+  if (mask == 0u) return;
+  const int lane = threadIdx.x & 31;
+  int base = 0;
+  if (lane == 0) base = atomicAdd(&cnt[r], __popc(mask));
+  base = __shfl_sync(0xffffffffu, base, 0);
+  if (base + __popc(mask) > C6_CMAX) {
+    if (lane == 0) atomicExch(overflow, 1);
+  }
+  if (keep) {
+    const int idx = base + __popc(mask & ((1u << lane) - 1u));
+    if (idx < C6_CMAX) cand[r * C6_CMAX + idx] = row;
+  }
+}
+
+__global__ void __launch_bounds__(256) c12_head_rescore_part_kernel(
+    const __nv_bfloat16* __restrict__ x, const C12View w, int m,
+    long long col_offset, const float* __restrict__ temps, const unsigned long long* __restrict__ keys,
+    const int* __restrict__ cand, const int* __restrict__ cnt, const int* __restrict__ overflow,
+    float* __restrict__ part_v, int* __restrict__ part_i) {
+  if (*overflow != 0) return;
+  const int r = blockIdx.y, bx = blockIdx.x;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int n_cand = cnt[r];
+  const float tr = temps[r];
+  const unsigned long long ky = keys[r];
+  const __nv_bfloat16* xr = x + (long long)r * w.k;
+  float bv = -INFINITY;
+  int bi = 0x7fffffff;
+  for (int idx = bx * 8 + warp; idx < n_cand; idx += gridDim.x * 8) {
+    const int row = cand[r * C6_CMAX + idx];
+    const float dot = c12_row_exact_warp(xr, w, row);
+    if (lane == 0) {
+      const float v = dot + ((tr > 0.f) ? gumbel_exact(ky, (long long)row + col_offset, tr) : 0.f);
+      if (gumbel_better(v, row, bv, bi)) { bv = v; bi = row; }
+    }
+  }
+  __shared__ float sv[8];
+  __shared__ int si[8];
+  if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float rv = -INFINITY;
+    int ri = 0x7fffffff;
+    for (int i = 0; i < 8; ++i) {
+      if (si[i] != 0x7fffffff && gumbel_better(sv[i], si[i], rv, ri)) { rv = sv[i]; ri = si[i]; }
+    }
+    part_v[r * gridDim.x + bx] = rv;
+    part_i[r * gridDim.x + bx] = ri;
+  }
+}
+
+__global__ void __launch_bounds__(32) c12_head_rescore_fin_kernel(
+    const float* __restrict__ part_v, const int* __restrict__ part_i, int nb,
+    const float* __restrict__ lb, const int* __restrict__ top1_row, const int* __restrict__ overflow,
+    int m, int rank, long long col_offset, float* __restrict__ packet) {
+  if (*overflow != 0) return;
+  const int r = blockIdx.x;
+  if (r >= m || threadIdx.x != 0) return;
+  float bv = lb[r];
+  int bi = top1_row[r];
+  for (int b = 0; b < nb; ++b) {
+    const int ri = part_i[r * nb + b];
+    if (ri != 0x7fffffff) {
+      const float rv = part_v[r * nb + b];
+      if (gumbel_better(rv, ri, bv, bi)) { bv = rv; bi = ri; }
+    }
+  }
+  const long long o = ((long long)rank * m + r) * 2;
+  packet[o] = bv;
+  packet[o + 1] = (float)(col_offset + bi);
+}
+
+__global__ void __launch_bounds__(256) c12_head_fallback_part_kernel(
+    const __nv_bfloat16* __restrict__ x, const C12View w, int m,
+    long long col_offset, const float* __restrict__ temps, const unsigned long long* __restrict__ keys,
+    const int* __restrict__ overflow, float* __restrict__ part_v, int* __restrict__ part_i) {
+  if (*overflow == 0) return;
+  const int r = blockIdx.y, bx = blockIdx.x;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const float tr = temps[r];
+  const unsigned long long ky = keys[r];
+  const __nv_bfloat16* xr = x + (long long)r * w.k;
+  float bv = -INFINITY;
+  int bi = 0x7fffffff;
+  for (int row = bx * 8 + warp; row < w.n; row += gridDim.x * 8) {
+    const float dot = c12_row_exact_warp(xr, w, row);
+    if (lane == 0) {
+      const float v = dot + ((tr > 0.f) ? gumbel_exact(ky, (long long)row + col_offset, tr) : 0.f);
+      if (gumbel_better(v, row, bv, bi)) { bv = v; bi = row; }
+    }
+  }
+  __shared__ float sv[8];
+  __shared__ int si[8];
+  if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float rv = -INFINITY;
+    int ri = 0x7fffffff;
+    for (int i = 0; i < 8; ++i) {
+      if (si[i] != 0x7fffffff && gumbel_better(sv[i], si[i], rv, ri)) { rv = sv[i]; ri = si[i]; }
+    }
+    part_v[r * gridDim.x + bx] = rv;
+    part_i[r * gridDim.x + bx] = ri;
+  }
+}
+
+__global__ void __launch_bounds__(32) c12_head_fallback_fin_kernel(
+    const float* __restrict__ part_v, const int* __restrict__ part_i, int nb,
+    const int* __restrict__ overflow, int m, int rank, long long col_offset, float* __restrict__ packet) {
+  if (*overflow == 0) return;
+  const int r = blockIdx.x;
+  if (r >= m || threadIdx.x != 0) return;
+  float bv = -INFINITY;
+  int bi = 0x7fffffff;
+  for (int b = 0; b < nb; ++b) {
+    const int ri = part_i[r * nb + b];
+    if (ri != 0x7fffffff) {
+      const float rv = part_v[r * nb + b];
+      if (gumbel_better(rv, ri, bv, bi)) { bv = rv; bi = ri; }
+    }
+  }
+  const long long o = ((long long)rank * m + r) * 2;
+  packet[o] = bv;
+  packet[o + 1] = (float)(col_offset + bi);
+}
+} // namespace
+
+extern "C" int glm53_c6_head_encode_cuda(
+    const void* W, int V, int K, void* q_out, void* /*unused*/, void* sc_out, float* bnd_out, cudaStream_t st) {
+  if (V < 1 || V % 8 != 0 || K < 256 || K % 256 != 0) return int(cudaErrorInvalidValue);
+  fp8_head_encode_kernel<<<V, 256, 0, st>>>(
+      (const __nv_bfloat16*)W, V, K, (uint8_t*)q_out, (float*)sc_out, (float2*)bnd_out);
+  return int(cudaGetLastError());
+}
+
+extern "C" int glm53_c12_head_coarse_part1_cuda(
+    const void* x, int m, int V, int K,
+    const void* q, const void* sc, const float* bnd,
+    const void* m8, const void* e4, const void* eb, const int* ptr, const int* col, const void* val,
+    long long col_offset, const float* temps, const unsigned long long* keys,
+    int world, int rank,
+    float* ub, int* cnt, float* xn, float* lb_local, int* top1_row,
+    unsigned long long* top1_key, int* overflow,
+    float* lb_all, float* packet, int pdl, cudaStream_t st) {
+  if (m < 1 || m > 32 || V < 1 || V % 8 != 0 || K < 256 || K % 256 != 0 || world < 1 || rank < 0 || rank >= world)
+    return int(cudaErrorInvalidValue);
+  const __nv_bfloat16* xx = (const __nv_bfloat16*)x;
+  const C12View w{(const uint8_t*)m8, (const uint8_t*)e4, (const uint8_t*)eb, ptr, col, (const uint16_t*)val, V, K};
+  fp8_head_prep_kernel<<<m, 256, 0, st>>>(xx, m, K, world, (float2*)xn, cnt, top1_key, overflow, packet);
+  const dim3 gc((V + 127) / 128), bc(128);
+  const bool p = pdl != 0;
+  if (m <= 8) {
+    pdl_launch_if(p, fp8_head_coarse_mma<1>, gc, bc, 0, st, xx, m, V, K, (const uint8_t*)q, (const float*)sc, (const float2*)bnd, (const float2*)xn, col_offset, temps, keys, ub, top1_key);
+  } else if (m <= 16) {
+    pdl_launch_if(p, fp8_head_coarse_mma<2>, gc, bc, 0, st, xx, m, V, K, (const uint8_t*)q, (const float*)sc, (const float2*)bnd, (const float2*)xn, col_offset, temps, keys, ub, top1_key);
+  } else {
+    pdl_launch_if(p, fp8_head_coarse_mma<4>, gc, bc, 0, st, xx, m, V, K, (const uint8_t*)q, (const float*)sc, (const float2*)bnd, (const float2*)xn, col_offset, temps, keys, ub, top1_key);
+  }
+  c12_head_top1_lb_kernel<<<m, 32, 0, st>>>(xx, w, m, col_offset, temps, keys, top1_key, lb_local, top1_row, overflow, world, rank, lb_all);
+  return int(cudaGetLastError());
+}
+
+extern "C" int glm53_c12_head_coarse_part2_cuda(
+    const void* x, int m, int V, int K,
+    const void* m8, const void* e4, const void* eb, const int* ptr, const int* col, const void* val,
+    long long col_offset, const float* temps, const unsigned long long* keys,
+    int world, int rank,
+    const float* ub, const float* lb_all, float* glb, const float* lb_local, const int* top1_row,
+    int* cand, int* cnt, int* overflow,
+    float* part_v, int* part_i, float* packet, cudaStream_t st) {
+  if (m < 1 || m > 32 || V < 1 || V % 8 != 0 || K < 256 || K % 256 != 0 || world < 1 || rank < 0 || rank >= world)
+    return int(cudaErrorInvalidValue);
+  const __nv_bfloat16* xx = (const __nv_bfloat16*)x;
+  const C12View w{(const uint8_t*)m8, (const uint8_t*)e4, (const uint8_t*)eb, ptr, col, (const uint16_t*)val, V, K};
+  c12_head_global_lb_kernel<<<1, 32, 0, st>>>(lb_all, world, m, glb, overflow);
+  c6_head_filter_kernel<<<dim3((V + 255) / 256, m), 256, 0, st>>>(ub, glb, V, m, cand, cnt, overflow);
+  c12_head_rescore_part_kernel<<<dim3(C6_RESCORE_NB, m), 256, 0, st>>>(xx, w, m, col_offset, temps, keys, cand, cnt, overflow, part_v, part_i);
+  c12_head_rescore_fin_kernel<<<m, 32, 0, st>>>(part_v, part_i, C6_RESCORE_NB, lb_local, top1_row, overflow, m, rank, col_offset, packet);
+  c12_head_fallback_part_kernel<<<dim3(C6_FALLBACK_NB, m), 256, 0, st>>>(xx, w, m, col_offset, temps, keys, overflow, part_v, part_i);
+  c12_head_fallback_fin_kernel<<<m, 32, 0, st>>>(part_v, part_i, C6_FALLBACK_NB, overflow, m, rank, col_offset, packet);
   return int(cudaGetLastError());
 }
