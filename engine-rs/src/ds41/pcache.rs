@@ -32,7 +32,7 @@ fn identity(binary: &str, ckpt: &Path, hash: &Path, world: usize, seg: i64) -> S
         "DS41_DRAFT_HEAD_FP8", "DS41_INDEX_MB", "DS41_BENCH", "DS41_ROOT", "DS41_ENV", "DS41_PY", "DS41_ENGINE_BIN", "DS41_EXTRA_ENV", "DS41_MODEL_NAME", "DS41_VISION",
         // start-ds41.sh's own inputs: only rank 0 inherits them from the caller's shell (the others are started over ssh),
         // and what they select is in the identity already (shard root, engram hash) or passed on as SPARK_ABLATE_*
-        "DS41_WEIGHTS", "DS41_CKPT", "DS41_SHARDS", "DS41_ENGRAM_HASH", "DS41_ABLATE_"];
+        "DS41_WEIGHTS", "DS41_CKPT", "DS41_SHARDS", "DS41_ENGRAM_HASH", "DS41_ABLATE_", "DS41_EXPERT_", "DS41_TP", "DS41_WORLD"];
     // the clamp ablation changes the saved values: SPARK_ABLATE_* is part of the identity
     let mut env: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| (k.starts_with("DS41_") && !skip.iter().any(|s| k.starts_with(s))) || k.starts_with("SPARK_ABLATE_")).collect();

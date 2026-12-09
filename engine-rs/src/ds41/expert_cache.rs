@@ -147,6 +147,37 @@ pub fn prefetch_l2_on() -> bool {
     *E.get_or_init(|| prefetch_on() && std::env::var("DS41_EXPERT_PREFETCH_L2").map_or(false, |v| v == "1"))
 }
 
+/// Conditional idle-only L+2 lookahead prefetch (`DS41_EXPERT_PREFETCH_L2_IDLE`, default 0):
+/// only issues high-confidence L+2 misses when L+1 has ZERO misses (never competes with L+1).
+pub fn prefetch_l2_idle_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| prefetch_on() && std::env::var("DS41_EXPERT_PREFETCH_L2_IDLE").map_or(false, |v| v == "1"))
+}
+
+/// Layer-0 token-embedding direct prefetch (`DS41_EXPERT_PREFETCH_L0`, default 1):
+/// prefetches Layer 0 cold experts from CPU token IDs before embed + Engram + L0 Attn run.
+pub fn prefetch_l0_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| prefetch_on() && std::env::var("DS41_EXPERT_PREFETCH_L0").map_or(true, |v| v != "0"))
+}
+
+/// Scan-resistant prefill probation ring (`DS41_EXPERT_SCAN_RESIST`, default 1):
+/// isolates single-touch prefill cold misses in a dedicated probation ring so they never evict hot decode experts.
+pub fn scan_resist_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_SCAN_RESIST").map_or(true, |v| v != "0"))
+}
+
+fn probation_slots() -> usize {
+    static P: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        std::env::var("DS41_EXPERT_PROBATION_SLOTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256)
+    })
+}
+
 /// Split-MoE during multi-row speculative verify (`DS41_EXPERT_SPLIT_VERIFY`, default 1; 0 keeps pure graph s3b).
 pub fn split_verify_on() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1196,6 +1227,7 @@ struct CacheInner {
     clock: u64,
     pin_gen: u64,
     evict_cursor: usize,
+    prob_cursor: usize,
     decay_lut: Vec<f32>,
     /// Ring of PageBufs holding `ExpertCopyDesc` arrays for async GPU scatter launches
     desc_ring: Vec<PageBuf>,
@@ -1217,6 +1249,7 @@ struct CacheInner {
 pub struct ExpertCache {
     pub meta: ExpertsMxMeta,
     pub slots: usize,
+    pub main_slots: usize,
     pub dev: Device,
     /// Global GPU pool storage (Raw E8M0 scales or lossless 2-bit S2 scales)
     pool: PoolStorage,
@@ -1226,6 +1259,8 @@ pub struct ExpertCache {
     slot_devs_aux: [Tensor; 2],
     inner: Mutex<CacheInner>,
     hot_path: Option<PathBuf>,
+    /// Precomputed Layer-0 token_id -> (top6 expert ids, quantized u8 weights) for zero-GPU-cost L0 prefetch
+    l0_table: std::sync::OnceLock<Vec<([u16; 6], [u8; 6])>>,
 }
 
 impl ExpertCache {
@@ -1272,7 +1307,7 @@ impl ExpertCache {
         let io = IoCoordinator::new(&bin_path, meta.stride_bytes, io_threads());
         let pool_gib = (slots * meta.expert_bytes) as f64 / (1u64 << 30) as f64;
         eprintln!(
-            "[ds41-excache] rank{rank}/{world}: allocating {slots}/{total_experts} slots ({:.1}% of routed experts, {:.2} GiB, {:.2} MiB/expert, fmt={}, io={}, prefetch={}, coact={}, l2={})",
+            "[ds41-excache] rank{rank}/{world}: allocating {slots}/{total_experts} slots ({:.1}% of routed experts, {:.2} GiB, {:.2} MiB/expert, fmt={}, io={}, prefetch={}, coact={}, l2={}, l0={}, scan_resist={})",
             100.0 * slots as f64 / total_experts as f64,
             pool_gib,
             meta.expert_bytes as f64 / (1u64 << 20) as f64,
@@ -1280,7 +1315,9 @@ impl ExpertCache {
             io.backend_label(),
             if prefetch_on() { "on" } else { "off" },
             if coact_on() { "on" } else { "off" },
-            if prefetch_l2_on() { "on" } else { "off" },
+            if prefetch_l2_on() { "on" } else if prefetch_l2_idle_on() { "idle" } else { "off" },
+            if prefetch_l0_on() { "on" } else { "off" },
+            if scan_resist_on() { "on" } else { "off" },
         );
 
         let s64 = slots as i64;
@@ -1362,6 +1399,7 @@ impl ExpertCache {
             clock: 1,
             pin_gen: 1,
             evict_cursor: 0,
+            prob_cursor: if scan_resist_on() { slots.saturating_sub(probation_slots()).max(slots / 2) } else { 0 },
             decay_lut,
             desc_ring,
             desc_events,
@@ -1386,16 +1424,23 @@ impl ExpertCache {
             },
         };
 
+        let main_slots = if scan_resist_on() {
+            slots.saturating_sub(probation_slots()).max(slots / 2)
+        } else {
+            slots
+        };
         let hot_path = Some(dir.join("hot_experts.bin"));
         let cache = Self {
             meta,
             slots,
+            main_slots,
             dev,
             pool,
             slot_devs,
             slot_devs_aux,
             inner: Mutex::new(inner),
             hot_path,
+            l0_table: std::sync::OnceLock::new(),
         };
 
         // Pre-warm cache at full pipelined O_DIRECT NVMe speed (~7-8s): uses persisted hot-expert list if both ranks agree!
@@ -1599,7 +1644,7 @@ impl ExpertCache {
         super::kern::h2d(self.slot_devs[layer].data_ptr(), dst);
     }
 
-    fn alloc_or_evict_slot(g: &mut CacheInner, slots: usize, n_experts: usize) -> usize {
+    fn alloc_or_evict_slot(g: &mut CacheInner, main_slots: usize, n_experts: usize) -> usize {
         if let Some(s) = g.free_slots.pop() {
             return s as usize;
         }
@@ -1609,9 +1654,9 @@ impl ExpertCache {
         let mut best_score = f32::MAX;
         let mut best_stamp = u64::MAX;
         let mut scanned = 0usize;
-        let mut idx = g.evict_cursor;
+        let mut idx = g.evict_cursor % main_slots;
         let mut steps = 0usize;
-        while scanned < EVICT_WINDOW && steps < slots {
+        while scanned < EVICT_WINDOW && steps < main_slots {
             if g.pin_stamp[idx] != pin {
                 let age = clock.saturating_sub(g.slot_stamp[idx]).min((DECAY_LUT_LEN - 1) as u64) as usize;
                 let eff = g.slot_score[idx] * g.decay_lut[age];
@@ -1623,13 +1668,13 @@ impl ExpertCache {
                 scanned += 1;
             }
             idx += 1;
-            if idx >= slots {
+            if idx >= main_slots {
                 idx = 0;
             }
             steps += 1;
         }
         g.evict_cursor = idx;
-        assert!(best_slot < slots, "all {slots} expert cache slots are pinned");
+        assert!(best_slot < main_slots, "all {main_slots} main expert cache slots are pinned");
         let old_key = g.key_of_slot[best_slot];
         if old_key >= 0 {
             let ok = old_key as usize;
@@ -1637,6 +1682,111 @@ impl ExpertCache {
             g.slot_shadow[ok / n_experts][ok % n_experts] = -1;
         }
         best_slot
+    }
+
+    /// Scan-resistant probation allocator for prefill cold misses: cycles strictly inside `[main_slots .. slots)`
+    /// via FIFO round-robin so single-touch prefill scans never evict hot decode experts from `[0 .. main_slots)`.
+    /// Safely falls back to `alloc_or_evict_slot` only if every probation slot is pinned in the current layer.
+    fn alloc_or_evict_probation(g: &mut CacheInner, main_slots: usize, slots: usize, n_experts: usize) -> usize {
+        if main_slots >= slots {
+            return Self::alloc_or_evict_slot(g, slots, n_experts);
+        }
+        if let Some(s) = g.free_slots.pop() {
+            return s as usize;
+        }
+        let prob_len = slots - main_slots;
+        let pin = g.pin_gen;
+        let mut idx = if g.prob_cursor >= main_slots && g.prob_cursor < slots {
+            g.prob_cursor
+        } else {
+            main_slots
+        };
+        let mut chosen = usize::MAX;
+        for _ in 0..prob_len {
+            if g.pin_stamp[idx] != pin {
+                chosen = idx;
+                idx += 1;
+                if idx >= slots {
+                    idx = main_slots;
+                }
+                break;
+            }
+            idx += 1;
+            if idx >= slots {
+                idx = main_slots;
+            }
+        }
+        g.prob_cursor = idx;
+        if chosen >= slots {
+            return Self::alloc_or_evict_slot(g, main_slots, n_experts);
+        }
+        let old_key = g.key_of_slot[chosen];
+        if old_key >= 0 {
+            let ok = old_key as usize;
+            g.slot_of_key[ok] = -1;
+            g.slot_shadow[ok / n_experts][ok % n_experts] = -1;
+        }
+        chosen
+    }
+
+    /// Install the precomputed Layer-0 token_id -> (top6 experts, u8 quantized weights) table.
+    pub fn set_l0_table(&self, table: Vec<([u16; 6], [u8; 6])>) {
+        let _ = self.l0_table.set(table);
+    }
+
+    /// Zero-GPU-overhead Layer-0 prefetch driven directly by input token IDs before embed + Engram + L0 Attn run.
+    pub fn prefetch_layer0_tokens(&self, toks: &[i64]) {
+        if !prefetch_l0_on() || toks.is_empty() {
+            return;
+        }
+        let Some(tab) = self.l0_table.get() else {
+            return;
+        };
+        let ne = self.meta.n_experts;
+        let rows = toks.len() as i64;
+        let max_k = max_prefetch_experts(rows);
+        if max_k == 0 {
+            return;
+        }
+        let min_w = prefetch_min_w();
+        let mut scores = [0.0f32; 384];
+        let mut cands: Vec<usize> = Vec::with_capacity(32);
+        let mut g = self.inner.lock().unwrap();
+        for &tid in toks {
+            if tid < 0 || (tid as usize) >= tab.len() {
+                continue;
+            }
+            let (es, ws) = tab[tid as usize];
+            for j in 0..6 {
+                let eu = es[j] as usize;
+                if eu >= ne || g.slot_of_key[eu] >= 0 {
+                    continue;
+                }
+                let w = ws[j] as f32 / 255.0;
+                if scores[eu] == 0.0 {
+                    cands.push(eu);
+                }
+                scores[eu] += w;
+            }
+        }
+        if cands.is_empty() {
+            return;
+        }
+        cands.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
+        let mut keys = Vec::with_capacity(max_k);
+        for eu in cands {
+            if scores[eu] < min_w {
+                break;
+            }
+            keys.push(eu); // layer 0 -> key == expert id
+            if keys.len() >= max_k {
+                break;
+            }
+        }
+        if !keys.is_empty() {
+            let n = g.io.enqueue_prefetch(&keys, false);
+            g.stats.prefetch_issued += n as u64;
+        }
     }
 
     /// Issue low-priority background prefetch for predicted experts of `next_layer` (typically `layer + 1`).
@@ -1830,7 +1980,7 @@ impl ExpertCache {
         }
 
         // Settle in-flight prefetches for this layer (preserve L+1 prefetches if L+2 lookahead is enabled!)
-        let keep_future = (prefetch_l2_on() && layer + 1 < self.meta.n_layers).then_some((layer + 1, ne));
+        let keep_future = ((prefetch_l2_on() || prefetch_l2_idle_on()) && layer + 1 < self.meta.n_layers).then_some((layer + 1, ne));
         let (mut ready, promoted, canceled, abandoned, dropped) = g.io.settle_for_demand(&misses, keep_future);
         g.stats.prefetch_landed_hits += ready.len() as u64;
         g.stats.prefetch_promoted += promoted as u64;
@@ -1851,7 +2001,7 @@ impl ExpertCache {
                 let mut copies = Vec::with_capacity(ready.len());
                 let mut bufs = Vec::with_capacity(ready.len());
                 for (k, buf_id) in ready.drain(..) {
-                    let slot = Self::alloc_or_evict_slot(g, self.slots, ne);
+                    let slot = Self::alloc_or_evict_slot(g, self.main_slots, ne);
                     g.slot_of_key[k] = slot as i32;
                     g.key_of_slot[slot] = k as i32;
                     g.slot_score[slot] = 1.0;
@@ -1929,6 +2079,13 @@ impl ExpertCache {
                         pkeys.extend(p2);
                     }
                 }
+            } else if prefetch_l2_idle_on() && pkeys.is_empty() {
+                if let Some((nl2, pred2, wts2, rows2)) = next2_pred {
+                    if nl2 < self.meta.n_layers && !pred2.is_empty() {
+                        let p2 = self.select_prefetch_keys_locked(&g, nl2, pred2, wts2, rows2, Some(2.min(lim)), 0.22, None);
+                        pkeys.extend(p2);
+                    }
+                }
             }
         }
         if !pkeys.is_empty() {
@@ -1976,8 +2133,11 @@ impl ExpertCache {
         }
         uniq.sort_unstable();
 
+        let scan_resist = scan_resist_on();
         let mut g = self.inner.lock().unwrap();
-        g.clock += 1;
+        if !scan_resist {
+            g.clock += 1;
+        }
         g.pin_gen += 1;
         let clock = g.clock;
         let pin = g.pin_gen;
@@ -1992,9 +2152,11 @@ impl ExpertCache {
             let s = g.slot_of_key[k];
             if s >= 0 {
                 let su = s as usize;
-                let age = clock.saturating_sub(g.slot_stamp[su]).min((DECAY_LUT_LEN - 1) as u64) as usize;
-                g.slot_score[su] = g.slot_score[su] * g.decay_lut[age] + 1.0;
-                g.slot_stamp[su] = clock;
+                if !scan_resist {
+                    let age = clock.saturating_sub(g.slot_stamp[su]).min((DECAY_LUT_LEN - 1) as u64) as usize;
+                    g.slot_score[su] = g.slot_score[su] * g.decay_lut[age] + 1.0;
+                    g.slot_stamp[su] = clock;
+                }
                 g.pin_stamp[su] = pin;
                 g.stats.cache_hits += 1;
                 hot_count += 1;
@@ -2020,7 +2182,7 @@ impl ExpertCache {
             let mut copies = Vec::with_capacity(ready.len());
             let mut bufs = Vec::with_capacity(ready.len());
             for (k, buf_id) in ready.drain(..) {
-                let slot = Self::alloc_or_evict_slot(&mut g, self.slots, ne);
+                let slot = Self::alloc_or_evict_probation(&mut g, self.main_slots, self.slots, ne);
                 g.slot_of_key[k] = slot as i32;
                 g.key_of_slot[slot] = k as i32;
                 g.slot_score[slot] = 1.0;
@@ -2064,7 +2226,7 @@ impl ExpertCache {
                         let mut copies = Vec::with_capacity(ready.len());
                         let mut bufs = Vec::with_capacity(ready.len());
                         for (k, buf_id) in ready.drain(..) {
-                            let slot = Self::alloc_or_evict_slot(&mut g, self.slots, ne);
+                            let slot = Self::alloc_or_evict_probation(&mut g, self.main_slots, self.slots, ne);
                             g.slot_of_key[k] = slot as i32;
                             g.key_of_slot[slot] = k as i32;
                             g.slot_score[slot] = 1.0;
@@ -2132,7 +2294,7 @@ impl ExpertCache {
             let mut copies = Vec::with_capacity(ready.len());
             let mut bufs = Vec::with_capacity(ready.len());
             for (k, buf_id) in ready.drain(..) {
-                let slot = Self::alloc_or_evict_slot(g, self.slots, ne);
+                let slot = Self::alloc_or_evict_probation(g, self.main_slots, self.slots, ne);
                 g.slot_of_key[k] = slot as i32;
                 g.key_of_slot[slot] = k as i32;
                 g.slot_score[slot] = 1.0;
@@ -2257,7 +2419,7 @@ impl ExpertCache {
             }
         }
 
-        let keep_future = (prefetch_l2_on() && layer + 1 < self.meta.n_layers).then_some((layer + 1, ne));
+        let keep_future = ((prefetch_l2_on() || prefetch_l2_idle_on()) && layer + 1 < self.meta.n_layers).then_some((layer + 1, ne));
         let (mut ready, promoted, canceled, abandoned, dropped) = g.io.settle_for_demand(&misses, keep_future);
         g.stats.prefetch_landed_hits += ready.len() as u64;
         g.stats.prefetch_promoted += promoted as u64;
@@ -2275,7 +2437,7 @@ impl ExpertCache {
             let mut copies = Vec::with_capacity(ready.len());
             let mut bufs = Vec::with_capacity(ready.len());
             for (k, buf_id) in ready.drain(..) {
-                let slot = Self::alloc_or_evict_slot(&mut g, self.slots, ne);
+                let slot = Self::alloc_or_evict_slot(&mut g, self.main_slots, ne);
                 g.slot_of_key[k] = slot as i32;
                 g.key_of_slot[slot] = k as i32;
                 g.slot_score[slot] = 1.0;
@@ -2302,7 +2464,7 @@ impl ExpertCache {
                     let mut copies = Vec::with_capacity(ready.len());
                     let mut bufs = Vec::with_capacity(ready.len());
                     for (k, buf_id) in ready.drain(..) {
-                        let slot = Self::alloc_or_evict_slot(&mut g, self.slots, ne);
+                        let slot = Self::alloc_or_evict_slot(&mut g, self.main_slots, ne);
                         g.slot_of_key[k] = slot as i32;
                         g.key_of_slot[slot] = k as i32;
                         g.slot_score[slot] = 1.0;
@@ -2333,6 +2495,12 @@ impl ExpertCache {
                         if nl2 < self.meta.n_layers && !pred2.is_empty() {
                             let spare = lim - pkeys.len();
                             pkeys.extend(self.select_prefetch_keys_locked(&g, nl2, pred2, wts2, rows2, Some(spare), 0.12, None));
+                        }
+                    }
+                } else if prefetch_l2_idle_on() && pkeys.is_empty() {
+                    if let Some((nl2, pred2, wts2, rows2)) = next2_pred {
+                        if nl2 < self.meta.n_layers && !pred2.is_empty() {
+                            pkeys.extend(self.select_prefetch_keys_locked(&g, nl2, pred2, wts2, rows2, Some(2.min(lim)), 0.22, None));
                         }
                     }
                 }
@@ -2391,7 +2559,7 @@ impl ExpertCache {
             let mut copies = Vec::with_capacity(ready.len());
             let mut bufs = Vec::with_capacity(ready.len());
             for (k, buf_id) in ready.drain(..) {
-                let slot = Self::alloc_or_evict_slot(g, self.slots, ne);
+                let slot = Self::alloc_or_evict_slot(g, self.main_slots, ne);
                 g.slot_of_key[k] = slot as i32;
                 g.key_of_slot[slot] = k as i32;
                 g.slot_score[slot] = 1.0;
@@ -2448,6 +2616,12 @@ impl ExpertCache {
                     if nl2 < self.meta.n_layers && !pred2.is_empty() {
                         let spare = lim - pkeys.len();
                         pkeys.extend(self.select_prefetch_keys_locked(&g, nl2, pred2, wts2, rows2, Some(spare), 0.12, None));
+                    }
+                }
+            } else if prefetch_l2_idle_on() && pkeys.is_empty() {
+                if let Some((nl2, pred2, wts2, rows2)) = next2_pred {
+                    if nl2 < self.meta.n_layers && !pred2.is_empty() {
+                        pkeys.extend(self.select_prefetch_keys_locked(&g, nl2, pred2, wts2, rows2, Some(2.min(lim)), 0.22, None));
                     }
                 }
             }

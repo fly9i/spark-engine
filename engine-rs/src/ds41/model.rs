@@ -483,6 +483,14 @@ pub struct Engram { wkv: Fp8W, row0: i64, qk: Tensor, full: Fp8W }
 pub struct Hc { pub(super) attn_fn: Tensor, pub(super) attn_base: Tensor, pub(super) attn_scale: Tensor, pub(super) ffn_fn: Tensor, pub(super) ffn_base: Tensor, pub(super) ffn_scale: Tensor }
 pub struct Layer { pub id: usize, pub(super) attn_norm: Tensor, pub(super) ffn_norm: Tensor, pub(super) hc: Hc, pub(super) attn: Attn, pub(super) moe: Moe, pub(super) engram: Option<Engram> }
 
+pub struct PredMlp {
+    pub(super) w1: Tensor, // [H, dim] BF16
+    pub(super) b1: Tensor, // [H] Float
+    pub(super) w2: Tensor, // [n_experts, H] BF16
+    pub(super) b2: Tensor, // [n_experts] Float
+    pub(super) alpha: f64, // pretrained router skip weight
+}
+
 pub struct Model {
     pub c: Cfg,
     pub sp: Split,
@@ -522,6 +530,8 @@ pub struct Model {
     pub(super) mtp_chain2_graphs: std::cell::RefCell<HashMap<usize, super::spec::MtpGraph>>,
     /// Global GPU expert cache + O_DIRECT NVMe streaming coordinator (`DS41_EXPERT_CACHE=1`).
     pub expert_cache: Option<super::expert_cache::ExpertCache>,
+    /// Optional offline-trained cross-layer MLP expert predictors (`DS41_EXPERT_PREDICTOR=<dir>`).
+    pub pred_mlps: Vec<Option<PredMlp>>,
 }
 
 // Decode of one token for each of B sequences as CUDA graphs (one set per B): per layer S1 (Engram mix, mHC mix/pre, norm, Q / window KV projections) and
@@ -781,12 +791,80 @@ impl Model {
             h
         });
         let expert_cache = use_cache.then(|| super::expert_cache::ExpertCache::open(ckpt, rank, world, dev));
-        (Model { c, sp, ck, tables, dev, embed, head, norm, layers, hash, fp4, graph: std::cell::RefCell::new(HashMap::new()), graph_clock: std::cell::Cell::new(0), mtp, head8, head4,
+        let pred_mlps = if use_cache {
+            if let Ok(pdir) = std::env::var("DS41_EXPERT_PREDICTOR") {
+                if !pdir.is_empty() && Path::new(&pdir).exists() {
+                    let pck = Checkpoint::open(Path::new(&pdir), dev);
+                    let mut v = Vec::with_capacity(layers.len());
+                    let mut loaded = 0usize;
+                    for i in 0..layers.len() {
+                        let k1 = format!("l{i}.w1");
+                        if pck.tensors.contains_key(&k1) {
+                            let w1 = pck.get(&k1, Kind::BFloat16).contiguous();
+                            let b1 = pck.get(&format!("l{i}.b1"), Kind::Float).contiguous();
+                            let w2 = pck.get(&format!("l{i}.w2"), Kind::BFloat16).contiguous();
+                            let b2 = pck.get(&format!("l{i}.b2"), Kind::Float).contiguous();
+                            let alpha = if pck.tensors.contains_key(&format!("l{i}.alpha")) {
+                                f64::try_from(pck.get(&format!("l{i}.alpha"), Kind::Float).to_device(Device::Cpu).view(-1).get(0)).unwrap_or(1.0)
+                            } else {
+                                1.0
+                            };
+                            v.push(Some(PredMlp { w1, b1, w2, b2, alpha }));
+                            loaded += 1;
+                        } else {
+                            v.push(None);
+                        }
+                    }
+                    eprintln!("[ds41-excache] rank{rank}: loaded {loaded}/{} cross-layer MLP predictors from {pdir}", layers.len());
+                    v
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let model = Model { c, sp, ck, tables, dev, embed, head, norm, layers, hash, fp4, graph: std::cell::RefCell::new(HashMap::new()), graph_clock: std::cell::Cell::new(0), mtp, head8, head4,
                 head_c6, head_ws: std::cell::RefCell::new(None),
                 last_hidden: std::cell::RefCell::new(None), draft_debug: std::cell::RefCell::new(None), draft_q: std::cell::RefCell::new(None),
                 mtp_graphs: std::cell::RefCell::new(HashMap::new()),
                 mtp_chain2_graphs: std::cell::RefCell::new(HashMap::new()),
-                expert_cache }, side_out)
+                expert_cache, pred_mlps };
+        if let (Some(cache), true) = (&model.expert_cache, super::expert_cache::prefetch_l0_on() && !model.layers.is_empty()) {
+            let t_l0 = std::time::Instant::now();
+            let vocab = model.c.vocab as usize;
+            let k = model.c.n_active as usize;
+            let v0 = model.sp.v0 as usize;
+            let v1 = model.sp.v1 as usize;
+            let l0_ids = Tensor::zeros([vocab as i64, k as i64], (Kind::Float, dev));
+            let l0_wts = Tensor::zeros([vocab as i64, k as i64], (Kind::Float, dev));
+            let chunk = 4096usize;
+            let l0 = &model.layers[0];
+            for off in (0..(v1 - v0)).step_by(chunk) {
+                let n = chunk.min(v1 - v0 - off) as i64;
+                let em = model.embed.narrow(0, off as i64, n);
+                let x0 = rmsn(&em, &l0.ffn_norm, model.c.norm_eps);
+                let (top, wts) = model.moe_route(&l0.moe, &x0);
+                let _ = l0_ids.narrow(0, (v0 + off) as i64, n).copy_(&top.to_kind(Kind::Float));
+                let _ = l0_wts.narrow(0, (v0 + off) as i64, n).copy_(&wts.to_kind(Kind::Float));
+            }
+            crate::tp::allreduce(&l0_ids);
+            crate::tp::allreduce(&l0_wts);
+            let ids_cpu: Vec<f32> = Vec::<f32>::try_from(l0_ids.to_device(Device::Cpu).view(-1)).unwrap();
+            let wts_cpu: Vec<f32> = Vec::<f32>::try_from(l0_wts.to_device(Device::Cpu).view(-1)).unwrap();
+            let mut tab = vec![([0u16; 6], [0u8; 6]); vocab];
+            for t in 0..vocab {
+                for j in 0..k.min(6) {
+                    tab[t].0[j] = ids_cpu[t * k + j].round().clamp(0.0, 65535.0) as u16;
+                    tab[t].1[j] = (wts_cpu[t * k + j] * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            cache.set_l0_table(tab);
+            eprintln!("[ds41-excache] rank{rank}: built L0 token prefetch table ({vocab} toks) in {:.0}ms", t_l0.elapsed().as_secs_f64() * 1e3);
+        }
+        (model, side_out)
     }
 
     /// The fused kernel's tile layout of the routed experts (the checkpoint layout dropped).
@@ -1521,6 +1599,7 @@ impl Model {
         let starts: Vec<i64> = seqs.iter().zip(&key).map(|(s, &n)| { assert!(s.pos + n as i64 <= s.cap, "sequence capacity {} exceeded", s.cap); s.pos }).collect();
         let hashes: Vec<Vec<Vec<i64>>> = seqs.iter_mut().zip(ids).map(|(s, r)| self.push_hashes(s, r)).collect();
         let flat: Vec<i64> = ids.iter().flatten().copied().collect();
+        if let Some(cache) = &self.expert_cache { cache.prefetch_layer0_tokens(&flat); }
         let e = self.embed(&super::kern::upload_i64(&flat, dev));                  // [R, dim]
         let engram_layers: Vec<usize> = self.hash.as_ref().map_or(vec![], |h| h.layer_ids.iter().copied().filter(|l| self.layers.iter().any(|x| x.id == *l)).collect());
         // the engram rows of every engram layer gathered (host) on background threads from here on, so the reads overlap
@@ -1647,7 +1726,7 @@ impl Model {
                 let n_idx = (cg.total_rows * cg.topk) as usize;
                 let pf_s1 = super::expert_cache::prefetch_s1_on();
                 let pf_s2 = super::expert_cache::prefetch_s2_on();
-                let pf_l2 = super::expert_cache::prefetch_l2_on();
+                let pf_l2 = super::expert_cache::prefetch_l2_on() || super::expert_cache::prefetch_l2_idle_on();
                 let cur = cg.mg_calls.get() % 2;
                 if let Some(fence) = &cg.mg_fence { fence[cur].sync(); }
                 for (i, layer) in self.layers.iter().enumerate() {
@@ -1852,7 +1931,7 @@ impl Model {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let pf_s1 = super::expert_cache::prefetch_s1_on();
         let pf_s2 = super::expert_cache::prefetch_s2_on();
-        let pf_l2 = super::expert_cache::prefetch_l2_on();
+        let pf_l2 = super::expert_cache::prefetch_l2_on() || super::expert_cache::prefetch_l2_idle_on();
         let use_cmg = mid_graph_on() && cache_mid_graph_on() && !pf_s2 && self.expert_cache.is_some()
             && total <= mid_graph_max() && attn_fused() && attn_multi_on() && ops_fused() && !parity() && graph_on();
         let mb = if use_cmg { super::kern::attn_multi_bytes() } else { 0 };
@@ -1915,8 +1994,12 @@ impl Model {
                 let wts = wts.to_kind(Kind::Float).contiguous();
                 super::kern::d2h(&mut idx_h.bytes()[..n_idx * 8], top.data_ptr());
                 if pf_s1 && i + 1 < self.layers.len() {
-                    let x2_next = rmsn(&h2_pre, &self.layers[i + 1].ffn_norm, c.norm_eps);
-                    let (ptop, pwts) = self.moe_route(&self.layers[i + 1].moe, &x2_next);
+                    let (ptop, pwts) = if let Some(mlp) = self.pred_mlps.get(i).and_then(|o| o.as_ref()) {
+                        self.pred_mlp_route(mlp, &x2, &self.layers[i + 1].moe)
+                    } else {
+                        let x2_next = rmsn(&h2_pre, &self.layers[i + 1].ffn_norm, c.norm_eps);
+                        self.moe_route(&self.layers[i + 1].moe, &x2_next)
+                    };
                     let ptop = ptop.to_kind(Kind::Int64).contiguous();
                     let pwts = pwts.to_kind(Kind::Float).contiguous();
                     super::kern::d2h(&mut pred_h.bytes()[..n_idx * 8], ptop.data_ptr());
@@ -2042,9 +2125,13 @@ impl Model {
                 let wts = wts.to_kind(Kind::Float).contiguous();
                 super::kern::d2h(&mut idx_h.bytes()[..n_idx * 8], top.data_ptr());
                 if pf_s1 && i + 1 < self.layers.len() {
-                    // Use next layer's exact ffn_norm so channel scaling matches router[i+1]!
-                    let x2_next = rmsn(&h2_pre, &self.layers[i + 1].ffn_norm, c.norm_eps);
-                    let (ptop, pwts) = self.moe_route(&self.layers[i + 1].moe, &x2_next);
+                    let (ptop, pwts) = if let Some(mlp) = self.pred_mlps.get(i).and_then(|o| o.as_ref()) {
+                        self.pred_mlp_route(mlp, &x2, &self.layers[i + 1].moe)
+                    } else {
+                        // Use next layer's exact ffn_norm so channel scaling matches router[i+1]!
+                        let x2_next = rmsn(&h2_pre, &self.layers[i + 1].ffn_norm, c.norm_eps);
+                        self.moe_route(&self.layers[i + 1].moe, &x2_next)
+                    };
                     let ptop = ptop.to_kind(Kind::Int64).contiguous();
                     let pwts = pwts.to_kind(Kind::Float).contiguous();
                     super::kern::d2h(&mut pred_h.bytes()[..n_idx * 8], ptop.data_ptr());
@@ -2238,6 +2325,7 @@ impl Model {
             if t.is_chain() { self.push_hashes(s, &t.ids) } else { self.hashes_tree(s, t) }
         }).collect();
         let flat: Vec<i64> = trees.iter().flat_map(|t| t.ids.iter().copied()).collect();
+        if let Some(cache) = &self.expert_cache { cache.prefetch_layer0_tokens(&flat); }
         let e = self.embed(&super::kern::upload_i64(&flat, dev));
         let engram_layers: Vec<usize> = self.hash.as_ref().map_or(vec![], |h| h.layer_ids.iter().copied().filter(|l| self.layers.iter().any(|x| x.id == *l)).collect());
         static EA_TREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2344,7 +2432,7 @@ impl Model {
                     let n_idx = (cg.total_rows * cg.topk) as usize;
                     let pf_s1 = super::expert_cache::prefetch_s1_on();
                     let pf_s2 = super::expert_cache::prefetch_s2_on();
-                    let pf_l2 = super::expert_cache::prefetch_l2_on();
+                    let pf_l2 = super::expert_cache::prefetch_l2_on() || super::expert_cache::prefetch_l2_idle_on();
                     let cur = cg.mg_calls.get() % 2;
                     if let Some(fence) = &cg.mg_fence { fence[cur].sync(); }
                     for (i, layer) in self.layers.iter().enumerate() {
@@ -4213,6 +4301,24 @@ impl Model {
     }
 
     /// The routing of the rows x (top-k experts, weights).
+    /// CUDA-graph-safe pretrained-router skip-connection residual MLP predictor:
+    /// `logits_hat = alpha * next_gate(x2) + W2(SiLU(W1(x2) + b1)) + b2`, then exact `kern::route`!
+    fn pred_mlp_route(&self, mlp: &PredMlp, x2: &Tensor, next_moe: &Moe) -> (Tensor, Tensor) {
+        let base_logits = super::kern::bf16_gemv(x2, &next_moe.gate);
+        let h = (super::kern::bf16_gemv(x2, &mlp.w1) + &mlp.b1).silu().to_kind(Kind::BFloat16);
+        let delta = super::kern::bf16_gemv(&h, &mlp.w2) + &mlp.b2;
+        let logits = base_logits * mlp.alpha + delta;
+        if ops_fused() {
+            super::kern::route(&logits, &next_moe.bias, next_moe.topk, self.c.route_scale)
+        } else {
+            let scores = logits.softplus().sqrt();
+            let (_, top) = (&scores + next_moe.bias.unsqueeze(0)).topk(next_moe.topk, -1, true, true);
+            let mut wts = scores.gather(1, &top, false);
+            if next_moe.topk > 1 { wts = &wts / (wts.sum_dim_intlist([-1].as_slice(), true, Kind::Float) + 1e-20); }
+            (top, wts * self.c.route_scale)
+        }
+    }
+
     fn moe_route(&self, m: &Moe, x: &Tensor) -> (Tensor, Tensor) {
         let c = &self.c;
         let t = x.size()[0];
@@ -4310,6 +4416,41 @@ impl Model {
         let ex = &m.experts;
         if let (Some(cache), Some(lid)) = (&self.expert_cache, m.layer_id) {
             let (top, wts) = prof("moe.route", route);
+            // Optional rank-0 trace dump for offline cross-layer MLP predictor training (`DS41_EXPERT_TRACE_DUMP=<path>`)
+            if self.sp.rank == 0 {
+                if let Ok(tpath) = std::env::var("DS41_EXPERT_TRACE_DUMP") {
+                    if !tpath.is_empty() && t > 1 {
+                        use std::io::Write;
+                        static DUMP_TOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                        let cap: usize = std::env::var("DS41_EXPERT_TRACE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(6000);
+                        let cur = DUMP_TOK.load(std::sync::atomic::Ordering::Relaxed);
+                        if cur < cap * self.layers.len() {
+                            let take = (t as usize).min(1024);
+                            let x_cpu = x.narrow(0, 0, take as i64).to_kind(Kind::BFloat16).to_device(Device::Cpu).contiguous();
+                            let top_cpu: Vec<i64> = Vec::<i64>::try_from(top.narrow(0, 0, take as i64).to_device(Device::Cpu).view(-1)).unwrap();
+                            let wts_cpu: Vec<f32> = Vec::<f32>::try_from(wts.narrow(0, 0, take as i64).to_device(Device::Cpu).view(-1)).unwrap();
+                            let s1_cpu: Vec<i64> = if lid + 1 < self.layers.len() {
+                                let (pt, _) = self.moe_route(&self.layers[lid + 1].moe, &x.narrow(0, 0, take as i64));
+                                Vec::<i64>::try_from(pt.to_device(Device::Cpu).view(-1)).unwrap()
+                            } else {
+                                vec![0i64; take * self.c.n_active as usize]
+                            };
+                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&tpath) {
+                                let hdr: [u32; 4] = [lid as u32, take as u32, self.c.dim as u32, self.c.n_active as u32];
+                                let _ = f.write_all(unsafe { std::slice::from_raw_parts(hdr.as_ptr() as *const u8, 16) });
+                                let xb = unsafe { std::slice::from_raw_parts(x_cpu.data_ptr() as *const u8, take * self.c.dim as usize * 2) };
+                                let _ = f.write_all(xb);
+                                let top16: Vec<u16> = top_cpu.iter().map(|&v| v as u16).collect();
+                                let _ = f.write_all(unsafe { std::slice::from_raw_parts(top16.as_ptr() as *const u8, top16.len() * 2) });
+                                let _ = f.write_all(unsafe { std::slice::from_raw_parts(wts_cpu.as_ptr() as *const u8, wts_cpu.len() * 4) });
+                                let s1_16: Vec<u16> = s1_cpu.iter().map(|&v| v as u16).collect();
+                                let _ = f.write_all(unsafe { std::slice::from_raw_parts(s1_16.as_ptr() as *const u8, s1_16.len() * 2) });
+                                DUMP_TOK.fetch_add(take, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
             let pred_opt = (lid + 1 < self.layers.len() && t <= 32 && super::expert_cache::prefetch_s1_on())
                 .then(|| self.moe_route(&self.layers[lid + 1].moe, x));
             let ys = prof("moe.shared", || self.moe_shared(m, x));
