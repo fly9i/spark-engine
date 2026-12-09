@@ -1,3 +1,23 @@
+spark-engine v0.3.21 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
+
+Changes since v0.3.20: **DeepSeek-V4.1-Flash TP2 mixed-workload cache protection & Layer-0 prefetch** (100% lossless, zero external dependencies, on by default for TP2), plus an optional offline-trained cross-layer skip-MLP predictor and NVMe prefix-cache identity hygiene. TP3, Qwen, and GLM paths remain unchanged with zero regression.
+
+### DeepSeek-V4.1-Flash TP2 cache & prefetch improvements
+
+- **Scan-resistant 256-slot prefill probation ring (`DS41_EXPERT_SCAN_RESIST=1`, default on in TP2)**:
+  - Isolates single-touch prefill cold misses inside a dedicated 256-slot FIFO probation ring and skips decode clock/score aging during prefill, preventing long prefills (`4K–16K+`) from evicting hot decode experts.
+  - **Measured (2× DGX Spark, 1M KV + Vision + DSpark)**: eliminates post-prefill decode regression (`prose c1` after `4K/8K/16K` prefill: `38.5 → 42.7 tok/s`, **+10.9%**, TTFT `597 → 370 ms`, **−38%**; `structured c1`: `76.3 → 82.2 tok/s`), speeds up `4K / 8K / 16K` prefill (`1,782–1,795 / 2,397–2,747 / 2,454–2,608 tok/s`), and cuts mixed-workload SSD I/O wait by **−23.0%** (`26.00 s → 19.96–20.02 s` across 24k layer calls, ~5,900 fewer misses).
+- **Zero-GPU-overhead Layer-0 token-ID prefetch (`DS41_EXPERT_PREFETCH_L0=1`, default on in TP2)**:
+  - Precomputes a compact vocabulary → Layer-0 router table (`129,280` tokens, ~2.3 MiB host RAM) in ~190 ms at startup and dispatches Layer-0 cold expert prefetches from CPU token IDs before `embed + Engram + Layer-0 attention` run.
+  - Paired with `DS41_EXPERT_SCAN_RESIST=1`: clean `c1` reaches **`42.6 / 85.3 / 64.1 tok/s`** (`prose / structured / code`), clean `c2` **`63.1 / 145.3 / 75.1 tok/s`**.
+- **Optional cross-layer skip-MLP predictor (`DS41_EXPERT_PREDICTOR=<dir>`, off by default)**:
+  - Pretrained-router skip-connection residual MLP (`logits = α·gate_{L+1}(x_L) + MLP_128(x_L)`), CUDA-graph safe (`bf16_gemv`), preserving zero-shot cold-expert generalization (`+8.66 pp` held-out cold-miss recall, `−15.2%` abandoned prefetches, up to **`44.2 tok/s`** post-prefill `prose c1`).
+- **NVMe prefix-cache identity hygiene (`src/ds41/pcache.rs`)**:
+  - Excludes non-numeric expert-cache scheduling env vars (`DS41_EXPERT_*`, `DS41_TP`, `DS41_WORLD`; `world` remains explicitly in the identity) so tuning TP2 cache/prefetch options preserves reusable NVMe prefix caches.
+- **Verification**: `58/58` unit tests pass; TP2 `serve_test.py` **9/9 PASS** (`max context 1,048,576`); TP3 unchanged.
+
+---
+
 spark-engine v0.3.20 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
 
 Changes since v0.3.19: **Unified single-binary TP2 + TP3 support for DeepSeek-V4.1-Flash**, enabling full **2× DGX Spark (TP2)** serving with a lossless 2-bit `S2` cold-expert NVMe cache, Split-MoE prefill & multi-row DSpark verify, full **1,048,576-token (1M) in-RAM KV pool**, Vision encoder, and DSpark speculative decoding — switched purely by configuration (`DS41_WORLD=2|3` or `start.sh ds41-tp2` / `start.sh ds41`). TP3, Qwen, and GLM paths remain unchanged with zero regression.
