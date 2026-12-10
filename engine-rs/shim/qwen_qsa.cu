@@ -2017,7 +2017,7 @@ int qwen_qsa_attn_flb(const void* q, int R, const void* pos0, const void* sel, c
                       const void* gate, void* out, int tq, int tp, int kvt, cudaStream_t st)
 {
     const char* db32e = getenv("QWEN4_QSA_DB32");
-    const bool db32 = db32e && db32e[0] == '1';
+    const bool db32 = !(db32e && db32e[0] == '0');
     return qwen_dispatch([&](auto m) {
         using M = decltype(m);
         if constexpr (qqsa::Q<M>::GQ != 8) return -2;
@@ -2061,7 +2061,7 @@ int qwen_qsa_attn_flb_p(const void* q, int R, const void* pos0, const void* sel,
 {
     if (out_terms < 1 || out_terms > 2) return (int) cudaErrorInvalidValue;
     const char* db32e = getenv("QWEN4_QSA_DB32");
-    const bool db32 = db32e && db32e[0] == '1';
+    const bool db32 = !(db32e && db32e[0] == '0');
     return qwen_dispatch([&](auto m) {
         using M = decltype(m);
         if constexpr (qqsa::Q<M>::GQ != 8) return -2;

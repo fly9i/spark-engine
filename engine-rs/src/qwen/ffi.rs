@@ -553,7 +553,15 @@ pub fn bf16_split(x: &Tensor, m: i64, k: i64, terms: i32, planes: &Tensor) {
 }
 /// y [M, N] fp32 = planes [terms, M, K] bf16 @ W^T (W [N, K] bf16).
 pub fn bf16_gemm_planes(planes: &Tensor, m: i64, k: i64, w: &Tensor, n: i64, y: &Tensor, terms: i32) {
-    extern "C" { fn spark_bf16_gemm_planes(planes: *const c_void, m: i32, k: i32, w: *const c_void, n: i32, y: *mut c_void, ldy: i64, terms: i32, st: St) -> i32; }
+    extern "C" {
+        fn spark_bf16_gemm_planes(planes: *const c_void, m: i32, k: i32, w: *const c_void, n: i32, y: *mut c_void, ldy: i64, terms: i32, st: St) -> i32;
+        fn rs_lt_bf16_f32(x: *const c_void, w: *const c_void, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
+    }
+    if terms == 1 && y.stride()[0] == n && std::env::var("QWEN4_BF16_LT").as_deref() != Ok("0") {
+        if unsafe { rs_lt_bf16_f32(p(planes), p(w), p(y) as *mut f32, m as i32, n as i32, k as i32) } == 0 {
+            return;
+        }
+    }
     ok(unsafe { spark_bf16_gemm_planes(p(planes), m as i32, k as i32, p(w), n as i32, p(y), y.stride()[0], terms, st()) }, "bf16_gemm_planes");
 }
 /// Prefill rows, BF16 HC: [x += post * y;] the bf16 planes [terms, R, 4 D] of the normed streams n and their scales [R * 4]
@@ -585,22 +593,42 @@ pub fn bf16_gemm_hcmix_planes(planes: &Tensor, r: i64, k: i64, up: &Tensor, d: i
 }
 /// Decode rows, BF16 HC (M5b): down GEMV on n [R, K] with qwen_hc_mid2 in its slice sum -> t [R, rk], post [R, 4] (bitwise GEMV + mid2).
 #[allow(clippy::too_many_arguments)]
-pub fn bf16_hc_down(n: &Tensor, r: i64, w: &Tensor, nrows: i64, k: i64, rk: i64, t: &Tensor, post: Option<&Tensor>, cnt: &Tensor) {
+pub fn bf16_hc_down(n: &Tensor, r: i64, w: &Tensor, c12: Option<&[Tensor; 6]>, nrows: i64, k: i64, rk: i64, t: &Tensor, post: Option<&Tensor>, cnt: &Tensor) {
     extern "C" {
         fn spark_bf16_hc_down_ws_bytes(m: i32, n: i32, k: i32) -> usize;
         fn spark_bf16_hc_down(n: *const c_void, ldn: i64, m: i32, w: *const c_void, nr: i32, k: i32, rk: i32, t: *mut c_void, post: *mut c_void,
                               cnt: *mut c_void, ws: *mut c_void, st: St) -> i32;
+        fn spark_bf16_hc_down_c12(n: *const c_void, ldn: i64, m: i32, m8: *const c_void, e4: *const c_void, eb: *const c_void,
+                                  ep: *const i32, ec: *const i32, ev: *const c_void, nr: i32, k: i32, rk: i32, t: *mut c_void, post: *mut c_void,
+                                  cnt: *mut c_void, ws: *mut c_void, st: St) -> i32;
     }
     let b = unsafe { spark_bf16_hc_down_ws_bytes(r as i32, nrows as i32, k as i32) } as i64;
     let ws = Tensor::empty([b], (tch::Kind::Uint8, tch::Device::Cuda(0)));
-    ok(unsafe { spark_bf16_hc_down(p(n), n.stride()[0], r as i32, p(w), nrows as i32, k as i32, rk as i32, p(t), opt(post), p(cnt), p(&ws), st()) },
-       "bf16_hc_down");
+    if let Some(c) = c12 {
+        ok(unsafe { spark_bf16_hc_down_c12(p(n), n.stride()[0], r as i32, p(&c[0]), p(&c[1]), p(&c[2]), p(&c[3]) as *const i32, p(&c[4]) as *const i32,
+                                           p(&c[5]), nrows as i32, k as i32, rk as i32, p(t), opt(post), p(cnt), p(&ws), st()) },
+           "bf16_hc_down_c12");
+    } else {
+        ok(unsafe { spark_bf16_hc_down(p(n), n.stride()[0], r as i32, p(w), nrows as i32, k as i32, rk as i32, p(t), opt(post), p(cnt), p(&ws), st()) },
+           "bf16_hc_down");
+    }
 }
-/// Decode rows, BF16 HC (M5b): up GEMV on t [R, K] fused with qwen_hc_mix2 (n [R, 4 D]) -> mixed [R, D] (bitwise GEMV + mix2).
-pub fn bf16_hc_upmix(t: &Tensor, r: i64, w: &Tensor, d: i64, k: i64, n: &Tensor, mixed: &Tensor) {
-    extern "C" { fn spark_bf16_hc_upmix(t: *const c_void, ldt: i64, m: i32, w: *const c_void, d: i32, k: i32, n: *const c_void, mixed: *mut c_void,
-                                        ldm: i64, st: St) -> i32; }
-    ok(unsafe { spark_bf16_hc_upmix(p(t), t.stride()[0], r as i32, p(w), d as i32, k as i32, p(n), p(mixed), mixed.stride()[0], st()) }, "bf16_hc_upmix");
+/// Decode rows, BF16 HC: up GEMV (BF16 or C12) on t [R, K] fused with qwen_hc_mix2 (n [R, 4 D]) -> mixed [R, D].
+pub fn bf16_hc_upmix(t: &Tensor, r: i64, w: &Tensor, c12: Option<&[Tensor; 6]>, d: i64, k: i64, n: &Tensor, mixed: &Tensor) {
+    extern "C" {
+        fn spark_bf16_hc_upmix(t: *const c_void, ldt: i64, m: i32, w: *const c_void, d: i32, k: i32, n: *const c_void, mixed: *mut c_void,
+                               ldm: i64, st: St) -> i32;
+        fn spark_bf16_hc_upmix_c12(t: *const c_void, ldt: i64, m: i32, m8: *const c_void, e4: *const c_void, eb: *const c_void,
+                                   ep: *const i32, ec: *const i32, ev: *const c_void, d: i32, k: i32, n: *const c_void, mixed: *mut c_void,
+                                   ldm: i64, st: St) -> i32;
+    }
+    if let Some(c) = c12 {
+        ok(unsafe { spark_bf16_hc_upmix_c12(p(t), t.stride()[0], r as i32, p(&c[0]), p(&c[1]), p(&c[2]), p(&c[3]) as *const i32, p(&c[4]) as *const i32,
+                                            p(&c[5]), d as i32, k as i32, p(n), p(mixed), mixed.stride()[0], st()) },
+           "bf16_hc_upmix_c12");
+    } else {
+        ok(unsafe { spark_bf16_hc_upmix(p(t), t.stride()[0], r as i32, p(w), d as i32, k as i32, p(n), p(mixed), mixed.stride()[0], st()) }, "bf16_hc_upmix");
+    }
 }
 /// Prefill rows, BF16 HC (M5b): [x += post * y;] the norm scales [R * 4] and the down GEMM on n = x * sc * w1 split into `terms`
 /// bf16 terms while staging (bitwise hc_norm_p + bf16_gemm_planes, no planes in memory).

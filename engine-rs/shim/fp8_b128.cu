@@ -308,6 +308,90 @@ __global__ __launch_bounds__(256) void down_kernel(const int64_t* __restrict__ t
     }
 }
 
+template <int MODE>
+__global__ __launch_bounds__(256) void up_kernel_s(const int64_t* __restrict__ tab, int E, const int* __restrict__ grp, int topk,
+                                                   const uint8_t* __restrict__ act, const float* __restrict__ sa, int H, int I,
+                                                   float* __restrict__ h)
+{
+    constexpr int KS = 4, NCH = 8;
+    __shared__ float red[2][KS][8][17];
+    const int u = blockIdx.x;
+    if (u >= grp[0]) return;
+    const int e = grp[1 + u], off = grp[1 + E + u], cnt = grp[1 + 2 * E + u];
+    const int* pl = grp + 1 + 3 * E + off;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int mat = warp / KS, ks = warp % KS, n0 = blockIdx.y * 16;
+    const uint8_t* W = (const uint8_t*) tab[mat * E + e];
+    const float* wsc = (const float*) tab[(3 + mat) * E + e] + (n0 / BLK) * (H / BLK);
+    const int64_t ldact = MODE == ACT_A8 ? H : 4 * H;
+    Cols<1> cl;
+    cols_of<1>(pl, cnt, 0, topk, g, t, cl);
+    float acc[1][4] = {{0.f, 0.f, 0.f, 0.f}};
+    uint4 wn[2][2];
+    load_w<2>(W, H, n0 + g, ks * NCH, t, wn);
+    #pragma unroll 1
+    for (int b = 0; b < NCH / 2; ++b)
+    {
+        uint4 wb[2][2] = {{wn[0][0], wn[0][1]}, {wn[1][0], wn[1][1]}};
+        if (b + 1 < NCH / 2) load_w<2>(W, H, n0 + g, ks * NCH + 2 * (b + 1), t, wn);
+        float blk_acc[1][4];
+        tile_mma<MODE, 1, 2>(wb, ks * NCH + 2 * b, wsc, act, ldact, H, sa, cl, t, blk_acc);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) acc[0][j] += blk_acc[0][j];
+    }
+    const int c0 = 2 * t;
+    red[mat][ks][c0][g] = acc[0][0]; red[mat][ks][c0 + 1][g] = acc[0][1];
+    red[mat][ks][c0][g + 8] = acc[0][2]; red[mat][ks][c0 + 1][g + 8] = acc[0][3];
+    __syncthreads();
+    if (threadIdx.x < 128)
+    {
+        const int col = threadIdx.x >> 4, row = threadIdx.x & 15;
+        if (col < cnt)
+        {
+            float gs = red[0][0][col][row], us = red[1][0][col][row];
+            #pragma unroll
+            for (int s = 1; s < KS; ++s) { gs += red[0][s][col][row]; us += red[1][s][col][row]; }
+            const float sl = gs / (1.0f + expf(-gs));
+            h[(int64_t) pl[col] * I + n0 + row] = sl * us;
+        }
+    }
+}
+
+template <int MODE>
+__global__ __launch_bounds__(256) void down_kernel_s(const int64_t* __restrict__ tab, int E, const int* __restrict__ grp,
+                                                     const uint8_t* __restrict__ act, const float* __restrict__ sa, int I, int H,
+                                                     float* __restrict__ y)
+{
+    constexpr int NCH = 8;
+    const int u = blockIdx.x;
+    if (u >= grp[0]) return;
+    const int e = grp[1 + u], off = grp[1 + E + u], cnt = grp[1 + 2 * E + u];
+    const int* pl = grp + 1 + 3 * E + off;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int n0 = blockIdx.y * 128 + warp * 16;
+    const uint8_t* W = (const uint8_t*) tab[2 * E + e];
+    const float* wsc = (const float*) tab[5 * E + e] + (n0 / BLK) * (I / BLK);
+    const int64_t ldact = MODE == ACT_A8 ? I : 4 * I;
+    Cols<1> cl;
+    cols_of<1>(pl, cnt, 0, 1, g, t, cl);
+    float acc[1][4] = {{0.f, 0.f, 0.f, 0.f}};
+    uint4 wn[2][2];
+    load_w<2>(W, I, n0 + g, 0, t, wn);
+    #pragma unroll 1
+    for (int b = 0; b < NCH / 2; ++b)
+    {
+        uint4 wb[2][2] = {{wn[0][0], wn[0][1]}, {wn[1][0], wn[1][1]}};
+        if (b + 1 < NCH / 2) load_w<2>(W, I, n0 + g, 2 * (b + 1), t, wn);
+        float blk_acc[1][4];
+        tile_mma<MODE, 1, 2>(wb, 2 * b, wsc, act, ldact, I, sa, cl, t, blk_acc);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) acc[0][j] += blk_acc[0][j];
+    }
+    const int c0 = 2 * t;
+    if (c0 < cnt) { float* yr = y + (int64_t) pl[c0] * H + n0 + g; yr[0] = acc[0][0]; yr[8] = acc[0][2]; }
+    if (c0 + 1 < cnt) { float* yr = y + (int64_t) pl[c0 + 1] * H + n0 + g; yr[0] = acc[0][1]; yr[8] = acc[0][3]; }
+}
+
 // grid (R, H / 256), 256 threads
 __global__ void combine_kernel(const float* __restrict__ y, const float* __restrict__ w, int topk, int H,
                                const float* __restrict__ add, int64_t lda, float* __restrict__ out, int64_t ldo)
@@ -356,9 +440,12 @@ static int run(const float* x, int64_t ldx, int R, const int* idx, const float* 
         group_kernel<<<1, threads, (np + threads / 32 + 1) * 4, st>>>(idx, np, E, w.grp);
         quant_kernel<MODE><<<dim3(R, (H + 511) / 512), 128, 0, st>>>(x, ldx, H, w.actx, ldx_op, w.sax);
     }
-    up_kernel<MODE, TT><<<dim3(maxu, I / 16), 256, 0, st>>>(tab, E, w.grp, topk, w.actx, w.sax, H, I, w.h);
+    const bool use_stream = (R <= 8) && !(std::getenv("QWEN4_B128_STREAM") && std::atoi(std::getenv("QWEN4_B128_STREAM")) == 0);
+    if (use_stream) up_kernel_s<MODE><<<dim3(maxu, I / 16), 256, 0, st>>>(tab, E, w.grp, topk, w.actx, w.sax, H, I, w.h);
+    else up_kernel<MODE, TT><<<dim3(maxu, I / 16), 256, 0, st>>>(tab, E, w.grp, topk, w.actx, w.sax, H, I, w.h);
     quant_kernel<MODE><<<dim3(np, (I + 511) / 512), 128, 0, st>>>(w.h, I, I, w.acth, ldh_op, w.sah);
-    down_kernel<MODE, TT><<<dim3(maxu, H / 128), 256, 0, st>>>(tab, E, w.grp, w.acth, w.sah, I, H, w.y);
+    if (use_stream) down_kernel_s<MODE><<<dim3(maxu, H / 128), 256, 0, st>>>(tab, E, w.grp, w.acth, w.sah, I, H, w.y);
+    else down_kernel<MODE, TT><<<dim3(maxu, H / 128), 256, 0, st>>>(tab, E, w.grp, w.acth, w.sah, I, H, w.y);
     if (gl) combine_gate_kernel<<<dim3(R, (H + 255) / 256), 256, 0, st>>>(w.y, wt, topk, H, gl, ldg, gcol, add, lda, out, ldo);
     else combine_kernel<<<dim3(R, (H + 255) / 256), 256, 0, st>>>(w.y, wt, topk, H, add, lda, out, ldo);
     return (int) cudaGetLastError();
@@ -697,15 +784,33 @@ __global__ void combine_gate_v4_kernel(const float* __restrict__ y, const float*
     *(float4*) (out + (int64_t) r * ldo + d4 * 4) = make_float4(v.x + sg * dv.x, v.y + sg * dv.y, v.z + sg * dv.z, v.w + sg * dv.w);
 }
 
-// A16 down GEMM (2 blocks/SM, 128 regs, 0 spills, XOR-swizzled 32KB smem; bitwise gemm_kernel<ACT_A16, false>)
+__global__ void init_out_gate_kernel(int R, int H, const float* __restrict__ gl, int64_t ldg, int gcol,
+                                     const float* __restrict__ dd, int64_t ldd, float* __restrict__ out, int64_t ldo)
+{
+    const int r = blockIdx.x, d4 = blockIdx.y * 256 + threadIdx.x;
+    if (d4 * 4 >= H) return;
+    if (gl)
+    {
+        const float sg = 1.0f / (1.0f + expf(-gl[(int64_t) r * ldg + gcol]));
+        const float4 dv = *(const float4*) (dd + (int64_t) r * ldd + d4 * 4);
+        *(float4*) (out + (int64_t) r * ldo + d4 * 4) = make_float4(sg * dv.x, sg * dv.y, sg * dv.z, sg * dv.w);
+    }
+    else if (dd)
+        *(float4*) (out + (int64_t) r * ldo + d4 * 4) = *(const float4*) (dd + (int64_t) r * ldd + d4 * 4);
+    else
+        *(float4*) (out + (int64_t) r * ldo + d4 * 4) = make_float4(0.f, 0.f, 0.f, 0.f);
+}
+
+template <bool FUSE_COMBINE = false>
 __global__ __launch_bounds__(256, 2) void down_a16_v2_kernel(
     const int64_t* __restrict__ tab, int E, const int* __restrict__ gbase, int maxt, int topk,
-    const uint8_t* __restrict__ act, const float* __restrict__ sa, int K, int Nout, float* __restrict__ out)
+    const uint8_t* __restrict__ act, const float* __restrict__ sa, int K, int Nout, float* __restrict__ out,
+    const float* __restrict__ wt = nullptr, int64_t ldo = 0)
 {
     constexpr int WB = 128 * 64, AB = GT * 128;
     extern __shared__ __align__(16) uint8_t gsm[];
     __shared__ int srow[GT], spair[GT];
-    __shared__ float ssa[GT][17], ssw[16];
+    __shared__ float ssa[GT][17], ssw[16], swt[GT];
     const GG g = gg_at((int*) gbase, E, maxt);
     const int tile = blockIdx.y;
     if (tile >= g.hdr[0]) return;
@@ -721,6 +826,7 @@ __global__ __launch_bounds__(256, 2) void down_a16_v2_kernel(
         const int pp = tid < nv ? pl[p0 + tid] : -1;
         spair[tid] = pp;
         srow[tid] = pp;
+        if constexpr (FUSE_COMBINE) swt[tid] = pp >= 0 ? wt[pp] : 0.f;
     }
     const uint8_t* W0 = (const uint8_t*) tab[2 * E + e] + (int64_t) n0 * K;
     const uint8_t* W1 = W0 + (int64_t) 64 * K;
@@ -842,7 +948,10 @@ __global__ __launch_bounds__(256, 2) void down_a16_v2_kernel(
     {
         const int col = i >> 7, row = i & 127;
         if (col >= nv) break;
-        out[(int64_t) spair[col] * Nout + n0 + row] = red[row * (GT + 1) + col];
+        if constexpr (FUSE_COMBINE)
+            atomicAdd(out + (int64_t) (spair[col] / topk) * ldo + n0 + row, red[row * (GT + 1) + col] * swt[col]);
+        else
+            out[(int64_t) spair[col] * Nout + n0 + row] = red[row * (GT + 1) + col];
     }
 }
 
@@ -1140,6 +1249,7 @@ __global__ __launch_bounds__(256, 2) void up_a16_notot_kernel(
     }
 }
 
+
 struct GWs { int* grp; uint8_t* actx; float* sax; float* h; uint8_t* acth; float* sah; float* y; size_t bytes; };
 static GWs gcarve(void* base, int R, int topk, int E, int H, int I)
 {
@@ -1186,22 +1296,33 @@ static int run_gemm(const float* x, int64_t ldx, int R, const int* idx, const fl
             static bool attr2 = false;
             if (!attr2)
             {
-                cudaFuncSetAttribute(down_a16_v2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SM_DN);
+                cudaFuncSetAttribute(down_a16_v2_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM_DN);
+                cudaFuncSetAttribute(down_a16_v2_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM_DN);
                 cudaFuncSetAttribute(up_a16_64x64_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SM_U64);
                 cudaFuncSetAttribute(up_a16_notot_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SM_DN);
                 attr2 = true;
             }
             const char* nte = getenv("QWEN4_FP8_MOE_NOTOT");
-            if (nte && nte[0] == '1')
+            if (!(nte && nte[0] == '0'))
                 up_a16_notot_kernel<<<dim3(I / 64, maxt), 256, SM_DN, st>>>(tab, E, w.grp, maxt, topk, w.actx, w.sax, H, I, w.h);
             else
                 up_a16_64x64_kernel<<<dim3(I / 32, maxt), 256, SM_U64, st>>>(tab, E, w.grp, maxt, topk, w.actx, w.sax, H, I, w.h);
             quant_kernel<MODE><<<dim3(np, (I + 511) / 512), 128, 0, st>>>(w.h, I, I, w.acth, ldh_op, w.sah);
-            down_a16_v2_kernel<<<dim3(H / 128, maxt), 256, SM_DN, st>>>(tab, E, w.grp, maxt, topk, w.acth, w.sah, I, H, w.y);
-            if (gl && (H & 3) == 0 && (lda & 3) == 0 && (ldo & 3) == 0 && (((uintptr_t) add & 15) == 0) && (((uintptr_t) out & 15) == 0))
-                combine_gate_v4_kernel<<<dim3(R, (H / 4 + 255) / 256), 256, 0, st>>>(w.y, wt, topk, H, gl, ldg, gcol, add, lda, out, ldo);
-            else if (gl) combine_gate_kernel<<<dim3(R, (H + 255) / 256), 256, 0, st>>>(w.y, wt, topk, H, gl, ldg, gcol, add, lda, out, ldo);
-            else combine_kernel<<<dim3(R, (H + 255) / 256), 256, 0, st>>>(w.y, wt, topk, H, add, lda, out, ldo);
+            const char* fce = getenv("QWEN4_FP8_MOE_COMBINE");
+            const bool fuse_comb = !(fce && fce[0] == '0') && (H & 3) == 0 && (ldo & 3) == 0 && (!add || ((lda & 3) == 0 && (((uintptr_t) add & 15) == 0))) && (((uintptr_t) out & 15) == 0);
+            if (fuse_comb)
+            {
+                init_out_gate_kernel<<<dim3(R, (H / 4 + 255) / 256), 256, 0, st>>>(R, H, gl, ldg, gcol, add, lda, out, ldo);
+                down_a16_v2_kernel<true><<<dim3(H / 128, maxt), 256, SM_DN, st>>>(tab, E, w.grp, maxt, topk, w.acth, w.sah, I, H, out, wt, ldo);
+            }
+            else
+            {
+                down_a16_v2_kernel<false><<<dim3(H / 128, maxt), 256, SM_DN, st>>>(tab, E, w.grp, maxt, topk, w.acth, w.sah, I, H, w.y);
+                if (gl && (H & 3) == 0 && (lda & 3) == 0 && (ldo & 3) == 0 && (((uintptr_t) add & 15) == 0) && (((uintptr_t) out & 15) == 0))
+                    combine_gate_v4_kernel<<<dim3(R, (H / 4 + 255) / 256), 256, 0, st>>>(w.y, wt, topk, H, gl, ldg, gcol, add, lda, out, ldo);
+                else if (gl) combine_gate_kernel<<<dim3(R, (H + 255) / 256), 256, 0, st>>>(w.y, wt, topk, H, gl, ldg, gcol, add, lda, out, ldo);
+                else combine_kernel<<<dim3(R, (H + 255) / 256), 256, 0, st>>>(w.y, wt, topk, H, add, lda, out, ldo);
+            }
             return (int) cudaGetLastError();
         }
     }

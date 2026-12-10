@@ -341,7 +341,7 @@ fn c12_skip(tag: &str) -> bool { std::env::var("QWEN4_C12_SKIP").is_ok_and(|v| v
 /// Default: PREFILL_TERMS_DEFAULT.
 pub const PREFILL_TERMS_DEFAULT: i32 = 2;
 pub fn bf16_terms(tag: &str) -> i32 {
-    let v = std::env::var("QWEN_BF16_TERMS").unwrap_or_default();
+    let v = std::env::var("QWEN_BF16_TERMS").unwrap_or_else(|_| "1,hc=2".to_string());
     let mut n = PREFILL_TERMS_DEFAULT;
     for (i, item) in v.split([',', '/']).filter(|s| !s.is_empty()).enumerate() {
         match item.split_once('=') {
@@ -975,8 +975,8 @@ impl Hc {
     fn mix_fused(&self, x: &Tensor, apply: Option<(&Tensor, &Tensor)>, post: Option<Tensor>) -> Result<(Option<Tensor>, Tensor), Option<Tensor>> {
         let r = x.size()[0];
         let (down, up) = match (self.bf, self.down_l.bf(), self.up_l.bf()) { (true, Some(d), Some(u)) => (d, u), _ => return Err(post) };
-        let plain = |l: &Bf16Lin| l.c12.is_none() || c12_off() || c12_skip(&l.tag);
-        if r > DEC_ROWS || !plain(down) || !plain(up) || std::env::var("QWEN4_HC_FUSE").as_deref() == Ok("0") { return Err(post); }
+        if r > DEC_ROWS || std::env::var("QWEN4_HC_FUSE").as_deref() == Ok("0") { return Err(post); }
+        fn use_c12(l: &Bf16Lin) -> Option<&[Tensor; 6]> { if !c12_off() && !c12_skip(&l.tag) { l.c12.as_ref() } else { None } }
         let n = emp(&[r, H * cfg::d()], Kind::Float);
         match apply {
             Some((po, y)) if std::env::var("QWEN_HC_APPLY_SPLIT").as_deref() != Ok("1") => ffi::hc_apply_norm(x, po, y, &self.w1, &n, r),
@@ -984,9 +984,9 @@ impl Hc {
             None => ffi::hc_norm(x, r, &self.w1, &n),
         }
         let t = emp(&[r, self.rk], Kind::Float);
-        ffi::bf16_hc_down(&n, r, &down.w, down.n, down.k, self.rk, &t, post.as_ref(), &self.hcnt);
+        ffi::bf16_hc_down(&n, r, &down.w, use_c12(down), down.n, down.k, self.rk, &t, post.as_ref(), &self.hcnt);
         let mixed = emp(&[r, cfg::d()], Kind::Float);
-        ffi::bf16_hc_upmix(&t, r, &up.w, cfg::d(), up.k, &n, &mixed);
+        ffi::bf16_hc_upmix(&t, r, &up.w, use_c12(up), cfg::d(), up.k, &n, &mixed);
         Ok((post, mixed))
     }
 

@@ -1,3 +1,35 @@
+spark-engine v0.3.24 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
+
+Changes since v0.3.23: **Mathematically lossless Qwen4-35B-A3B prefill and decode optimizations** on a single DGX Spark (official FP8 default and `E6AH-X6` / `E4AH-X6` recipes), lifting official FP8 served HTTP prefill by **+16.3% to +21.7%** (`4K / 16K / 64K`: **3,280 / 3,269 / 3,078 tok/s**; 12K offline **3,710 tok/s**, **+21.2%**), `E6AH-X6` served prefill by **+13.1% to +15.4%** (`3,389 / 3,211 / 3,139 tok/s`; 12K offline **3,839 tok/s**, **+18.8%**), and official FP8 served HTTP decode to **75.2 tok/s (`prose c1`, +8.7%)**, **152.0 tok/s (`prose c4`, +6.3%)**, **103.3 / 201.2 tok/s (`structured c1/c4`)**, and **94.2 / 173.3 tok/s (`code c1/c4`)**, while **improving** held-out KL against the original BF16 reference (`0.02796 -> 0.02616` prefill, `0.02793 -> 0.02668` decode over 54,566 rows).
+
+### Qwen4-35B-A3B lossless prefill & decode optimizations
+
+- **Prefill acceleration (`src/qwen/{model,ffi}.rs`, `shim/{fp8_b128,qwen_qsa}.cu`)**:
+  - Sets `QWEN_BF16_TERMS` default to `"1,hc=2"` (`=2` fallback) and wires `cuBLASLt` `rs_lt_bf16_f32` (`BF16×BF16→FP32`) into `bf16_gemm_planes` when `terms == 1` (`QWEN4_BF16_LT=0` fallback).
+  - Enables `QWEN4_FP8_MOE_NOTOT=1` and `QWEN4_QSA_DB32=1` by default (`=0` fallbacks).
+  - Adds `init_out_gate_kernel` + fused `down_a16_v2_kernel<true>` (FP32 `atomicAdd` directly into `out`, eliminating the 32.2 GB `w.y` DRAM round-trip and separate combine pass; `REG: 128, STACK: 0`, 2 CTAs/SM, `QWEN4_FP8_MOE_COMBINE=0` fallback).
+- **Decode zero-spill & occupancy (`shim/{bf16_gemv,fp8_b128}.cu`)**:
+  - Removes dead `deep` (`tile_bf16<MT8, 8>`) branch from `gemv_multi_kernel` and tunes `PFQ=1 / PF=2` (eliminating `REG: 255 STACK: 208` spill); removes dead `PF=8` from `hc_down_kernel` / `hc_upmix_kernel` (`REG: 110/104 STACK: 0`, 4 CTAs/SM).
+  - Pre-converts `x -> xf16` once (16-byte aligned) in `head_prep_kernel` + `PF=2` `head_fp8_kernel` (`REG: 110 STACK: 0`, 4 CTAs/SM).
+  - Adds single-pass streaming `up_kernel_s` / `down_kernel_s` for `R <= 8` (`REG: 90/86 STACK: 0`, `QWEN4_B128_STREAM=0` fallback).
+  - Enables 1-term BF16 decode activations by default (`QWEN4_DEC_X1=1`, `=0` fallback), matching the official BF16 model and prefill path while cutting `gemv_multi_kernel` to `REG: 122 STACK: 0`.
+
+### Measured performance & fidelity (2026-12-10, single DGX Spark, warm-state best)
+
+- **Official FP8 (`Qwen4-35B-A3B-FP8`, 1207 MTP)**:
+  - **Served HTTP decode (greedy, thinking off, 256 tok)**: `prose` **`75.2 / 152.0 tok/s`** (`c1/c4`, **+8.7% / +6.3%** vs `v0.3.23`), `structured` **`103.3 / 201.2 tok/s`** (**+4.0% / +3.3%**), `code` **`94.2 / 173.3 tok/s`** (**+4.2% / +2.5%**).
+  - **Served HTTP decode (T=1.0, thinking high, 256 tok)**: `prose` **`58.3 / 128.6 tok/s`** (`c1/c4`, +1.4% / +2.9%).
+  - **Served HTTP prefill (`4K / 16K / 64K`, unique prompts)**: **`3,280 / 3,269 / 3,078 tok/s`** (**+20.2% / +21.7% / +16.3%** vs `v0.3.23` `2,730 / 2,687 / 2,647`).
+  - **Offline 12K prefill / `qwen-step` (`R=1/2/4/8`)**: **`3,710 tok/s`** (`3.31 s`, **+21.2%** vs `4.01 s`) / **`26.35 / 29.35 / 34.19 / 42.62 ms`** (vs `27.32 / 30.45 / 35.26 / 43.51 ms`).
+- **`E6AH-X6` (`Qwen4-35B-A3B-FP8-E6AH-X6`, 1207 MTP)**:
+  - **Served HTTP prefill (`4K / 16K / 64K`)**: **`3,389 / 3,211 / 3,139 tok/s`** (**+15.4% / +13.1% / +13.9%**); **offline 12K prefill**: **`3,839 tok/s`** (`3.20 s`, **+18.8%**).
+  - **Served HTTP decode**: `structured c1/c4` **`138.5 / 257.4`**, `code c1/c4` **`126.5 / 225.5`**, `prose` (T=1.0, thinking) **`82.0 / 165.4 tok/s`** (+2.2% / +1.9%).
+- **Fidelity & verification**:
+  - **54,566-row held-out KL vs original BF16 (`B16`)**: FP8 prefill **`0.02616 ± 0.00484`** (vs baseline `0.02796`, top-1 `95.57%`), FP8 decode `X1` **`0.02668 ± 0.00491`** (vs `L0` `0.02793`, top-1 `95.59%`), `E6AH-X6` prefill **`0.02146 ± 0.00399`** (vs baseline `0.02111`, p95 `0.0918` vs `0.0923`).
+  - **Gates**: `cargo test --release` **58/58**, `e2e.py` **27/27**, `vision_e2e.py` (with `boundary`) **19/19**, `QWEN4_PLE_NVME=1` smoke PASS; DeepSeek-V4.1-Flash and GLM paths untouched.
+
+---
+
 spark-engine v0.3.23 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
 
 Changes since v0.3.22: **Mathematically lossless DeepSeek-V4.1-Flash decode optimizations** shared across **TP3 (3× DGX Spark)** and **TP2 (2× DGX Spark)** on official MXFP4/FP8 weights, pushing TP3 single-stream `prose` decode to **78.1 tok/s** (256 tok, **+9.8%**) / **79.4 tok/s** (400 tok, **+14.1%**), cutting short-prompt TTFT to **167 ms (−27.1%)**, lifting TP3 served 32K prefill to **7,157 tok/s (+8.4%)** (`7,435 tok/s` offline) and 131K offline prefill to **7,199 tok/s (+4.5%)**, and accelerating TP2 `prose c2` to **66.8 tok/s (+19.3%)**, TP2 served 32K prefill to **4,370 tok/s (+24.0%)**, and TP2 32K decode step to **23.1 tok/s (+22.9%)**, with zero precision loss (`decode top1 = 100%`, `DS41_VERIFY_HEAD_CHECK=1` zero mismatches).

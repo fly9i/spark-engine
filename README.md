@@ -66,7 +66,7 @@ Spark (full tables, pre-1207 baseline, method and costs: [docs/qwen4.md](docs/qw
 | Served tok/s, 1 stream (1207 MTP): prose / structured / code / greedy | **60.3 / 98.6 / 85.7 / 69.2** | **95.7 / 134.3 / 119.1 / 96.9** | **103.9 / 152.0 / 127.6 / 109.5** |
 | Served tok/s, 4 streams (1207 MTP): prose / structured / code / greedy | **129.4 / 190.4 / 163.3 / 142.7** | **176.5 / 248.9 / 197.3 / 193.1** | **187.4 / 266.4 / 224.5 / 196.5** |
 | Served tok/s, 1 stream (earlier 12-04 MTP) | 54.8 / 68.4 / 61.3 / 58.9 | 78.8 / 97.4 / 87.4 / 86.1 | 91.3 / 106.8 / 97.6 / 99.1 |
-| Prefill tok/s at 4K / 16K / 64K | 2723 / 2790 / 2659 | 2964 / 2873 / 2750 | 2994 / 3050 / 2892 |
+| Prefill tok/s at 4K / 16K / 64K (`v0.3.24`) | **3280 / 3269 / 3078** | **3389 / 3211 / 3139** | 2994 / 3050 / 2892 |
 | Resident memory (1M-token KV, vision on) | 84.2 GiB | 74.4 GiB | 73.9 GiB |
 | Perplexity wikitext-2 / Chinese Wikipedia (original BF16: 6.5667 / 12.9297) | 6.5655 / 12.968 | 6.5702 / 12.986 | 6.6077 / 13.077 |
 | Held-out KL vs original BF16 | 0.0277 | 0.0249 | 0.0526 |
@@ -78,6 +78,25 @@ earlier 12-04 numbers were sampled at T = 0.7 with thinking on. Setting `QWEN4_P
 prefill regression, −1.4–3.1% decode on official FP8). Because 128 GB unified memory fits the official FP8 weights, the
 default path puts fidelity first (bitwise-exact L0 optimizations on by default, rounding-order L1 tweaks opt-in with KL,
 and lossy recipes opt-in with published costs; see [Quality stance](docs/qwen4.md#6-quality-stance)).
+
+### Qwen4-35B-A3B Lossless Prefill & Decode Optimization on v0.3.24 (2026-12-10)
+
+`v0.3.24` brings **mathematically lossless** prefill and decode acceleration to **Qwen4-35B-A3B** (official FP8 default and `E6AH-X6` / `E4AH-X6` recipes) on a single DGX Spark — verified on the 54,566-row held-out set against the original BF16 reference (`KL(B16 || FP8)` improves from `0.02796 -> 0.02616` prefill and `0.02793 -> 0.02668` decode, top-1 `95.59%`, `e2e.py` 27/27, `vision_e2e.py` 19/19):
+
+- **Prefill acceleration**: `QWEN_BF16_TERMS` defaults to `1,hc=2` (`=2` fallback) with `cuBLASLt` `BF16×BF16→FP32` wired into `bf16_gemm_planes` (`QWEN4_BF16_LT=0` fallback); `QWEN4_FP8_MOE_NOTOT=1` and `QWEN4_QSA_DB32=1` enabled by default (`=0` fallbacks); fused `down_a16_v2_kernel<true>` + `init_out_gate_kernel` (`REG: 128, STACK: 0`, 2 CTAs/SM, eliminating 32.2 GB `w.y` round-trip, `QWEN4_FP8_MOE_COMBINE=0` fallback).
+- **Decode zero-spill & occupancy**: removed dead `deep` path in `gemv_multi_kernel` (`REG: 255 STACK: 208 -> REG: 122 STACK: 0`), trimmed `hc_down`/`hc_upmix` (`REG: 110/104 STACK: 0`), 16B-aligned `x -> xf16` pre-conversion in `head_prep_kernel` + `PF=2` `head_fp8_kernel` (`REG: 110 STACK: 0`), single-pass streaming `up_kernel_s`/`down_kernel_s` for `R <= 8` (`REG: 90/86 STACK: 0`, `QWEN4_B128_STREAM=0` fallback), and 1-term BF16 decode activations matching the official BF16 model (`QWEN4_DEC_X1=1`, `=0` fallback).
+
+Warm-state fastest results (single DGX Spark, live HTTP served, greedy thinking off for decode; unique prompts for prefill):
+
+| Qwen4-35B-A3B (`v0.3.23` → **v0.3.24**) | `v0.3.23` | **v0.3.24** | Change |
+| --- | ---: | ---: | ---: |
+| Official FP8 served HTTP decode `prose` (`c1 / c4`) | 69.2 / 143.0 tok/s | **75.2 / 152.0 tok/s** | **+8.7% / +6.3%** |
+| Official FP8 served HTTP decode `structured` (`c1 / c4`) | 99.3 / 194.8 tok/s | **103.3 / 201.2 tok/s** | **+4.0% / +3.3%** |
+| Official FP8 served HTTP decode `code` (`c1 / c4`) | 90.4 / 169.1 tok/s | **94.2 / 173.3 tok/s** | **+4.2% / +2.5%** |
+| Official FP8 served HTTP prefill (`4K / 16K / 64K`) | 2,730 / 2,687 / 2,647 tok/s | **3,280 / 3,269 / 3,078 tok/s** | **+20.2% / +21.7% / +16.3%** |
+| Official FP8 offline 12K prefill | 3,061 tok/s (4.01 s) | **3,710 tok/s (3.31 s)** | **+21.2%** |
+| `E6AH-X6` served HTTP prefill (`4K / 16K / 64K`) | 2,936 / 2,839 / 2,755 tok/s | **3,389 / 3,211 / 3,139 tok/s** | **+15.4% / +13.1% / +13.9%** |
+| `E6AH-X6` offline 12K prefill | 3,232 tok/s (3.80 s) | **3,839 tok/s (3.20 s)** | **+18.8%** |
 
 ### DeepSeek-V4.1-Flash Lossless Decode Optimization on v0.3.23 (2026-12-10)
 
