@@ -964,6 +964,25 @@ impl Model {
         } else {
             Vec::new()
         };
+        if dev.is_cuda() {
+            super::kern::warm_bf16_gemm_f32(c.n_experts, c.dim);
+            for l in &layers {
+                if let Some(cm) = &l.attn.comp {
+                    if let Some(w2) = &cm.w2 {
+                        super::kern::warm_bf16_gemm_f32(w2.size()[0], w2.size()[1]);
+                    }
+                    if cm.wkv.kind() == Kind::BFloat16 {
+                        super::kern::warm_bf16_gemm_f32(cm.wkv.size()[0], cm.wkv.size()[1]);
+                    }
+                }
+                if let Some(ix) = &l.attn.idx {
+                    super::kern::warm_bf16_gemm_f32(ix.weights_proj.size()[0], ix.weights_proj.size()[1]);
+                    if let Some(wk) = &ix.wk {
+                        super::kern::warm_bf16_gemm_f32(wk.size()[0], wk.size()[1]);
+                    }
+                }
+            }
+        }
         let model = Model { c, sp, ck, tables, dev, embed, head, norm, layers, hash, fp4, graph: std::cell::RefCell::new(HashMap::new()), graph_clock: std::cell::Cell::new(0), mtp, head8, head4,
                 head_c6, head_ws: std::cell::RefCell::new(None),
                 last_hidden: std::cell::RefCell::new(None), draft_debug: std::cell::RefCell::new(None), draft_q: std::cell::RefCell::new(None),
@@ -1385,11 +1404,13 @@ impl Model {
     }
 
     /// Embedding of `ids` [T] (vocabulary rows of this rank, summed across ranks).
-    pub(super) fn embed(&self, ids: &Tensor) -> Tensor { self.embed_vis(ids, None) }
+    pub(super) fn embed(&self, ids: &Tensor) -> Tensor { self.embed_vis(ids, None, false) }
     /// `embed` with image rows (rank 0: chunk offsets, rows [k, dim] FP32) written before the sum: a salted placeholder
     /// is outside every rank's vocabulary slice, so every rank holds zeros there and the sum is the image row.
-    pub(super) fn embed_vis(&self, ids: &Tensor, vis: Option<(Vec<i64>, Tensor)>) -> Tensor {
-        if vis.is_none() && ops_fused() && self.embed.kind() == Kind::BFloat16 && self.embed.is_contiguous() {
+    /// `has_img` MUST be derived identically on every rank (e.g. salted placeholders in `ids`), never from `vis.is_some()`
+    /// (which is true on rank 0 only), so every rank issues the exact same collective wire format.
+    pub(super) fn embed_vis(&self, ids: &Tensor, vis: Option<(Vec<i64>, Tensor)>, has_img: bool) -> Tensor {
+        if !has_img && vis.is_none() && ops_fused() && self.embed.kind() == Kind::BFloat16 && self.embed.is_contiguous() {
             if ids.size()[0] <= 64 {
                 let eb = super::kern::embed_slice_b16(&self.embed, ids, self.sp.v0, self.sp.v1 - self.sp.v0);
                 if self.sp.world <= 1 { return eb; }
@@ -3127,7 +3148,8 @@ impl Model {
         let ids_t = Tensor::from_slice(ids).to_device(dev);
         let pos = Tensor::arange_start(start, start + t, (Kind::Int64, dev));
         let hashes = self.push_hashes(seq, ids);   // engram hash ids [engram layer][T * cols]
-        let mut h = self.embed_vis(&ids_t, seq.vis.take()).unsqueeze(1).repeat([1, c.hc, 1]);    // [T, hc, dim]
+        let has_img = ids.iter().any(|&x| crate::mm_canvas::is_salted(x));
+        let mut h = self.embed_vis(&ids_t, seq.vis.take(), has_img).unsqueeze(1).repeat([1, c.hc, 1]);    // [T, hc, dim]
         let _vl = vl_set(self.image_rows(seq, start, start + t));
         let mut pre_mix = Tensor::zeros([t, c.hc], (Kind::Float, dev));
         let _ = pre_mix.narrow(1, 0, 1).fill_(1.0);
@@ -3238,8 +3260,8 @@ impl Model {
         // placeholders, not seq.vis (rank 0 only): the ranks must issue the same collectives
         let has_img = ids.iter().any(|&x| crate::mm_canvas::is_salted(x));
         let sp_ids = (self.sp_eligible(t, enc) && two && !has_img && Self::sp_embed_rs_on()).then_some(&ids_t);
-        let mut h = if sp_ids.is_some() { Tensor::new() } else { self.embed_vis(&ids_t, seq.vis.take()).unsqueeze(1).repeat([1, c.hc, 1]) };
         let vl = vl_set(self.image_rows(seq, start, start + t));
+        let mut h = if sp_ids.is_some() { Tensor::new() } else { self.embed_vis(&ids_t, seq.vis.take(), has_img).unsqueeze(1).repeat([1, c.hc, 1]) };
         let mut pre_mix = Tensor::zeros([t, c.hc], (Kind::Float, dev));
         let _ = pre_mix.narrow(1, 0, 1).fill_(1.0);
         let mut sh = Shared::default();
@@ -3308,7 +3330,7 @@ impl Model {
         let all_ids: Vec<i64> = chunks.iter().flat_map(|ch| ch.iter().copied()).collect();
         let hs0 = self.sp_embed_parts(&Tensor::from_slice(&all_ids).to_device(dev), &parts);
         let mut h = if hs0.is_some() { Tensor::new() } else {
-            let emb = |ids: &[i64]| self.embed_vis(&Tensor::from_slice(ids).to_device(dev), None).unsqueeze(1).repeat([1, c.hc, 1]);
+            let emb = |ids: &[i64]| self.embed_vis(&Tensor::from_slice(ids).to_device(dev), None, false).unsqueeze(1).repeat([1, c.hc, 1]);
             let embs: Vec<Tensor> = chunks.iter().map(|ch| emb(ch)).collect();
             Tensor::cat(&embs, 0)
         };
@@ -4535,7 +4557,10 @@ impl Model {
         let gpos = Tensor::arange_start(g0, g0 + ng, (Kind::Int64, self.dev)) * ratio;
         if let Some(ix) = &a.idx {
             if let (Some(wk), Some(kn)) = (&ix.wk, &ix.k_norm) {
-                let k = rmsn(&latent.matmul(&wk.tr()), kn, c.norm_eps);
+                let lk = if gemv_on() && ng <= 8 { bf16(super::kern::bf16_gemv(&latent, wk)) }
+                         else if let Some(y) = super::kern::bf16_gemm_f32(&latent, wk) { bf16(y) }
+                         else { latent.matmul(&wk.tr()) };
+                let k = rmsn(&lk, kn, c.norm_eps);
                 let k = fp4q(&rot_mut(k, &a.rope, &gpos, c.rope_dim, false), 32, false);
                 let _ = seq.ikv.get_mut(&l).unwrap().narrow(0, g0, ng).copy_(&k);
             }
@@ -4557,7 +4582,9 @@ impl Model {
         }
         let gemv = gemv_on() && t <= 8;
         if self.c.compress[layer.id] == 1 {
-            return if gemv { bf16(super::kern::bf16_gemv(x, &cm.wkv)) } else { x.matmul(&cm.wkv.tr()) };
+            return if gemv { bf16(super::kern::bf16_gemv(x, &cm.wkv)) }
+                   else if let Some(y) = super::kern::bf16_gemm_f32(x, &cm.wkv) { bf16(y) }
+                   else { x.matmul(&cm.wkv.tr()) };
         }
         if let Some(w2) = &cm.w2 {
             if gemv { return super::kern::bf16_gemv(x, w2); }
@@ -4589,7 +4616,8 @@ impl Model {
                      // (DS41_INV_PROJ8: <= 8-row GEMV chunks, the c=1 path's rows)
                      let parts: Vec<Tensor> = (0..t).step_by(8).map(|r| bf16(super::kern::bf16_gemv(&x.narrow(0, r, 8.min(t - r)), &ix.weights_proj))).collect();
                      Tensor::cat(&parts, 0)
-                 } else { x.matmul(&ix.weights_proj.tr()) };
+                 } else if let Some(y) = super::kern::bf16_gemm_f32(x, &ix.weights_proj) { bf16(y) }
+                 else { x.matmul(&ix.weights_proj.tr()) };
         let wts = wp * ((id as f64).powf(-0.5) * (nh as f64).powf(-0.5));                                         // [T, nh] BF16
         (q, wts)
     }

@@ -1,3 +1,25 @@
+spark-engine v0.3.25 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
+
+Changes since v0.3.24: **Hotfix for two DeepSeek-V4.1-Flash multi-node (TP2/TP3) prefill hangs/crashes** on odd-length prompts and image-containing prompts.
+
+### DeepSeek-V4.1-Flash multi-node stability hotfixes
+
+- **Eliminate CUDA 13 `cuKernelSetAttribute()` + async RDMA deadlock (`shim/lt.cpp`, `src/ds41/{kern,model}.rs`)**:
+  - During `encoder_sp_parts` with in-flight device-side RDMA polling collectives (`rs_comm_mode(1)`), the first launch of a new `>48 KB` shared-memory `cuBLAS` / `cuBLASLt` kernel for a previously unseen row count `m` (e.g., odd-length prompts or compressed chunk lengths) calls `cuKernelSetAttribute()`, which waits for all GPU streams to drain and deadlocks against active RDMA polling kernels.
+  - Pre-warms a single fixed `cublasLtMatmulAlgo_t` per `(n, k)` at `Model::load_then` (when zero RDMA ops are active) for all encoder BF16 small-matrix projections (`moe.gate`, `comp.w2`, `comp.wkv`, `idx.wk`, `idx.weights_proj`) via `rs_lt_bf16_f32_warm` / `rs_lt_bf16_f32_safe`.
+  - When `cublasLtMatmulAlgoCheck` rejects an unaligned odd `m`, `bf16_gemm_f32` zero-pads `m` up to a multiple of 16 and reuses the same pre-warmed algo (with a pure custom CUDA `bf16_gemv` fallback), never invoking `at::matmul` / `cuKernelSetAttribute()` while RDMA kernels are active.
+  - Moves `image_rows` device upload before `embed_vis` in `prefill_ced_one`.
+- **Fix rank-asymmetric collective desync on image chunks (`src/ds41/model.rs`)**:
+  - In `embed_vis`, the fused fast path introduced in `v0.3.23` branched on `vis.is_none()`. Because `seq.vis` is only populated on rank 0 while worker ranks receive `None`, image-containing chunks caused rank 0 to execute FP32 `tp::allreduce` while worker ranks executed BF16 `ar_bf16` (half the wire chunks and RDMA sequence numbers), desynchronizing all subsequent collectives and causing `cudaErrorIllegalAddress (700)` inside `ds41_sparse_attn` followed by a cluster hang.
+  - Passes `has_img` (derived from salted image placeholders, identical on every rank) into `embed_vis` so every rank issues the exact same collective wire format.
+
+### Verification
+
+- `cargo test --release --offline`: **58/58 passed**.
+- Live TP3 stress suite: **10/10 passed** (`200_img`, `1K_img`, `5K_img`, `odd_9K`, `odd_13.5K`, `odd_14K_img`, `odd_17.8K`, `odd_21K_img`, plus concurrent 11K text + 6K image requests) and multimodal OCR / prefix-cache hit E2E verified.
+
+---
+
 spark-engine v0.3.24 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
 
 Changes since v0.3.23: **Mathematically lossless Qwen4-35B-A3B prefill and decode optimizations** on a single DGX Spark (official FP8 default and `E6AH-X6` / `E4AH-X6` recipes), lifting official FP8 served HTTP prefill by **+16.3% to +21.7%** (`4K / 16K / 64K`: **3,280 / 3,269 / 3,078 tok/s**; 12K offline **3,710 tok/s**, **+21.2%**), `E6AH-X6` served prefill by **+13.1% to +15.4%** (`3,389 / 3,211 / 3,139 tok/s`; 12K offline **3,839 tok/s**, **+18.8%**), and official FP8 served HTTP decode to **75.2 tok/s (`prose c1`, +8.7%)**, **152.0 tok/s (`prose c4`, +6.3%)**, **103.3 / 201.2 tok/s (`structured c1/c4`)**, and **94.2 / 173.3 tok/s (`code c1/c4`)**, while **improving** held-out KL against the original BF16 reference (`0.02796 -> 0.02616` prefill, `0.02793 -> 0.02668` decode over 54,566 rows).

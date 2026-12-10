@@ -194,3 +194,118 @@ extern "C" int rs_lt_bf16_f32(const void* x, const void* w, float* y, int m, int
         return -1;
     }
 }
+
+// TP-safe warmed BF16xBF16->FP32 cuBLASLt path:
+// On SM121, the first cublasLtMatmul launch of any >48KB-SMEM nvjet kernel calls cuKernelSetAttribute()
+// inside the CUDA driver, which can deadlock if a device-side RDMA polling kernel is active on another
+// stream. Warming ONE fixed algo per (n, k) at startup (with zero RDMA ops in flight) and reusing ONLY
+// that pre-warmed algo at runtime eliminates cuKernelSetAttribute() during serving for all M.
+struct WarmBf16 {
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    bool ok = false;
+};
+static std::map<std::pair<int,int>, WarmBf16>& warm_bf16_map() {
+    static auto* m = new std::map<std::pair<int,int>, WarmBf16>();
+    return *m;
+}
+struct SafeLayout {
+    cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
+    bool ok = false;
+    ~SafeLayout() {
+        if (a) cublasLtMatrixLayoutDestroy(a);
+        if (b) cublasLtMatrixLayoutDestroy(b);
+        if (c) cublasLtMatrixLayoutDestroy(c);
+    }
+};
+extern "C" int rs_lt_bf16_f32_warm(int n, int k) {
+    try {
+        auto key = std::make_pair(n, k);
+        auto& mp = warm_bf16_map();
+        if (mp.count(key)) return mp[key].ok ? 0 : 1;
+        auto& r = runtime();
+        WarmBf16 wb;
+        if (cublasLtMatmulDescCreate(&wb.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return 1;
+        cublasOperation_t trans = CUBLAS_OP_T;
+        if (cublasLtMatmulDescSetAttribute(wb.op, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans)) != CUBLAS_STATUS_SUCCESS) return 1;
+        const int m_ref = 2048;
+        cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulHeuristicResult_t res{};
+        int count = 0;
+        bool ok =
+            cublasLtMatrixLayoutCreate(&a, CUDA_R_16BF, k, n, k) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatrixLayoutCreate(&b, CUDA_R_16BF, k, m_ref, k) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, n, m_ref, n) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS;
+        if (ok) {
+            size_t bytes = r.workspace.numel();
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &bytes, sizeof(bytes));
+            ok = cublasLtMatmulAlgoGetHeuristic(r.handle, wb.op, a, b, c, c, pref, 1, &res, &count) == CUBLAS_STATUS_SUCCESS && count > 0;
+        }
+        if (ok) {
+            wb.algo = res.algo;
+            // Execute once at startup (no RDMA active) so cuKernelSetAttribute completes permanently.
+            auto opts_bf = at::TensorOptions().dtype(at::kBFloat16).device(at::kCUDA);
+            auto opts_f  = at::TensorOptions().dtype(at::kFloat).device(at::kCUDA);
+            auto dx = at::zeros({m_ref, k}, opts_bf);
+            auto dw = at::zeros({n, k}, opts_bf);
+            auto dy = at::empty({m_ref, n}, opts_f);
+            float alpha = 1.f, beta = 0.f;
+            auto st = at::cuda::getCurrentCUDAStream();
+            ok = cublasLtMatmul(r.handle, wb.op, &alpha, dw.data_ptr(), a, dx.data_ptr(), b, &beta,
+                                dy.data_ptr(), c, dy.data_ptr(), c, &wb.algo,
+                                r.workspace.data_ptr(), r.workspace.numel(), st) == CUBLAS_STATUS_SUCCESS;
+            if (ok) cudaStreamSynchronize(st);
+        }
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+        if (a) cublasLtMatrixLayoutDestroy(a);
+        if (b) cublasLtMatrixLayoutDestroy(b);
+        if (c) cublasLtMatrixLayoutDestroy(c);
+        wb.ok = ok;
+        mp.emplace(key, wb);
+        return ok ? 0 : 1;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "[Lt bf16 warm] %s\n", e.what());
+        return -1;
+    }
+}
+extern "C" int rs_lt_bf16_f32_safe(const void* x, const void* w, float* y, int m, int n, int k) {
+    try {
+        auto& mp = warm_bf16_map();
+        auto it = mp.find(std::make_pair(n, k));
+        if (it == mp.end() || !it->second.ok) return 1;
+        auto& wb = it->second;
+        auto& r = runtime();
+        static auto* lcache = new std::map<std::tuple<int,int,int>, std::unique_ptr<SafeLayout>>();
+        auto lkey = std::make_tuple(m, n, k);
+        auto lit = lcache->find(lkey);
+        SafeLayout* sl = nullptr;
+        if (lit != lcache->end()) {
+            sl = lit->second.get();
+        } else {
+            cudaStreamCaptureStatus captured;
+            cudaStreamIsCapturing(at::cuda::getCurrentCUDAStream(), &captured);
+            if (captured != cudaStreamCaptureStatusNone) return 1;
+            auto p = std::make_unique<SafeLayout>();
+            cublasLtMatmulHeuristicResult_t chk{};
+            bool ok =
+                cublasLtMatrixLayoutCreate(&p->a, CUDA_R_16BF, k, n, k) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatrixLayoutCreate(&p->b, CUDA_R_16BF, k, m, k) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatrixLayoutCreate(&p->c, CUDA_R_32F, n, m, n) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulAlgoCheck(r.handle, wb.op, p->a, p->b, p->c, p->c, &wb.algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+                chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= (size_t) r.workspace.numel();
+            p->ok = ok;
+            sl = p.get();
+            lcache->emplace(lkey, std::move(p));
+        }
+        if (!sl || !sl->ok) return 1;
+        float alpha = 1.f, beta = 0.f;
+        return int(cublasLtMatmul(r.handle, wb.op, &alpha, w, sl->a, x, sl->b, &beta, y, sl->c, y, sl->c,
+                                  &wb.algo, r.workspace.data_ptr(), r.workspace.numel(),
+                                  at::cuda::getCurrentCUDAStream()));
+    } catch (const std::exception& e) {
+        fprintf(stderr, "[Lt bf16 safe] %s\n", e.what());
+        return -1;
+    }
+}

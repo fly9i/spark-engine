@@ -37,7 +37,8 @@ extern "C" {
     fn ds41_moe_mx_set_s2(on: i32);
     fn rs_lt_rows_find(w: *const f32, full: i32, n: i32, k: i32, verbose: i32) -> i32;
     fn rs_lt_rows_mm(x: *const f32, w: *const f32, y: *mut f32, full: i32, m: i32, n: i32, k: i32) -> i32;
-    fn rs_lt_bf16_f32(x: *const std::ffi::c_void, w: *const std::ffi::c_void, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
+    fn rs_lt_bf16_f32_warm(n: i32, k: i32) -> i32;
+    fn rs_lt_bf16_f32_safe(x: *const std::ffi::c_void, w: *const std::ffi::c_void, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
     fn ds41_d2h(dst: *mut std::ffi::c_void, src: *const std::ffi::c_void, n: usize, st: *mut std::ffi::c_void) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn ds41_moe_mx_slot(xq: *const std::ffi::c_void, xs: *const std::ffi::c_void, r: i32, idx: *const i64, rw: *const f32, w1: *const std::ffi::c_void,
@@ -566,6 +567,10 @@ pub fn route(logits: &Tensor, bias: &Tensor, k: i64, scale: f64) -> (Tensor, Ten
 /// full-shape call). DS41_ROUTER_ROWS=0: always None.
 /// Native BF16 x BF16 -> FP32 Tensor Core GEMM via cublasLt (DS41_BF16_TC_GEMM=1, default on; 0 off -> exact L0).
 /// Zero input/weight truncation with FP32 accumulation (same products as FP32 matmul on BF16 inputs).
+pub fn warm_bf16_gemm_f32(n: i64, k: i64) {
+    if std::env::var("DS41_BF16_TC_GEMM").is_ok_and(|v| v == "0") { return; }
+    let _ = unsafe { rs_lt_bf16_f32_warm(n as i32, k as i32) };
+}
 pub fn bf16_gemm_f32(x: &Tensor, w: &Tensor) -> Option<Tensor> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("DS41_BF16_TC_GEMM").map_or(true, |v| v != "0")) { return None; }
@@ -576,8 +581,24 @@ pub fn bf16_gemm_f32(x: &Tensor, w: &Tensor) -> Option<Tensor> {
     let xc = x.contiguous();
     let wc = w.contiguous();
     let y = Tensor::empty([m, n], (Kind::Float, xc.device()));
-    let rc = unsafe { rs_lt_bf16_f32(xc.data_ptr(), wc.data_ptr(), y.data_ptr() as *mut f32, m as i32, n as i32, k as i32) };
-    (rc == 0).then_some(y)
+    let rc = unsafe { rs_lt_bf16_f32_safe(xc.data_ptr(), wc.data_ptr(), y.data_ptr() as *mut f32, m as i32, n as i32, k as i32) };
+    if rc == 0 { return Some(y); }
+    // If the pre-warmed algo rejects an unaligned odd M, zero-pad M up to a multiple of 16 and reuse the
+    // EXACT SAME pre-warmed algo (zero cuKernelSetAttribute() while async RDMA kernels are in flight).
+    let m_pad = (m + 15) & !15;
+    if m_pad != m {
+        let xp = Tensor::zeros([m_pad, k], (Kind::BFloat16, xc.device()));
+        let _ = xp.narrow(0, 0, m).copy_(&xc);
+        let yp = Tensor::empty([m_pad, n], (Kind::Float, xc.device()));
+        let rc2 = unsafe { rs_lt_bf16_f32_safe(xp.data_ptr(), wc.data_ptr(), yp.data_ptr() as *mut f32, m_pad as i32, n as i32, k as i32) };
+        if rc2 == 0 { return Some(yp.narrow(0, 0, m).contiguous()); }
+    }
+    // Last-resort safe fallback: custom CUDA BF16 GEMV (zero cuBLAS / zero cuKernelSetAttribute).
+    if k % 16 == 0 {
+        let parts: Vec<Tensor> = (0..m).step_by(8).map(|r| bf16_gemv(&xc.narrow(0, r, 8.min(m - r)), &wc)).collect();
+        return Some(if parts.len() == 1 { parts.into_iter().next().unwrap() } else { Tensor::cat(&parts, 0) });
+    }
+    None
 }
 pub fn router_rows(x: &Tensor, gate_f32: &Tensor, full: i64) -> Option<Tensor> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
