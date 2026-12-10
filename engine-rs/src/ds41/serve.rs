@@ -342,7 +342,7 @@ fn spec_cost() -> (f64, f64, f64) {
     static C: std::sync::OnceLock<(f64, f64, f64)> = std::sync::OnceLock::new();
     *C.get_or_init(|| {
         let v: Vec<f64> = std::env::var("DS41_SPEC_COST").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
-        if v.len() == 3 { (v[0], v[1], v[2]) } else { (21.0, 0.5, 2.2) }
+        if v.len() == 3 { (v[0], v[1], v[2]) } else { (25.0, 0.5, 3.5) }
     })
 }
 /// The acceptance model of choose_drafts: P(draft accepted | its predecessors accepted) = sigmoid(a conf + b), (a, b)

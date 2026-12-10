@@ -389,9 +389,12 @@ pub(super) fn site_z_off(ln: &Tensor, x: &Tensor, eps: f64, off: i64) -> Tensor 
 }
 pub(super) fn site_z(ln: &Tensor, x: &Tensor, eps: f64) -> Tensor { site_z_off(ln, x, eps, 0) }
 /// Fused `site_z` + `act_quant_fp8` for decode/verify (`DS41_NORM_Q8`, L0 bit-identical): returns `(y_bf16, Some((xq, xs)))`.
-fn site_z_q8_opt(ln: &Tensor, x: &Tensor, eps: f64) -> (Tensor, Option<(Tensor, Tensor)>) {
+pub(super) fn decode_norm_q8_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var("DS41_DECODE_NORM_Q8").is_ok_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var("DS41_DECODE_NORM_Q8").map_or(true, |v| v != "0"))
+}
+pub(super) fn site_z_q8_opt(ln: &Tensor, x: &Tensor, eps: f64) -> (Tensor, Option<(Tensor, Tensor)>) {
+    if decode_norm_q8_on()
         && ops_fused() && x.kind() == Kind::BFloat16 && ln.kind() == Kind::BFloat16 {
         let nr = x.size()[0];
         let res = if let Some(c) = crate::ablate::clamp() {
@@ -1386,6 +1389,16 @@ impl Model {
     /// `embed` with image rows (rank 0: chunk offsets, rows [k, dim] FP32) written before the sum: a salted placeholder
     /// is outside every rank's vocabulary slice, so every rank holds zeros there and the sum is the image row.
     pub(super) fn embed_vis(&self, ids: &Tensor, vis: Option<(Vec<i64>, Tensor)>) -> Tensor {
+        if vis.is_none() && ops_fused() && self.embed.kind() == Kind::BFloat16 && self.embed.is_contiguous() {
+            if ids.size()[0] <= 64 {
+                let eb = super::kern::embed_slice_b16(&self.embed, ids, self.sp.v0, self.sp.v1 - self.sp.v0);
+                if self.sp.world <= 1 { return eb; }
+                if let Some(out) = ar_b16_wire(&eb) { return out; }
+                return ar_bf16(eb.to_kind(Kind::Float).contiguous());
+            }
+            let e = super::kern::embed_slice_f32(&self.embed, ids, self.sp.v0, self.sp.v1 - self.sp.v0);
+            return ar_bf16(e);
+        }
         let local = ids - self.sp.v0;
         let ok = local.ge(0).logical_and(&local.lt(self.sp.v1 - self.sp.v0));
         let rows = self.embed.index_select(0, &local.clamp(0, self.sp.v1 - self.sp.v0 - 1));
@@ -1442,7 +1455,7 @@ impl Model {
         ops::hc_split_sinkhorn(&mixes, scale, base, self.c.hc, self.c.hc_iters, self.c.hc_eps)
     }
     /// `hc_mixes` as side jobs of the next two MX GEMVs (DS41_HC_JOBS, default on; kern::hc_mix_jobs), else at once.
-    fn hc_mixes_jobs(&self, h: &Tensor, f: &Tensor, scale: &Tensor, base: &Tensor) -> (Tensor, Tensor, Tensor) {
+    pub(super) fn hc_mixes_jobs(&self, h: &Tensor, f: &Tensor, scale: &Tensor, base: &Tensor) -> (Tensor, Tensor, Tensor) {
         static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *E.get_or_init(|| std::env::var("DS41_HC_JOBS").map_or(true, |v| v != "0"));
         if on && hc_fused() && gemv_on() && mx_gemv_ok(h.size()[0], self.c.dim, self.c.dim) {
@@ -2031,8 +2044,8 @@ impl Model {
                 if want_hid && c.dspark_targets.contains(&l) { hid_parts.push(hh.mean_dim([1].as_slice(), false, Kind::BFloat16)); }
                 let (a_pre, a_post, a_comb) = self.hc_mixes_jobs(&hh, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base);
                 let x_pre = match next_x_pre.take() { Some(p) if !engram_layers.contains(&l) => p, _ => Self::hc_pre(&hh, &pre_mix) };
-                let x = site_z(&layer.attn_norm, &x_pre, c.norm_eps);
-                let (qr, q, kv) = self.attn_in(layer, &x, &pos);
+                let (x, x_q8) = site_z_q8_opt(&layer.attn_norm, &x_pre, c.norm_eps);
+                let (qr, q, kv) = self.attn_in_with_q8(layer, &x, x_q8.as_ref(), &pos);
                 assert!(super::kern::hc_jobs_done(), "mHC mix jobs left after the attention input");
                 let m4 = [x, qr, q, kv];
                 let in_graph = self.mid_in_graph(l)
@@ -2143,8 +2156,8 @@ impl Model {
             // and wq_b's (finalize) instead of before them (kern::hc_mix_jobs)
             let (a_pre, a_post, a_comb) = self.hc_mixes_jobs(&hh, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base);
             let x_pre = match next_x_pre.take() { Some(p) if !engram_layers.contains(&l) => p, _ => Self::hc_pre(&hh, &pre_mix) };
-            let x = site_z(&layer.attn_norm, &x_pre, c.norm_eps);
-            let (qr, q, kv) = self.attn_in(layer, &x, &pos);
+            let (x, x_q8) = site_z_q8_opt(&layer.attn_norm, &x_pre, c.norm_eps);
+            let (qr, q, kv) = self.attn_in_with_q8(layer, &x, x_q8.as_ref(), &pos);
             assert!(super::kern::hc_jobs_done(), "mHC mix jobs left after the attention input");
             let m4 = [x, qr, q, kv];
             let in_cmg = use_cmg && self.mid_in_graph(l) && {
@@ -4257,19 +4270,33 @@ impl Model {
 
     /// Query (low-rank, normed, rotated) and the window key/value of the chunk (rotated, FP8-quantized).
     pub(super) fn attn_in(&self, layer: &Layer, x: &Tensor, pos: &Tensor) -> (Tensor, Tensor, Tensor) {
-        self.attn_in_qakv(layer, &self.attn_qakv(layer, x), pos)
+        self.attn_in_qakv(layer, &self.attn_qakv_with_q8(layer, x, None), pos)
+    }
+    pub(super) fn attn_in_with_q8(&self, layer: &Layer, x: &Tensor, q8: Option<&(Tensor, Tensor)>, pos: &Tensor) -> (Tensor, Tensor, Tensor) {
+        self.attn_in_qakv(layer, &self.attn_qakv_with_q8(layer, x, q8), pos)
     }
     /// qakv = x . [wq_a; wkv]^T [T, q_lora + head_dim] BF16. Decode-sized x with DS41_QAKV_SPLIT: this rank's share of
     /// the rows (the MX GEMV's K split depends on K only, so each output is bitwise the whole GEMV's), the shares
     /// all-gathered (a copy) into [T, world x share] and cut to the real columns: a third of the bytes per rank (TP3).
     pub(super) fn attn_qakv(&self, layer: &Layer, x: &Tensor) -> Tensor {
+        self.attn_qakv_with_q8(layer, x, None)
+    }
+    pub(super) fn attn_qakv_with_q8(&self, layer: &Layer, x: &Tensor, q8: Option<&(Tensor, Tensor)>) -> Tensor {
         let a = &layer.attn;
         let t = x.size()[0];
         let k = *x.size().last().unwrap();
-        let Some(mine) = a.qakv_mine.as_ref().filter(|m| Self::rdma_arn_on() && gemv_on() && !parity() && mx_gemv_ok(t, k, m.n())) else { return a.qakv.mm(x); };
+        let Some(mine) = a.qakv_mine.as_ref().filter(|m| Self::rdma_arn_on() && gemv_on() && !parity() && mx_gemv_ok(t, k, m.n())) else {
+            return match q8 {
+                Some((xq, xs)) => a.qakv.mm_bf16_q(xq, xs).unwrap_or_else(|| a.qakv.mm(x)),
+                None => a.qakv.mm(x),
+            };
+        };
         let blk = mine.n();
         let world = self.sp.world as i64;
-        let y = mine.mm(x).contiguous();                                                // [T, blk] BF16
+        let y = match q8 {
+            Some((xq, xs)) => mine.mm_bf16_q(xq, xs).unwrap_or_else(|| mine.mm(x)),
+            None => mine.mm(x),
+        }.contiguous();                                                                 // [T, blk] BF16
         let out = Tensor::empty([world, t, blk], (Kind::BFloat16, self.dev));
         extern "C" { fn rs_sp_all_gather(i: *const std::ffi::c_void, o: *mut std::ffi::c_void, bytes: i64, async_: i32) -> i32; }
         let rc = prof("allreduce", || unsafe { rs_sp_all_gather(y.data_ptr(), out.data_ptr(), t * blk * 2, 0) });
@@ -4284,9 +4311,29 @@ impl Model {
         let t = qakv.size()[0];
         let (hd, rd) = (c.head_dim, c.rope_dim);
         let hl = self.sp.local_heads(c);
-        let qr = rmsn(&qakv.narrow(1, 0, c.q_lora), &a.q_norm, c.norm_eps);
-        let q = rot_mut(a.wq_b.mm(&qr).view([t, hl, hd]), &a.rope, pos, rd, false);
-        let kv = super::kern::act_quant(&rot_mut(rmsn(&qakv.narrow(1, c.q_lora, hd), &a.kv_norm, c.norm_eps), &a.rope, pos, rd, false));
+        let q_slice = qakv.narrow(1, 0, c.q_lora);
+        let (qr, q_proj) = if decode_norm_q8_on() && ops_fused() && t <= 32 && mx_gemv_ok(t, c.q_lora, a.wq_b.n()) {
+            if let Some((Some(qr), qq, qs)) = super::kern::rms_norm_cl_q8(&q_slice, &a.q_norm, c.norm_eps, None, t, true) {
+                let qp = a.wq_b.mm_bf16_q(&qq, &qs).unwrap_or_else(|| a.wq_b.mm(&qr));
+                (qr, qp)
+            } else {
+                let qr = rmsn(&q_slice, &a.q_norm, c.norm_eps);
+                let qp = a.wq_b.mm(&qr);
+                (qr, qp)
+            }
+        } else {
+            let qr = rmsn(&q_slice, &a.q_norm, c.norm_eps);
+            let qp = a.wq_b.mm(&qr);
+            (qr, qp)
+        };
+        let q = rot_mut(q_proj.view([t, hl, hd]), &a.rope, pos, rd, false);
+        let kv_slice = qakv.narrow(1, c.q_lora, hd);
+        let kv = if decode_norm_q8_on() && ops_fused() {
+            super::kern::rmsn_rope_act_quant_strided(&kv_slice, &a.kv_norm, c.norm_eps, pos, a.rope.freqs(), rd, false)
+                .unwrap_or_else(|| super::kern::act_quant(&rot_mut(rmsn(&kv_slice, &a.kv_norm, c.norm_eps), &a.rope, pos, rd, false)))
+        } else {
+            super::kern::act_quant(&rot_mut(rmsn(&kv_slice, &a.kv_norm, c.norm_eps), &a.rope, pos, rd, false))
+        };
         (qr, q, kv)
     }
 
@@ -4399,9 +4446,18 @@ impl Model {
             // per group: o[:, g] [T, hpg*hd] x wo_a[g]^T -> BF16 [T, o_lora] (the official BF16 einsum; FP8 weight exact)
             let o3 = o.view([t, gl, -1]);
             let gm = super::kern::grouped_max_rows();
-            let oa = if gemv_on() && t <= gm {
-                bf16(super::kern::fp8_gemv_grouped(&o3.reshape([t, -1]), &a.wo_a.w, &a.wo_a.s, c.o_lora))
-            } else if gemv_on() && t <= super::kern::inv_rows() && super::kern::inv_woa_on() && super::kern::wide() {
+            if gemv_on() && t <= gm {
+                let oa_f32 = super::kern::fp8_gemv_grouped(&o3.reshape([t, -1]), &a.wo_a.w, &a.wo_a.s, c.o_lora);
+                if decode_norm_q8_on() && ops_fused() && mx_gemv_ok(t, gl * c.o_lora, a.wo_b.n()) {
+                    if let Some((oq, os)) = super::kern::f32_to_act_quant_fp8(&oa_f32) {
+                        if let Some(y) = a.wo_b.mm_bf16_q(&oq, &os) {
+                            return y;
+                        }
+                    }
+                }
+                return a.wo_b.mm(&bf16(oa_f32));
+            }
+            let oa = if gemv_on() && t <= super::kern::inv_rows() && super::kern::inv_woa_on() && super::kern::wide() {
                 // DS41_INV_WOA (batch invariance): grouped-GEMV chunks of grouped_max_rows() rows (up to kern::inv_rows())
                 let o2 = o3.reshape([t, -1]);
                 let parts: Vec<Tensor> = (0..t).step_by(gm as usize).map(|r| bf16(super::kern::fp8_gemv_grouped(&o2.narrow(0, r, gm.min(t - r)), &a.wo_a.w, &a.wo_a.s, c.o_lora))).collect();
@@ -4776,7 +4832,8 @@ impl Model {
         let sm = &m.shared;
         if ops_fused() {
             let gu = q8.and_then(|(xq, xs)| sm.w13.mm_f32_q(xq, xs)).unwrap_or_else(|| sm.w13.mm_f32(x));
-            return sm.w2.mm_f32(&super::kern::swiglu_quant(&gu, lim));
+            let (hq, hs) = super::kern::swiglu_quant_fp8(&gu, lim);
+            return sm.w2.mm_f32_q(&hq, &hs).unwrap_or_else(|| sm.w2.mm_f32(&super::kern::swiglu_quant(&gu, lim)));
         }
         self.moe_shared(m, x)
     }
@@ -4837,7 +4894,7 @@ impl Model {
         ar_bf16(y)
     }
     pub(super) fn moe(&self, m: &Moe, x: &Tensor) -> Tensor { self.moe_with_q8(m, x, None) }
-    fn moe_with_q8(&self, m: &Moe, x: &Tensor, q8: Option<&(Tensor, Tensor)>) -> Tensor {
+    pub(super) fn moe_with_q8(&self, m: &Moe, x: &Tensor, q8: Option<&(Tensor, Tensor)>) -> Tensor {
         let c = &self.c;
         let t = x.size()[0];
         let route = || self.moe_route(m, x);
@@ -4914,17 +4971,31 @@ impl Model {
         }
         // shared expert, this rank's intermediate slice
         let sm = &m.shared;
-        let shared_fused = || {
-            let gu = q8.and_then(|(xq, xs)| sm.w13.mm_f32_q(xq, xs)).unwrap_or_else(|| sm.w13.mm_f32(x));
-            sm.w2.mm_f32(&super::kern::swiglu_quant(&gu, lim))
-        };
-        // decode / verify: the shared expert on a parallel stream beside the router and routed experts
+        // decode / verify: the shared expert on a parallel stream beside the router and routed experts.
+        // Quantize x ONCE before forking so shared w13 and routed up_mx reuse the exact same (xq, xs),
+        // and emit (hq, hs) directly from swiglu_quant_fp8 into shared w2 (eliminates 2x act_quant_fp8/layer).
         if let (true, false, Some(p)) = (t <= super::kern::wide_rows() && ops_fused() && moe_mx_on() && shared_par(), parity(), ex.packed.as_ref()) {
             let w = [&p[0], &p[1], &p[2], &p[3], &p[4], &p[5]];
-            let y = prof("moe.experts", || match q8 {
-                Some((xq, xs)) => super::kern::moe_mx_par_q(xq, xs, route, w, shared_fused),
-                None => super::kern::moe_mx_par(x, route, w, shared_fused),
-            });
+            let owned_q8 = q8.is_none().then(|| super::kern::act_quant_fp8(x));
+            let (xq, xs) = match (q8, &owned_q8) {
+                (Some((q, s)), _) => (q, s),
+                (None, Some((q, s))) => (q, s),
+                _ => unreachable!(),
+            };
+            let shared_fused = || {
+                let gu = sm.w13.mm_f32_q(xq, xs).unwrap_or_else(|| sm.w13.mm_f32(x));
+                let (hq, hs) = super::kern::swiglu_quant_fp8(&gu, lim);
+                sm.w2.mm_f32_q(&hq, &hs).unwrap_or_else(|| sm.w2.mm_f32(&super::kern::swiglu_quant(&gu, lim)))
+            };
+            static B16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let use_b16 = *B16.get_or_init(|| std::env::var("DS41_MOE_AR_B16").map_or(true, |v| v != "0"));
+            if use_b16 && !DEFER_AR.with(|d| d.get()) && t <= 64 {
+                let yb = prof("moe.experts", || super::kern::moe_mx_par_q_b16(xq, xs, route, w, shared_fused));
+                if self.sp.world <= 1 { return yb; }
+                if let Some(out) = ar_b16_wire(&yb) { return out; }
+                return ar_bf16(yb.to_kind(Kind::Float).contiguous());
+            }
+            let y = prof("moe.experts", || super::kern::moe_mx_par_q(xq, xs, route, w, shared_fused));
             return ar_bf16(y);
         }
         let (top, wts) = prof("moe.route", route);

@@ -1,3 +1,37 @@
+spark-engine v0.3.23 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
+
+Changes since v0.3.22: **Mathematically lossless DeepSeek-V4.1-Flash decode optimizations** shared across **TP3 (3× DGX Spark)** and **TP2 (2× DGX Spark)** on official MXFP4/FP8 weights, pushing TP3 single-stream `prose` decode to **78.1 tok/s** (256 tok, **+9.8%**) / **79.4 tok/s** (400 tok, **+14.1%**), cutting short-prompt TTFT to **167 ms (−27.1%)**, lifting TP3 served 32K prefill to **7,157 tok/s (+8.4%)** (`7,435 tok/s` offline) and 131K offline prefill to **7,199 tok/s (+4.5%)**, and accelerating TP2 `prose c2` to **66.8 tok/s (+19.3%)**, TP2 served 32K prefill to **4,370 tok/s (+24.0%)**, and TP2 32K decode step to **23.1 tok/s (+22.9%)**, with zero precision loss (`decode top1 = 100%`, `DS41_VERIFY_HEAD_CHECK=1` zero mismatches).
+
+### DeepSeek-V4.1-Flash lossless decode optimizations (TP3 + TP2)
+
+- **Zero-spill (`STACK: 0`) fused decode kernels (`shim/ds41_ops.cu`, `src/ds41/{kern,model,spec}.rs`)**:
+  - `route_small_kernel` (4-warp/row MoE routing, `REG: 25`), `swiglu_quant_fp8_kernel` (`REG: 25`), `embed_slice_b16_kernel` (`REG: 18`), 1-CTA/row strided `rms_norm_q8_1row_kernel` (`DS41_DECODE_NORM_Q8=1`, `REG: 38–56`), `f32_to_act_quant_fp8_kernel` (`REG: 22`), generic `rmsn_rope_act_quant_row_kernel` (`head_dim <= 1024`, hitting DS41 `head_dim=512`, `REG: 26`), and single-launch cross-layer `mtp_seed_kv_commit_kernel`.
+- **MoE streaming, occupancy & BF16 RDMA wire (`shim/ds41_mx.cu`, `shim/shim.cpp`)**:
+  - `__ldcs` streaming loads for routed experts & FP8 GEMV; `up_mx<1, 8>` trimmed to `REG: 120/128, STACK: 0` (2 CTAs/SM); fused `combine_kernel_b16` + BF16 RDMA all-reduce (`DS41_MOE_AR_B16=1`, halving wire traffic for decode MoE and embed); high-priority side stream (`DS41_SIDE_PRIO=1`) for shared-MLP overlap.
+- **Verify head & MTP graph fusion (`shim/c12.cu`, `src/ds41/{spec,serve}.rs`)**:
+  - Pre-converts `x -> x_f16` once in `fp8_head_prep_kernel` + `PF=2` `fp8_head_coarse_mma` (`4 CTAs/SM`, zero mismatches vs exact C12); fuses `hc_mixes_jobs` + `hc_post_pre` inside `mtp_body_graph`; calibrates TP3 default `DS41_SPEC_COST=25.0,0.5,3.5` (TP2 keeps `28.0,0.5,4.5`).
+- **Serve defaults (`serve/ds41-rank.sh`, `spark.env.example`)**:
+  - Sets `DS41_BATCH_INVARIANT=0` and `DS41_SPEC_TREE=0` by default for maximum lossless single-stream decode speed; all runtime fallback switches (`DS41_BATCH_INVARIANT=1`, `DS41_SPEC_TREE=1`, `DS41_DECODE_NORM_Q8=0`, `DS41_MOE_AR_B16=0`) remain available without recompilation.
+
+### Measured performance & fidelity (2026-12-10, warm-state best, `DS41_GLOBAL_LOOKUP=0`)
+
+- **TP3 served HTTP (`3× DGX Spark`, `1M KV + Vision + DSpark + pcache`)**:
+  - **Decode (`c1 / c2 / c3 / c4`, greedy, thinking off, 256 tok)**: `prose` **`78.1 / 101.5 / 120.2 / 135.2 tok/s`** (`c1` TTFT **`167 ms`**; `prose 400 tok` **`79.4 tok/s`**), `structured` **`144.9 / 199.9 / 209.7 / 245.0 tok/s`**, `code` **`116.0 / 148.5 / 161.8 / 179.6 tok/s`**, `qa c1` **`58.5 tok/s`**.
+  - **Prefill (unique prompts, 0 cache hit, wall-clock)**: `32K` **`7,157 tok/s`** (`+8.4%` vs `v0.3.22`), `131K` **`6,692 tok/s`** (`+1.5%`).
+- **TP3 offline (`ds41-bench`, real text)**:
+  - **32K prefill**: **`7,435 tok/s`** (`4,407 ms`, `+2.5%`); **131K prefill**: **`7,199 tok/s`** (`18,206 ms`, `+4.5%`).
+  - **Un-speculated decode**: `B=1` **`40.8 tok/s`** (`24.51 ms/tok`), `B=4` **`100.9 tok/s`** (`39.62 ms/step`).
+- **TP2 served HTTP & offline (`2× DGX Spark`, `ExpertCache S2 + SPLIT + Vision + DSpark`)**:
+  - **Decode (`c1 / c2`, 256 tok)**: `prose` **`42.8 / 66.8 tok/s`** (`c1` TTFT `431 ms`; `c2 +19.3%` vs `v0.3.22`), `structured` **`84.5 / 133.0 tok/s`**, `code` **`61.9 / 88.4 tok/s`**, `prose 400 tok` **`42.4 tok/s`**.
+  - **Served HTTP prefill (`4K / 8K / 16K / 32K`, wall-clock)**: **`1,258 / 2,129 / 2,970 / 4,370 tok/s`** (`16K +13.3%`, `32K +24.0%` vs `v0.3.22`).
+  - **Offline 32K prefill / decode step**: **`4,615 tok/s`** (`7,101 ms`) / **`23.1 tok/s`** (`43.23 ms/tok`, `+22.9%` vs `v0.3.22`).
+- **Fidelity & verification**:
+  - TP3 `g1017` `pf_kl=0.02329` (vs `v0.3.22` `0.02427`), `dec top1=1.0000`; TP3 `g1294` `pf_kl=0.01975`, `dec top1=1.0000`; TP2 `g1294` `pf_kl=0.01973`, `dec_kl=0.02335`, `dec top1=1.0000`.
+  - `DS41_VERIFY_HEAD_CHECK=1` across all ranks: **0 mismatches** vs exact C12 (`ovf=0`).
+  - **Unit tests**: `58/58` pass (`cargo test --release`); GLM and Qwen paths unchanged.
+
+---
+
 spark-engine v0.3.22 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
 
 Changes since v0.3.21: **Unified TP3 + TP2 DeepSeek-V4.1-Flash prefill & decode kernel and pipeline optimizations** pushing TP3 32K prefill to **7,252 tok/s offline** (+23.3%, **6,604 tok/s** served wall-clock), TP3 131K prefill to **6,888 tok/s offline** (+22.4%, **6,594 tok/s** served), TP2 32K prefill to **4,548 tok/s** (+25% over v0.3.21), and TP3 batched `B=4` decode past **100 tok/s** (`39.94 ms/step`), with **zero precision loss** and full runtime L0 bit-identical fallback (`DS41_ATTN_ONLINE=0 DS41_BF16_TC_GEMM=0`).

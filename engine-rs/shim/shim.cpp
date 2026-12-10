@@ -1220,7 +1220,8 @@ extern "C" int rs_stream_fork(int n){
     try {
         if(n<1||n>8)return int(cudaErrorInvalidValue);
         auto main=c10::cuda::getCurrentCUDAStream();g_main=main;
-        while((int)g_pool.size()<n)g_pool.push_back(c10::cuda::getStreamFromPool(false));
+        static const bool hi = !(std::getenv("DS41_SIDE_PRIO") && std::getenv("DS41_SIDE_PRIO")[0] == '0');
+        while((int)g_pool.size()<n)g_pool.push_back(c10::cuda::getStreamFromPool(hi));
         cudaEvent_t ev;if(cudaEventCreateWithFlags(&ev,cudaEventDisableTiming)!=cudaSuccess)return -1;
         cudaEventRecord(ev,main.stream());
         for(int i=0;i<n;++i)cudaStreamWaitEvent(g_pool[i].stream(),ev,0);

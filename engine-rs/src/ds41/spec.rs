@@ -231,7 +231,7 @@ impl Model {
         let world = self.sp.world as i64;
         let rank = self.sp.rank as i64;
         let mut ws_ref = self.head_ws.borrow_mut();
-        let ws = ws_ref.get_or_insert_with(|| super::kern::HeadCoarseWs::new(c6.v, world, self.dev));
+        let ws = ws_ref.get_or_insert_with(|| super::kern::HeadCoarseWs::new(c6.v, c6.k, world, self.dev));
         let mut out = Vec::with_capacity(r);
         for a in (0..r).step_by(32) {
             let n = 32.min(r - a);
@@ -322,10 +322,31 @@ impl Model {
         let n = hidden.size()[0];
         let keep = n.min(c.window);
         let (hidden, pos0) = (hidden.narrow(0, n - keep, keep), pos0 + n - keep);
+        let mp = self.mtp_main_proj(&mt.main_proj, &hidden);
+        let (main_x, main_q8) = if super::model::decode_norm_q8_on() && keep <= 32 {
+            match super::kern::rms_norm_cl_q8(&mp, &mt.main_norm, c.norm_eps, None, keep, true) {
+                Some((Some(y), q, s)) => (y, Some((q, s))),
+                _ => (rmsn(&mp, &mt.main_norm, c.norm_eps), None),
+            }
+        } else {
+            (rmsn(&mp, &mt.main_norm, c.norm_eps), None)
+        };
+        let kv_all = mt.wkv_all.as_ref().map(|w| match &main_q8 {
+            Some((q, s)) => w.mm_bf16_q(q, s).unwrap_or_else(|| w.mm(&main_x)),
+            None => w.mm(&main_x),
+        });
+        if let Some(all) = &kv_all {
+            if super::model::decode_norm_q8_on() && mt.layers.iter().all(|l| l.attn.wkv.n() == c.head_dim) {
+                let ws: Vec<&Tensor> = mt.layers.iter().map(|l| &l.attn.kv_norm).collect();
+                let fs: Vec<&Tensor> = mt.layers.iter().map(|l| l.attn.rope.freqs()).collect();
+                let wins: Vec<&Tensor> = seq.mtp_win.iter().collect();
+                if super::kern::mtp_seed_kv_commit(all, &ws, &fs, &wins, c.head_dim, c.rope_dim, pos0, c.window, c.norm_eps) {
+                    return;
+                }
+            }
+        }
         let pos = Tensor::arange_start(pos0, pos0 + keep, (Kind::Int64, self.dev));
-        let main_x = rmsn(&self.mtp_main_proj(&mt.main_proj, &hidden), &mt.main_norm, c.norm_eps);
         let slot = pos.remainder(c.window);
-        let kv_all = mt.wkv_all.as_ref().map(|w| w.mm(&main_x));
         let mut off_col = 0i64;
         for (i, layer) in mt.layers.iter().enumerate() {
             let a = &layer.attn;
@@ -333,7 +354,12 @@ impl Model {
                 Some(all) => { let d = a.wkv.n(); let s = all.narrow(1, off_col, d); off_col += d; s }
                 None => a.wkv.mm(&main_x),
             };
-            let kv = super::kern::act_quant(&rot(&rmsn(&proj, &a.kv_norm, c.norm_eps), &a.rope, &pos, c.rope_dim, false));
+            let kv = if super::model::decode_norm_q8_on() {
+                super::kern::rmsn_rope_act_quant_strided(&proj, &a.kv_norm, c.norm_eps, &pos, a.rope.freqs(), c.rope_dim, false)
+                    .unwrap_or_else(|| super::kern::act_quant(&rot(&rmsn(&proj, &a.kv_norm, c.norm_eps), &a.rope, &pos, c.rope_dim, false)))
+            } else {
+                super::kern::act_quant(&rot(&rmsn(&proj, &a.kv_norm, c.norm_eps), &a.rope, &pos, c.rope_dim, false))
+            };
             let _ = seq.mtp_win[i].index_copy_(0, &slot, &kv);
         }
     }
@@ -974,23 +1000,29 @@ impl Model {
             let ws = (wsb > 0).then(|| Tensor::empty([wsb], (Kind::Uint8, self.dev)));
             if let Some(w) = &ws { keep.push(w.shallow_clone()); }
             let (mut h, mut pre_mix) = (h0.shallow_clone(), pre0.shallow_clone());
+            let mut next_x_pre: Option<Tensor> = None;
             begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
             for (i, layer) in mt.layers.iter().enumerate() {
-                let (a_pre, a_post, a_comb) = self.hc_mixes(&h, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base);
-                let x = rmsn(&Self::hc_pre(&h, &pre_mix), &layer.attn_norm, c.norm_eps);
-                let (_qr, q, kv) = self.attn_in(layer, &x, &pos);
+                let (a_pre, a_post, a_comb) = self.hc_mixes_jobs(&h, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base);
+                let x_pre = match next_x_pre.take() { Some(p) => p, None => Self::hc_pre(&h, &pre_mix) };
+                let (x, x_q8) = super::model::site_z_q8_opt(&layer.attn_norm, &x_pre, c.norm_eps);
+                let (_qr, q, kv) = self.attn_in_with_q8(layer, &x, x_q8.as_ref(), &pos);
+                assert!(super::kern::hc_jobs_done(), "mHC mix jobs left after MTP attn_in");
                 let o = Tensor::empty_like(&q);
                 let desc_i = unsafe { (desc_dev.data_ptr() as *const u8).add(i * slot) }.cast();
                 assert!(super::kern::mtp_window_attn_dev(&q, &kv, desc_i, &layer.attn.sink, &o, bsz as i64, c.dspark_block, c.window, scale, ws.as_ref()), "mtp_window_attn_dev");
                 let y = self.attn_out(layer, &o, &pos);
-                let h2 = Self::hc_post(&y, &h, &a_post, &a_comb);
-                let (f_pre, f_post, f_comb) = self.hc_mixes(&h2, &layer.hc.ffn_fn, &layer.hc.ffn_scale, &layer.hc.ffn_base);
-                let x2 = rmsn(&Self::hc_pre(&h2, &a_pre), &layer.ffn_norm, c.norm_eps);
-                let m = self.moe(&layer.moe, &x2);
-                h = Self::hc_post(&m, &h2, &f_post, &f_comb);
+                let (h2, h2_pre) = Self::hc_post_pre(&y, &h, &a_post, &a_comb, &a_pre);
+                let (f_pre, f_post, f_comb) = self.hc_mixes_jobs(&h2, &layer.hc.ffn_fn, &layer.hc.ffn_scale, &layer.hc.ffn_base);
+                let (x2, x2_q8) = super::model::site_z_q8_opt(&layer.ffn_norm, &h2_pre, c.norm_eps);
+                let m = self.moe_with_q8(&layer.moe, &x2, x2_q8.as_ref());
+                assert!(super::kern::hc_jobs_done(), "mHC mix jobs left after MTP moe");
+                let (h3, h3_pre) = Self::hc_post_pre(&m, &h2, &f_post, &f_comb, &f_pre);
+                h = h3;
+                next_x_pre = Some(h3_pre);
                 pre_mix = f_pre;
             }
-            let xf = Self::hc_pre(&h, &pre_mix);
+            let xf = match next_x_pre.take() { Some(p) => p, None => Self::hc_pre(&h, &pre_mix) };
             let logits = self.draft_head(&rmsn(&xf, &mt.norm, c.norm_eps));
             end().expect("capture end");
             let sg = Owned::take();

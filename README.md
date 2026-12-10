@@ -40,12 +40,12 @@ clock sampled every second, no throttling recorded); GLM's column is older (DGX 
 | --- | --- | --- | --- |
 | Hardware | 2× DGX Spark (TP2, RoCE); 3× also supported | 3× DGX Spark (TP3, RoCE mesh); 2× (TP2) also supported | 1× DGX Spark |
 | Architecture | 45 layers: KDA linear-attn + MLA/DSA sparse-attn, 288-expert MoE | 40 layers (20 encoder + 20 decoder): compressed sparse attention with a hierarchical indexer, 384-expert top-6 MoE, Engram n-gram tables, mHC | 48 layers: gated-DeltaNet + QSA sparse-attn, 512-expert top-10 MoE, per-layer n-gram |
-| **Decode — prose, greedy, thinking off** (1/2/3/4 streams) | 52.9 / 66.5 / 73.3 / 82.9 tok/s | **71.1 / 108.4 / 122.7 / 139.6 tok/s** (`v0.3.22`, TP3) | 68.4 / 98.0 / 122.4 / 139.2 tok/s |
-| **Decode — structured, greedy, thinking off** (1/2/3/4 streams) | 92.5 / 119.1 / 158.0 / 168.0 tok/s | **140.0 / 197.0 / 228.6 / 262.8 tok/s** (`v0.3.22`, TP3) | 157.8 / 230.7 / 280.1 / 310.3 tok/s |
+| **Decode — prose, greedy, thinking off** (1/2/3/4 streams) | 52.9 / 66.5 / 73.3 / 82.9 tok/s | **78.1 / 101.5 / 120.2 / 135.2 tok/s** (`v0.3.23`, TP3; **79.4** @ 400 tok) | 68.4 / 98.0 / 122.4 / 139.2 tok/s |
+| **Decode — structured, greedy, thinking off** (1/2/3/4 streams) | 92.5 / 119.1 / 158.0 / 168.0 tok/s | **144.9 / 199.9 / 209.7 / 245.0 tok/s** (`v0.3.23`, TP3) | 157.8 / 230.7 / 280.1 / 310.3 tok/s |
 | **Decode — prose, T 1, thinking on** (1/2/3/4 streams) | not measured | 57.2 / 82.2 / 95.0 / 105.5 tok/s | 51.2 / 74.3 / 90.9 / 103.8 tok/s |
 | **Decode — structured, T 1, thinking on** (1/2/3/4 streams) | not measured | 109.2 / 153.3 / 153.5 / 180.9 tok/s | 122.7 / 78.1 / 100.9 / 108.0 tok/s |
-| **Prefill** | ~1,560 tok/s (10K–55K prompts) | **v0.3.22**: up to **7,252 tok/s** offline / **6,604 tok/s** served (32K) and **6,888 / 6,594 tok/s** (131K) on TP3; **4,548 tok/s** (32K) on TP2; 1M-token context supported | ~2,000 tok/s (13K–77K prompts) |
-| **TTFT** (short prompt) | ~370 ms | ~200 ms; 185 ms for a 7K prompt restored from the NVMe prefix cache | ~140 ms |
+| **Prefill** | ~1,560 tok/s (10K–55K prompts) | **v0.3.23**: up to **7,435 tok/s** offline / **7,157 tok/s** served (32K) and **7,199 / 6,692 tok/s** (131K) on TP3; **4,615 / 4,370 tok/s** (32K) on TP2; 1M-token context supported | ~2,000 tok/s (13K–77K prompts) |
+| **TTFT** (short prompt) | ~370 ms | **~167 ms** (`v0.3.23`, TP3); 185 ms for a 7K prompt restored from the NVMe prefix cache | ~140 ms |
 | **Startup** (load → serving) | ~33 s | ~16 s (cold start, shards read from NVMe) | ~19 s (cold start) |
 | Speculative decoding | DFlash2 drafter, tree/chain verify | DSpark (the checkpoint's draft stages), drafts per sequence from a cost model | native MTP + prompt-lookup |
 
@@ -78,6 +78,31 @@ earlier 12-04 numbers were sampled at T = 0.7 with thinking on. Setting `QWEN4_P
 prefill regression, −1.4–3.1% decode on official FP8). Because 128 GB unified memory fits the official FP8 weights, the
 default path puts fidelity first (bitwise-exact L0 optimizations on by default, rounding-order L1 tweaks opt-in with KL,
 and lossy recipes opt-in with published costs; see [Quality stance](docs/qwen4.md#6-quality-stance)).
+
+### DeepSeek-V4.1-Flash Lossless Decode Optimization on v0.3.23 (2026-12-10)
+
+`v0.3.23` focuses on **mathematically lossless** decode acceleration shared across **TP3 (3× DGX Spark)** and **TP2 (2× DGX Spark)** on official MXFP4/FP8 weights (zero KL degradation, `decode top1 = 100%`, `DS41_VERIFY_HEAD_CHECK=1` zero mismatches):
+
+- **Fused zero-spill (`STACK: 0`) decode kernels**: 4-warp `route_small_kernel`, fused `swiglu_quant_fp8_kernel`, `embed_slice_b16_kernel`, 1-CTA/row strided `rms_norm_q8_1row_kernel` (`DS41_DECODE_NORM_Q8=1`), `f32_to_act_quant_fp8_kernel`, generic `rmsn_rope_act_quant_row_kernel` (`head_dim <= 1024`, hitting DS41 `head_dim=512`), and single-launch `mtp_seed_kv_commit_kernel`.
+- **MoE & RDMA**: `__ldcs` streaming loads for routed experts & FP8 GEMV, `up_mx<1, 8>` trimmed to `REG: 120/128, STACK: 0` (2 CTAs/SM), fused `combine_kernel_b16` + BF16 RDMA all-reduce (`DS41_MOE_AR_B16=1`, halving wire bytes), and high-priority side stream for shared-MLP overlap (`DS41_SIDE_PRIO=1`).
+- **Verify head & MTP graph**: pre-convert `x -> x_f16` once in `fp8_head_prep_kernel` + `PF=2` `fp8_head_coarse_mma` (`4 CTAs/SM`, zero mismatches vs exact C12), fused `hc_mixes_jobs` + `hc_post_pre` inside `mtp_body_graph`, calibrated `DS41_SPEC_COST=25.0,0.5,3.5`, and lossless serve defaults (`DS41_BATCH_INVARIANT=0`, `DS41_SPEC_TREE=0`).
+
+Warm-state fastest results (`DS41_GLOBAL_LOOKUP=0`, greedy, thinking off, unique prompts for prefill):
+
+| DeepSeek-V4.1-Flash (`v0.3.22` → **v0.3.23**) | `v0.3.22` | **v0.3.23** | Change |
+| --- | ---: | ---: | ---: |
+| TP3 served HTTP decode `c1` prose (`256 / 400 tok`) | 71.1 / 69.6 tok/s | **78.1 / 79.4 tok/s** | **+9.8% / +14.1%** |
+| TP3 served HTTP short-prompt TTFT (`prose c1`) | ~229 ms | **167 ms** | **−27.1%** |
+| TP3 served HTTP decode `c1` (`structured / code / qa`) | 140.0 / 111.2 / ~53 | **144.9 / 116.0 / 58.5 tok/s** | **+3.5% / +4.3% / +10%** |
+| TP3 served HTTP decode (`c1 / c2 / c3 / c4`, prose) | 71.1 / 108.4 / 122.7 / 139.6 | **78.1 / 101.5 / 120.2 / 135.2 tok/s** | `c1 +9.8%` |
+| TP3 served HTTP decode (`c1 / c2 / c3 / c4`, structured) | 140.0 / 197.0 / 228.6 / 262.8 | **144.9 / 199.9 / 209.7 / 245.0 tok/s** | `code`: 116.0 / 148.5 / 161.8 / 179.6 |
+| TP3 served HTTP prefill (`32K / 131K`, wall-clock) | 6,604 / 6,594 tok/s | **7,157 / 6,692 tok/s** | **+8.4% / +1.5%** |
+| TP3 offline prefill (`32K / 131K`, real text) | 7,252 / 6,888 tok/s | **7,435 / 7,199 tok/s** | **+2.5% / +4.5%** |
+| TP3 offline decode (`B=1` / `B=4`) | 39.3–40.1 / 100.2 tok/s | **40.8 / 100.9 tok/s** | `24.51 / 39.62 ms` |
+| TP2 served HTTP decode `c1 / c2` (`prose`) | 43.0 / 56.0 tok/s | **42.8 / 66.8 tok/s** | **`c2 +19.3%`** |
+| TP2 served HTTP decode `c1 / c2` (`structured / code`) | `c1` 81.8 / 63.5 | **`c1` 84.5 / 61.9 · `c2` 133.0 / 88.4 tok/s** | `c1 struct +3.3%` |
+| TP2 served HTTP prefill (`16K / 32K`, wall-clock) | 2,621 / 3,523 tok/s | **2,970 / 4,370 tok/s** | **+13.3% / +24.0%** |
+| TP2 offline 32K prefill / 32K decode step | 4,548 / 18.8 tok/s | **4,615 / 23.1 tok/s** | **+1.5% / +22.9%** |
 
 ### DeepSeek-V4.1-Flash Unified TP3 + TP2 Prefill & Decode on v0.3.22 (2026-12-10)
 

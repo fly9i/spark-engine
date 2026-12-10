@@ -14,6 +14,9 @@ extern "C" {
     fn ds41_win_commit(ring: *mut std::ffi::c_void, kv: *const std::ffi::c_void, pos: *const i64, t: i32, w: i32, d: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_fp4_quant(x: *const std::ffi::c_void, y: *mut std::ffi::c_void, n: i64, block: i32, e4m3: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_swiglu_quant(gu: *const f32, out: *mut std::ffi::c_void, t: i32, i: i32, lim: f32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_swiglu_quant_fp8(gu: *const f32, q: *mut std::ffi::c_void, s_out: *mut std::ffi::c_void, t: i32, i: i32, lim: f32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_embed_slice_f32(emb: *const std::ffi::c_void, ids: *const i64, out: *mut f32, t: i32, d: i32, v0: i64, vlen: i64, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_embed_slice_b16(emb: *const std::ffi::c_void, ids: *const i64, out: *mut std::ffi::c_void, t: i32, d: i32, v0: i64, vlen: i64, st: *mut std::ffi::c_void) -> i32;
     fn ds41_act_quant_fp8(x: *const std::ffi::c_void, q: *mut std::ffi::c_void, s: *mut std::ffi::c_void, numel: i64, st: *mut std::ffi::c_void) -> i32;
     fn ds41_requant_fp8(wq: *const std::ffi::c_void, ws: *const std::ffi::c_void, q: *mut std::ffi::c_void, s: *mut std::ffi::c_void, numel: i64, st: *mut std::ffi::c_void) -> i32;
     fn ds41_fp8_gemm_mx_ex(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, y: *mut std::ffi::c_void,
@@ -58,6 +61,7 @@ extern "C" {
     fn ds41_moe_mx_ws_ptrs(ws: *mut std::ffi::c_void, r: i32, i: i32, topk: i32, e: i32, out: *mut *mut f32, pairmap: *mut *mut i32) -> i32;
     fn ds41_moe_mx_pair_b16(r: i32, topk: i32, e: i32) -> i32;
     fn ds41_moe_mx_combine(ws: *mut std::ffi::c_void, r: i32, i: i32, topk: i32, e: i32, add: *const f32, y: *mut f32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_moe_mx_combine_b16(ws: *mut std::ffi::c_void, r: i32, i: i32, topk: i32, e: i32, add: *const f32, y_b16: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
     fn rs_stream_fork(n: i32) -> i32;
     fn rs_stream_set(i: i32) -> i32;
     fn rs_stream_join(n: i32) -> i32;
@@ -96,7 +100,10 @@ extern "C" {
     fn ds41_bf16_gemv(x: *const std::ffi::c_void, w: *const std::ffi::c_void, y: *mut f32, m: i32, n: i32, k: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_rms_norm(x: *const std::ffi::c_void, w: *const std::ffi::c_void, y: *mut std::ffi::c_void, rows: i32, n: i32, eps: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_rms_norm_cl(x: *const std::ffi::c_void, w: *const std::ffi::c_void, y: *mut std::ffi::c_void, rows: i32, n: i32, eps: f32, cl: *const std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
-    fn ds41_rms_norm_cl_q8(x: *const std::ffi::c_void, w: *const std::ffi::c_void, y: *mut std::ffi::c_void, yq: *mut std::ffi::c_void, ys: *mut std::ffi::c_void, rows: i32, pad_rows: i32, n: i32, eps: f32, cl: *const std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_rms_norm_cl_q8(x: *const std::ffi::c_void, w: *const std::ffi::c_void, y: *mut std::ffi::c_void, yq: *mut std::ffi::c_void, ys: *mut std::ffi::c_void, rows: i32, pad_rows: i32, n: i32, x_ld: i32, eps: f32, cl: *const std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_f32_to_act_quant_fp8(x: *const f32, q: *mut std::ffi::c_void, s: *mut std::ffi::c_void, rows: i32, n: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_rmsn_rope_act_quant_strided(x: *const std::ffi::c_void, x_ld: i32, w: *const std::ffi::c_void, pos: *const i64, freqs: *const f32, out: *mut std::ffi::c_void, rows: i32, d: i32, rd: i32, eps: f32, inverse: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_mtp_seed_kv_commit(kv_all: *const std::ffi::c_void, ws: *const *const std::ffi::c_void, freqs: *const *const f32, wins: *const *mut std::ffi::c_void, rows: i32, n_mtp: i32, d: i32, rd: i32, pos0: i64, window: i64, eps: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_rope(x: *const std::ffi::c_void, pos: *const i64, freqs: *const f32, y: *mut std::ffi::c_void, rows: i32, h: i32, d: i32, rd: i32, inverse: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_rope_act_quant(x: *const std::ffi::c_void, pos: *const i64, freqs: *const f32, y: *mut std::ffi::c_void, rows: i32, h: i32, d: i32, rd: i32, inverse: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_moe_ws_bytes(r: i32, i: i32, topk: i32, e: i32) -> usize;
@@ -341,10 +348,11 @@ pub struct HeadCoarseWs {
     pub temps: Tensor,
     pub keys: Tensor,
     pub packet: Tensor,
+    pub x_f16: Tensor,
 }
 
 impl HeadCoarseWs {
-    pub fn new(v: i64, world: i64, dev: tch::Device) -> Self {
+    pub fn new(v: i64, k: i64, world: i64, dev: tch::Device) -> Self {
         const MAX_M: i64 = 32;
         const CMAX: i64 = 4096;
         const MAX_NB: i64 = 64;
@@ -364,6 +372,7 @@ impl HeadCoarseWs {
             temps: Tensor::empty([MAX_M], (Kind::Float, dev)),
             keys: Tensor::empty([MAX_M], (Kind::Int64, dev)),
             packet: Tensor::empty([world * MAX_M * 2], (Kind::Float, dev)),
+            x_f16: Tensor::empty([MAX_M, k], (Kind::Half, dev)),
         }
     }
 }
@@ -375,8 +384,9 @@ pub fn head_c6_encode(w: &Tensor) -> Option<HeadC6> {
     let (v, k) = (w.size()[0], w.size()[1]);
     if v % 16 != 0 || k % 256 != 0 { return None; }
     let dev = w.device();
-    let lo4 = Tensor::empty([v, k], (Kind::Uint8, dev));
-    let hi2 = Tensor::empty([1], (Kind::Uint8, dev));
+    let use_int6 = std::env::var("DS41_VERIFY_HEAD_INT6").is_ok_and(|x| x == "1");
+    let lo4 = Tensor::empty([v, if use_int6 { k / 2 } else { k }], (Kind::Uint8, dev));
+    let hi2 = Tensor::empty(if use_int6 { [v, k / 4] } else { [1, 1] }, (Kind::Uint8, dev));
     let sc = Tensor::empty([v], (Kind::Float, dev));
     let bnd = Tensor::empty([v, 2], (Kind::Float, dev));
     extern "C" {
@@ -386,8 +396,9 @@ pub fn head_c6_encode(w: &Tensor) -> Option<HeadC6> {
             st: *mut std::ffi::c_void,
         ) -> i32;
     }
+    let hi2_ptr = if use_int6 { hi2.data_ptr() } else { std::ptr::null_mut() };
     assert_eq!(unsafe {
-        glm53_c6_head_encode_cuda(w.data_ptr(), v as i32, k as i32, lo4.data_ptr(), hi2.data_ptr(), sc.data_ptr(), bnd.data_ptr().cast(), rs_current_stream())
+        glm53_c6_head_encode_cuda(w.data_ptr(), v as i32, k as i32, lo4.data_ptr(), hi2_ptr, sc.data_ptr(), bnd.data_ptr().cast(), rs_current_stream())
     }, 0, "c6_head_encode");
     Some(HeadC6 { lo4, _hi2: hi2, sc, bnd, v, k })
 }
@@ -410,8 +421,8 @@ pub fn c12_head_coarse_argmax(
     let pkt = ws.packet.narrow(0, 0, world * m * 2).view([world, m, 2]);
     extern "C" {
         fn glm53_c12_head_coarse_part1_cuda(
-            x: *const std::ffi::c_void, m: i32, v: i32, k: i32,
-            q: *const std::ffi::c_void, sc: *const std::ffi::c_void, bnd: *const f32,
+            x: *const std::ffi::c_void, x_f16: *mut std::ffi::c_void, m: i32, v: i32, k: i32,
+            q: *const std::ffi::c_void, hi2: *const std::ffi::c_void, sc: *const std::ffi::c_void, bnd: *const f32,
             m8: *const std::ffi::c_void, e4: *const std::ffi::c_void, eb: *const std::ffi::c_void,
             ptr: *const i32, col: *const i32, val: *const std::ffi::c_void,
             col_offset: i64, temps: *const f32, keys: *const u64,
@@ -434,8 +445,8 @@ pub fn c12_head_coarse_argmax(
     }
     assert_eq!(unsafe {
         glm53_c12_head_coarse_part1_cuda(
-            x.data_ptr(), m as i32, c6.v as i32, c6.k as i32,
-            c6.lo4.data_ptr(), c6.sc.data_ptr(), c6.bnd.data_ptr().cast(),
+            x.data_ptr(), ws.x_f16.data_ptr(), m as i32, c6.v as i32, c6.k as i32,
+            c6.lo4.data_ptr(), if c6._hi2.numel() > 1 { c6._hi2.data_ptr() } else { std::ptr::null() }, c6.sc.data_ptr(), c6.bnd.data_ptr().cast(),
             c[0].data_ptr(), c[1].data_ptr(), c[2].data_ptr(), c[3].data_ptr().cast(), c[4].data_ptr().cast(), c[5].data_ptr(),
             col_offset, ws.temps.data_ptr().cast(), ws.keys.data_ptr().cast(),
             world as i32, rank as i32,
@@ -617,6 +628,30 @@ pub fn swiglu_quant(gu: &Tensor, lim: f64) -> Tensor {
     let out = Tensor::empty([t, i2 / 2], (Kind::BFloat16, g.device()));
     assert_eq!(unsafe { ds41_swiglu_quant(g.data_ptr() as *const f32, out.data_ptr(), t as i32, (i2 / 2) as i32, lim as f32, rs_current_stream()) }, 0, "ds41_swiglu_quant");
     out
+}
+/// Fused SwiGLU + direct MXFP8 `(q E4M3 [t, i], s UE8M0 [t, i/32])` (bitwise identical to `act_quant_fp8(swiglu_quant(gu, lim))`).
+pub fn embed_slice_b16(emb: &Tensor, ids: &Tensor, v0: i64, vlen: i64) -> Tensor {
+    let ids = ids.to_kind(Kind::Int64).contiguous();
+    let (t, d) = (ids.size()[0], emb.size()[1]);
+    let out = Tensor::empty([t, d], (Kind::BFloat16, emb.device()));
+    assert_eq!(unsafe { ds41_embed_slice_b16(emb.data_ptr(), ids.data_ptr() as *const i64, out.data_ptr(), t as i32, d as i32, v0, vlen, rs_current_stream()) }, 0, "ds41_embed_slice_b16");
+    out
+}
+pub fn embed_slice_f32(emb: &Tensor, ids: &Tensor, v0: i64, vlen: i64) -> Tensor {
+    let ids = ids.to_kind(Kind::Int64).contiguous();
+    let (t, d) = (ids.size()[0], emb.size()[1]);
+    let out = Tensor::empty([t, d], (Kind::Float, emb.device()));
+    assert_eq!(unsafe { ds41_embed_slice_f32(emb.data_ptr(), ids.data_ptr() as *const i64, out.data_ptr() as *mut f32, t as i32, d as i32, v0, vlen, rs_current_stream()) }, 0, "ds41_embed_slice_f32");
+    out
+}
+pub fn swiglu_quant_fp8(gu: &Tensor, lim: f64) -> (Tensor, Tensor) {
+    let (t, i2) = (gu.size()[0], gu.size()[1]);
+    let i = i2 / 2;
+    let g = gu.to_kind(Kind::Float).contiguous();
+    let q = Tensor::empty([t, i], (Kind::Uint8, g.device()));
+    let sc = Tensor::empty([t, i / 32], (Kind::Uint8, g.device()));
+    assert_eq!(unsafe { ds41_swiglu_quant_fp8(g.data_ptr() as *const f32, q.data_ptr(), sc.data_ptr(), t as i32, i as i32, lim as f32, rs_current_stream()) }, 0, "ds41_swiglu_quant_fp8");
+    (q, sc)
 }
 
 /// `bf16_gemv` for 1..16 rows on the BF16 MMA. Not used: unlike the FP8 one, the CUDA-core BF16 GEMV stays memory-bound
@@ -1241,16 +1276,61 @@ pub fn rms_norm_cl_q8(x: &Tensor, w: &Tensor, eps: f64, a: Option<&crate::ablate
     let n = *sz.last().unwrap();
     let rows = x.numel() as i64 / n;
     if x.kind() != Kind::BFloat16 || w.kind() != Kind::BFloat16 || n % 32 != 0 || n > 8 * 2 * 512 || pad_rows < rows { return None; }
-    let x = x.contiguous();
+    let (x, x_ld) = if x.dim() == 2 && x.stride()[1] == 1 && (x.stride()[0] % 8 == 0) && ((x.data_ptr() as usize) & 15) == 0 {
+        (x.shallow_clone(), x.stride()[0])
+    } else {
+        (x.contiguous(), n)
+    };
     let dev = x.device();
     let y = want_y.then(|| Tensor::empty([pad_rows, n], (Kind::BFloat16, dev)));
     let yq = Tensor::empty([pad_rows, n], (Kind::Uint8, dev));
     let ys = Tensor::empty([pad_rows, n / 32], (Kind::Uint8, dev));
     let y_ptr = y.as_ref().map_or(std::ptr::null_mut(), |t| t.data_ptr());
     let cl_ptr = a.map_or(std::ptr::null(), |c| c as *const _ as *const std::ffi::c_void);
-    let rc = unsafe { ds41_rms_norm_cl_q8(x.data_ptr(), w.data_ptr(), y_ptr, yq.data_ptr(), ys.data_ptr(), rows as i32, pad_rows as i32, n as i32, eps as f32, cl_ptr, rs_current_stream()) };
+    let rc = unsafe { ds41_rms_norm_cl_q8(x.data_ptr(), w.data_ptr(), y_ptr, yq.data_ptr(), ys.data_ptr(), rows as i32, pad_rows as i32, n as i32, x_ld as i32, eps as f32, cl_ptr, rs_current_stream()) };
     if rc != 0 { return None; }
     Some((y, yq, ys))
+}
+pub fn f32_to_act_quant_fp8(x: &Tensor) -> Option<(Tensor, Tensor)> {
+    if x.kind() != Kind::Float || x.dim() != 2 || !x.is_contiguous() { return None; }
+    let (rows, n) = (x.size()[0], x.size()[1]);
+    if n % 32 != 0 { return None; }
+    let dev = x.device();
+    let q = Tensor::empty([rows, n], (Kind::Uint8, dev));
+    let s = Tensor::empty([rows, n / 32], (Kind::Uint8, dev));
+    let rc = unsafe { ds41_f32_to_act_quant_fp8(x.data_ptr() as *const f32, q.data_ptr(), s.data_ptr(), rows as i32, n as i32, rs_current_stream()) };
+    if rc != 0 { return None; }
+    Some((q, s))
+}
+pub fn rmsn_rope_act_quant_strided(x: &Tensor, w: &Tensor, eps: f64, pos: &Tensor, freqs: &Tensor, rd: i64, inverse: bool) -> Option<Tensor> {
+    if x.kind() != Kind::BFloat16 || w.kind() != Kind::BFloat16 || x.dim() != 2 { return None; }
+    let (rows, d) = (x.size()[0], x.size()[1]);
+    if d < 32 || d > 1024 || d % 32 != 0 || rd % 2 != 0 || rd > d { return None; }
+    let (x, x_ld) = if x.stride()[1] == 1 { (x.shallow_clone(), x.stride()[0]) } else { (x.contiguous(), d) };
+    let pos = pos.to_kind(Kind::Int64).contiguous();
+    let out = Tensor::empty([rows, d], (Kind::BFloat16, x.device()));
+    let rc = unsafe { ds41_rmsn_rope_act_quant_strided(x.data_ptr(), x_ld as i32, w.data_ptr(), pos.data_ptr() as *const i64, freqs.data_ptr() as *const f32, out.data_ptr(), rows as i32, d as i32, rd as i32, eps as f32, inverse as i32, rs_current_stream()) };
+    if rc != 0 { return None; }
+    Some(out)
+}
+pub fn mtp_seed_kv_commit(kv_all: &Tensor, ws: &[&Tensor], freqs: &[&Tensor], wins: &[&Tensor], d: i64, rd: i64, pos0: i64, window: i64, eps: f64) -> bool {
+    let n_mtp = ws.len();
+    if n_mtp == 0 || n_mtp > 4 || kv_all.kind() != Kind::BFloat16 || kv_all.dim() != 2 || !kv_all.is_contiguous() { return false; }
+    let rows = kv_all.size()[0];
+    if kv_all.size()[1] != n_mtp as i64 * d || d < 32 || d > 1024 || d % 32 != 0 || rd % 2 != 0 || rd > d { return false; }
+    let mut w_ptrs = [std::ptr::null::<std::ffi::c_void>(); 4];
+    let mut f_ptrs = [std::ptr::null::<f32>(); 4];
+    let mut win_ptrs = [std::ptr::null_mut::<std::ffi::c_void>(); 4];
+    for i in 0..n_mtp {
+        if ws[i].kind() != Kind::BFloat16 || wins[i].kind() != Kind::BFloat16 || !wins[i].is_contiguous() { return false; }
+        w_ptrs[i] = ws[i].data_ptr();
+        f_ptrs[i] = freqs[i].data_ptr() as *const f32;
+        win_ptrs[i] = wins[i].data_ptr();
+    }
+    unsafe {
+        ds41_mtp_seed_kv_commit(kv_all.data_ptr(), w_ptrs.as_ptr(), f_ptrs.as_ptr(), win_ptrs.as_ptr(),
+                                rows as i32, n_mtp as i32, d as i32, rd as i32, pos0, window, eps as f32, rs_current_stream()) == 0
+    }
 }
 /// Rotary embedding of BF16 x [n, (H,) d] at positions pos [n] (Int64) with the given frequencies (ops::rope semantics).
 pub fn rope(x: &Tensor, pos: &Tensor, freqs: &Tensor, rd: i64, inverse: bool) -> Tensor {
@@ -1909,6 +1989,38 @@ where R: FnOnce() -> (Tensor, Tensor), S: FnOnce() -> Tensor {
     assert_eq!(unsafe { rs_stream_join(1) }, 0, "rs_stream_join");
     drop(hold);
     assert_eq!(unsafe { ds41_moe_mx_combine(ws.data_ptr(), r as i32, i as i32, topk as i32, e as i32, ys.data_ptr() as *const f32, y.data_ptr() as *mut f32, rs_current_stream()) }, 0, "ds41_moe_mx_combine");
+    extern "C" { fn rs_tensor_record_stream(t: *const std::ffi::c_void) -> i32; }
+    assert_eq!(unsafe { rs_tensor_record_stream(ys.as_ptr().cast()) }, 0, "rs_tensor_record_stream");
+    y
+}
+/// `moe_mx_par_q` emitting BF16 directly from `combine_kernel_b16` so decode/verify MoE uses BF16-on-wire `ar_b16_wire` (2x less RDMA traffic).
+pub fn moe_mx_par_q_b16<R, S>(xq: &Tensor, xs: &Tensor, route: R, w: [&Tensor; 6], shared: S) -> Tensor
+where R: FnOnce() -> (Tensor, Tensor), S: FnOnce() -> Tensor {
+    extern "C" { fn rs_stream_fork(n: i32) -> i32; fn rs_stream_set(i: i32) -> i32; fn rs_stream_join(n: i32) -> i32; }
+    assert_eq!(unsafe { rs_stream_fork(1) }, 0, "rs_stream_fork");
+    assert_eq!(unsafe { rs_stream_set(0) }, 0, "rs_stream_set");
+    SIDE_HOLD.with(|h| *h.borrow_mut() = Some(Vec::new()));
+    let ys = shared().to_kind(Kind::Float).contiguous();
+    let hold = SIDE_HOLD.with(|h| h.borrow_mut().take());
+    assert_eq!(unsafe { rs_stream_set(-1) }, 0, "rs_stream_set");
+    let (idx, rw) = route();
+    let r = xq.size()[0];
+    let (topk, e) = (idx.size()[1], w[0].size()[0]);
+    let i = w[0].size()[1];
+    let (xq, xs) = (xq.contiguous(), xs.contiguous());
+    let idx = idx.to_kind(Kind::Int64).contiguous();
+    let rw = rw.to_kind(Kind::Float).contiguous();
+    let y = Tensor::empty([r, 5120], (Kind::BFloat16, xq.device()));
+    let ws = Tensor::empty([unsafe { ds41_moe_mx_ws_bytes(r as i32, i as i32, topk as i32, e as i32) } as i64], (Kind::Uint8, xq.device()));
+    let rc = unsafe {
+        ds41_moe_mx_ex(xq.data_ptr(), xs.data_ptr(), r as i32, idx.data_ptr() as *const i64, rw.data_ptr() as *const f32, w[0].data_ptr(), w[1].data_ptr(),
+                       w[2].data_ptr(), w[3].data_ptr(), w[4].data_ptr(), w[5].data_ptr(), i as i32, std::ptr::null(), std::ptr::null_mut(),
+                       ws.data_ptr(), topk as i32, e as i32, 1, rs_current_stream())
+    };
+    assert_eq!(rc, 0, "ds41_moe_mx_ex");
+    assert_eq!(unsafe { rs_stream_join(1) }, 0, "rs_stream_join");
+    drop(hold);
+    assert_eq!(unsafe { ds41_moe_mx_combine_b16(ws.data_ptr(), r as i32, i as i32, topk as i32, e as i32, ys.data_ptr() as *const f32, y.data_ptr(), rs_current_stream()) }, 0, "ds41_moe_mx_combine_b16");
     extern "C" { fn rs_tensor_record_stream(t: *const std::ffi::c_void) -> i32; }
     assert_eq!(unsafe { rs_tensor_record_stream(ys.as_ptr().cast()) }, 0, "rs_tensor_record_stream");
     y
