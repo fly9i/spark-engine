@@ -24,9 +24,11 @@ Changes since v0.3.21: **Unified TP3 + TP2 DeepSeek-V4.1-Flash prefill & decode 
   - **Batched decode `B=4`**: `41.78 ms/step (95.8 tok/s)` → **`39.94–40.07 ms/step (99.8–100.2 tok/s, +4.6%)`**; **decode `B=1`**: `25.65 → 24.91–25.42 ms/tok` (`39.3–40.1 tok/s`; 32K tail `26.83 ms = 37.3 tok/s`).
 - **TP3 served HTTP (`1M KV + Vision + DSpark + NVMe prefix cache`, wall-clock end-to-end)**:
   - **32K cold / warm**: **`6,034` / `6,507–6,604 tok/s`** (up from `4,751` / `~5,600 tok/s`); **131K**: **`6,594 tok/s`** (up from `5,616 tok/s`).
-  - **Live decode (`prose / structured / code`)**: `c1` **`70.1 / 141.2 / 109.8 tok/s`**, `c4` **`133.9 / 261.7 / 181.2 tok/s`**.
-- **TP2 offline (`2× DGX Spark`, unified binary, `ExpertCache S2 + SPLIT`)**:
-  - **32K prefill**: `8,974–9,176 ms (3,571–3,651 tok/s)` → **`7,205–7,305 ms (4,486–4,548 tok/s, +24%–27%)`**.
+  - **Live decode (warm `c1 / c2 / c3 / c4`)**: `prose` **`78.2–79.5 / 102.0 / 123.9 / 136.7 tok/s`** (cold `c1` `70.1`), `structured` **`144.4 / 258.5 / 217.9 / 263.1 tok/s`**, `code` **`118.8–121.1 / 133.1 / 163.3 / 186.7 tok/s`**.
+- **TP2 offline & served HTTP (`2× DGX Spark`, unified binary, `ExpertCache S2 + SPLIT`)**:
+  - **Offline 32K prefill**: `8,974–9,176 ms (3,571–3,651 tok/s)` → **`7,205–7,305 ms (4,486–4,548 tok/s, +24%–27%)`**.
+  - **Served HTTP prefill (`4K / 8K / 16K / 32K`, wall-clock)**: **`1,449 / 2,343 / 2,621 / 3,436–3,523 tok/s`** (`4K` +26.5%, `8K` +24.6% vs `v0.3.20`).
+  - **Served HTTP decode (`prose / structured / code`)**: clean `c1` **`43.0 / 81.8 / 63.5 tok/s`** (post-prefill `40.9 / 83.9 / 68.5`), `c2` aggregate **`56.0 / 156.0–166.6 / 83.1–95.5 tok/s`** (`structured c2` +16.7%, `code c2` +20.3% vs `v0.3.20`). Note: on TP2, `DS41_PREFILL_CHUNK_IDLE=16384` sizes KV pool to `767,232` tokens; set `DS41_PREFILL_CHUNK_IDLE=8192` if full `1,048,576` KV context is needed.
 - **Fidelity & verification**:
   - **Strict L0 bit-identity** (`DS41_ATTN_ONLINE=0 DS41_BF16_TC_GEMM=0` vs v0.3.21): TP3 `pair_eq`, `g1017`, `g1294`, `dspark` and TP2 `g1294` (`SPLIT=0`) are all **100% `IDENTICAL`**.
   - **Default lossless L1** (`DS41_ATTN_ONLINE=1 DS41_BF16_TC_GEMM=1`): zero truncation on weights/activations/accumulators; TP3 `g1294` prefill KL `0.0214 → 0.0200` (`top1 96.23%`), TP3 `dspark` `top1_agree 0.20 → 1.00` (5/5 golden draft match, `kl_mean 3.44 → 0.064`), TP2 `g1294` prefill KL `0.0298 → 0.0196` (`top1 96.31%`), `batched_vs_single = [0.0, 0.0]`.

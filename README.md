@@ -40,8 +40,8 @@ clock sampled every second, no throttling recorded); GLM's column is older (DGX 
 | --- | --- | --- | --- |
 | Hardware | 2× DGX Spark (TP2, RoCE); 3× also supported | 3× DGX Spark (TP3, RoCE mesh); 2× (TP2) also supported | 1× DGX Spark |
 | Architecture | 45 layers: KDA linear-attn + MLA/DSA sparse-attn, 288-expert MoE | 40 layers (20 encoder + 20 decoder): compressed sparse attention with a hierarchical indexer, 384-expert top-6 MoE, Engram n-gram tables, mHC | 48 layers: gated-DeltaNet + QSA sparse-attn, 512-expert top-10 MoE, per-layer n-gram |
-| **Decode — prose, greedy, thinking off** (1/2/3/4 streams) | 52.9 / 66.5 / 73.3 / 82.9 tok/s | 67.4 / 92.8 / 109.3 / 124.7 tok/s | 68.4 / 98.0 / 122.4 / 139.2 tok/s |
-| **Decode — structured, greedy, thinking off** (1/2/3/4 streams) | 92.5 / 119.1 / 158.0 / 168.0 tok/s | 126.6 / 181.9 / 194.8 / 226.0 tok/s | 157.8 / 230.7 / 280.1 / 310.3 tok/s |
+| **Decode — prose, greedy, thinking off** (1/2/3/4 streams) | 52.9 / 66.5 / 73.3 / 82.9 tok/s | **70.1–79.5 / 102.0 / 123.9 / 136.7 tok/s** (`v0.3.22`, TP3) | 68.4 / 98.0 / 122.4 / 139.2 tok/s |
+| **Decode — structured, greedy, thinking off** (1/2/3/4 streams) | 92.5 / 119.1 / 158.0 / 168.0 tok/s | **144.4 / 258.5 / 217.9 / 263.1 tok/s** (`v0.3.22`, TP3) | 157.8 / 230.7 / 280.1 / 310.3 tok/s |
 | **Decode — prose, T 1, thinking on** (1/2/3/4 streams) | not measured | 57.2 / 82.2 / 95.0 / 105.5 tok/s | 51.2 / 74.3 / 90.9 / 103.8 tok/s |
 | **Decode — structured, T 1, thinking on** (1/2/3/4 streams) | not measured | 109.2 / 153.3 / 153.5 / 180.9 tok/s | 122.7 / 78.1 / 100.9 / 108.0 tok/s |
 | **Prefill** | ~1,560 tok/s (10K–55K prompts) | **v0.3.22**: up to **7,252 tok/s** offline / **6,604 tok/s** served (32K) and **6,888 / 6,594 tok/s** (131K) on TP3; **4,548 tok/s** (32K) on TP2; 1M-token context supported | ~2,000 tok/s (13K–77K prompts) |
@@ -89,7 +89,11 @@ and lossy recipes opt-in with published costs; see [Quality stance](docs/qwen4.m
 | TP3 offline 131K prefill | 5,626 tok/s (`23,299 ms`) | **6,888 tok/s** (`19,030 ms`) | **+22.4%** |
 | TP3 served HTTP 32K / 131K prefill (wall-clock, 1M KV + pcache) | ~5,600 / 5,616 tok/s | **6,604 / 6,594 tok/s** | **+17.4–17.9%** |
 | TP3 batched decode `B=4` (offline) | 95.8 tok/s (`41.78 ms/step`) | **100.2 tok/s** (`39.94 ms/step`) | **+4.6%** |
+| TP3 served HTTP decode (`c1 / c2 / c3 / c4`, warm, prose) | 67.4 / 92.8 / 109.3 / 124.7 (v0.3.15) | **78.2–79.5 / 102.0 / 123.9 / 136.7 tok/s** | cold `c1` 70.1 |
+| TP3 served HTTP decode (`c1 / c2 / c3 / c4`, warm, structured) | 126.6 / 181.9 / 194.8 / 226.0 (v0.3.15) | **144.4 / 258.5 / 217.9 / 263.1 tok/s** | `code`: 121.1 / 133.1 / 163.3 / 186.7 |
 | TP2 offline 32K prefill (`ExpertCache S2 + SPLIT`) | 3,571–3,651 tok/s | **4,486–4,548 tok/s** | **+24–27%** |
+| TP2 served HTTP prefill (`4K / 8K / 16K / 32K`, wall-clock) | 1,146 / 1,880 / 2,476 / — (v0.3.20) | **1,449 / 2,343 / 2,621 / 3,523 tok/s** | **+25–26% (4K–8K)** |
+| TP2 served HTTP decode `c1` / `c2` (prose / structured / code) | `c1` 42.7/84.1/61.7 · `c2` 61.6/142.7/79.4 | **`c1` 43.0/81.8/63.5 · `c2` 56.0/166.6/95.5 tok/s** | **+16.7% struct / +20.3% code `c2`** |
 
 ### DeepSeek-V4.1-Flash TP2 (2× DGX Spark) on v0.3.20 (2026-12-09)
 
