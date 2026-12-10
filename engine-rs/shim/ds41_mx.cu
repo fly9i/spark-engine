@@ -37,6 +37,14 @@ __device__ __forceinline__ void mma_mx(float* d, uint32_t a0, uint32_t a1, uint3
                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
                  "r"(sfa), "h"((uint16_t)0), "h"((uint16_t)0), "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
 }
+__device__ __forceinline__ void mma_mx_bid(float* d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1,
+                                           uint32_t sfa, uint16_t bid_a, uint32_t sfb, uint16_t bid_b) {
+  asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+               "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                 "r"(sfa), "h"(bid_a), "h"((uint16_t)0), "r"(sfb), "h"(bid_b), "h"((uint16_t)0));
+}
 __device__ __forceinline__ float bf16r(float v) { return __bfloat162float(__float2bfloat16(v)); }
 // UE8M0 scale byte and E4M3 byte of act_quant (kernel.py: amax >= 1e-4, scale = 2^ceil(log2(amax / 448)))
 __device__ __forceinline__ uint32_t aq_scale(float amax) {
@@ -131,6 +139,71 @@ __global__ __launch_bounds__(1024) void group_kernel(const int64_t* __restrict__
       prow[pos] = p;
     }
   }
+}
+// Fast decode/verify group kernel for P <= 128 (R <= 21) and E <= NT (256 or 512): pure warp-shuffle scan, zero cub::BlockScan<1024>.
+template <int NT>
+__global__ __launch_bounds__(NT) void group_small_kernel(const int64_t* __restrict__ idx, int P, int GR, int E, int* __restrict__ G,
+                                                         Item* __restrict__ items, int* __restrict__ pairmap, int* __restrict__ prow,
+                                                         const int32_t* __restrict__ slot_of_e) {
+  pdl_entry();
+  constexpr int NW = NT / 32;
+  __shared__ int cnt[NT], fill[NT], eoff[NT], wc_sum[NW], wg_sum[NW];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  cnt[tid] = 0; fill[tid] = 0;
+  __syncthreads();
+  if (tid < P) {
+    const int e = (int)idx[tid];
+    if (!slot_of_e || slot_of_e[e] >= 0) atomicAdd(&cnt[e], 1);
+  }
+  __syncthreads();
+  const int c = tid < E ? cnt[tid] : 0;
+  const int ni = (c + GR - 1) / GR;
+  int sc = c, sg = ni;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    int vc = __shfl_up_sync(0xffffffffu, sc, o); if (lane >= o) sc += vc;
+    int vg = __shfl_up_sync(0xffffffffu, sg, o); if (lane >= o) sg += vg;
+  }
+  if (lane == 31) { wc_sum[warp] = sc; wg_sum[warp] = sg; }
+  __syncthreads();
+  if (warp == 0) {
+    int wsc = lane < NW ? wc_sum[lane] : 0;
+    int wsg = lane < NW ? wg_sum[lane] : 0;
+#pragma unroll
+    for (int o = 1; o < NW; o <<= 1) {
+      int vc = __shfl_up_sync(0xffffffffu, wsc, o); if (lane >= o) wsc += vc;
+      int vg = __shfl_up_sync(0xffffffffu, wsg, o); if (lane >= o) wsg += vg;
+    }
+    if (lane < NW) { wc_sum[lane] = wsc; wg_sum[lane] = wsg; }
+    if (lane == NW - 1) *G = wsg;
+  }
+  __syncthreads();
+  const int off = (warp > 0 ? wc_sum[warp - 1] : 0) + sc - c;
+  const int gi  = (warp > 0 ? wg_sum[warp - 1] : 0) + sg - ni;
+  if (tid < E) {
+    eoff[tid] = off;
+    if (ni > 0) {
+      const int se = slot_of_e ? slot_of_e[tid] : tid;
+      for (int j = 0; j < ni; ++j) items[gi + j] = Item{se, off + j * GR, min(GR, c - j * GR), 0};
+    }
+  }
+  __syncthreads();
+  if (tid < P) {
+    const int e = (int)idx[tid];
+    if (slot_of_e && slot_of_e[e] < 0) {
+      pairmap[tid] = -1;
+    } else {
+      const int pos = eoff[e] + atomicAdd(&fill[e], 1);
+      pairmap[tid] = pos;
+      prow[pos] = tid;
+    }
+  }
+}
+inline void launch_group_kernel(const int64_t* idx, int P, int GR, int E, int* G, Item* items, int* pairmap, int* prow, const int32_t* slot_of_e, cudaStream_t st) {
+  static const bool sm = !(std::getenv("DS41_GROUP_SMALL") && std::getenv("DS41_GROUP_SMALL")[0] == '0');
+  if (sm && P <= 128 && E <= 256) pdl_launch(group_small_kernel<256>, dim3(1), dim3(256), 0, st, idx, P, GR, E, G, items, pairmap, prow, slot_of_e);
+  else if (sm && P <= 128 && E <= 512) pdl_launch(group_small_kernel<512>, dim3(1), dim3(512), 0, st, idx, P, GR, E, G, items, pairmap, prow, slot_of_e);
+  else pdl_launch(group_kernel, dim3(1), dim3(1024), 0, st, idx, P, GR, E, G, items, pairmap, prow, slot_of_e);
 }
 
 // Batched scatter copy of staged experts (GB10 PageBuf contiguous [w1|s1|w3|s3|w2|s2]) into global GPU cache pool slots.
@@ -273,8 +346,7 @@ __global__ __launch_bounds__(KS > 4 ? 32 * KS : 128) void up_mx(const uint8_t* _
         const uint32_t w = b == 0 ? bw[t].x : b == 1 ? bw[t].y : b == 2 ? bw[t].z : bw[t].w;
         uint32_t b0, b1;
         b_split(w, b0, b1);
-        const uint32_t sfb = (bs[t] >> (8 * b)) & 0xFF;
-        for (int m = 0; m < MT; ++m) mma_mx(acc[m][t], a[m][0], a[m][1], a[m][2], a[m][3], b0, b1, (sfa4[m] >> (8 * b)) & 0xFF, sfb);
+        for (int m = 0; m < MT; ++m) mma_mx_bid(acc[m][t], a[m][0], a[m][1], a[m][2], a[m][3], b0, b1, sfa4[m], (uint16_t)b, bs[t], (uint16_t)b);
       }
     }
     if (PF && s + 1 < STEPS) for (int t = 0; t < 8; ++t) { bw[t] = nw[t]; bs[t] = ns[t]; }
@@ -367,8 +439,7 @@ __global__ __launch_bounds__(128) void down_mx(const uint8_t* __restrict__ hq, c
         const uint32_t w = b == 0 ? bw[t].x : b == 1 ? bw[t].y : b == 2 ? bw[t].z : bw[t].w;
         uint32_t b0, b1;
         b_split(w, b0, b1);
-        const uint32_t sfb = (bs[t] >> (8 * b)) & 0xFF;
-        for (int m = 0; m < MT; ++m) mma_mx(acc[m][t], a[m][0], a[m][1], a[m][2], a[m][3], b0, b1, (sfa4[m] >> (8 * b)) & 0xFF, sfb);
+        for (int m = 0; m < MT; ++m) mma_mx_bid(acc[m][t], a[m][0], a[m][1], a[m][2], a[m][3], b0, b1, sfa4[m], (uint16_t)b, bs[t], (uint16_t)b);
       }
     }
     if (PF && s + 1 < steps) for (int t = 0; t < 4; ++t) { bw[t] = nw[t]; bs[t] = ns[t]; }
@@ -638,7 +709,7 @@ __global__ __launch_bounds__(32 * WMW * WNW) void fp8_gemm_mx2(const uint8_t* __
 // warp's rows g = 0..3 then cover banks 0-7, 16-23, 8-15, 24-31 (conflict-free), a third less shared memory than 96.
 template <bool B16, int WMW, int WNW, int NT, int NS, int PB>
 __global__ __launch_bounds__(32 * WMW * WNW) void fp8_gemm_mx3(const uint8_t* __restrict__ aq, const uint8_t* __restrict__ as_,
-    const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws, void* __restrict__ yv, int M, int N, int K, int lda, int ldy) {
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws, void* __restrict__ yv, int M, int N, int K, int lda, int ldy, int panel) {
   constexpr int BM = 64 * WMW, BN = 8 * NT * WNW, NTH = 32 * WMW * WNW, NB = NT / 4, RB = PB ? PB : GK;
   // (grouped calls, blockIdx.z = group g: A columns [g K, +K) of rows lda bytes apart, weight g's [N, K] block, output
   // columns [g N, +N) of rows ldy apart; one group: lda = K, ldy = N)
@@ -654,7 +725,17 @@ __global__ __launch_bounds__(32 * WMW * WNW) void fp8_gemm_mx3(const uint8_t* __
   uint8_t* const sb0 = g3_smem + NS * BM * RB;      // [NS][BN * RB]
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, q = lane & 3;
   const int wm = warp / WNW, wn = warp % WNW;
-  const int m0 = blockIdx.x * BM, n0 = blockIdx.y * BN;
+  int bx = blockIdx.x, by = blockIdx.y;
+  if (panel > 1) {
+    const int gm = gridDim.x, gn = gridDim.y;
+    const int lin = by * gm + bx;
+    const int p0 = (lin / (gm * panel)) * panel;
+    const int pw = min(panel, gn - p0);
+    const int rem = lin - p0 * gm;
+    by = p0 + (rem % pw);
+    bx = rem / pw;
+  }
+  const int m0 = bx * BM, n0 = by * BN;
   const int nk = K / GK, kb = K / 32;
   auto load = [&](int stage, int k0) {
     uint8_t* sa = sa0 + stage * BM * RB;
@@ -753,9 +834,158 @@ int launch_g3(const void* aq, const void* as_, const void* w, const void* ws, vo
   static const bool attr = cudaFuncSetAttribute(fp8_gemm_mx3<true, WMW, WNW, NT, NS, PB>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM) == cudaSuccess &&
                            cudaFuncSetAttribute(fp8_gemm_mx3<false, WMW, WNW, NT, NS, PB>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM) == cudaSuccess;
   if (!attr) return 3;
+  static const int g3_panel = std::getenv("DS41_G3_SWIZZLE") ? std::atoi(std::getenv("DS41_G3_SWIZZLE")) : 4;
   const dim3 gr((M + BM - 1) / BM, (N + BN - 1) / BN, groups);
-  if (bf16out) fp8_gemm_mx3<true, WMW, WNW, NT, NS, PB><<<gr, 32 * WMW * WNW, SM, st>>>((const uint8_t*)aq, (const uint8_t*)as_, (const uint8_t*)w, (const uint8_t*)ws, y, M, N, K, groups * K, groups * N);
-  else fp8_gemm_mx3<false, WMW, WNW, NT, NS, PB><<<gr, 32 * WMW * WNW, SM, st>>>((const uint8_t*)aq, (const uint8_t*)as_, (const uint8_t*)w, (const uint8_t*)ws, y, M, N, K, groups * K, groups * N);
+  if (bf16out) fp8_gemm_mx3<true, WMW, WNW, NT, NS, PB><<<gr, 32 * WMW * WNW, SM, st>>>((const uint8_t*)aq, (const uint8_t*)as_, (const uint8_t*)w, (const uint8_t*)ws, y, M, N, K, groups * K, groups * N, g3_panel);
+  else fp8_gemm_mx3<false, WMW, WNW, NT, NS, PB><<<gr, 32 * WMW * WNW, SM, st>>>((const uint8_t*)aq, (const uint8_t*)as_, (const uint8_t*)w, (const uint8_t*)ws, y, M, N, K, groups * K, groups * N, g3_panel);
+  return (int)cudaGetLastError();
+}
+
+
+__device__ __forceinline__ void mma_e4_bid(float* d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                           uint32_t b0, uint32_t b1,
+                                           uint32_t sfa, uint16_t bid_a, uint32_t sfb, uint16_t bid_b) {
+  asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+               "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                 "r"(sfa), "h"(bid_a), "h"((uint16_t)0), "r"(sfb), "h"(bid_b), "h"((uint16_t)0));
+}
+__device__ __forceinline__ void ldsm_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+  const uint32_t addr = (uint32_t)__cvta_generic_to_shared(smem_ptr);
+  asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+
+// fp8_gemm_mx4: BK=128 swizzled SMEM + ldmatrix.x4 + hardware UE8M0 scale byte selector (K % 128 == 0).
+template <bool B16, int WMW, int WNW, int MT, int NT, int NS>
+__global__ __launch_bounds__(32 * WMW * WNW) void fp8_gemm_mx4(const uint8_t* __restrict__ aq, const uint8_t* __restrict__ as_,
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws, void* __restrict__ yv, int M, int N, int K, int lda, int ldy, int panel) {
+  constexpr int BK = 128, BM = 16 * MT * WMW, BN = 8 * NT * WNW, NTH = 32 * WMW * WNW, NB = (NT + 3) / 4;
+  {
+    const int gz = blockIdx.z;
+    aq += (long long)gz * K; as_ += (long long)gz * (K / 32); w += (long long)gz * N * K; ws += (long long)gz * (N / 32) * (K / 32);
+    yv = B16 ? (void*)(reinterpret_cast<__nv_bfloat16*>(yv) + (long long)gz * N) : (void*)(reinterpret_cast<float*>(yv) + (long long)gz * N);
+  }
+  auto at128 = [](int r, int c) { return r * 128 + ((((c >> 4) ^ (r & 7)) << 4)); };
+  extern __shared__ __align__(16) uint8_t g4_smem[];
+  uint8_t* const sa0 = g4_smem;
+  uint8_t* const sb0 = g4_smem + NS * BM * BK;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, q = lane & 3;
+  const int wm = warp / WNW, wn = warp % WNW;
+  int bx = blockIdx.x, by = blockIdx.y;
+  if (panel > 1) {
+    const int gm = gridDim.x, gn = gridDim.y;
+    const int lin = by * gm + bx;
+    const int p0 = (lin / (gm * panel)) * panel;
+    const int pw = min(panel, gn - p0);
+    const int rem = lin - p0 * gm;
+    by = p0 + (rem % pw);
+    bx = rem / pw;
+  }
+  const int m0 = bx * BM, n0 = by * BN;
+  const int nk = K / BK, kb = K / 32;
+  auto load = [&](int stage, int k0) {
+    uint8_t* sa = sa0 + stage * BM * BK;
+    uint8_t* sb = sb0 + stage * BN * BK;
+    for (int i = tid; i < BM * (BK / 16); i += NTH) {
+      const int r = i >> 3, c = (i & 7) << 4, gm = m0 + r;
+      cp16(&sa[at128(r, c)], aq + (long long)(gm < M ? gm : 0) * lda + k0 + c, gm < M);
+    }
+    for (int i = tid; i < BN * (BK / 16); i += NTH) {
+      const int r = i >> 3, c = (i & 7) << 4, gn = n0 + r;
+      cp16(&sb[at128(r, c)], w + (long long)(gn < N ? gn : 0) * K + k0 + c, gn < N);
+    }
+  };
+  float acc[MT][NT][4];
+#pragma unroll
+  for (int a = 0; a < MT; ++a)
+#pragma unroll
+    for (int b = 0; b < NT; ++b)
+#pragma unroll
+      for (int c = 0; c < 4; ++c) acc[a][b][c] = 0.f;
+  const uint32_t* pa[MT];
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) pa[mt] = reinterpret_cast<const uint32_t*>(as_ + (long long)min(m0 + wm * (16 * MT) + mt * 16 + g + 8 * (lane & 1), M - 1) * (lda / 32));
+  const uint32_t* pb[NB];
+#pragma unroll
+  for (int j = 0; j < NB; ++j) pb[j] = reinterpret_cast<const uint32_t*>(ws + (long long)(min(n0 + wn * (8 * NT) + j * 32 + g, N - 1) >> 5) * kb);
+  uint32_t ca[MT], cb[NB];
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) ca[mt] = __ldg(pa[mt]);
+#pragma unroll
+  for (int j = 0; j < NB; ++j) cb[j] = __ldg(pb[j]);
+  const int la_m = lane & 15, la_k = ((lane >> 4) & 1) * 16;
+  const int lb_n = ((lane >> 4) & 1) * 8 + (lane & 7), lb_k = ((lane >> 3) & 1) * 16;
+#pragma unroll
+  for (int s = 0; s < NS - 1; ++s) { if (s < nk) load(s, s * BK); asm volatile("cp.async.commit_group;\n"); }
+  for (int ks = 0; ks < nk; ++ks) {
+    const int st = ks % NS;
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(NS - 2) : "memory");
+    __syncthreads();
+    if (ks + NS - 1 < nk) load((ks + NS - 1) % NS, (ks + NS - 1) * BK);
+    asm volatile("cp.async.commit_group;\n");
+    const uint8_t* sa = sa0 + st * BM * BK;
+    const uint8_t* sb = sb0 + st * BN * BK;
+    uint32_t na[MT], nb[NB];
+    const int kn = ks + 1 < nk ? ks + 1 : ks;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) na[mt] = __ldg(pa[mt] + kn);
+#pragma unroll
+    for (int j = 0; j < NB; ++j) nb[j] = __ldg(pb[j] + kn);
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      const int ck = b * 32;
+      uint32_t a[MT][4];
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) {
+        ldsm_x4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], &sa[at128(wm * (16 * MT) + mt * 16 + la_m, ck + la_k)]);
+      }
+#pragma unroll
+      for (int nt = 0; nt < NT; nt += 2) {
+        uint32_t b00, b01, b10, b11;
+        ldsm_x4(b00, b01, b10, b11, &sb[at128(wn * (8 * NT) + nt * 8 + lb_n, ck + lb_k)]);
+        const uint32_t sfb = cb[nt / 4];
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+          mma_e4_bid(acc[mt][nt], a[mt][0], a[mt][1], a[mt][2], a[mt][3], b00, b01, ca[mt], (uint16_t)b, sfb, (uint16_t)b);
+          mma_e4_bid(acc[mt][nt + 1], a[mt][0], a[mt][1], a[mt][2], a[mt][3], b10, b11, ca[mt], (uint16_t)b, sfb, (uint16_t)b);
+        }
+      }
+    }
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) ca[mt] = na[mt];
+#pragma unroll
+    for (int j = 0; j < NB; ++j) cb[j] = nb[j];
+  }
+  asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+      const int r = m0 + wm * (16 * MT) + mt * 16 + hh * 8 + g;
+      if (r >= M) continue;
+#pragma unroll
+      for (int nt = 0; nt < NT; ++nt) {
+        const int c = n0 + wn * (8 * NT) + nt * 8 + 2 * q;
+        if (c < N) {
+          if (B16) *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<__nv_bfloat16*>(yv) + (long long)r * ldy + c) = __floats2bfloat162_rn(acc[mt][nt][hh * 2], acc[mt][nt][hh * 2 + 1]);
+          else *reinterpret_cast<float2*>(reinterpret_cast<float*>(yv) + (long long)r * ldy + c) = make_float2(acc[mt][nt][hh * 2], acc[mt][nt][hh * 2 + 1]);
+        }
+      }
+    }
+}
+
+template <int WMW, int WNW, int MT, int NT, int NS>
+int launch_g4(const void* aq, const void* as_, const void* w, const void* ws, void* y, int M, int N, int K, int bf16out, cudaStream_t st, int groups = 1) {
+  constexpr int BM = 16 * MT * WMW, BN = 8 * NT * WNW, SM = NS * (BM + BN) * 128;
+  static const bool attr = cudaFuncSetAttribute(fp8_gemm_mx4<true, WMW, WNW, MT, NT, NS>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM) == cudaSuccess &&
+                           cudaFuncSetAttribute(fp8_gemm_mx4<false, WMW, WNW, MT, NT, NS>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM) == cudaSuccess;
+  if (!attr) return 3;
+  static const int g3_panel = std::getenv("DS41_G3_SWIZZLE") ? std::atoi(std::getenv("DS41_G3_SWIZZLE")) : 4;
+  const dim3 gr((M + BM - 1) / BM, (N + BN - 1) / BN, groups);
+  if (bf16out) fp8_gemm_mx4<true, WMW, WNW, MT, NT, NS><<<gr, 32 * WMW * WNW, SM, st>>>((const uint8_t*)aq, (const uint8_t*)as_, (const uint8_t*)w, (const uint8_t*)ws, y, M, N, K, groups * K, groups * N, g3_panel);
+  else fp8_gemm_mx4<false, WMW, WNW, MT, NT, NS><<<gr, 32 * WMW * WNW, SM, st>>>((const uint8_t*)aq, (const uint8_t*)as_, (const uint8_t*)w, (const uint8_t*)ws, y, M, N, K, groups * K, groups * N, g3_panel);
   return (int)cudaGetLastError();
 }
 
@@ -788,16 +1018,26 @@ template <int RT, int NS, bool C2>
 __global__ __launch_bounds__(256, 1) void up_gemm(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs, const uint8_t* __restrict__ w1,
     const ScaleV s1, const uint8_t* __restrict__ w3, const ScaleV s3, int I,
     const float* __restrict__ rw, const int* __restrict__ G, const Item* __restrict__ items, const int* __restrict__ prow,
-    uint8_t* __restrict__ hq, uint8_t* __restrict__ hs, int topk) {
+    uint8_t* __restrict__ hq, uint8_t* __restrict__ hs, int topk, int panel) {
   constexpr int WMR = RT / 32, WNC = 8 / WMR, TPW = 16 / WNC, AJ = RT * 8 / 256;   // TPW: n8 tiles per warp and matrix
+  int bx = blockIdx.x, by = blockIdx.y;
+  if (panel > 1) {
+    const int nx = gridDim.x, ny = gridDim.y;
+    const int lin = by * nx + bx;
+    const int g0 = (lin / (nx * panel)) * panel;
+    const int gw = min(panel, ny - g0);
+    const int rem = lin - g0 * nx;
+    by = g0 + (rem % gw);
+    bx = rem / gw;
+  }
   pdl_entry();
-  if ((int)blockIdx.y >= *G) return;
+  if (by >= *(const volatile int*)G) return;
   extern __shared__ __align__(16) unsigned char ug_smem[];
   UgStageT<RT>* st = reinterpret_cast<UgStageT<RT>*>(ug_smem);
-  const Item it = items[blockIdx.y];
+  const Item it = items[by];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, q = lane & 3;
   const int wm = warp / WNC, wn = warp % WNC;
-  const int jb = blockIdx.x * 128;
+  const int jb = bx * 128;
   constexpr int ALL = H / 128;
   // this thread's load jobs: A rows (AJ x 16 B), A scales (threads < RT), B blocks (4 x 16 B), B scales (threads < 64)
   int a_row[AJ]; const uint8_t* a_src[AJ]; bool a_ok[AJ];
@@ -877,8 +1117,7 @@ __global__ __launch_bounds__(256, 1) void up_gemm(const uint8_t* __restrict__ xq
         const uint32_t w = kb == 0 ? bw[t].x : kb == 1 ? bw[t].y : kb == 2 ? bw[t].z : bw[t].w;
         uint32_t b0, b1;
         b_split(w, b0, b1);
-        const uint32_t sfb = (bsc[t] >> (8 * kb)) & 0xFF;
-        for (int m = 0; m < 2; ++m) mma_mx(acc[m][t], a[m][0], a[m][1], a[m][2], a[m][3], b0, b1, (sfa4[m] >> (8 * kb)) & 0xFF, sfb);
+        for (int m = 0; m < 2; ++m) mma_mx_bid(acc[m][t], a[m][0], a[m][1], a[m][2], a[m][3], b0, b1, sfa4[m], (uint16_t)kb, bsc[t], (uint16_t)kb);
       }
     }
   }
@@ -913,23 +1152,36 @@ __global__ __launch_bounds__(256, 1) void up_gemm(const uint8_t* __restrict__ xq
   }
 }
 
+
+// Zero-spill 128-row gate/up grouped GEMM (RT=128, BN=64 = 8 w1 + 8 w3 tiles, 8 warps = 4 row-quarters x 2 col-halves,
+// TPW=4 -> same 64 accumulator regs as up_gemm<64>, STACK:0, 3 stages in 83 KB SMEM). Reads W1+W3 ONCE per 128 rows!
 // ---- Prefill down as a grouped GEMM (the up_gemm scheme): block = one item's 64 rows x 128 output columns (16 w2 tiles
 // of 8), 8 warps (2 row halves x 4 groups of 32 columns), I in steps of 128 through shared memory, UG_NS stages in flight.
 // down_mx<4> reads the item's A rows from global memory in every warp and the weights into registers without prefetch;
 // here each block loads both once per step. Same MMA sequence per output as down_mx (bitwise equal).
 template <int RT> struct DgStageT { uint8_t a[RT][UG_AP]; uint32_t as[RT]; uint4 b[16][32]; uint32_t bs[16][8]; uint8_t bc[16][8]; };
 template <int RT, int NS, bool C2, class OT = float>
-__global__ __launch_bounds__(256, 1) void down_gemm(const uint8_t* __restrict__ hq, const uint8_t* __restrict__ hs, const uint8_t* __restrict__ w2,
-    const ScaleV s2, int I, const int* __restrict__ G, const Item* __restrict__ items, OT* __restrict__ out, int c0, int ldo) {
+__global__ __launch_bounds__(256, (RT == 64 && NS == 2) ? 2 : 1) void down_gemm(const uint8_t* __restrict__ hq, const uint8_t* __restrict__ hs, const uint8_t* __restrict__ w2,
+    const ScaleV s2, int I, const int* __restrict__ G, const Item* __restrict__ items, OT* __restrict__ out, int c0, int ldo, int panel, int stcs) {
   constexpr int WMR = RT / 32, WNC = 8 / WMR, TPW = 16 / WNC, AJ = RT * 8 / 256;
+  int bx = blockIdx.x, by = blockIdx.y;
+  if (panel > 1) {
+    const int nx = gridDim.x, ny = gridDim.y;
+    const int lin = by * nx + bx;
+    const int g0 = (lin / (nx * panel)) * panel;
+    const int gw = min(panel, ny - g0);
+    const int rem = lin - g0 * nx;
+    by = g0 + (rem % gw);
+    bx = rem / gw;
+  }
   pdl_entry();
-  if ((int)blockIdx.y >= *G) return;
+  if (by >= *(const volatile int*)G) return;
   extern __shared__ __align__(16) unsigned char dg_smem[];
   DgStageT<RT>* st = reinterpret_cast<DgStageT<RT>*>(dg_smem);
-  const Item it = items[blockIdx.y];
+  const Item it = items[by];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, q = lane & 3;
   const int wm = warp / WNC, wn = warp % WNC;
-  const int nb = c0 + blockIdx.x * 128;   // output columns [c0, ..) into out rows of ldo (a column pass, see moe_mx)
+  const int nb = c0 + bx * 128;   // output columns [c0, ..) into out rows of ldo (a column pass, see moe_mx)
   const int steps = I / 128;
   // load jobs: A rows (AJ x 16 B), A scales (threads < RT), B blocks (2 x 16 B), B scales (threads < 32)
   int a_row[AJ]; const uint8_t* a_src[AJ]; bool a_ok[AJ];
@@ -1005,8 +1257,7 @@ __global__ __launch_bounds__(256, 1) void down_gemm(const uint8_t* __restrict__ 
         const uint32_t w = kb == 0 ? bw[t].x : kb == 1 ? bw[t].y : kb == 2 ? bw[t].z : bw[t].w;
         uint32_t b0, b1;
         b_split(w, b0, b1);
-        const uint32_t sfb = (bsc[t] >> (8 * kb)) & 0xFF;
-        for (int m = 0; m < 2; ++m) mma_mx(acc[m][t], a[m][0], a[m][1], a[m][2], a[m][3], b0, b1, (sfa4[m] >> (8 * kb)) & 0xFF, sfb);
+        for (int m = 0; m < 2; ++m) mma_mx_bid(acc[m][t], a[m][0], a[m][1], a[m][2], a[m][3], b0, b1, sfa4[m], (uint16_t)kb, bsc[t], (uint16_t)kb);
       }
     }
   }
@@ -1018,8 +1269,13 @@ __global__ __launch_bounds__(256, 1) void down_gemm(const uint8_t* __restrict__ 
       if (r >= it.n) continue;
       OT* o = out + (long long)(it.off + r) * ldo + (n0 - c0) + 2 * q;
       for (int t = 0; t < TPW; ++t) {
-        if constexpr (std::is_same<OT, float>::value) *reinterpret_cast<float2*>(o + 8 * t) = make_float2(acc[m][t][hh * 2], acc[m][t][hh * 2 + 1]);
-        else *reinterpret_cast<__nv_bfloat162*>(o + 8 * t) = __floats2bfloat162_rn(acc[m][t][hh * 2], acc[m][t][hh * 2 + 1]);
+        if constexpr (std::is_same<OT, float>::value) {
+          const float2 v = make_float2(acc[m][t][hh * 2], acc[m][t][hh * 2 + 1]);
+          if (stcs) __stcs(reinterpret_cast<float2*>(o + 8 * t), v);
+          else *reinterpret_cast<float2*>(o + 8 * t) = v;
+        } else {
+          *reinterpret_cast<__nv_bfloat162*>(o + 8 * t) = __floats2bfloat162_rn(acc[m][t][hh * 2], acc[m][t][hh * 2 + 1]);
+        }
       }
     }
 }
@@ -1633,21 +1889,24 @@ int moe_launch(const uint8_t* X, const uint8_t* XS, int R, const float* rw, cons
   } else if (GR == 64 || GR == 128) {
     // DS41_DOWN_GEMM=0: down_mx<4> (the same MMA sequence per output, bitwise equal; 64-row items only)
     const bool dg = down_gemm_on();
+    static const int moe_swz = std::getenv("DS41_MOE_SWIZZLE") ? std::atoi(std::getenv("DS41_MOE_SWIZZLE")) : 2;
+    static const int down_ns = std::getenv("DS41_DOWN_NS") ? std::atoi(std::getenv("DS41_DOWN_NS")) : 2;
+    static const int down_stcs = !(std::getenv("DS41_DOWN_STCS") && std::getenv("DS41_DOWN_STCS")[0] == '0');
 #define MOE_GEMM(RT, UNS, DNS) do { \
       const int usm = UNS * (int)sizeof(UgStageT<RT>), dsm = DNS * (int)sizeof(DgStageT<RT>); \
       static const bool attr = cudaFuncSetAttribute(up_gemm<RT, UNS, C2>, cudaFuncAttributeMaxDynamicSharedMemorySize, usm) == cudaSuccess && \
                                cudaFuncSetAttribute(down_gemm<RT, DNS, C2>, cudaFuncAttributeMaxDynamicSharedMemorySize, dsm) == cudaSuccess && \
                                cudaFuncSetAttribute(down_gemm<RT, DNS, C2, __nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, dsm) == cudaSuccess; \
       if (!attr) return 3; \
-      pdl_launch((up_gemm<RT, UNS, C2>), dim3(dim3(I / 128, Gm)), dim3(256), usm, st, X, XS, W1, S1, W3, S3, I, rw, G, items, prow, hq, hs, topk); \
+      pdl_launch((up_gemm<RT, UNS, C2>), dim3(dim3(I / 128, Gm)), dim3(256), usm, st, X, XS, W1, S1, W3, S3, I, rw, G, items, prow, hq, hs, topk, moe_swz); \
       if (np > 1 || dg || RT != 64) { \
         for (int pc = 0; pc < np; ++pc) { \
-          if (pb16) pdl_launch((down_gemm<RT, DNS, C2, __nv_bfloat16>), dim3(dim3(hn / 128, Gm)), dim3(256), dsm, st, hq, hs, W2, S2, I, G, items, (__nv_bfloat16*)outv, pc * hn, hn); \
-          else pdl_launch((down_gemm<RT, DNS, C2>), dim3(dim3(hn / 128, Gm)), dim3(256), dsm, st, hq, hs, W2, S2, I, G, items, out, pc * hn, hn); \
+          if (pb16) pdl_launch((down_gemm<RT, DNS, C2, __nv_bfloat16>), dim3(dim3(hn / 128, Gm)), dim3(256), dsm, st, hq, hs, W2, S2, I, G, items, (__nv_bfloat16*)outv, pc * hn, hn, moe_swz, 0); \
+          else pdl_launch((down_gemm<RT, DNS, C2>), dim3(dim3(hn / 128, Gm)), dim3(256), dsm, st, hq, hs, W2, S2, I, G, items, out, pc * hn, hn, moe_swz, down_stcs); \
           if (np > 1 && pb16) pdl_launch(combine_kernel<__nv_bfloat16>, dim3((unsigned)(((long long)R * (hn / 4) + 255) / 256)), dim3(256), 0, st, (const __nv_bfloat16*)outv, (const int*)pairmap, add, y, R, topk, pc * hn, hn); \
           else if (np > 1) pdl_launch(combine_kernel<float>, dim3((unsigned)(((long long)R * (hn / 4) + 255) / 256)), dim3(256), 0, st, (const float*)out, (const int*)pairmap, add, y, R, topk, pc * hn, hn); } } \
       else pdl_launch((down_mx<4, C2>), dim3(dim3(H / 128, Gm)), dim3(128), 0, st, hq, hs, W2, S2, I, G, items, out); } while (0)
-    if (GR == 128) MOE_GEMM(128, 2, 3); else MOE_GEMM(64, 3, 3);
+    if (GR == 128) MOE_GEMM(128, 2, 3); else if (down_ns == 3) MOE_GEMM(64, 3, 3); else MOE_GEMM(64, 3, 2);
 #undef MOE_GEMM
   } else if (GR == 32) {
     pdl_launch((up_mx<2, 1, C2>), dim3(dim3(I / 128, Gm)), dim3(128), 0, st, X, XS, W1, S1, W3, S3, I, rw, G, items, prow, hq, hs, topk);
@@ -1670,7 +1929,7 @@ int ds41_fp8_gemm_mx_ex(const void* aq, const void* as_, const void* w, const vo
     ++cnt[std::make_tuple(M, N, K)];
     if (++calls % 100 == 0) { for (auto& kv : cnt) fprintf(stderr, "[ds41-gemm-shape] M %d N %d K %d: %d\n", std::get<0>(kv.first), std::get<1>(kv.first), std::get<2>(kv.first), kv.second); fprintf(stderr, "[ds41-gemm-shape] --\n"); }
   }
-  static const int env_v = std::getenv("DS41_GEMM_V") ? std::atoi(std::getenv("DS41_GEMM_V")) : 3;
+  static const int env_v = std::getenv("DS41_GEMM_V") ? std::atoi(std::getenv("DS41_GEMM_V")) : 4;
   const int v = g_gemm_version ? g_gemm_version : env_v;
 // (measured on the TP3 prefill shapes at 2048 / 4096 rows: 2 stages with two blocks per SM beat 3-4 stages and a 64 x 64
 // warp tile; DS41_GEMM_V=1 the original kernel)
@@ -1678,7 +1937,15 @@ int ds41_fp8_gemm_mx_ex(const void* aq, const void* as_, const void* w, const vo
   // rows (the decoder replay's 128: twice the blocks). Measured on the shapes of a 4k CED prefill (ds41-gemm-bench, calls
   // weighted): fp8_gemm_mx2 100.2 ms, this 86.7 ms; padded 96-byte rows with 2 stages 94.1, 3-4 stages with padding or
   // 4 stages (one block per SM) and 64 x 64 warp tiles slower. Bitwise equal to v2 on every shape. DS41_GEMM_V=2: v2.
-  if (v == 3) return M <= 256 ? launch_g3<1, 4, 4, 3, 0>(aq, as_, w, ws, y, M, N, K, bf16out, st)
+  if (v == 4 && K % 128 == 0) return M <= 256 ? launch_g4<2, 2, 2, 4, 3>(aq, as_, w, ws, y, M, N, K, bf16out, st)
+                                              : K >= 2560 ? launch_g4<2, 2, 4, 8, 3>(aq, as_, w, ws, y, M, N, K, bf16out, st)
+                                              : (K == 1280 && N >= 4096) ? launch_g4<2, 4, 4, 4, 2>(aq, as_, w, ws, y, M, N, K, bf16out, st)
+                                                          : launch_g3<2, 4, 4, 3, 0>(aq, as_, w, ws, y, M, N, K, bf16out, st);
+  if (v == 5 && K % 128 == 0) return M <= 256 ? launch_g4<2, 2, 2, 4, 3>(aq, as_, w, ws, y, M, N, K, bf16out, st)
+                                              : launch_g4<2, 4, 4, 4, 2>(aq, as_, w, ws, y, M, N, K, bf16out, st);
+  if (v == 6 && K % 128 == 0) return M <= 256 ? launch_g4<2, 2, 2, 4, 3>(aq, as_, w, ws, y, M, N, K, bf16out, st)
+                                              : launch_g4<2, 2, 4, 8, 3>(aq, as_, w, ws, y, M, N, K, bf16out, st);
+  if (v >= 3) return M <= 256 ? launch_g3<1, 4, 4, 3, 0>(aq, as_, w, ws, y, M, N, K, bf16out, st)
                               : launch_g3<2, 4, 4, 3, 0>(aq, as_, w, ws, y, M, N, K, bf16out, st);
   if (v != 1) {
     const dim3 gr((M + GM - 1) / GM, (N + GN - 1) / GN);
@@ -1697,6 +1964,11 @@ int ds41_gemm_version(int v) { g_gemm_version = v; return 0; }
 // each group's MMA sequence that of its own ds41_fp8_gemm_mx_ex call (N % 32 == 0)
 int ds41_fp8_gemm_mx_grouped(const void* aq, const void* as_, const void* w, const void* ws, void* y, int M, int N, int K, int groups, int bf16out, cudaStream_t st) {
   if (M < 1 || K % GK || N % 32 || groups < 1) return 1;
+  static const int env_v = std::getenv("DS41_GEMM_V") ? std::atoi(std::getenv("DS41_GEMM_V")) : 4;
+  const int v = g_gemm_version ? g_gemm_version : env_v;
+  if (v >= 4 && K % 128 == 0 && (M <= 256 || K >= 3072))
+    return M <= 256 ? launch_g4<2, 2, 2, 4, 3>(aq, as_, w, ws, y, M, N, K, bf16out, st, groups)
+                    : launch_g4<2, 2, 4, 8, 3>(aq, as_, w, ws, y, M, N, K, bf16out, st, groups);
   return M <= 256 ? launch_g3<1, 4, 4, 3, 0>(aq, as_, w, ws, y, M, N, K, bf16out, st, groups)
                   : launch_g3<2, 4, 4, 3, 0>(aq, as_, w, ws, y, M, N, K, bf16out, st, groups);
 }
@@ -1874,7 +2146,7 @@ int ds41_moe_mx_slot_s2(const void* xq, const void* xs, int R, const int64_t* id
   uint8_t* hq = (uint8_t*)p; p += al((size_t)P * I);
   uint8_t* hs = (uint8_t*)p; p += al((size_t)P * I / 32);
   float* out = (float*)p;
-  pdl_launch(group_kernel, dim3(1), dim3(1024), 0, st, idx, P, GR, E, G, items, pairmap, prow, slot_of_e);
+  launch_group_kernel(idx, P, GR, E, G, items, pairmap, prow, slot_of_e, st);
   const uint8_t *X = (const uint8_t*)xq, *XS = (const uint8_t*)xs;
   const ScaleV S1{ (const uint8_t*)r1, (const uint8_t*)c1, (const uint4*)d1 };
   const ScaleV S3{ (const uint8_t*)r3, (const uint8_t*)c3, (const uint4*)d3 };
@@ -1908,7 +2180,7 @@ int ds41_moe_mx_slot(const void* xq, const void* xs, int R, const int64_t* idx, 
   uint8_t* hq = (uint8_t*)p; p += al((size_t)P * I);
   uint8_t* hs = (uint8_t*)p; p += al((size_t)P * I / 32);
   float* out = (float*)p;
-  pdl_launch(group_kernel, dim3(1), dim3(1024), 0, st, idx, P, GR, E, G, items, pairmap, prow, slot_of_e);
+  launch_group_kernel(idx, P, GR, E, G, items, pairmap, prow, slot_of_e, st);
   const uint8_t *X = (const uint8_t*)xq, *XS = (const uint8_t*)xs;
   const bool use_s2 = g_s2 && (slot_of_e == nullptr);
   const ScaleV S1 = scale_v(s1, use_s2, (long long)E * I / 8, H / 128), S3 = scale_v(s3, use_s2, (long long)E * I / 8, H / 128);

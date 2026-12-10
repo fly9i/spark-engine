@@ -902,6 +902,13 @@ extern "C" int rs_sp_all_gather(const void* in, void* out, int64_t bytes, int as
     if (async) return -1;
     return f(at::cuda::getCurrentCUDAStream()) == 0 ? 0 : -2;
 }
+extern "C" int rs_sp_alltoall(const void* in, void* out, int64_t bytes, int async) {
+    if (!rdma_arn_on() || bytes % 16) return -1;
+    auto f = [&](cudaStream_t s) { return glm53_rdma_arn_rows_cuda(in, out, bytes, 2, s); };
+    if (g_comm_mode) { const int r = on_comm(f, !async); return async ? r : (r == 0 ? 0 : -2); }
+    if (async) return -1;
+    return f(at::cuda::getCurrentCUDAStream()) == 0 ? 0 : -2;
+}
 // 原地 allreduce(SUM);wait() 只挂流依赖,不阻塞 host。
 extern "C" int glm53_rdma_arn_b16_cuda(const void*, void*, long long, cudaStream_t);
 // out = BF16 of the rank-ordered FP32 sum of the BF16 partials `in` (BF16 on the wire; small messages); 1: not eligible

@@ -370,7 +370,7 @@ __global__ void arn_rows_send_kernel(const unsigned char* data,long long blk,lon
   const unsigned long long s=st->seq+1;const int slot=(int)(s%NSLOT);
   unsigned char* snd=h->send[slot];
   const long long stride=(long long)gridDim.x*blockDim.x,first=(long long)blockIdx.x*blockDim.x+threadIdx.x;
-  if(ag)copy16(snd+(long long)rank*m,data+off,m,first,stride);
+  if(ag==1)copy16(snd+(long long)rank*m,data+off,m,first,stride);
   else for(int j=0;j<world;++j)copy16(snd+(long long)j*m,data+(long long)j*blk+off,m,first,stride);
   __threadfence_system();__syncthreads();
   if(threadIdx.x==0){
@@ -547,10 +547,15 @@ __global__ void arn_rows_finish_kernel(unsigned char* out,const unsigned char* o
   }
   __syncthreads();
   const long long stride=(long long)gridDim.x*blockDim.x,first=(long long)blockIdx.x*blockDim.x+threadIdx.x;
-  if(ag){
+  if(ag==1){
     for(int r=0;r<world;++r){
       if(r==rank)copy16(out+(long long)r*blk+off,own+off,m,first,stride);
       else copy16_cv(out+(long long)r*blk+off,h->recv[r][slot]+(long long)r*m,m,first,stride);
+    }
+  } else if(ag==2){
+    for(int r=0;r<world;++r){
+      if(r==rank)copy16(out+(long long)r*blk+off,own+(long long)rank*blk+off,m,first,stride);
+      else copy16_cv(out+(long long)r*blk+off,h->recv[r][slot]+(long long)rank*m,m,first,stride);
     }
   } else {
     const float* mine=reinterpret_cast<const float*>(own+(long long)rank*blk+off);float* o=reinterpret_cast<float*>(out+off);
@@ -871,7 +876,7 @@ extern "C" int glm53_rdma_arn_rows_cuda(const void* in,void* out,long long blk,i
   auto blocks=[&](long long m){long long b=(m/16+255)/256;return (int)std::max(1ll,std::min<long long>(nb,b));};
   // the proxy reads the element size from the flags only to split the slot into parts: 2-byte units keep every region
   // boundary exact for any m (a multiple of 16)
-  const unsigned long long flags=(ag?MODE_AG:MODE_RS)|MODE_BF16;
+  const unsigned long long flags=(ag==1?MODE_AG:MODE_RS)|MODE_BF16;
   const unsigned char* i8=(const unsigned char*)in;unsigned char* o8=(unsigned char*)out;
   for(long long t=0;t<nch+K;++t){
     if(t<nch)arn_rows_send_kernel<<<blocks(len(t)),256,0,s>>>(i8,blk,t*mmax,len(t),g_rank,g_world,ag,flags,g_host_dev,g_state);

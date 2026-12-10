@@ -150,3 +150,47 @@ extern "C" int rs_lt_rows_mm(const float* x,const float* w,float* y,int full,int
           if(!check32(f->second.algo,m,n,k)) return 2; return run32(f->second.algo,x,w,y,m,n,k)?3:0; }
     catch(const std::exception& e) { fprintf(stderr,"[Lt rows] %s\n",e.what()); return -1; }
 }
+
+// ---- Exact BF16 x BF16 -> FP32 Tensor Core GEMM (CUBLAS_COMPUTE_32F): y [m, n] = x [m, k] . w [n, k]^T
+// Zero input/weight truncation (both inputs are native BF16 -> exact in BF16 MMA with FP32 accumulation).
+static Plan* plan_bf16_f32(int m, int n, int k) {
+    static auto* cache = new std::map<std::tuple<int,int,int>, std::unique_ptr<Plan>>();
+    auto key = std::make_tuple(m, n, k);
+    auto found = cache->find(key);
+    if (found != cache->end()) return found->second.get();
+    cudaStreamCaptureStatus captured;
+    cudaStreamIsCapturing(at::cuda::getCurrentCUDAStream(), &captured);
+    if (captured != cudaStreamCaptureStatusNone) return nullptr;
+    auto& r = runtime();
+    auto p = std::make_unique<Plan>();
+    if (cublasLtMatmulDescCreate(&p->op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    cublasOperation_t trans = CUBLAS_OP_T;
+    if (cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans)) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    if (cublasLtMatrixLayoutCreate(&p->a, CUDA_R_16BF, k, n, k) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    if (cublasLtMatrixLayoutCreate(&p->b, CUDA_R_16BF, k, m, k) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    if (cublasLtMatrixLayoutCreate(&p->c, CUDA_R_32F, n, m, n) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    size_t bytes = r.workspace.numel();
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &bytes, sizeof(bytes));
+    auto rc = cublasLtMatmulAlgoGetHeuristic(r.handle, p->op, p->a, p->b, p->c, p->c, pref, 1, p->algorithms, &p->count);
+    cublasLtMatmulPreferenceDestroy(pref);
+    if (rc != CUBLAS_STATUS_SUCCESS || p->count <= 0) return nullptr;
+    auto* raw = p.get();
+    cache->emplace(key, std::move(p));
+    return raw;
+}
+extern "C" int rs_lt_bf16_f32(const void* x, const void* w, float* y, int m, int n, int k) {
+    try {
+        auto* p = plan_bf16_f32(m, n, k);
+        if (!p) return 1;
+        auto& r = runtime();
+        float alpha = 1.f, beta = 0.f;
+        return int(cublasLtMatmul(r.handle, p->op, &alpha, w, p->a, x, p->b, &beta, y, p->c, y, p->c,
+                                  &p->algorithms[0].algo, r.workspace.data_ptr(), r.workspace.numel(),
+                                  at::cuda::getCurrentCUDAStream()));
+    } catch (const std::exception& e) {
+        fprintf(stderr, "[Lt bf16] %s\n", e.what());
+        return -1;
+    }
+}

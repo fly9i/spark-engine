@@ -146,6 +146,19 @@ impl SpPending {
         assert!(handle >= 0, "rs_sp_all_gather async");
         SpPending { out: out.narrow(0, 0, t), _input: vec![x], handle }
     }
+    /// Async all-to-all scatter: `x` has shape `[world * l, cols]` (block j goes to rank j); returns `[world, l, cols]`.
+    fn a2a(x: Tensor, l: i64) -> SpPending {
+        extern "C" { fn rs_sp_alltoall(i: *const std::ffi::c_void, o: *mut std::ffi::c_void, bytes: i64, async_: i32) -> i32; }
+        let x = x.contiguous();
+        let w = crate::tp::world().world as i64;
+        let cols = x.size()[1];
+        assert!(x.size()[0] == w * l && x.data_ptr() as usize % 16 == 0, "SpPending::a2a shape/align");
+        let bytes = l * cols * x.kind().elt_size_in_bytes() as i64;
+        let out = Tensor::empty([w, l, cols], (x.kind(), x.device()));
+        let handle = unsafe { rs_sp_alltoall(x.data_ptr(), out.data_ptr(), bytes, 1) };
+        assert!(handle >= 0, "rs_sp_alltoall async");
+        SpPending { out, _input: vec![x], handle }
+    }
     fn finish(self) -> Tensor {
         extern "C" { fn rs_ar_wait(h: i32) -> i32; }
         assert_eq!(unsafe { rs_ar_wait(self.handle) }, 0, "rs_ar_wait");
@@ -165,9 +178,12 @@ impl FfnQ8 {
     /// Part b's local FFN input x2 [l, dim] (its first nr rows real): its operands gathered; its group routed if b is
     /// the group's last part.
     fn part(&mut self, m: &Model, moe: &Moe, parts: &[(i64, i64, i64, i64, i64)], groups: &[(i64, i64)], b: usize, x2: Tensor) {
+        let (xq, xs) = super::kern::act_quant_fp8(&x2);
+        self.part_q8(m, moe, parts, groups, b, x2, xq, xs);
+    }
+    fn part_q8(&mut self, m: &Model, moe: &Moe, parts: &[(i64, i64, i64, i64, i64)], groups: &[(i64, i64)], b: usize, x2: Tensor, xq: Tensor, xs: Tensor) {
         let (a, n, l, _, _) = parts[b];
         let rows = self.q.size()[0];
-        let (xq, xs) = super::kern::act_quant_fp8(&x2);
         let pq = SpPending::ag_into(xq, &self.q.narrow(0, a, rows - a), n);
         let ps = SpPending::ag_into(xs, &self.s.narrow(0, a, rows - a), n);
         self.rows.push((b, pq, ps));
@@ -180,19 +196,26 @@ impl FfnQ8 {
         // the group's router: this rank's real rows with the bits they get in the group's gn-row FP32 matmul (moe_route's):
         // only these rows (kern::router_rows), else the gn-row call with the other rows zero
         let mine: Vec<usize> = (0..parts.len()).filter(|&j| parts[j].0 >= g0 && parts[j].0 < g0 + gn).collect();
-        let gate = moe.gate.to_kind(Kind::Float).contiguous();
-        let own: Option<Vec<Option<Tensor>>> = mine.iter().map(|&j| {
+        let mut own: Option<Vec<Option<Tensor>>> = mine.iter().map(|&j| {
             let nrj = parts[j].4;
             if nrj == 0 { return Some(None); }
-            prof("moe.route", || super::kern::router_rows(&self.local[j].as_ref().unwrap().narrow(0, 0, nrj), &gate, gn)).map(Some)
+            prof("moe.route", || super::kern::bf16_gemm_f32(&self.local[j].as_ref().unwrap().narrow(0, 0, nrj), &moe.gate)).map(Some)
         }).collect();
+        let gate_f32 = own.is_none().then(|| moe.gate.to_kind(Kind::Float).contiguous());
+        if let Some(ref gate) = gate_f32 {
+            own = mine.iter().map(|&j| {
+                let nrj = parts[j].4;
+                if nrj == 0 { return Some(None); }
+                prof("moe.route", || super::kern::router_rows(&self.local[j].as_ref().unwrap().narrow(0, 0, nrj), gate, gn)).map(Some)
+            }).collect();
+        }
         let logits = own.is_none().then(|| {
             let z = Tensor::zeros([gn, m.c.dim], (Kind::BFloat16, m.dev));
             for &j in &mine {
                 let (aj, _, _, loj, nrj) = parts[j];
                 if nrj > 0 { let _ = z.narrow(0, aj + loj - g0, nrj).copy_(&self.local[j].as_ref().unwrap().narrow(0, 0, nrj)); }
             }
-            prof("moe.route", || z.to_kind(Kind::Float).matmul(&gate.tr()))
+            prof("moe.route", || z.to_kind(Kind::Float).matmul(&gate_f32.as_ref().unwrap().tr()))
         });
         for (i, &j) in mine.iter().enumerate() {
             let (aj, nj, lj, loj, nrj) = parts[j];
@@ -214,38 +237,42 @@ impl FfnQ8 {
     /// the same bits as over all rows; it runs under the later parts' gathers -- then the routed experts once), each
     /// part's reduce-scatter started as soon as its rows are combined (DS41_MOE_RS_PARTS, default on;
     /// the routed call's combine by row ranges, kern::MoeRows: bitwise the whole call); returns the parts' scatters.
-    fn moe_rs(self, m: &Model, moe: &Moe, parts: &[(i64, i64, i64, i64, i64)], t: i64) -> Vec<SpPending> {
+    fn moe_rs_deferred(self, m: &Model, moe: &Moe, parts: &[(i64, i64, i64, i64, i64)], t: i64) -> DeferredRs {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| std::env::var("DS41_MOE_RS_PARTS").map_or(true, |v| v != "0"));
         let (q, s) = (self.q.narrow(0, 0, t), self.s.narrow(0, 0, t));
         let sm = &moe.shared;
         let ys = Tensor::empty([t, m.c.dim], (Kind::Float, m.dev));
-        for (b, pq, ps) in self.rows {
-            let _ = (pq.finish(), ps.finish());
-            let (a, n, _, _, _) = parts[b];
-            prof("moe.shared", || {
-                let gu = sm.w13.mm_f32_q(&q.narrow(0, a, n), &s.narrow(0, a, n)).expect("shared expert: block-scaled GEMM");
-                super::kern::fp8_gemm_mx_into(&super::kern::swiglu_quant(&gu, m.c.swiglu_limit), &sm.w2.w, &sm.w2.s, &ys.narrow(0, a, n));
-            });
-        }
-        for p in self.pend { let _ = p.finish(); }
-        let top = self.top.narrow(0, 0, t);
-        let wts = self.wts.narrow(0, 0, t).narrow(1, 0, moe.topk).contiguous();
         let (split, y_opt, add_rs) = if let (Some(cache), Some(lid)) = (&m.expert_cache, moe.layer_id) {
+            static PF_NEXT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let pf_next = *PF_NEXT.get_or_init(|| std::env::var("DS41_EXPERT_PREFILL_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(256));
+            // Finish routing gathers first so begin_layer_split kicks off NVMe cold-expert reads BEFORE shared experts run!
+            for p in self.pend { let _ = p.finish(); }
+            let top = self.top.narrow(0, 0, t);
+            let wts = self.wts.narrow(0, 0, t).narrow(1, 0, moe.topk).contiguous();
             let topv: Vec<i64> = Vec::<i64>::try_from(top.to_device(Device::Cpu).view(-1)).unwrap();
             let il = m.sp.i1 - m.sp.i0;
-            match cache.begin_layer_split(lid, &topv) {
+            let split_res = cache.begin_layer_split(lid, &topv);
+            for (b, pq, ps) in self.rows {
+                let _ = (pq.finish(), ps.finish());
+                let (a, n, _, _, _) = parts[b];
+                prof("moe.shared", || {
+                    let gu = sm.w13.mm_f32_q(&q.narrow(0, a, n), &s.narrow(0, a, n)).expect("shared expert: block-scaled GEMM");
+                    super::kern::fp8_gemm_mx_into(&super::kern::swiglu_quant(&gu, m.c.swiglu_limit), &sm.w2.w, &sm.w2.s, &ys.narrow(0, a, n));
+                });
+            }
+            match split_res {
                 (Some((slot_hot, sp_state)), _) => {
-                    // Pass 1 (HOT): run cached experts + ys immediately on GPU while 12 NVMe workers read cold experts!
+                    // Pass 1 (HOT): run cached experts + ys immediately on GPU while NVMe workers finish cold experts!
                     let y_hot = prof("moe.experts", || super::kern::moe_mx_q_slot(&q, &s, &top, &wts, cache.pool_ptrs(), slot_hot, il, m.c.n_experts, Some(&ys)));
-                    let slot_cold = prof("moe.excache", || cache.finish_layer_split(sp_state, 64));
+                    let slot_cold = prof("moe.excache", || cache.finish_layer_split(sp_state, pf_next));
                     // Pass 2 (COLD): run newly-loaded cold experts and fuse combine onto y_hot inside reduce-scatter!
                     let sp = if on { prof("moe.experts", || super::kern::moe_mx_q_rows_slot(&q, &s, &top, &wts, cache.pool_ptrs(), slot_cold, il, m.c.n_experts, !moe_rs_comb())) } else { None };
                     let y = if sp.is_none() { Some(prof("moe.experts", || super::kern::moe_mx_q_slot(&q, &s, &top, &wts, cache.pool_ptrs(), slot_cold, il, m.c.n_experts, Some(&y_hot)))) } else { None };
                     (sp, y, y_hot)
                 }
                 (_, Some(slot_dev)) => {
-                    cache.prefetch_layer_missing(lid + 1, 64);
+                    cache.prefetch_layer_missing(lid + 1, pf_next);
                     let sp = if on { prof("moe.experts", || super::kern::moe_mx_q_rows_slot(&q, &s, &top, &wts, cache.pool_ptrs(), slot_dev, il, m.c.n_experts, !moe_rs_comb())) } else { None };
                     let y = if sp.is_none() { Some(prof("moe.experts", || super::kern::moe_mx_q_slot(&q, &s, &top, &wts, cache.pool_ptrs(), slot_dev, il, m.c.n_experts, Some(&ys)))) } else { None };
                     (sp, y, ys)
@@ -253,6 +280,17 @@ impl FfnQ8 {
                 _ => unreachable!(),
             }
         } else {
+            for (b, pq, ps) in self.rows {
+                let _ = (pq.finish(), ps.finish());
+                let (a, n, _, _, _) = parts[b];
+                prof("moe.shared", || {
+                    let gu = sm.w13.mm_f32_q(&q.narrow(0, a, n), &s.narrow(0, a, n)).expect("shared expert: block-scaled GEMM");
+                    super::kern::fp8_gemm_mx_into(&super::kern::swiglu_quant(&gu, m.c.swiglu_limit), &sm.w2.w, &sm.w2.s, &ys.narrow(0, a, n));
+                });
+            }
+            for p in self.pend { let _ = p.finish(); }
+            let top = self.top.narrow(0, 0, t);
+            let wts = self.wts.narrow(0, 0, t).narrow(1, 0, moe.topk).contiguous();
             let p = moe.experts.packed.as_ref().unwrap();
             let w = [&p[0], &p[1], &p[2], &p[3], &p[4], &p[5]];
             let sp = if on { prof("moe.experts", || super::kern::moe_mx_q_rows(&q, &s, &top, &wts, w, !moe_rs_comb())) } else { None };
@@ -261,12 +299,27 @@ impl FfnQ8 {
         };
         match split {
             // the combine inside each part's reduce-scatter (DS41_MOE_RS_COMB, default on), else by row ranges before it
-            Some(mr) if moe_rs_comb() => parts.iter().map(|&(a, n, l, _, _)| SpPending::rs_comb(&mr, &add_rs, a, n, l)).collect(),
-            Some(mr) => parts.iter().map(|&(a, n, l, _, _)| { prof("moe.experts", || mr.combine(&add_rs, a, n)); SpPending::rs(mr.y.narrow(0, a, n), l) }).collect(),
-            None => {
-                let y = y_opt.unwrap();
-                parts.iter().map(|p| SpPending::rs(y.narrow(0, p.0, p.1), p.2)).collect()
+            Some(mr) if moe_rs_comb() => DeferredRs::Comb { mr, add_rs },
+            Some(mr) => DeferredRs::CombSplit { mr, add_rs },
+            None => DeferredRs::Plain { y: y_opt.unwrap() },
+        }
+    }
+}
+enum DeferredRs {
+    Comb { mr: super::kern::MoeRows, add_rs: Tensor },
+    CombSplit { mr: super::kern::MoeRows, add_rs: Tensor },
+    Plain { y: Tensor },
+}
+impl DeferredRs {
+    fn start(&self, p: (i64, i64, i64, i64, i64)) -> SpPending {
+        let (a, n, l, _, _) = p;
+        match self {
+            DeferredRs::Comb { mr, add_rs } => SpPending::rs_comb(mr, add_rs, a, n, l),
+            DeferredRs::CombSplit { mr, add_rs } => {
+                prof("moe.experts", || mr.combine(add_rs, a, n));
+                SpPending::rs(mr.y.narrow(0, a, n), l)
             }
+            DeferredRs::Plain { y } => SpPending::rs(y.narrow(0, a, n), l),
         }
     }
 }
@@ -335,6 +388,21 @@ pub(super) fn site_z_off(ln: &Tensor, x: &Tensor, eps: f64, off: i64) -> Tensor 
     rmsn(x, ln, eps)
 }
 pub(super) fn site_z(ln: &Tensor, x: &Tensor, eps: f64) -> Tensor { site_z_off(ln, x, eps, 0) }
+/// Fused `site_z` + `act_quant_fp8` for decode/verify (`DS41_NORM_Q8`, L0 bit-identical): returns `(y_bf16, Some((xq, xs)))`.
+fn site_z_q8_opt(ln: &Tensor, x: &Tensor, eps: f64) -> (Tensor, Option<(Tensor, Tensor)>) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("DS41_DECODE_NORM_Q8").is_ok_and(|v| v != "0"))
+        && ops_fused() && x.kind() == Kind::BFloat16 && ln.kind() == Kind::BFloat16 {
+        let nr = x.size()[0];
+        let res = if let Some(c) = crate::ablate::clamp() {
+            c.norm_args_off(ln, nr, 0).and_then(|a| super::kern::rms_norm_cl_q8(x, ln, eps, Some(&a), nr, true))
+        } else {
+            super::kern::rms_norm_cl_q8(x, ln, eps, None, nr, true)
+        };
+        if let Some((Some(y), xq, xs)) = res { return (y, Some((xq, xs))); }
+    }
+    (site_z(ln, x, eps), None)
+}
 /// The clamp count gate's per-row counters (crate::ablate::Clamp::gate_counts), when the gate is on.
 fn gate_cnt() -> Option<Tensor> { crate::ablate::clamp().and_then(|c| c.gate_counts()).map(|c| c.shallow_clone()) }
 
@@ -353,6 +421,8 @@ pub(super) fn rot(x: &Tensor, r: &Rope, pos: &Tensor, rd: i64, inverse: bool) ->
 fn hc_fused() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_HC").map_or(true, |v| v != "0")) }
 /// DS41_ATTN=0: the v0 libtorch sparse attention instead of shim/ds41_attn.cu.
 pub(super) fn attn_fused() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_ATTN").map_or(true, |v| v != "0")) }
+/// DS41_ATTN_RAQ (L0, default on; 0 off): fuse inverse RoPE (rd=64) + act_quant32 into sparse_attn epilogue.
+fn attn_raq_flag() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_ATTN_RAQ").map_or(true, |v| v != "0")) }
 fn gemv_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_GEMV").map_or(true, |v| v != "0")) }
 /// DS41_WO_A_ACT=0: feed wo_a the plain BF16 attention output (the official model.py before HF commit 4dd75a8b,
 /// 2026-10-12, which the old golden was made with) instead of act_quant(o) (FP8 per 32, UE8M0), as official now does.
@@ -362,9 +432,16 @@ fn gemv_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock
 /// ced_finish reads (encoder_sp_parts), not all of h.
 fn sp_end_sparse() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_SP_END_SPARSE").map_or(true, |v| v != "0")) }
 fn sp_defer() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_SP_DEFER").map_or(true, |v| v != "0")) }
+/// DS41_SP_FRONT_PIPE (L0, default on; 0 off): lazily launch layer l-1's FFN reduce-scatters and interleave layer l's
+/// fronts with attention(b), so each rs[b+1] overlaps with attention(b) (~2.3 ms) instead of stalling fronts on comm.
+fn sp_front_pipe() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_SP_FRONT_PIPE").map_or(true, |v| v != "0")) }
 fn moe_rs_comb() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_MOE_RS_COMB").map_or(true, |v| v != "0")) }
 fn wo_a_grouped() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_WO_A_GROUPED").map_or(true, |v| v != "0")) }
 fn wo_a_act() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_WO_A_ACT").map_or(true, |v| v != "0")) }
+/// DS41_WOA_Q8 (L0, default on; 0 off): emit MXFP8 (oa_q, oa_s) directly from wo_a fp8_mm_v2 into wo_b.mm_bf16_q.
+fn wo_a_q8_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_WOA_Q8").map_or(true, |v| v != "0") && std::env::var("DS41_WOA_V2").map_or(true, |v| v != "0")) }
+/// DS41_SP_WOA_EXCH (L0, default on; 0 off): SP encoder exchanges narrow MXFP8 wo_a outputs via all-to-all and projects all 3 wo_b shards locally on L=T/3 rows.
+fn sp_woa_exch_on(world: usize) -> bool { static E: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new(); E.get_or_init(|| std::env::var("DS41_SP_WOA_EXCH").ok().map(|v| v != "0")).unwrap_or(world == 3) }
 /// A BF16 matrix [n, k] (n, k multiples of 32) as FP8 E4M3 with one UE8M0 scale per 32 x 32 block (the checkpoint's
 /// FP8 layout): scale 2^ceil(log2(amax / 448)) per block.
 pub(super) fn quant_fp8_blocks(w: &Tensor) -> Fp8W {
@@ -379,6 +456,7 @@ pub(super) fn quant_fp8_blocks(w: &Tensor) -> Fp8W {
     Fp8W { w: q, s, fp4: None }
 }
 impl Fp8W {
+    pub fn k(&self) -> i64 { self.w.size()[1] }
     pub fn n(&self) -> i64 { self.fp4.as_ref().map_or_else(|| self.w.size()[0], |q| q.n) }
     /// Convert this weight in place to packed MXFP4 (E2M1 + UE8M0 per 32) for L2 draft layers, dropping FP8 storage.
     /// Returns bytes saved (`> 0`) if converted.
@@ -429,14 +507,22 @@ impl Fp8W {
     /// `mm_f32` of the act_quant operands (xq E4M3 bytes [m, k], xs UE8M0 bytes [m, k / 32]) when mm_f32 would take the
     /// block-scaled MMA GEMM for this shape (which quantizes its BF16 input into exactly these), else None.
     pub fn mm_f32_q(&self, xq: &Tensor, xs: &Tensor) -> Option<Tensor> {
+        if self.fp4.is_some() || !gemv_on() { return None; }
         let (m, k) = (xq.size()[0], xq.size()[1]);
-        (gemv_on() && !mx_gemv_ok(m, k, self.n()) && m > 64 && moe_mx_on() && k % 64 == 0)
+        if mx_gemv_ok(m, k, self.n()) {
+            return Some(super::kern::fp8_gemv_mx_q(xq, xs, &self.w, &self.s, false));
+        }
+        (m > 64 && moe_mx_on() && k % 64 == 0)
             .then(|| super::kern::fp8_gemm_mx_q(xq, xs, &self.w, &self.s))
     }
     /// `mm_f32_q` rounded to BF16 in the GEMM's epilogue (bitwise bf16(mm_f32_q)): no FP32 rows written and read back.
     pub fn mm_bf16_q(&self, xq: &Tensor, xs: &Tensor) -> Option<Tensor> {
+        if self.fp4.is_some() || !gemv_on() { return None; }
         let (m, k) = (xq.size()[0], xq.size()[1]);
-        (gemv_on() && !mx_gemv_ok(m, k, self.n()) && m > 64 && moe_mx_on() && k % 64 == 0)
+        if mx_gemv_ok(m, k, self.n()) {
+            return Some(super::kern::fp8_gemv_mx_q(xq, xs, &self.w, &self.s, true));
+        }
+        (m > 64 && moe_mx_on() && k % 64 == 0)
             .then(|| super::kern::fp8_gemm_mx_q_bf16(xq, xs, &self.w, &self.s))
     }
     /// x [m, k] BF16 -> act_quant(x) . W^T FP32 [m, n] (no output rounding: TP partial sums). The MMA paths quantize
@@ -469,6 +555,7 @@ pub struct Attn {
     pub(super) wq_a: Fp8W, pub(super) q_norm: Tensor, pub(super) wq_b: Fp8W, pub(super) wkv: Fp8W, pub(super) kv_norm: Tensor, pub(super) sink: Tensor,
     wo_a: Fp8W,    // [local groups * o_lora, heads_per_group * head_dim] FP8 (dequantized: the official BF16 weight)
     wo_b: Fp8W,    // [dim, local groups * o_lora]
+    wo_b_peers: Option<Vec<Fp8W>>, // encoder layers: all ranks' wo_b shards for narrow MXFP8 wo_a exchange
     comp: Option<Compressor>, idx: Option<Indexer>, pub(super) rope: Rope,
 }
 /// Routed experts of one layer, this rank's intermediate slice, MXFP4 (Uint8) in the checkpoint layout (v0 path), and
@@ -583,6 +670,12 @@ fn overlap_rows() -> i64 { static E: std::sync::OnceLock<i64> = std::sync::OnceL
 /// then be a multiple: DS41_PREFILL_CHUNK); DS41_CED_PAIR=0: the sub-chunks one by one (no shared MoE call).
 fn ced_sub() -> usize { static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_CED_SUB").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)) }
 fn pair_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_CED_PAIR").map_or(true, |v| v != "0")) }
+/// DS41_CED_GROUP (4 when DS41_CED_PAIR != 0; 1 off): max consecutive sub-chunks grouped in prefill_ced_group
+/// (4 x 4096 = 16384 tokens: 8 overlapped 2048-row micro-batches, one routed-expert weight pass per 16K).
+fn ced_group() -> usize {
+    static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *E.get_or_init(|| if !pair_on() { 1 } else { std::env::var("DS41_CED_GROUP").ok().and_then(|v| v.parse().ok()).unwrap_or(4).max(1) })
+}
 /// DS41_CED (default on): prompts prefill through Model::prefill_ced (decoder over the last window only).
 pub fn ced_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_CED").map_or(true, |v| v != "0")) }
 /// DS41_DEBUG_ROWS=1: the row graphs record row 0 of every layer's S1 outputs, middle output and layer output
@@ -641,6 +734,7 @@ pub struct CacheGraph {
     pred2_hosts: Vec<super::kern::HostBuf>,
     pred2_w_hosts: Vec<super::kern::HostBuf>,
     vsplit_t: Vec<[Tensor; 9]>, // [xq, xs, top, wts, ys, h2, f_post, f_comb, h3] for multi-row Verify Split-MoE
+    vsplit_pre: Vec<Option<(Tensor, Tensor)>>, // optional (f_pre, h3_pre) when next layer skips hc_pre
     evs: Vec<super::kern::Event>,
     evs_s1: Vec<super::kern::Event>,
     mg_desc: Option<Tensor>,
@@ -790,6 +884,47 @@ impl Model {
             eprintln!("[ds41] rank{rank} verify_head FP8-row: {:.1} MB (vs {:.1} MB C12)", h.bytes() as f64 / 1e6, head.numel() as f64 * 1.5 / 1e6);
             h
         });
+        if (sp.world == 2 || sp.world == 3) && dev.is_cuda() && Self::rdma_arn_on() && sp_woa_exch_on(sp.world) && layers.len() >= c.n_layers / 2 {
+            let enc = c.n_layers / 2;
+            let nw = sp.world;
+            let nw_i = nw as i64;
+            let gls: Vec<i64> = (0..nw).map(|r| { let sr = Split::new(&c, r, nw); sr.g1 - sr.g0 }).collect();
+            let max_k = *gls.iter().max().unwrap() * c.o_lora;
+            let t_wb = std::time::Instant::now();
+            for layer in &mut layers[..enc] {
+                let wb = &layer.attn.wo_b;
+                let my_k = wb.k();
+                let w_pad = if my_k == max_k { wb.w.contiguous() } else {
+                    let z = Tensor::zeros([c.dim, max_k], (Kind::Uint8, dev));
+                    let _ = z.narrow(1, 0, my_k).copy_(&wb.w);
+                    z
+                };
+                let s_pad = if my_k == max_k { wb.s.contiguous() } else {
+                    let z = Tensor::zeros([c.dim / 32, max_k / 32], (Kind::Uint8, dev));
+                    let _ = z.narrow(1, 0, my_k / 32).copy_(&wb.s);
+                    z
+                };
+                let w_all = sp_ag(&w_pad, nw_i * c.dim).view([nw_i, c.dim, max_k]);
+                let s_all = sp_ag(&s_pad, nw_i * (c.dim / 32)).view([nw_i, c.dim / 32, max_k / 32]);
+                let mut peers = Vec::with_capacity(nw);
+                for r in 0..nw {
+                    if r == sp.rank {
+                        peers.push(Fp8W { w: wb.w.shallow_clone(), s: wb.s.shallow_clone(), fp4: None });
+                    } else {
+                        let kr = gls[r] * c.o_lora;
+                        peers.push(Fp8W {
+                            w: w_all.select(0, r as i64).narrow(1, 0, kr).contiguous(),
+                            s: s_all.select(0, r as i64).narrow(1, 0, kr / 32).contiguous(),
+                            fp4: None,
+                        });
+                    }
+                }
+                layer.attn.wo_b_peers = Some(peers);
+            }
+            if sp.rank == 0 {
+                eprintln!("[ds41] encoder wo_b peers gathered (world={nw}, {enc} layers, max_k={max_k}) in {:.0}ms", t_wb.elapsed().as_secs_f64() * 1e3);
+            }
+        }
         let expert_cache = use_cache.then(|| super::expert_cache::ExpertCache::open(ckpt, rank, world, dev));
         let pred_mlps = if use_cache {
             if let Ok(pdir) = std::env::var("DS41_EXPERT_PREDICTOR") {
@@ -981,6 +1116,7 @@ impl Model {
             sink: ck.get(&format!("{a}.attn_sink"), Kind::Float).narrow(0, h0, h1 - h0).contiguous(),
             wo_a: wo_a_rows,
             wo_b: Self::fp8_cols(ck, &format!("{a}.wo_b"), sp.g0 * c.o_lora, gl * c.o_lora),
+            wo_b_peers: None,
             comp, idx, rope,
         };
         let f = format!("{p}.ffn");
@@ -1319,6 +1455,19 @@ impl Model {
         bf16((pre.unsqueeze(-1) * h.to_kind(Kind::Float)).sum_dim_intlist([1].as_slice(), false, Kind::Float))
     }
     /// y[k] = post[k] x + sum_j comb[j][k] res[j]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hc_post_pre_sum(xs: &[&Tensor], res: &Tensor, post: &Tensor, comb: &Tensor, pre: &Tensor) -> (Tensor, Tensor) {
+        super::kern::hc_post_pre_sum(xs, res, post, comb, pre)
+    }
+    pub(super) fn hc_post_pre(x: &Tensor, res: &Tensor, post: &Tensor, comb: &Tensor, pre: &Tensor) -> (Tensor, Tensor) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if hc_fused() && *ON.get_or_init(|| std::env::var("DS41_HC_POST_PRE").map_or(true, |v| v != "0")) {
+            return super::kern::hc_post_pre(x, res, post, comb, pre);
+        }
+        let y = Self::hc_post(x, res, post, comb);
+        let p = Self::hc_pre(&y, pre);
+        (y, p)
+    }
     pub(super) fn hc_post(x: &Tensor, res: &Tensor, post: &Tensor, comb: &Tensor) -> Tensor {
         if hc_fused() { return super::kern::hc_post(x, res, post, comb); }
         let a = post.unsqueeze(-1) * x.to_kind(Kind::Float).unsqueeze(1);
@@ -1422,20 +1571,27 @@ impl Model {
             return;
         }
         let pieces: Vec<&[i64]> = next.chunks(sub).collect();
+        let grp = ced_group();
         let (mut i, mut off) = (0usize, 0usize);
         while i < pieces.len() {
             let a = pieces[i];
-            if !has_img && pair_on() && i + 1 < pieces.len() && pairable(a) && pairable(pieces[i + 1]) {
-                let b = pieces[i + 1];
-                let mut plan = self.sp_plan(a.len() as i64).unwrap_or_default();
-                if let Some(pb) = self.sp_plan(b.len() as i64) {
-                    let al = a.len() as i64;
-                    plan.extend(pb.into_iter().map(|(x, n, l, lo, nr)| (al + x, n, l, lo, nr)));
+            if !has_img && grp >= 2 && i + 1 < pieces.len() && pairable(a) {
+                let mut k = 1usize;
+                while k < grp && i + k < pieces.len() && pairable(pieces[i + k]) { k += 1; }
+                if k >= 2 {
+                    let mut plan = Vec::new();
+                    let mut gl = 0i64;
+                    for ch in &pieces[i..i + k] {
+                        if let Some(pc) = self.sp_plan(ch.len() as i64) {
+                            plan.extend(pc.into_iter().map(|(x, n, l, lo, nr)| (gl + x, n, l, lo, nr)));
+                        }
+                        gl += ch.len() as i64;
+                    }
+                    emit(off, gl as usize, (!plan.is_empty()).then_some(plan));
+                    off += gl as usize;
+                    i += k;
+                    continue;
                 }
-                emit(off, a.len() + b.len(), (!plan.is_empty()).then_some(plan));
-                off += a.len() + b.len();
-                i += 2;
-                continue;
             }
             emit(off, a.len(), self.sp_plan(a.len() as i64));
             off += a.len();
@@ -1644,7 +1800,7 @@ impl Model {
                 let kvs: Vec<Tensor> = (0..seqs.len()).map(|b| kv.narrow(0, offs[b], key[b] as i64)).collect();
                 let descs: Vec<_> = preps.iter().zip(&kvs).enumerate().map(|(b, ((ring, ckv, ci), kb))| (ring, kb, ckv.as_ref(), ci, starts[b], sh[b].win_lo)).collect();
                 let scale = (c.head_dim as f64).powf(-0.5);
-                let done = prof("attn.sparse", || super::kern::sparse_attn_multi(q, &descs, c.window, pos, &layer.attn.sink, scale, ob));
+                let done = prof("attn.sparse", || super::kern::sparse_attn_multi_raq(q, &descs, c.window, pos, &layer.attn.sink, scale, ob, self.attn_raq_on().then(|| layer.attn.rope.freqs())));
                 if !done {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| eprintln!("[ds41] batched sparse attention not applicable here (rows {total}); per sequence"));
@@ -1774,8 +1930,20 @@ impl Model {
                         let slot_cold = prof("moe.excache", || cache.finish_verify_split(sv, next_pred, next2_pred));
                         let y_all = prof("moe.verify_cold", || super::kern::moe_mx_q_slot(&vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_cold, il, c.n_experts, Some(&y_hot)));
                         let m_all = ar_bf16(y_all);
-                        let h3_new = Self::hc_post(&m_all, &vt[5], &vt[6], &vt[7]);
-                        let _ = vt[8].shallow_clone().copy_(&h3_new);
+                        if let Some((fp, hp_buf)) = &cg.vsplit_pre[i] {
+                            let (h3_new, h3_pre_new) = Self::hc_post_pre(&m_all, &vt[5], &vt[6], &vt[7], fp);
+                            let _ = vt[8].shallow_clone().copy_(&h3_new);
+                            let _ = hp_buf.shallow_clone().copy_(&h3_pre_new);
+                        } else {
+                            if let Some((fp, hp_buf)) = &cg.vsplit_pre[i] {
+                                let (h3_new, h3_pre_new) = Self::hc_post_pre(&m_all, &vt[5], &vt[6], &vt[7], fp);
+                                let _ = vt[8].shallow_clone().copy_(&h3_new);
+                                let _ = hp_buf.shallow_clone().copy_(&h3_pre_new);
+                            } else {
+                                let h3_new = Self::hc_post(&m_all, &vt[5], &vt[6], &vt[7]);
+                                let _ = vt[8].shallow_clone().copy_(&h3_new);
+                            }
+                        }
                     } else {
                         prof("graph.s3b", || cg.s3b[i].replay());
                     }
@@ -1845,6 +2013,7 @@ impl Model {
                 self.mid_ck_post(snaps, mid, &pos, seqs, &offs, &starts);
                 segs.push(g);
             };
+            let mut next_x_pre: Option<Tensor> = None;
             begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
             for (i, layer) in self.layers.iter().enumerate() {
                 let l = layer.id;
@@ -1861,7 +2030,8 @@ impl Model {
                 let hh = match (&layer.engram, rows.get(&l)) { (Some(en), Some(r)) => self.engram(en, &h, r), _ => h.shallow_clone() };
                 if want_hid && c.dspark_targets.contains(&l) { hid_parts.push(hh.mean_dim([1].as_slice(), false, Kind::BFloat16)); }
                 let (a_pre, a_post, a_comb) = self.hc_mixes_jobs(&hh, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base);
-                let x = site_z(&layer.attn_norm, &Self::hc_pre(&hh, &pre_mix), c.norm_eps);
+                let x_pre = match next_x_pre.take() { Some(p) if !engram_layers.contains(&l) => p, _ => Self::hc_pre(&hh, &pre_mix) };
+                let x = site_z(&layer.attn_norm, &x_pre, c.norm_eps);
                 let (qr, q, kv) = self.attn_in(layer, &x, &pos);
                 assert!(super::kern::hc_jobs_done(), "mHC mix jobs left after the attention input");
                 let m4 = [x, qr, q, kv];
@@ -1872,7 +2042,7 @@ impl Model {
                     let refs: Vec<_> = v.iter().map(|(a, b, cc, ix, st, lo)| (a, b, cc.as_ref(), ix, *st, *lo)).collect();
                     let o = Tensor::empty_like(&m4[2]);
                     let md = unsafe { (desc.data_ptr() as *const u8).add(i * slot) };
-                    let _ = super::kern::sparse_attn_multi_dev(&m4[2], &refs, c.window, &pos, &layer.attn.sink, scale, &o, md.cast());
+                    let _ = super::kern::sparse_attn_multi_dev_raq(&m4[2], &refs, c.window, &pos, &layer.attn.sink, scale, &o, md.cast(), self.attn_raq_on().then(|| layer.attn.rope.freqs()));
                     super::kern::win_commit_rows(unsafe { md.add(rings_at) }.cast(), &m4[3], &pos, c.window);
                     seg_layers.last_mut().unwrap().push(i);
                     o
@@ -1886,13 +2056,21 @@ impl Model {
                     begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
                     o
                 };
-                let y = self.attn_out(layer, &o, &pos);
-                let h2 = Self::hc_post(&y, &hh, &a_post, &a_comb);
+                let y = self.attn_out_ex(layer, &o, &pos, self.attn_raq_on());
+                let (h2, h2_pre) = Self::hc_post_pre(&y, &hh, &a_post, &a_comb, &a_pre);
                 let (f_pre, f_post, f_comb) = self.hc_mixes_jobs(&h2, &layer.hc.ffn_fn, &layer.hc.ffn_scale, &layer.hc.ffn_base);
-                let x2 = site_z(&layer.ffn_norm, &Self::hc_pre(&h2, &a_pre), c.norm_eps);
-                let m = self.moe(&layer.moe, &x2);
+                let (x2, q8) = site_z_q8_opt(&layer.ffn_norm, &h2_pre, c.norm_eps);
+                let m = self.moe_with_q8(&layer.moe, &x2, q8.as_ref());
                 assert!(super::kern::hc_jobs_done(), "mHC mix jobs left after the MoE");
-                let h3 = Self::hc_post(&m, &h2, &f_post, &f_comb);
+                let fuse_next = i + 1 >= self.layers.len() || !engram_layers.contains(&self.layers[i + 1].id);
+                let (h3, h3_pre) = if fuse_next {
+                    let (h3, hp) = Self::hc_post_pre(&m, &h2, &f_post, &f_comb, &f_pre);
+                    (h3, Some(hp))
+                } else {
+                    (Self::hc_post(&m, &h2, &f_post, &f_comb), None)
+                };
+                if let Some(hp) = &h3_pre { keep.push(hp.shallow_clone()); }
+                next_x_pre = h3_pre;
                 let hd = [y.shallow_clone(), h2.shallow_clone(), x2.shallow_clone(), m.shallow_clone(), h3.shallow_clone()];
                 keep.extend([hh, a_pre, a_post, a_comb, y, h2, f_post, f_comb, x2, m]);
                 mid.push(m4);
@@ -1905,7 +2083,8 @@ impl Model {
             close(&mut segs, seg_layers.last().unwrap(), host, &mid, seqs);
             for i in 0..mid.len() { rows_dbg(i, &mid[i], &obuf[i], &hs[i]); }
             begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
-            let x = crate::ablate::clamp_final(rmsn(&Self::hc_pre(&h, &pre_mix), &self.norm, c.norm_eps));
+            let fin_pre = match next_x_pre.take() { Some(p) => p, None => Self::hc_pre(&h, &pre_mix) };
+            let x = crate::ablate::clamp_final(rmsn(&fin_pre, &self.norm, c.norm_eps));
             let hid = (!hid_parts.is_empty()).then(|| Tensor::cat(&hid_parts, 1));
             end().expect("capture end");
             let fin_x = Owned::take();
@@ -1929,6 +2108,8 @@ impl Model {
         }
         let (mut s13a, mut s1_eager, mut s3a, mut s3_sh, mut s3b, mut idx_hosts, mut pred_hosts, mut pred_w_hosts, mut pred_l2_hosts, mut pred_l2_w_hosts, mut pred2_hosts, mut pred2_w_hosts, mut vsplit_t, mut evs, mut evs_s1) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut vsplit_pre: Vec<Option<(Tensor, Tensor)>> = Vec::new();
+        let mut next_x_pre: Option<Tensor> = None;
         let pf_s1 = super::expert_cache::prefetch_s1_on();
         let pf_s2 = super::expert_cache::prefetch_s2_on();
         let pf_l2 = super::expert_cache::prefetch_l2_on() || super::expert_cache::prefetch_l2_idle_on();
@@ -1961,7 +2142,7 @@ impl Model {
             // after the attention, so with DS41_HC_JOBS they run inside the joint q / kv projection's grid (partial sums)
             // and wq_b's (finalize) instead of before them (kern::hc_mix_jobs)
             let (a_pre, a_post, a_comb) = self.hc_mixes_jobs(&hh, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base);
-            let x_pre = Self::hc_pre(&hh, &pre_mix);
+            let x_pre = match next_x_pre.take() { Some(p) if !engram_layers.contains(&l) => p, _ => Self::hc_pre(&hh, &pre_mix) };
             let x = site_z(&layer.attn_norm, &x_pre, c.norm_eps);
             let (qr, q, kv) = self.attn_in(layer, &x, &pos);
             assert!(super::kern::hc_jobs_done(), "mHC mix jobs left after the attention input");
@@ -1983,12 +2164,11 @@ impl Model {
                 let refs: Vec<_> = v.iter().map(|(a, b, cc, ix, st, lo)| (a, b, cc.as_ref(), ix, *st, *lo)).collect();
                 let o = Tensor::empty_like(&m4[2]);
                 let md = unsafe { (mg_desc.as_ref().unwrap().data_ptr() as *const u8).add(i * mg_slot) };
-                let _ = super::kern::sparse_attn_multi_dev(&m4[2], &refs, c.window, &pos, &layer.attn.sink, scale, &o, md.cast());
+                let _ = super::kern::sparse_attn_multi_dev_raq(&m4[2], &refs, c.window, &pos, &layer.attn.sink, scale, &o, md.cast(), self.attn_raq_on().then(|| layer.attn.rope.freqs()));
                 super::kern::win_commit_rows(unsafe { md.add(mg_rings_at) }.cast(), &m4[3], &pos, c.window);
-                let y = self.attn_out(layer, &o, &pos);
-                let h2 = Self::hc_post(&y, &hh, &a_post, &a_comb);
-                let h2_pre = Self::hc_pre(&h2, &a_pre);
-                let x2 = site_z(&layer.ffn_norm, &h2_pre, c.norm_eps);
+                let y = self.attn_out_ex(layer, &o, &pos, self.attn_raq_on());
+                let (h2, h2_pre) = Self::hc_post_pre(&y, &hh, &a_post, &a_comb, &a_pre);
+                let (x2, x2_q8) = site_z_q8_opt(&layer.ffn_norm, &h2_pre, c.norm_eps);
                 let (top, wts) = self.moe_route(&layer.moe, &x2);
                 let top = top.to_kind(Kind::Int64).contiguous();
                 let wts = wts.to_kind(Kind::Float).contiguous();
@@ -2026,8 +2206,8 @@ impl Model {
                 ev.record();
                 begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
                 let (f_pre, f_post, f_comb) = self.hc_mixes_jobs(&h2, &layer.hc.ffn_fn, &layer.hc.ffn_scale, &layer.hc.ffn_base);
-                let (xq, xs) = super::kern::act_quant_fp8(&x2);
-                let ys = self.moe_shared(&layer.moe, &x2);
+                let (xq, xs) = match x2_q8 { Some(pair) => pair, None => super::kern::act_quant_fp8(&x2) };
+                let ys = self.moe_shared_q(&layer.moe, &x2, Some((&xq, &xs)));
                 assert!(super::kern::hc_jobs_done(), "mHC mix jobs left after s3_sh");
                 end().expect("capture end");
                 let g3_sh = Owned::take();
@@ -2048,10 +2228,19 @@ impl Model {
                 begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
                 let il = self.sp.i1 - self.sp.i0;
                 let m = ar_bf16(super::kern::moe_mx_slot_graph(&xq, &xs, &top, &wts, &ys, cache.pool_ptrs(), cache.slot_dev(l), il, c.n_experts));
-                let h3 = Self::hc_post(&m, &h2, &f_post, &f_comb);
+                let fuse_next = i + 1 >= self.layers.len() || !engram_layers.contains(&self.layers[i + 1].id);
+                let (h3, h3_pre) = if fuse_next {
+                    let (h3, hp) = Self::hc_post_pre(&m, &h2, &f_post, &f_comb, &f_pre);
+                    (h3, Some(hp))
+                } else {
+                    (Self::hc_post(&m, &h2, &f_post, &f_comb), None)
+                };
                 end().expect("capture end");
                 let g3b = Owned::take();
                 g3b.replay();
+                if let Some(hp) = &h3_pre { keep.push(hp.shallow_clone()); }
+                vsplit_pre.push(h3_pre.as_ref().map(|hp| (f_pre.shallow_clone(), hp.shallow_clone())));
+                next_x_pre = h3_pre;
                 s13a.push(Some(g13a));
                 s1_eager.push(None);
                 s3a.push(None);
@@ -2116,10 +2305,9 @@ impl Model {
                 let pred_l2_w_h = pred_l2_w_h_opt.unwrap();
                 let ev = ev_opt.unwrap();
                 begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
-                let y = self.attn_out(layer, &o, &pos);
-                let h2 = Self::hc_post(&y, &hh, &a_post, &a_comb);
-                let h2_pre = Self::hc_pre(&h2, &a_pre);
-                let x2 = site_z(&layer.ffn_norm, &h2_pre, c.norm_eps);
+                let y = self.attn_out_ex(layer, &o, &pos, self.attn_raq_on());
+                let (h2, h2_pre) = Self::hc_post_pre(&y, &hh, &a_post, &a_comb, &a_pre);
+                let (x2, x2_q8) = site_z_q8_opt(&layer.ffn_norm, &h2_pre, c.norm_eps);
                 let (top, wts) = self.moe_route(&layer.moe, &x2);
                 let top = top.to_kind(Kind::Int64).contiguous();
                 let wts = wts.to_kind(Kind::Float).contiguous();
@@ -2153,8 +2341,8 @@ impl Model {
                 ev.record();
                 begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
                 let (f_pre, f_post, f_comb) = self.hc_mixes_jobs(&h2, &layer.hc.ffn_fn, &layer.hc.ffn_scale, &layer.hc.ffn_base);
-                let (xq, xs) = super::kern::act_quant_fp8(&x2);
-                let ys = self.moe_shared(&layer.moe, &x2);
+                let (xq, xs) = match x2_q8 { Some(pair) => pair, None => super::kern::act_quant_fp8(&x2) };
+                let ys = self.moe_shared_q(&layer.moe, &x2, Some((&xq, &xs)));
                 assert!(super::kern::hc_jobs_done(), "mHC mix jobs left after s3_sh");
                 end().expect("capture end");
                 let g3_sh = Owned::take();
@@ -2175,10 +2363,19 @@ impl Model {
                 begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
                 let il = self.sp.i1 - self.sp.i0;
                 let m = ar_bf16(super::kern::moe_mx_slot_graph(&xq, &xs, &top, &wts, &ys, cache.pool_ptrs(), cache.slot_dev(l), il, c.n_experts));
-                let h3 = Self::hc_post(&m, &h2, &f_post, &f_comb);
+                let fuse_next = i + 1 >= self.layers.len() || !engram_layers.contains(&self.layers[i + 1].id);
+                let (h3, h3_pre) = if fuse_next {
+                    let (h3, hp) = Self::hc_post_pre(&m, &h2, &f_post, &f_comb, &f_pre);
+                    (h3, Some(hp))
+                } else {
+                    (Self::hc_post(&m, &h2, &f_post, &f_comb), None)
+                };
                 end().expect("capture end");
                 let g3b = Owned::take();
                 g3b.replay();
+                if let Some(hp) = &h3_pre { keep.push(hp.shallow_clone()); }
+                vsplit_pre.push(h3_pre.as_ref().map(|hp| (f_pre.shallow_clone(), hp.shallow_clone())));
+                next_x_pre = h3_pre;
                 s3a.push(Some(g3a));
                 s3_sh.push(g3_sh);
                 s3b.push(g3b);
@@ -2196,18 +2393,26 @@ impl Model {
                 (y, h2, f_pre, f_post, f_comb, x2, m, h3)
             } else {
                 begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
-                let y = self.attn_out(layer, &o, &pos);
-                let h2 = Self::hc_post(&y, &hh, &a_post, &a_comb);
+                let y = self.attn_out_ex(layer, &o, &pos, self.attn_raq_on());
+                let (h2, h2_pre) = Self::hc_post_pre(&y, &hh, &a_post, &a_comb, &a_pre);
                 // (likewise: the FFN input reads a_pre, these mixes are first read by the hc_post after the MoE; the jobs go
                 // to the shared expert's two GEMVs)
                 let (f_pre, f_post, f_comb) = self.hc_mixes_jobs(&h2, &layer.hc.ffn_fn, &layer.hc.ffn_scale, &layer.hc.ffn_base);
-                let x2 = site_z(&layer.ffn_norm, &Self::hc_pre(&h2, &a_pre), c.norm_eps);
-                let m = self.moe(&layer.moe, &x2);
+                let (x2, q8) = site_z_q8_opt(&layer.ffn_norm, &h2_pre, c.norm_eps);
+                let m = self.moe_with_q8(&layer.moe, &x2, q8.as_ref());
                 assert!(super::kern::hc_jobs_done(), "mHC mix jobs left after the MoE");
-                let h3 = Self::hc_post(&m, &h2, &f_post, &f_comb);
+                let fuse_next = i + 1 >= self.layers.len() || !engram_layers.contains(&self.layers[i + 1].id);
+                let (h3, h3_pre) = if fuse_next {
+                    let (h3, hp) = Self::hc_post_pre(&m, &h2, &f_post, &f_comb, &f_pre);
+                    (h3, Some(hp))
+                } else {
+                    (Self::hc_post(&m, &h2, &f_post, &f_comb), None)
+                };
                 end().expect("capture end");
                 let g3 = Owned::take();
                 g3.replay();
+                if let Some(hp) = &h3_pre { keep.push(hp.shallow_clone()); }
+                next_x_pre = h3_pre;
                 s3.push(g3);
                 (y, h2, f_pre, f_post, f_comb, x2, m, h3)
             };
@@ -2223,11 +2428,12 @@ impl Model {
         }
         if let Some(f) = &mg_fence { f[0].record(); }
         let cg = self.expert_cache.is_some().then(|| CacheGraph {
-            s13a, s1_eager, s3a, s3_sh, s3b, idx_hosts, pred_hosts, pred_w_hosts, pred_l2_hosts, pred_l2_w_hosts, pred2_hosts, pred2_w_hosts, vsplit_t, evs, evs_s1,
+            s13a, s1_eager, s3a, s3_sh, s3b, idx_hosts, pred_hosts, pred_w_hosts, pred_l2_hosts, pred_l2_w_hosts, pred2_hosts, pred2_w_hosts, vsplit_t, vsplit_pre, evs, evs_s1,
             mg_desc, mg_host, mg_fence, mg_calls: std::cell::Cell::new(1), mg_rings_at, mg_slot, total_rows: total, topk: c.n_active,
         });
         begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
-        let x = crate::ablate::clamp_final(rmsn(&Self::hc_pre(&h, &pre_mix), &self.norm, c.norm_eps));
+        let fin_pre = match next_x_pre.take() { Some(p) => p, None => Self::hc_pre(&h, &pre_mix) };
+        let x = crate::ablate::clamp_final(rmsn(&fin_pre, &self.norm, c.norm_eps));
         let hid = (!hid_parts.is_empty()).then(|| Tensor::cat(&hid_parts, 1));
         end().expect("capture end");
         let fin_x = Owned::take();
@@ -2531,10 +2737,10 @@ impl Model {
             }
             let m4 = [x, qr, q, kv];
             let o = run_mid_tree(layer, &m4, &pos_now, None, &mut sh, seqs, &mut tstates).unwrap();
-            let y = self.attn_out(layer, &o, &pos_now);
-            let h2 = Self::hc_post(&y, &hh, &a_post, &a_comb);
+            let y = self.attn_out_ex(layer, &o, &pos_now, self.attn_raq_on());
+            let (h2, h2_pre) = Self::hc_post_pre(&y, &hh, &a_post, &a_comb, &a_pre);
             let (f_pre, f_post, f_comb) = self.hc_mixes(&h2, &layer.hc.ffn_fn, &layer.hc.ffn_scale, &layer.hc.ffn_base);
-            let x2 = site_z(&layer.ffn_norm, &Self::hc_pre(&h2, &a_pre), c.norm_eps);
+            let x2 = site_z(&layer.ffn_norm, &h2_pre, c.norm_eps);
             let m = self.moe(&layer.moe, &x2);
             h = Self::hc_post(&m, &h2, &f_post, &f_comb);
             pre_mix = f_pre;
@@ -2623,12 +2829,13 @@ impl Model {
         }
         let scale = (c.head_dim as f64).powf(-0.5);
         // Fast single-launch path (no arange/kpos/gather/where/cat): sparse_attn_multi_tree reads anc_tab directly.
+        let raq = self.attn_raq_on();
         let o = if attn_fused() && n <= 16 {
             let ob = match into {
                 Some(b) if b.is_contiguous() && b.kind() == Kind::BFloat16 && b.size() == q.size() => b.shallow_clone(),
                 _ => Tensor::empty_like(q),
             };
-            let ok = prof("attn.sparse", || super::kern::sparse_attn_multi_tree(q, &[(&ring, kv, ckv.as_ref(), &ci, start, sh.win_lo, Some(anc_tab))], w, pos, &layer.attn.sink, scale, &ob));
+            let ok = prof("attn.sparse", || super::kern::sparse_attn_multi_tree_raq(q, &[(&ring, kv, ckv.as_ref(), &ci, start, sh.win_lo, Some(anc_tab))], w, pos, &layer.attn.sink, scale, &ob, raq.then(|| layer.attn.rope.freqs())));
             if ok {
                 match into {
                     Some(b) if !b.is_set_to(&ob) => { let mut b = b.shallow_clone(); let _ = b.copy_(&ob); b }
@@ -2642,11 +2849,12 @@ impl Model {
                 let widx = anc_slot.where_self(&kpos.ge(start), &kpos.remainder(w)).masked_fill(&kpos.lt(sh.win_lo.max(0)), -1);
                 let full_idx = Tensor::cat(&[widx, ci], 1);
                 let o2 = prof("attn.sparse", || {
-                    super::kern::sparse_attn_into(q, [Some(&ring), Some(kv), ckv.as_ref()], None, sh.win_lo, &full_idx, &layer.attn.sink, scale, into)
+                    super::kern::sparse_attn_into_raq(q, [Some(&ring), Some(kv), ckv.as_ref()], None, sh.win_lo, &full_idx, &layer.attn.sink, scale, into, raq.then(|| (pos, layer.attn.rope.freqs())))
                         .unwrap_or_else(|| {
                             let mut full = vec![ring.shallow_clone(), kv.shallow_clone()];
                             if let Some(k) = &ckv { full.push(k.shallow_clone()); }
-                            ops::sparse_attn(q, &Tensor::cat(&full, 0), &full_idx, &layer.attn.sink, scale, 256)
+                            let o = ops::sparse_attn(q, &Tensor::cat(&full, 0), &full_idx, &layer.attn.sink, scale, 256);
+                            if raq && o.kind() == Kind::BFloat16 { super::kern::rope_act_quant(&o, pos, layer.attn.rope.freqs(), c.rope_dim, true) } else { o }
                         })
                 });
                 match into {
@@ -2662,11 +2870,12 @@ impl Model {
             let widx = anc_slot.where_self(&kpos.ge(start), &kpos.remainder(w)).masked_fill(&kpos.lt(sh.win_lo.max(0)), -1);
             let full_idx = Tensor::cat(&[widx, ci], 1);
             let o2 = prof("attn.sparse", || {
-                attn_fused().then(|| super::kern::sparse_attn_into(q, [Some(&ring), Some(kv), ckv.as_ref()], None, sh.win_lo, &full_idx, &layer.attn.sink, scale, into)).flatten()
+                attn_fused().then(|| super::kern::sparse_attn_into_raq(q, [Some(&ring), Some(kv), ckv.as_ref()], None, sh.win_lo, &full_idx, &layer.attn.sink, scale, into, raq.then(|| (pos, layer.attn.rope.freqs())))).flatten()
                     .unwrap_or_else(|| {
                         let mut full = vec![ring.shallow_clone(), kv.shallow_clone()];
                         if let Some(k) = &ckv { full.push(k.shallow_clone()); }
-                        ops::sparse_attn(q, &Tensor::cat(&full, 0), &full_idx, &layer.attn.sink, scale, 256)
+                        let o = ops::sparse_attn(q, &Tensor::cat(&full, 0), &full_idx, &layer.attn.sink, scale, 256);
+                        if raq && o.kind() == Kind::BFloat16 { super::kern::rope_act_quant(&o, pos, layer.attn.rope.freqs(), c.rope_dim, true) } else { o }
                     })
             });
             match into {
@@ -2951,15 +3160,20 @@ impl Model {
         let pieces: Vec<&[i64]> = ids.chunks(sub).collect();
         let enc = self.c.n_layers / 2;
         let pairable = |p: &[i64]| { let t = p.len() as i64; self.sp_eligible(t, enc) && overlap_rows() > 0 && t >= 2 * overlap_rows() && t / 2 > 64 && !p.iter().any(|&x| crate::mm_canvas::is_salted(x)) };
+        let grp = ced_group();
         let (mut out, mut i, mut off) = (None, 0, 0i64);
         while i < pieces.len() {
             let a = pieces[i];
-            if !has_img && pair_on() && i + 1 < pieces.len() && pairable(a) && pairable(pieces[i + 1]) {
-                let b = pieces[i + 1];
-                out = self.prefill_ced_pair(seq, a, b, last && i + 2 == pieces.len(), i + 2 < pieces.len());
-                off += (a.len() + b.len()) as i64;
-                i += 2;
-                continue;
+            if !has_img && grp >= 2 && i + 1 < pieces.len() && pairable(a) {
+                let mut k = 1usize;
+                while k < grp && i + k < pieces.len() && pairable(pieces[i + k]) { k += 1; }
+                if k >= 2 {
+                    let chs = &pieces[i..i + k];
+                    out = self.prefill_ced_group(seq, chs, last && i + k == pieces.len(), i + k < pieces.len());
+                    off += chs.iter().map(|p| p.len() as i64).sum::<i64>();
+                    i += k;
+                    continue;
+                }
             }
             // this piece's image rows (offsets within the piece)
             seq.vis = vis.as_ref().and_then(|(o, r)| {
@@ -3040,48 +3254,85 @@ impl Model {
     /// halves' window and KV commits, as in turn), with one routed-expert call per layer over both chunks (router and
     /// shared expert per chunk) -- the routed experts' weights are read once per two chunks. `inner`: more sub-chunks
     /// follow b.
-    fn prefill_ced_pair(&self, seq: &mut Seq, a: &[i64], b: &[i64], last: bool, inner: bool) -> Option<Tensor> {
+    fn prefill_ced_group(&self, seq: &mut Seq, chunks: &[&[i64]], last: bool, inner: bool) -> Option<Tensor> {
         let _g = tch::no_grad_guard();
         let c = &self.c;
         let dev = self.dev;
         let enc = (c.n_layers / 2) as usize;
-        let (ta, tb) = (a.len() as i64, b.len() as i64);
-        let (sa, sb) = (seq.pos, seq.pos + ta);
-        assert!(sb + tb <= seq.cap, "sequence capacity {} exceeded", seq.cap);
-        let pos = Tensor::arange_start(sa, sb + tb, (Kind::Int64, dev));
-        let ha = self.push_hashes(seq, a);
-        let hb = self.push_hashes(seq, b);
-        let parts = [self.sp_part(0, ta / 2), self.sp_part(ta / 2, ta - ta / 2), self.sp_part(ta, tb / 2), self.sp_part(ta + tb / 2, tb - tb / 2)];
-        let hashes: Vec<Vec<i64>> = ha.iter().zip(&hb).map(|(x, y)| [x.as_slice(), y.as_slice()].concat()).collect();
-        // the later engram layers' rows of this rank's positions of both, in the background (as prefill_ced_one; a
-        // decoder layer's would be b's)
+        let total: i64 = chunks.iter().map(|ch| ch.len() as i64).sum();
+        let s0 = seq.pos;
+        assert!(s0 + total <= seq.cap, "sequence capacity {} exceeded", seq.cap);
+        let pos = Tensor::arange_start(s0, s0 + total, (Kind::Int64, dev));
+        let hs_per: Vec<Vec<Vec<i64>>> = chunks.iter().map(|ch| self.push_hashes(seq, ch)).collect();
+        let n_hl = hs_per[0].len();
+        let hashes: Vec<Vec<i64>> = (0..n_hl).map(|li| hs_per.iter().flat_map(|h| h[li].iter().copied()).collect()).collect();
+        let mut parts = Vec::with_capacity(chunks.len() * 2);
+        let mut starts = Vec::with_capacity(chunks.len() * 2);
+        let mut groups = Vec::with_capacity(chunks.len());
+        let mut off = 0i64;
+        for ch in chunks {
+            let t = ch.len() as i64;
+            let h0 = t / 2;
+            parts.push(self.sp_part(off, h0));
+            parts.push(self.sp_part(off + h0, t - h0));
+            starts.push(s0 + off);
+            starts.push(s0 + off + h0);
+            groups.push((off, t));
+            off += t;
+        }
+        // the later engram layers' rows of this rank's positions across all grouped chunks, in the background
         if let Some(hs) = &self.hash {
+            let last_h = hs_per.last().unwrap();
             for (li, &l) in hs.layer_ids.iter().enumerate().skip(1) {
                 if self.layers.iter().any(|x| x.id == l) {
-                    let rows = if l < enc { Self::sp_local_rows(&parts, &hashes[li], hs.cols()) } else { hb[li].clone() };
+                    let rows = if l < enc { Self::sp_local_rows(&parts, &hashes[li], hs.cols()) } else { last_h[li].clone() };
                     let hd = engram::rows_async(&self.tables, l, rows, hs.head_dim);
                     ENGRAM_PENDING.with(|p| p.borrow_mut().insert(l, hd));
                 }
             }
         }
         let _ = seq.vis.take();
-        let emb = |ids: &[i64]| self.embed_vis(&Tensor::from_slice(ids).to_device(dev), None).unsqueeze(1).repeat([1, c.hc, 1]);
-        let hs0 = self.sp_embed_parts(&Tensor::from_slice(&[a, b].concat()).to_device(dev), &parts);
-        let mut h = if hs0.is_some() { Tensor::new() } else { Tensor::cat(&[emb(a), emb(b)], 0) };
+        let all_ids: Vec<i64> = chunks.iter().flat_map(|ch| ch.iter().copied()).collect();
+        let hs0 = self.sp_embed_parts(&Tensor::from_slice(&all_ids).to_device(dev), &parts);
+        let mut h = if hs0.is_some() { Tensor::new() } else {
+            let emb = |ids: &[i64]| self.embed_vis(&Tensor::from_slice(ids).to_device(dev), None).unsqueeze(1).repeat([1, c.hc, 1]);
+            let embs: Vec<Tensor> = chunks.iter().map(|ch| emb(ch)).collect();
+            Tensor::cat(&embs, 0)
+        };
         let vl = vl_set(None);
-        let mut pre_mix = Tensor::zeros([ta + tb, c.hc], (Kind::Float, dev));
+        let mut pre_mix = Tensor::zeros([total, c.hc], (Kind::Float, dev));
         let _ = pre_mix.narrow(1, 0, 1).fill_(1.0);
-        let z = self.encoder_sp_parts(&mut h, &mut pre_mix, seq, &pos, &parts, &[sa, sa + ta / 2, sb, sb + tb / 2], &hashes, enc, &[(0, ta), (ta, tb)], hs0);
-        // DS41_INV_CNT: each chunk's own encoder counts (a at rows [0, ta), b at [ta, ta + tb)) for ced_finish
+        let z = self.encoder_sp_parts(&mut h, &mut pre_mix, seq, &pos, &parts, &starts, &hashes, enc, &groups, hs0);
+        // DS41_INV_CNT: each chunk's own encoder counts for ced_finish
         let own = |o: i64, n: i64| gate_cnt().filter(|_| super::kern::inv_cnt_on()).map(|c| c.narrow(0, o, n).copy());
-        let (ca, cb) = (own(0, ta), own(ta, tb));
-        // the clamp's count gate: b's counters where b alone leaves them (from row 0; the decoder replay reads them)
+        let cnts: Vec<Option<Tensor>> = groups.iter().map(|&(o, t)| own(o, t)).collect();
+        // the clamp's count gate: last chunk's counters where it alone leaves them (from row 0; decoder replay reads them)
         if let Some(cnt) = crate::ablate::clamp().and_then(|c| c.gate_counts()) {
-            let bc = cnt.narrow(0, ta, tb).copy();
-            let _ = cnt.narrow(0, 0, tb).copy_(&bc);
+            let &(lo, lt) = groups.last().unwrap();
+            let lc = cnt.narrow(0, lo, lt).copy();
+            let _ = cnt.narrow(0, 0, lt).copy_(&lc);
         }
-        let _ = self.ced_finish(seq, &h.narrow(0, 0, ta), &pre_mix.narrow(0, 0, ta), z.as_ref().map(|z| z.narrow(0, 0, ta)), sa, ta, false, true, vl, Shared::default(), ca);
-        self.ced_finish(seq, &h.narrow(0, ta, tb), &pre_mix.narrow(0, ta, tb), z.as_ref().map(|z| z.narrow(0, ta, tb)), sb, tb, last, inner, vl_set(None), Shared::default(), cb)
+        let mut out = None;
+        let mut vl_opt = Some(vl);
+        let ng = groups.len();
+        for (gi, (&(o, t), oc)) in groups.iter().zip(cnts).enumerate() {
+            let is_last_g = gi + 1 == ng;
+            let v = vl_opt.take().unwrap_or_else(|| vl_set(None));
+            out = self.ced_finish(
+                seq,
+                &h.narrow(0, o, t),
+                &pre_mix.narrow(0, o, t),
+                z.as_ref().map(|z| z.narrow(0, o, t)),
+                s0 + o,
+                t,
+                last && is_last_g,
+                if is_last_g { inner } else { true },
+                v,
+                Shared::default(),
+                oc,
+            );
+        }
+        out
     }
 
     /// The end of a CED prefill chunk after its encoder layers (h / pre_mix the chunk's encoder output): the decoder's
@@ -3250,9 +3501,9 @@ impl Model {
             let mut ctx = Vec::new();
             for (b, (y, hd, residual, a_pre, a_post, a_comb)) in att.into_iter().enumerate() {
                 wait(hd);
-                let h2 = prof("hc", || Self::hc_post(&bf16(y), &residual, &a_post, &a_comb));
+                let (h2, h2_pre) = prof("hc", || Self::hc_post_pre(&bf16(y), &residual, &a_post, &a_comb, &a_pre));
                 let (f_pre, f_post, f_comb) = prof("hc", || self.hc_mixes(&h2, &layer.hc.ffn_fn, &layer.hc.ffn_scale, &layer.hc.ffn_base));
-                x2s.push(site_z_off(&layer.ffn_norm, &Self::hc_pre(&h2, &a_pre), c.norm_eps, [0, ta][b]));
+                x2s.push(site_z_off(&layer.ffn_norm, &h2_pre, c.norm_eps, [0, ta][b]));
                 ctx.push((h2, f_pre, f_post, f_comb));
             }
             let y2 = self.moe(&layer.moe, &Tensor::cat(&x2s, 0));
@@ -3318,6 +3569,17 @@ impl Model {
         let out = Tensor::zeros([l, x.size()[1]], (z.kind(), z.device()));
         let _ = out.narrow(0, 0, nr).copy_(&z);
         out
+    }
+    fn sp_z_q8_ex(&self, ln: &Tensor, x: &Tensor, nr: i64, off: i64, want_y: bool) -> Option<(Option<Tensor>, Tensor, Tensor)> {
+        if !ops_fused() || x.kind() != Kind::BFloat16 || ln.kind() != Kind::BFloat16 { return None; }
+        let eps = self.c.norm_eps;
+        let l = x.size()[0];
+        if let Some(c) = crate::ablate::clamp() {
+            let a = c.norm_args_off(ln, nr, off)?;
+            super::kern::rms_norm_cl_q8(&x.narrow(0, 0, nr), ln, eps, Some(&a), l, want_y)
+        } else {
+            super::kern::rms_norm_cl_q8(&x.narrow(0, 0, nr), ln, eps, None, l, want_y)
+        }
     }
 
     /// After a sequence-parallel encoder with the clamp's count gate: each rank counted its own rows only; gather the
@@ -3421,10 +3683,11 @@ impl Model {
                 self.attention_qakv(layer, &qakv, seq, pos, start, &mut sh)
             };
             let y = sp_rs(&y, l);
-            hl = prof("hc", || Self::hc_post(&y, &residual, &a_post, &a_comb));
+            let (hn, h_pre) = prof("hc", || Self::hc_post_pre(&y, &residual, &a_post, &a_comb, &a_pre));
+            hl = hn;
             let residual = hl.shallow_clone();
             let (f_pre, f_post, f_comb) = prof("hc", || super::kern::hc_mix_as(&hl, t, &layer.hc.ffn_fn, &layer.hc.ffn_scale, &layer.hc.ffn_base, c.norm_eps, c.hc_eps, c.hc_iters)).expect("hc_mix_as");
-            let x = prof("hc", || self.sp_z(&layer.ffn_norm, &Self::hc_pre(&hl, &a_pre), nr, lo));
+            let x = prof("hc", || self.sp_z(&layer.ffn_norm, &h_pre, nr, lo));
             let x = sp_ag(&x, t);
             let y = self.moe(&layer.moe, &x);
             drop(x);
@@ -3505,7 +3768,19 @@ impl Model {
         // (it finishes just before that part's front), every part's with DS41_SP_DEFER (default on: part b's finishes at
         // its own front, so the later parts' scatters run under the earlier fronts; the same calls on the same rows)
         let defer = sp_defer();
+        let interleave = sp_sched();
+        let front_pipe = defer && interleave && sp_front_pipe() && np >= 2;
+        let mut def_rs: Option<(DeferredRs, Vec<Option<(Tensor, Tensor, Tensor, Tensor)>>)> = None;
         let mut pending: Vec<Option<(SpPending, Tensor, Tensor, Tensor, Tensor)>> = (0..np).map(|_| None).collect();
+        let start_def = |b: usize, parts: &[(i64, i64, i64, i64, i64)],
+                         def_rs: &mut Option<(DeferredRs, Vec<Option<(Tensor, Tensor, Tensor, Tensor)>>)>,
+                         pending: &mut [Option<(SpPending, Tensor, Tensor, Tensor, Tensor)>]| {
+            if let Some((drs, ctx_opt)) = def_rs.as_mut() {
+                if let Some((h2, f_pre, f_post, f_comb)) = ctx_opt[b].take() {
+                    pending[b] = Some((drs.start(parts[b]), h2, f_pre, f_post, f_comb));
+                }
+            }
+        };
         for layer in self.layers.iter().filter(|l| l.id < enc) {
             let li = layer.id;
             // the engram rows of this rank's positions of every part (sp_plan; the prefetches asked for exactly these)
@@ -3517,14 +3792,21 @@ impl Model {
                 }
                 _ => None,
             };
-            // every part's attention input first, each gather started as soon as it exists (each runs under the next
-            // part's front / the attentions), then the attentions in order (each follows the earlier window and KV commits)
-            let mut fronts: Vec<(SpPending, Tensor, Tensor, Tensor, Tensor)> = Vec::new();
-            for b in 0..np {
+            let run_front = |b: usize, hs: &mut [Tensor], pms: &mut [Tensor],
+                             pending: &mut [Option<(SpPending, Tensor, Tensor, Tensor, Tensor)>]|
+                             -> (SpPending, Tensor, Tensor, Tensor, Tensor) {
                 let (a, n, l, lo, nr) = parts[b];
+                let has_engram = layer.engram.is_some() && erows.is_some();
+                let mut h_pre_opt: Option<Tensor> = None;
                 if let Some((p, res, f_pre, f_post, f_comb)) = pending[b].take() {
                     let y = p.finish();
-                    hs[b] = prof("hc", || Self::hc_post(&y, &res, &f_post, &f_comb));
+                    if !has_engram {
+                        let (hn, hp) = prof("hc", || Self::hc_post_pre(&y, &res, &f_post, &f_comb, &f_pre));
+                        hs[b] = hn;
+                        h_pre_opt = Some(hp);
+                    } else {
+                        hs[b] = prof("hc", || Self::hc_post(&y, &res, &f_post, &f_comb));
+                    }
                     pms[b] = f_pre;
                 }
                 if let (Some(e), Some(er)) = (&layer.engram, &erows) {
@@ -3534,11 +3816,23 @@ impl Model {
                 }
                 let residual = hs[b].shallow_clone();
                 let (a_pre, a_post, a_comb) = prof("hc", || super::kern::hc_mix_as(&hs[b], n, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base, c.norm_eps, c.hc_eps, c.hc_iters)).expect("hc_mix_as");
-                let x = prof("hc", || self.sp_z(&layer.attn_norm, &Self::hc_pre(&hs[b], &pms[b]), nr, a + lo));
-                // layers that read x only through qakv: gather this rank's qakv rows instead (a third of the bytes)
-                let x = if self.attn_needs_x(li) { x } else { prof("attn.qkv", || layer.attn.qakv.mm(&x)) };
-                fronts.push((SpPending::ag(x, n), residual, a_pre, a_post, a_comb));
-            }
+                let x = if !self.attn_needs_x(li) && layer.attn.qakv.fp4.is_none() && l > 64 && gemv_on() && moe_mx_on() && !mx_gemv_ok(l, c.dim, layer.attn.qakv.n()) {
+                    let hp = prof("hc", || match h_pre_opt { Some(hp) => hp, None => Self::hc_pre(&hs[b], &pms[b]) });
+                    if let Some((_, xq, xs)) = prof("hc", || self.sp_z_q8_ex(&layer.attn_norm, &hp, nr, a + lo, false)) {
+                        prof("attn.qkv", || layer.attn.qakv.mm_bf16_q(&xq, &xs).expect("qakv mm_bf16_q"))
+                    } else {
+                        let z = prof("hc", || self.sp_z(&layer.attn_norm, &hp, nr, a + lo));
+                        prof("attn.qkv", || layer.attn.qakv.mm(&z))
+                    }
+                } else {
+                    let z = prof("hc", || {
+                        let hp = match h_pre_opt { Some(hp) => hp, None => Self::hc_pre(&hs[b], &pms[b]) };
+                        self.sp_z(&layer.attn_norm, &hp, nr, a + lo)
+                    });
+                    if self.attn_needs_x(li) { z } else { prof("attn.qkv", || layer.attn.qakv.mm(&z)) }
+                };
+                (SpPending::ag(x, n), residual, a_pre, a_post, a_comb)
+            };
             // every part's FFN input, then one MoE call (the routed experts' weights read once per pass)
             let fp8 = self.ffn_ag_fp8_ok(&layer.moe, parts, groups, t);
             let mut x2s = Vec::new();
@@ -3546,35 +3840,125 @@ impl Model {
             let mut ctx = Vec::new();
             // the FP8 gather (ffn_ag_fp8_ok): the act_quant operands of the rows and their routing instead of BF16 rows
             let mut q8 = if fp8 { Some(FfnQ8::new(self, &layer.moe, x2rows)) } else { None };
+            enum AttnPend {
+                Rs(SpPending),
+                WoaExch { pq: SpPending, ps: SpPending, y_self: Tensor },
+            }
+            let woa_exch = sp_woa_exch_on(self.sp.world) && sp_rs_b16() && (self.sp.world == 2 || self.sp.world == 3)
+                && layer.attn.wo_b_peers.is_some()
+                && gemv_on() && wo_a_grouped() && wo_a_q8_on() && !wo_a_mma() && moe_mx_on() && self.attn_raq_on()
+                && parts.iter().all(|p| p.2 > 64 && p.1 > 64);
+            let max_k = layer.attn.wo_b_peers.as_ref().map_or(0, |ps| ps.iter().map(|w| w.k()).max().unwrap_or(0));
             // part b's FFN input from its attention sum: hc, its gather started
-            let mut ffn_in = |b: usize, (p, residual, a_pre, a_post, a_comb): (SpPending, Tensor, Tensor, Tensor, Tensor)| {
+            let mut ffn_in = |b: usize, (ap, residual, a_pre, a_post, a_comb): (AttnPend, Tensor, Tensor, Tensor, Tensor)| {
                 let (a, n, _, lo, nr) = parts[b];
-                let y = p.finish();
-                let h2 = prof("hc", || Self::hc_post(&y, &residual, &a_post, &a_comb));
+                let (h2, h2_pre) = match ap {
+                    AttnPend::Rs(p) => {
+                        let y = p.finish();
+                        prof("hc", || Self::hc_post_pre(&y, &residual, &a_post, &a_comb, &a_pre))
+                    }
+                    AttnPend::WoaExch { pq, ps, y_self } => {
+                        let (all_q, all_s) = (pq.finish(), ps.finish());
+                        let peers = layer.attn.wo_b_peers.as_ref().unwrap();
+                        let nw = self.sp.world;
+                        let me = self.sp.rank;
+                        let mut ys: Vec<Option<Tensor>> = (0..nw).map(|_| None).collect();
+                        ys[me] = Some(y_self);
+                        prof("attn.out", || {
+                            for r in 0..nw {
+                                if r == me { continue; }
+                                let kr = peers[r].k();
+                                let rq = all_q.select(0, r as i64).narrow(1, 0, kr).contiguous();
+                                let rs = all_s.select(0, r as i64).narrow(1, 0, kr / 32).contiguous();
+                                ys[r] = Some(peers[r].mm_bf16_q(&rq, &rs).expect("wo_b peer mm_bf16_q"));
+                            }
+                        });
+                        let yrefs: Vec<&Tensor> = ys.iter().map(|t| t.as_ref().unwrap()).collect();
+                        prof("hc", || Self::hc_post_pre_sum(&yrefs, &residual, &a_post, &a_comb, &a_pre))
+                    }
+                };
                 let (f_pre, f_post, f_comb) = prof("hc", || super::kern::hc_mix_as(&h2, n, &layer.hc.ffn_fn, &layer.hc.ffn_scale, &layer.hc.ffn_base, c.norm_eps, c.hc_eps, c.hc_iters)).expect("hc_mix_as");
-                let x2 = prof("hc", || self.sp_z(&layer.ffn_norm, &Self::hc_pre(&h2, &a_pre), nr, a + lo));
                 match q8.as_mut() {
-                    Some(q) => q.part(self, &layer.moe, parts, groups, b, x2),
-                    None => x2s.push(SpPending::ag_into(x2, &x2buf.narrow(0, a, x2rows - a), n)),
+                    Some(q) => {
+                        if let Some((Some(x2), xq, xs)) = prof("hc", || self.sp_z_q8_ex(&layer.ffn_norm, &h2_pre, nr, a + lo, true)) {
+                            q.part_q8(self, &layer.moe, parts, groups, b, x2, xq, xs);
+                        } else {
+                            let x2 = prof("hc", || self.sp_z(&layer.ffn_norm, &h2_pre, nr, a + lo));
+                            q.part(self, &layer.moe, parts, groups, b, x2);
+                        }
+                    }
+                    None => {
+                        let x2 = prof("hc", || self.sp_z(&layer.ffn_norm, &h2_pre, nr, a + lo));
+                        x2s.push(SpPending::ag_into(x2, &x2buf.narrow(0, a, x2rows - a), n));
+                    }
                 }
                 ctx.push((h2, f_pre, f_post, f_comb));
             };
-            // the attentions in order, part b - 1's FFN input after part b's attention (its attention sum's reduce-scatter
-            // runs under part b's attention; DS41_SP_SCHED=0: every FFN input after all the attentions). The same calls on
-            // the same values in another order: each part's FFN input reads only its own rows.
-            let interleave = sp_sched();
-            let mut att: Vec<Option<(SpPending, Tensor, Tensor, Tensor, Tensor)>> = Vec::new();
-            for (b, (pg, residual, a_pre, a_post, a_comb)) in fronts.into_iter().enumerate() {
-                let x = pg.finish();
-                let y = if self.attn_needs_x(layer.id) { self.attention(layer, &x, seq, &poss[b], starts[b], &mut shs[b]) }
-                        else { self.attention_qakv(layer, &x, seq, &poss[b], starts[b], &mut shs[b]) };
-                drop(x);
-                att.push(Some((SpPending::rs(y, parts[b].2), residual, a_pre, a_post, a_comb)));
-                if interleave && b > 0 { ffn_in(b - 1, att[b - 1].take().unwrap()); }
+            let run_attn = |b: usize, x: Tensor, seq: &mut Seq, sh_b: &mut Shared| -> AttnPend {
+                if woa_exch {
+                    let l_b = parts[b].2;
+                    let lo_b = parts[b].3;
+                    let (oq, os) = self.attention_woa_q8(layer, &x, self.attn_needs_x(layer.id), seq, &poss[b], starts[b], sh_b, self.sp.world as i64 * l_b, max_k);
+                    drop(x);
+                    let pq = SpPending::a2a(oq.shallow_clone(), l_b);
+                    let ps = SpPending::a2a(os.shallow_clone(), l_b);
+                    // Overlap own wo_b projection on local L rows while peer MXFP8 wo_a rows fly over RDMA!
+                    let my_k = layer.attn.wo_b.k();
+                    let oq_me = oq.narrow(0, lo_b, l_b).narrow(1, 0, my_k).contiguous();
+                    let os_me = os.narrow(0, lo_b, l_b).narrow(1, 0, my_k / 32).contiguous();
+                    let y_self = prof("attn.out", || layer.attn.wo_b.mm_bf16_q(&oq_me, &os_me).expect("wo_b self mm_bf16_q"));
+                    AttnPend::WoaExch { pq, ps, y_self }
+                } else {
+                    let y = if self.attn_needs_x(layer.id) { self.attention(layer, &x, seq, &poss[b], starts[b], sh_b) }
+                            else { self.attention_qakv(layer, &x, seq, &poss[b], starts[b], sh_b) };
+                    drop(x);
+                    AttnPend::Rs(SpPending::rs(y, parts[b].2))
+                }
+            };
+            if front_pipe {
+                // Lazy-RS interleaved front-attention pipeline:
+                // Only rs[0] was launched at the end of layer l-1. Launch ag(front[0]), then rs[1] behind it so
+                // attention(b) (~2.3 ms) overlaps rs[b+1] (~1.3 ms) + FfnQ8 ag(b-1), and ffn_in(b) (~0.8 ms)
+                // overlaps ag(front[b+1]) (~0.4 ms) -> zero comm-wait bubbles on Stream 7!
+                let mut fronts_opt: Vec<Option<(SpPending, Tensor, Tensor, Tensor, Tensor)>> = (0..np).map(|_| None).collect();
+                let mut prev_att: Option<(usize, (AttnPend, Tensor, Tensor, Tensor, Tensor))> = None;
+                fronts_opt[0] = Some(run_front(0, &mut hs, &mut pms, &mut pending));
+                start_def(1, parts, &mut def_rs, &mut pending);
+                for b in 0..np {
+                    let (pg, residual, a_pre, a_post, a_comb) = fronts_opt[b].take().unwrap();
+                    let x = pg.finish();
+                    let ap = run_attn(b, x, seq, &mut shs[b]);
+                    // rs[b+1] finished during attention(b): build front(b+1) and enqueue ag(front[b+1]) + rs[b+2]
+                    // BEFORE ffn_in(b-1), so ffn_in(b-1)'s compute (~0.8 ms) hides ag(front[b+1]) (~0.4 ms)
+                    // while attention(b) already hid woa_exch(b-1)!
+                    if b + 1 < np {
+                        fronts_opt[b + 1] = Some(run_front(b + 1, &mut hs, &mut pms, &mut pending));
+                        if b + 2 < np { start_def(b + 2, parts, &mut def_rs, &mut pending); }
+                    }
+                    if let Some((pb, pv)) = prev_att.take() {
+                        ffn_in(pb, pv);
+                    }
+                    prev_att = Some((b, (ap, residual, a_pre, a_post, a_comb)));
+                }
+                if let Some((pb, pv)) = prev_att.take() {
+                    ffn_in(pb, pv);
+                }
+            } else {
+                let mut fronts: Vec<(SpPending, Tensor, Tensor, Tensor, Tensor)> = Vec::with_capacity(np);
+                for b in 0..np { fronts.push(run_front(b, &mut hs, &mut pms, &mut pending)); }
+                let mut att: Vec<Option<(AttnPend, Tensor, Tensor, Tensor, Tensor)>> = Vec::new();
+                for (b, (pg, residual, a_pre, a_post, a_comb)) in fronts.into_iter().enumerate() {
+                    let x = pg.finish();
+                    let ap = run_attn(b, x, seq, &mut shs[b]);
+                    att.push(Some((ap, residual, a_pre, a_post, a_comb)));
+                    if interleave && b > 0 { ffn_in(b - 1, att[b - 1].take().unwrap()); }
+                }
+                for b in 0..np { if let Some(v) = att[b].take() { ffn_in(b, v); } }
             }
-            for b in 0..np { if let Some(v) = att[b].take() { ffn_in(b, v); } }
             drop(ffn_in);
-            let ps: Vec<SpPending> = if let Some(q) = q8 { q.moe_rs(self, &layer.moe, parts, t) } else {
+            // Release layer l-1's MoeRows & add_rs before allocating layer l's MoE workspace.
+            def_rs = None;
+            let drs: DeferredRs = if let Some(q) = q8 { q.moe_rs_deferred(self, &layer.moe, parts, t) } else {
                 // a MoE group's gathers finished just before its router (the next group's still in flight under it)
                 let mut x2s: Vec<Option<SpPending>> = x2s.into_iter().map(Some).collect();
                 let mut ready = |g: usize| {
@@ -3584,15 +3968,25 @@ impl Model {
                 let x2 = x2buf.narrow(0, 0, t);
                 let y2 = self.moe_groups(&layer.moe, &x2, groups, &mut ready);
                 assert!(x2s.iter().all(|x| x.is_none()), "encoder_sp_parts: a gather outside the MoE groups");
-                parts.iter().map(|p| SpPending::rs(y2.narrow(0, p.0, p.1), p.2)).collect()
+                DeferredRs::Plain { y: y2 }
             };
-            for (b, (p, (h2, f_pre, f_post, f_comb))) in ps.into_iter().zip(ctx).enumerate() {
-                if defer || b + 1 == np { pending[b] = Some((p, h2, f_pre, f_post, f_comb)); continue; }
-                let y = p.finish();
-                hs[b] = prof("hc", || Self::hc_post(&y, &h2, &f_post, &f_comb));
-                pms[b] = f_pre;
+            if front_pipe {
+                let mut ctx_opt: Vec<Option<(Tensor, Tensor, Tensor, Tensor)>> = ctx.into_iter().map(Some).collect();
+                let (h2, f_pre, f_post, f_comb) = ctx_opt[0].take().unwrap();
+                pending[0] = Some((drs.start(parts[0]), h2, f_pre, f_post, f_comb));
+                def_rs = Some((drs, ctx_opt));
+            } else {
+                for (b, (h2, f_pre, f_post, f_comb)) in ctx.into_iter().enumerate() {
+                    let p = drs.start(parts[b]);
+                    if defer || b + 1 == np { pending[b] = Some((p, h2, f_pre, f_post, f_comb)); continue; }
+                    let y = p.finish();
+                    hs[b] = prof("hc", || Self::hc_post(&y, &h2, &f_post, &f_comb));
+                    pms[b] = f_pre;
+                }
             }
         }
+        for b in 0..np { start_def(b, parts, &mut def_rs, &mut pending); }
+        drop(def_rs);
         for b in 0..np {
             if let Some((p, res, f_pre, f_post, f_comb)) = pending[b].take() {
                 let y = p.finish();
@@ -3705,11 +4099,12 @@ impl Model {
             let x = if crate::ablate::clamp().is_some() { site_z(&layer.attn_norm, &xin, c.norm_eps) } else { x };
             let x = self.attention(layer, &x, seq, &pos, start, shared);
             if dump_layers().contains(&(5000 + l)) { DUMP.with(|d| d.borrow_mut().push((5000 + l, x.to_kind(Kind::Float).to_device(Device::Cpu)))); }
-            hl = prof("hc", || Self::hc_post(&x, &residual, &a_post, &a_comb));
+            let (hl_new, h2_pre) = prof("hc", || Self::hc_post_pre(&x, &residual, &a_post, &a_comb, &a_pre));
+            hl = hl_new;
             if dump_layers().contains(&(2000 + l)) { DUMP.with(|d| d.borrow_mut().push((2000 + l, hl.to_kind(Kind::Float).to_device(Device::Cpu)))); }
             let residual = hl.shallow_clone();
             let (f_pre, f_post, f_comb) = prof("hc", || self.hc_mixes(&hl, &layer.hc.ffn_fn, &layer.hc.ffn_scale, &layer.hc.ffn_base));
-            let x = prof("hc", || site_z(&layer.ffn_norm, &Self::hc_pre(&hl, &a_pre), c.norm_eps));
+            let x = prof("hc", || site_z(&layer.ffn_norm, &h2_pre, c.norm_eps));
             let x = self.moe(&layer.moe, &x);
             hl = prof("hc", || Self::hc_post(&x, &residual, &f_post, &f_comb));
             *pre_mix = f_pre;
@@ -3835,7 +4230,7 @@ impl Model {
     fn attention(&self, layer: &Layer, x: &Tensor, seq: &mut Seq, pos: &Tensor, start: i64, sh: &mut Shared) -> Tensor {
         let (qr, q, kv) = prof("attn.qkv", || self.attn_in(layer, x, pos));
         let o = self.attn_mid(layer, x, &qr, &q, &kv, seq, pos, start, sh, None);
-        self.attn_out(layer, &o, pos)
+        self.attn_out_ex(layer, &o, pos, self.attn_raq_on())
     }
     /// Whether the attention of a layer reads its input x beyond the qakv projection (a KV / index source's compressor and
     /// indexer); otherwise the sequence-parallel encoder gathers the rows' qakv instead of x (attention_qakv).
@@ -3846,7 +4241,18 @@ impl Model {
         let (qr, q, kv) = prof("attn.qkv", || self.attn_in_qakv(layer, qakv, pos));
         // attn_prep takes only the row count from x here (no compressor / indexer)
         let o = self.attn_mid(layer, qakv, &qr, &q, &kv, seq, pos, start, sh, None);
-        self.attn_out(layer, &o, pos)
+        self.attn_out_ex(layer, &o, pos, self.attn_raq_on())
+    }
+    /// SP encoder narrow MXFP8 wo_a path: runs attention through wo_a into `[world*l, max_k]` MXFP8 `(oq, os)` for all-to-all exchange.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_woa_q8(&self, layer: &Layer, x_or_qakv: &Tensor, needs_x: bool, seq: &mut Seq, pos: &Tensor, start: i64, sh: &mut Shared, pad_rows: i64, max_k: i64) -> (Tensor, Tensor) {
+        let (qr, q, kv) = prof("attn.qkv", || if needs_x { self.attn_in(layer, x_or_qakv, pos) } else { self.attn_in_qakv(layer, x_or_qakv, pos) });
+        let o = self.attn_mid(layer, x_or_qakv, &qr, &q, &kv, seq, pos, start, sh, None);
+        let c = &self.c;
+        let a = &layer.attn;
+        let t = o.size()[0];
+        let gl = self.sp.g1 - self.sp.g0;
+        prof("attn.out", || super::kern::fp8_mm_grouped_q8_pad(&o.view([t, -1]), &a.wo_a.w, &a.wo_a.s, c.o_lora, gl, pad_rows, max_k))
     }
 
     /// Query (low-rank, normed, rotated) and the window key/value of the chunk (rotated, FP8-quantized).
@@ -3925,20 +4331,24 @@ impl Model {
 
     /// The sparse attention of one sequence's chunk over its pools (attn_prep's output).
     #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn attn_raq_on(&self) -> bool { attn_fused() && wo_a_act() && ops_fused() && attn_raq_flag() && self.c.rope_dim == 64 }
     pub(super) fn attn_core(&self, layer: &Layer, q: &Tensor, kv: &Tensor, ring: &Tensor, ckv: Option<&Tensor>, ci: &Tensor, pos: &Tensor, start: i64, win_lo: i64, into: Option<&Tensor>) -> Tensor {
         let c = &self.c;
         let a = &layer.attn;
         let (hd, w) = (c.head_dim, c.window);
+        let raq = self.attn_raq_on();
         let o = prof("attn.sparse", || {
             let scale = (hd as f64).powf(-0.5);
-            attn_fused().then(|| super::kern::sparse_attn_into(q, [Some(ring), Some(kv), ckv], Some((w, start, pos)), win_lo, ci, &a.sink, scale, into)).flatten()
+            attn_fused().then(|| super::kern::sparse_attn_into_raq(q, [Some(ring), Some(kv), ckv], Some((w, start, pos)), win_lo, ci, &a.sink, scale, into, raq.then(|| (pos, a.rope.freqs())))).flatten()
                 .unwrap_or_else(|| {
                     let off = Tensor::arange(w, (Kind::Int64, self.dev));                        // 0..w-1
                     let kpos = pos.unsqueeze(-1) - (w - 1) + off.unsqueeze(0);                    // [T, w] key positions
                     let widx = (&kpos - start + w).where_self(&kpos.ge(start), &kpos.remainder(w)).masked_fill(&kpos.lt(win_lo.max(0)), -1);
                     let mut full = vec![ring.shallow_clone(), kv.shallow_clone()];
                     if let Some(k) = ckv { full.push(k.shallow_clone()); }
-                    ops::sparse_attn(q, &Tensor::cat(&full, 0), &Tensor::cat(&[widx, ci.shallow_clone()], 1), &a.sink, scale, 256)
+                    let o = ops::sparse_attn(q, &Tensor::cat(&full, 0), &Tensor::cat(&[widx, ci.shallow_clone()], 1), &a.sink, scale, 256);
+                    if raq && o.kind() == Kind::BFloat16 { super::kern::rope_act_quant(&o, pos, a.rope.freqs(), c.rope_dim, true) } else { o }
                 })
         });
         match into {
@@ -3970,13 +4380,16 @@ impl Model {
 
     /// Inverse rotation, grouped low-rank output projection, sum over ranks -> BF16 [T, dim].
     pub(super) fn attn_out(&self, layer: &Layer, o: &Tensor, pos: &Tensor) -> Tensor {
+        self.attn_out_ex(layer, o, pos, false)
+    }
+    pub(super) fn attn_out_ex(&self, layer: &Layer, o: &Tensor, pos: &Tensor, o_raq: bool) -> Tensor {
         let c = &self.c;
         let a = &layer.attn;
         let t = o.size()[0];
         // official: act_quant(o.view(.., groups, hpg*hd), 32, inplace) before the einsum; hpg*hd is a multiple of 32, so
         // per-32 blocks of the flat [T, gl*hpg*hd] rows are the same blocks. Fused: the inverse rotation and the
-        // quantization in one pass (kern::rope_act_quant, bitwise the two in turn)
-        let o = if wo_a_act() && ops_fused() && o.kind() == Kind::BFloat16 { super::kern::rope_act_quant(o, pos, a.rope.freqs(), c.rope_dim, true) } else {
+        // quantization in one pass (kern::rope_act_quant, bitwise the two in turn), or directly in sparse_attn epilogue.
+        let o = if o_raq && o.kind() == Kind::BFloat16 { o.shallow_clone() } else if wo_a_act() && ops_fused() && o.kind() == Kind::BFloat16 { super::kern::rope_act_quant(o, pos, a.rope.freqs(), c.rope_dim, true) } else {
             let o = rot(o, &a.rope, pos, c.rope_dim, true);
             if !wo_a_act() { o } else if ops_fused() { super::kern::act_quant(&o) } else { act_quant(&o.to_kind(Kind::BFloat16), 32) }
         };
@@ -3997,6 +4410,9 @@ impl Model {
                 // prefill rows: each group on the block-scaled MMA GEMM (o is already act_quant'ed, so its E4M3 + UE8M0
                 // operands are exactly o's values: the products are the BF16 einsum's, only the FP32 sum order differs)
                 super::kern::fp8_gemm_mx_grouped_bf16(&o3.reshape([t, -1]), &a.wo_a.w, &a.wo_a.s, c.o_lora, gl)
+            } else if gemv_on() && t > 64 && wo_a_grouped() && wo_a_q8_on() && moe_mx_on() && (gl * c.o_lora) % 64 == 0 && !mx_gemv_ok(t, gl * c.o_lora, a.wo_b.n()) {
+                let (oq, os) = super::kern::fp8_mm_grouped_q8(&o3.reshape([t, -1]), &a.wo_a.w, &a.wo_a.s, c.o_lora, gl);
+                return a.wo_b.mm_bf16_q(&oq, &os).unwrap();
             } else if gemv_on() && t > 8 && wo_a_grouped() {
                 super::kern::fp8_mm_grouped_bf16(&o3.reshape([t, -1]), &a.wo_a.w, &a.wo_a.s, c.o_lora, gl)
             } else {
@@ -4087,7 +4503,10 @@ impl Model {
         if self.c.compress[layer.id] == 1 {
             return if gemv { bf16(super::kern::bf16_gemv(x, &cm.wkv)) } else { x.matmul(&cm.wkv.tr()) };
         }
-        if let (Some(w2), true) = (&cm.w2, gemv) { return super::kern::bf16_gemv(x, w2); }
+        if let Some(w2) = &cm.w2 {
+            if gemv { return super::kern::bf16_gemv(x, w2); }
+            if let Some(y) = super::kern::bf16_gemm_f32(x, w2) { return y; }
+        }
         // (prefill: the two FP32 matmuls of the checkpoint's shapes; DS41_COMP_TF32=1 (L1, default off): on the TF32
         // tensor cores -- x and the weights are BF16 values, exact in TF32, so the products are the FP32 ones and only
         // the sum order differs; attn.compress 127 -> 67 ms of a 32k prefill, but see wo_a_mma: off)
@@ -4329,7 +4748,7 @@ impl Model {
                 let ch = super::kern::few_rows();
                 let parts: Vec<Tensor> = (0..t).step_by(ch as usize).map(|r| super::kern::bf16_gemv(&x.narrow(0, r, ch.min(t - r)), &m.gate)).collect();
                 if parts.len() == 1 { parts.into_iter().next().unwrap() } else { Tensor::cat(&parts, 0) }
-            } else { x.to_kind(Kind::Float).matmul(&m.gate.to_kind(Kind::Float).tr()) };
+            } else if let Some(y) = super::kern::bf16_gemm_f32(x, &m.gate) { y } else { x.to_kind(Kind::Float).matmul(&m.gate.to_kind(Kind::Float).tr()) };
             let pick = |bias: &Tensor| {
                 if ops_fused() { return super::kern::route(&logits, bias, m.topk, c.route_scale); }
                 let scores = logits.softplus().sqrt();
@@ -4352,6 +4771,15 @@ impl Model {
         }
     }
     /// The shared expert of the rows x (this rank's intermediate slice; FP32 partial).
+    fn moe_shared_q(&self, m: &Moe, x: &Tensor, q8: Option<(&Tensor, &Tensor)>) -> Tensor {
+        let lim = self.c.swiglu_limit;
+        let sm = &m.shared;
+        if ops_fused() {
+            let gu = q8.and_then(|(xq, xs)| sm.w13.mm_f32_q(xq, xs)).unwrap_or_else(|| sm.w13.mm_f32(x));
+            return sm.w2.mm_f32(&super::kern::swiglu_quant(&gu, lim));
+        }
+        self.moe_shared(m, x)
+    }
     fn moe_shared(&self, m: &Moe, x: &Tensor) -> Tensor {
         let lim = self.c.swiglu_limit;
         let sm = &m.shared;
@@ -4408,7 +4836,8 @@ impl Model {
         };
         ar_bf16(y)
     }
-    pub(super) fn moe(&self, m: &Moe, x: &Tensor) -> Tensor {
+    pub(super) fn moe(&self, m: &Moe, x: &Tensor) -> Tensor { self.moe_with_q8(m, x, None) }
+    fn moe_with_q8(&self, m: &Moe, x: &Tensor, q8: Option<&(Tensor, Tensor)>) -> Tensor {
         let c = &self.c;
         let t = x.size()[0];
         let route = || self.moe_route(m, x);
@@ -4485,11 +4914,17 @@ impl Model {
         }
         // shared expert, this rank's intermediate slice
         let sm = &m.shared;
-        let shared_fused = || { let gu = sm.w13.mm_f32(x); sm.w2.mm_f32(&super::kern::swiglu_quant(&gu, lim)) };
+        let shared_fused = || {
+            let gu = q8.and_then(|(xq, xs)| sm.w13.mm_f32_q(xq, xs)).unwrap_or_else(|| sm.w13.mm_f32(x));
+            sm.w2.mm_f32(&super::kern::swiglu_quant(&gu, lim))
+        };
         // decode / verify: the shared expert on a parallel stream beside the router and routed experts
         if let (true, false, Some(p)) = (t <= super::kern::wide_rows() && ops_fused() && moe_mx_on() && shared_par(), parity(), ex.packed.as_ref()) {
             let w = [&p[0], &p[1], &p[2], &p[3], &p[4], &p[5]];
-            let y = prof("moe.experts", || super::kern::moe_mx_par(x, route, w, shared_fused));
+            let y = prof("moe.experts", || match q8 {
+                Some((xq, xs)) => super::kern::moe_mx_par_q(xq, xs, route, w, shared_fused),
+                None => super::kern::moe_mx_par(x, route, w, shared_fused),
+            });
             return ar_bf16(y);
         }
         let (top, wts) = prof("moe.route", route);

@@ -44,7 +44,7 @@ clock sampled every second, no throttling recorded); GLM's column is older (DGX 
 | **Decode — structured, greedy, thinking off** (1/2/3/4 streams) | 92.5 / 119.1 / 158.0 / 168.0 tok/s | 126.6 / 181.9 / 194.8 / 226.0 tok/s | 157.8 / 230.7 / 280.1 / 310.3 tok/s |
 | **Decode — prose, T 1, thinking on** (1/2/3/4 streams) | not measured | 57.2 / 82.2 / 95.0 / 105.5 tok/s | 51.2 / 74.3 / 90.9 / 103.8 tok/s |
 | **Decode — structured, T 1, thinking on** (1/2/3/4 streams) | not measured | 109.2 / 153.3 / 153.5 / 180.9 tok/s | 122.7 / 78.1 / 100.9 / 108.0 tok/s |
-| **Prefill** | ~1,560 tok/s (10K–55K prompts) | ~5,570 tok/s (8K–64K prompts, new text; 4K ~4,760); a decode step at 128K context 27.0 ms; 1M-token context: prefill ~4,540 tok/s, decode ~56 tok/s (1 stream, greedy) | ~2,000 tok/s (13K–77K prompts) |
+| **Prefill** | ~1,560 tok/s (10K–55K prompts) | **v0.3.22**: up to **7,252 tok/s** offline / **6,604 tok/s** served (32K) and **6,888 / 6,594 tok/s** (131K) on TP3; **4,548 tok/s** (32K) on TP2; 1M-token context supported | ~2,000 tok/s (13K–77K prompts) |
 | **TTFT** (short prompt) | ~370 ms | ~200 ms; 185 ms for a 7K prompt restored from the NVMe prefix cache | ~140 ms |
 | **Startup** (load → serving) | ~33 s | ~16 s (cold start, shards read from NVMe) | ~19 s (cold start) |
 | Speculative decoding | DFlash2 drafter, tree/chain verify | DSpark (the checkpoint's draft stages), drafts per sequence from a cost model | native MTP + prompt-lookup |
@@ -78,6 +78,18 @@ earlier 12-04 numbers were sampled at T = 0.7 with thinking on. Setting `QWEN4_P
 prefill regression, −1.4–3.1% decode on official FP8). Because 128 GB unified memory fits the official FP8 weights, the
 default path puts fidelity first (bitwise-exact L0 optimizations on by default, rounding-order L1 tweaks opt-in with KL,
 and lossy recipes opt-in with published costs; see [Quality stance](docs/qwen4.md#6-quality-stance)).
+
+### DeepSeek-V4.1-Flash Unified TP3 + TP2 Prefill & Decode on v0.3.22 (2026-12-10)
+
+`v0.3.22` brings unified prefill and decode optimizations shared across **TP3 (3× DGX Spark)** and **TP2 (2× DGX Spark)** — native BF16×BF16→FP32 Tensor Core GEMM for the MoE router & KV compressor (`DS41_BF16_TC_GEMM=1`), double-buffered zero-spill single-pass online FlashAttention (`DS41_ATTN_ONLINE=1`) with fused inverse-RoPE + `act_quant32`, 16K grouped sequence-parallel prefill with lazy `reduce-scatter` / front-attention overlap (`DS41_CED_GROUP=4`, `DS41_SP_FRONT_PIPE=1`, `DS41_SP_WOA_EXCH`), `fp8_gemm_mx4`, hardware `mma_mx_bid`, warp-shuffle small-batch MoE grouping (`DS41_GROUP_SMALL=1`), and TP2 early NVMe split-prefetch overlap — with **zero precision loss** and exact L0 bit-identical fallback (`DS41_ATTN_ONLINE=0 DS41_BF16_TC_GEMM=0`):
+
+| DeepSeek-V4.1-Flash (v0.3.21 → **v0.3.22**) | Baseline (`v0.3.21`) | **v0.3.22** | Gain |
+| --- | ---: | ---: | ---: |
+| TP3 offline 32K prefill (real text, ABBA) | 5,880 tok/s (`5,573 ms`) | **7,252 tok/s** (`4,519 ms`) | **+23.3%** |
+| TP3 offline 131K prefill | 5,626 tok/s (`23,299 ms`) | **6,888 tok/s** (`19,030 ms`) | **+22.4%** |
+| TP3 served HTTP 32K / 131K prefill (wall-clock, 1M KV + pcache) | ~5,600 / 5,616 tok/s | **6,604 / 6,594 tok/s** | **+17.4–17.9%** |
+| TP3 batched decode `B=4` (offline) | 95.8 tok/s (`41.78 ms/step`) | **100.2 tok/s** (`39.94 ms/step`) | **+4.6%** |
+| TP2 offline 32K prefill (`ExpertCache S2 + SPLIT`) | 3,571–3,651 tok/s | **4,486–4,548 tok/s** | **+24–27%** |
 
 ### DeepSeek-V4.1-Flash TP2 (2× DGX Spark) on v0.3.20 (2026-12-09)
 

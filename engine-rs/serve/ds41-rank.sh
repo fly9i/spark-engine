@@ -43,8 +43,8 @@ fi
 export GLM53_TP_NCCL=${GLM53_TP_NCCL:-0} NCCL_IB_DISABLE=1 GLM53_RDMA_ARN_INIT=1 GLM53_RDMA_AR=1
 if [[ -n ${SPARK_TP3_IFNAME:-} ]]; then export NCCL_SOCKET_IFNAME=$SPARK_TP3_IFNAME; fi
 # prefill: RDMA row reduce-scatter / all-gather depth 12 in flight, the communication stream at the highest priority,
-# MoE down-projection output buffer up to 1024 MiB (8192-row chunks in one pass, the combine fused into the scatter)
-export GLM53_RDMA_ARN_ROWS_PIPE=${GLM53_RDMA_ARN_ROWS_PIPE:-12} GLM53_COMM_STREAM_PRIO=${GLM53_COMM_STREAM_PRIO:-1} DS41_MOE_OUT_MB=${DS41_MOE_OUT_MB:-1024}
+# MoE down-projection output buffer up to 2048 MiB on TP3 (16384-row chunks in one pass) / 1024 MiB on TP2, combine fused into scatter
+export GLM53_RDMA_ARN_ROWS_PIPE=${GLM53_RDMA_ARN_ROWS_PIPE:-12} GLM53_COMM_STREAM_PRIO=${GLM53_COMM_STREAM_PRIO:-1} DS41_MOE_OUT_MB=${DS41_MOE_OUT_MB:-$([[ "$world" == "3" ]] && echo 2048 || echo 1024)}
 # serving: 4 sequences, DSpark speculative decoding (the draft stages take ~2.7 GiB per rank), NVMe prefix cache, image input
 # (rank 0 loads the vision encoder, ~1 GiB). Small per-capture cuBLAS workspaces shared by the graphs.
 # DS41_BATCH_INVARIANT=1 (default here since v0.3.13; the binary's own default is off): every row of a multi-sequence

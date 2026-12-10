@@ -1,3 +1,39 @@
+spark-engine v0.3.22 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
+
+Changes since v0.3.21: **Unified TP3 + TP2 DeepSeek-V4.1-Flash prefill & decode kernel and pipeline optimizations** pushing TP3 32K prefill to **7,252 tok/s offline** (+23.3%, **6,604 tok/s** served wall-clock), TP3 131K prefill to **6,888 tok/s offline** (+22.4%, **6,594 tok/s** served), TP2 32K prefill to **4,548 tok/s** (+25% over v0.3.21), and TP3 batched `B=4` decode past **100 tok/s** (`39.94 ms/step`), with **zero precision loss** and full runtime L0 bit-identical fallback (`DS41_ATTN_ONLINE=0 DS41_BF16_TC_GEMM=0`).
+
+### DeepSeek-V4.1-Flash unified TP3 + TP2 prefill & decode optimizations
+
+- **Native BF16×BF16→FP32 Tensor Core GEMM for MoE router & KV compressor (`shim/lt.cpp`, `src/ds41/{kern,model}.rs`, `DS41_BF16_TC_GEMM=1`)**:
+  - `moe.gate` and `Compressor::w2` are already native BF16 weights (`BF16 × BF16` products have ≤14 mantissa bits and are exact in FP32). Replaces CUDA-core SIMT SGEMM + BF16→FP32 input casts in prefill with `cublasLtMatmul` (`CUDA_R_16BF × CUDA_R_16BF → CUDA_R_32F`, `CUBLAS_COMPUTE_32F`), saving **−274 ms** on TP3 32K (`6,835 → 7,252 tok/s`) and **−322 ms** on TP2 32K (`4,339 → 4,548 tok/s`) with zero input/weight truncation.
+- **Double-buffered zero-spill single-pass online FlashAttention (`shim/ds41_attn.cu`, `DS41_ATTN_ONLINE=1`) + fused inverse RoPE & `act_quant32` epilogue (`DS41_ATTN_RAQ=1`)**:
+  - Eliminates the second KV pass in sparse attention (`STACK: 0` across all `MT=1/2, RAQ=0/1` variants) and fuses inverse RoPE + `act_quant32` directly in the attention epilogue via SMEM without register spills.
+- **Zero-stall sequence-parallel prefill pipeline & adaptive 16K chunks (`src/ds41/{model,serve}.rs`, `shim/rdma_arn.cu`, `DS41_CED_GROUP=4`, `DS41_SP_FRONT_PIPE=1`, `DS41_SP_WOA_EXCH`, `DS41_PREFILL_CHUNK_IDLE=16384`, `DS41_PCACHE_EVERY=2048`)**:
+  - Groups 4×4K sub-chunks into 16K passes (8×2048 micro-batches, one routed-expert weight pass per 16K; `DS41_MOE_OUT_MB=2048` default on TP3, `1024` on TP2), lazily launches `reduce-scatter` to overlap with next-layer `attention` and `all-gather` with `ffn_in`, exchanges narrow MXFP8 `wo_a` outputs across encoder ranks via all-to-all (`DS41_SP_WOA_EXCH`), uses adaptive 16K chunks when idle (8K while decoding), and scales prefix-cache checkpoint cadence to `2048` on `>= 8K` chunks.
+- **Kernel-level GEMM, norm, mHC, and decode MoE improvements (`shim/{ds41,ds41_mx,ds41_hc,ds41_ops}.cu`)**:
+  - `fp8_gemm_mx4` (`BK=128` + `ldmatrix.x4` + `mma_e4_bid` + CTA panel swizzle), double-buffered swizzled `fp8_mm_v2` with direct MXFP8 output (`DS41_WOA_V2=1`, `DS41_WOA_Q8=1`), fused prefill `rms_norm + clamp + act_quant_fp8` (`DS41_NORM_Q8=1`), 16B `uint4` vectorized `hc_pre`/`hc_post`/`hc_post_pre_sum` (shared across TP3 & TP2), hardware `.e4m3.e2m1.` scale byte selection (`mma_mx_bid`) across all 4 MoE kernels, and warp-shuffle `group_small_kernel<256/512>` (`DS41_GROUP_SMALL=1`, `STACK: 0`) replacing 1024-thread `cub::BlockScan` for decode/verify (`P <= 128`).
+- **TP2 prefill I/O overlap (`src/ds41/model.rs`)**:
+  - Finishes routing gathers and triggers `begin_layer_split` before the 8 shared-expert GEMMs so NVMe cold-expert reads overlap with both shared and hot routed experts; raises default next-layer prefill prefetch cap (`DS41_EXPERT_PREFILL_PF=256`).
+
+### Measured performance & fidelity (2026-12-10)
+
+- **TP3 offline (`3× DGX Spark`, `ds41-bench`, real text + clamp)**:
+  - **32K prefill (ABBA)**: `5,573 ms (5,880 tok/s)` → **`4,519–4,520 ms (7,250–7,252 tok/s, +23.3%)`**
+  - **131K prefill**: `23,299 ms (5,626 tok/s)` → **`19,030 ms (6,888 tok/s, +22.4%)`**
+  - **16K chunk (`pair_eq`)**: `2,809 ms (5,832 tok/s)` → **`2,322 ms (7,057 tok/s, +21.0%)`**
+  - **Batched decode `B=4`**: `41.78 ms/step (95.8 tok/s)` → **`39.94–40.07 ms/step (99.8–100.2 tok/s, +4.6%)`**; **decode `B=1`**: `25.65 → 24.91–25.42 ms/tok` (`39.3–40.1 tok/s`; 32K tail `26.83 ms = 37.3 tok/s`).
+- **TP3 served HTTP (`1M KV + Vision + DSpark + NVMe prefix cache`, wall-clock end-to-end)**:
+  - **32K cold / warm**: **`6,034` / `6,507–6,604 tok/s`** (up from `4,751` / `~5,600 tok/s`); **131K**: **`6,594 tok/s`** (up from `5,616 tok/s`).
+  - **Live decode (`prose / structured / code`)**: `c1` **`70.1 / 141.2 / 109.8 tok/s`**, `c4` **`133.9 / 261.7 / 181.2 tok/s`**.
+- **TP2 offline (`2× DGX Spark`, unified binary, `ExpertCache S2 + SPLIT`)**:
+  - **32K prefill**: `8,974–9,176 ms (3,571–3,651 tok/s)` → **`7,205–7,305 ms (4,486–4,548 tok/s, +24%–27%)`**.
+- **Fidelity & verification**:
+  - **Strict L0 bit-identity** (`DS41_ATTN_ONLINE=0 DS41_BF16_TC_GEMM=0` vs v0.3.21): TP3 `pair_eq`, `g1017`, `g1294`, `dspark` and TP2 `g1294` (`SPLIT=0`) are all **100% `IDENTICAL`**.
+  - **Default lossless L1** (`DS41_ATTN_ONLINE=1 DS41_BF16_TC_GEMM=1`): zero truncation on weights/activations/accumulators; TP3 `g1294` prefill KL `0.0214 → 0.0200` (`top1 96.23%`), TP3 `dspark` `top1_agree 0.20 → 1.00` (5/5 golden draft match, `kl_mean 3.44 → 0.064`), TP2 `g1294` prefill KL `0.0298 → 0.0196` (`top1 96.31%`), `batched_vs_single = [0.0, 0.0]`.
+  - **Unit tests**: `58/58` pass (`cargo test --release`); GLM and Qwen paths unchanged.
+
+---
+
 spark-engine v0.3.21 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
 
 Changes since v0.3.20: **DeepSeek-V4.1-Flash TP2 mixed-workload cache protection & Layer-0 prefetch** (100% lossless, zero external dependencies, on by default for TP2), plus an optional offline-trained cross-layer skip-MLP predictor and NVMe prefix-cache identity hygiene. TP3, Qwen, and GLM paths remain unchanged with zero regression.

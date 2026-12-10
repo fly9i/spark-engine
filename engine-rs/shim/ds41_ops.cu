@@ -319,6 +319,136 @@ __global__ void rms_norm_cl2_kernel(const __nv_bfloat16* __restrict__ x, const _
   }
 }
 
+
+// Fused rms_norm_cl2 + MXFP8 act_quant_fp8 (DS41_NORM_Q8=1): exact bitwise match to rms_norm_cl2_kernel followed by
+// act_quant_fp8_kernel. When WRITE_Y=true also writes BF16 y (for FfnQ8 where router still reads BF16); when WRITE_Y=false
+// skips BF16 write (for attn_norm -> qakv). Handles pad_rows >= rows by writing zero-quantized tail rows.
+template <int KM, bool WRITE_Y>
+__global__ void rms_norm_cl2_q8_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+                                       __nv_bfloat16* __restrict__ y, uint8_t* __restrict__ yq, uint8_t* __restrict__ ys,
+                                       int rows, int pad_rows, int n, float eps, SparkClamp cl) {
+  pdl_entry();
+  const int nv = n / 8;
+  const int r0 = blockIdx.x * 2;
+  const bool live0 = r0 < rows, live1 = r0 + 1 < rows;
+  const bool pad0 = !live0 && r0 < pad_rows, pad1 = !live1 && (r0 + 1) < pad_rows;
+  if (!live0 && !live1 && !pad0 && !pad1) return;
+  const uint4* xr0 = reinterpret_cast<const uint4*>(x + (long long)(live0 ? r0 : 0) * n);
+  const uint4* xr1 = reinterpret_cast<const uint4*>(x + (long long)(live1 ? r0 + 1 : 0) * n);
+  uint4 v0[2], v1[2];
+  float s0 = 0.f, s1 = 0.f;
+  if (live0 || live1) {
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int i = threadIdx.x + u * blockDim.x;
+      v0[u] = (live0 && i < nv) ? xr0[i] : make_uint4(0, 0, 0, 0);
+      v1[u] = (live1 && i < nv) ? xr1[i] : make_uint4(0, 0, 0, 0);
+      const __nv_bfloat16* e0 = reinterpret_cast<const __nv_bfloat16*>(&v0[u]);
+      const __nv_bfloat16* e1 = reinterpret_cast<const __nv_bfloat16*>(&v1[u]);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float f0 = __bfloat162float(e0[j]); s0 += f0 * f0;
+        const float f1 = __bfloat162float(e1[j]); s1 += f1 * f1;
+      }
+    }
+  }
+  __shared__ float red[2][32];
+  __shared__ float cred[SPARK_CLAMP_MAX_K * 32];
+  __shared__ float ce[SPARK_CLAMP_MAX_K];
+  for (int o = 16; o; o >>= 1) { s0 += __shfl_xor_sync(0xffffffffu, s0, o); s1 += __shfl_xor_sync(0xffffffffu, s1, o); }
+  if ((threadIdx.x & 31) == 0) { red[0][threadIdx.x >> 5] = s0; red[1][threadIdx.x >> 5] = s1; }
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    float t0 = threadIdx.x < (blockDim.x >> 5) ? red[0][threadIdx.x] : 0.f;
+    float t1 = threadIdx.x < (blockDim.x >> 5) ? red[1][threadIdx.x] : 0.f;
+    for (int o = 16; o; o >>= 1) { t0 += __shfl_xor_sync(0xffffffffu, t0, o); t1 += __shfl_xor_sync(0xffffffffu, t1, o); }
+    __syncwarp();
+    if (threadIdx.x == 0) { red[0][0] = rsqrtf(t0 / n + eps); red[1][0] = rsqrtf(t1 / n + eps); }
+  }
+  __syncthreads();
+  const float rr0 = red[0][0], rr1 = red[1][0];
+  float acc0[KM], acc1[KM];
+  float zf0[2][8], zf1[2][8];
+#pragma unroll
+  for (int j = 0; j < KM; ++j) acc0[j] = acc1[j] = 0.f;
+  if (live0 || live1) {
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int i = threadIdx.x + u * blockDim.x;
+      const bool live = i < nv;
+      const uint4 wv = live ? reinterpret_cast<const uint4*>(w)[i] : make_uint4(0, 0, 0, 0);
+      const __nv_bfloat16* e0 = reinterpret_cast<const __nv_bfloat16*>(&v0[u]);
+      const __nv_bfloat16* e1 = reinterpret_cast<const __nv_bfloat16*>(&v1[u]);
+      const __nv_bfloat16* we = reinterpret_cast<const __nv_bfloat16*>(&wv);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float z0 = (live && live0) ? __fmul_rn(__bfloat162float(we[j]), __fmul_rn(__bfloat162float(e0[j]), rr0)) : 0.f;
+        const float z1 = (live && live1) ? __fmul_rn(__bfloat162float(we[j]), __fmul_rn(__bfloat162float(e1[j]), rr1)) : 0.f;
+        zf0[u][j] = z0; zf1[u][j] = z1;
+#pragma unroll
+        for (int q = 0; q < KM; ++q) if (live && q < cl.k) { const float dv = __ldg(cl.d + (long long)q * n + i * 8 + j); acc0[q] += z0 * dv; acc1[q] += z1 * dv; }
+      }
+    }
+  }
+  float ce0[KM], ce1[KM];
+#pragma unroll
+  for (int q = 0; q < KM; ++q) ce0[q] = ce1[q] = 0.f;
+  if (cl.k > 0) {
+    if (live0) {
+      spark_clamp_reduce(cl, acc0, cred, ce, r0);
+#pragma unroll
+      for (int q = 0; q < KM; ++q) ce0[q] = q < cl.k ? ce[q] : 0.f;
+    }
+    if (live1) {
+      spark_clamp_reduce(cl, acc1, cred, ce, r0 + 1);
+#pragma unroll
+      for (int q = 0; q < KM; ++q) ce1[q] = q < cl.k ? ce[q] : 0.f;
+    }
+  }
+  auto emit_q8 = [&](int row, bool is_live, float (&zf)[2][8], const float (&ceq)[KM]) {
+    uint4* yr = WRITE_Y ? reinterpret_cast<uint4*>(y + (long long)row * n) : nullptr;
+    uint8_t* yqr = yq + (long long)row * n;
+    uint8_t* ysr = ys + (long long)row * (n / 32);
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int i = threadIdx.x + u * blockDim.x;
+      if (i >= nv) break;
+      uint4 o = make_uint4(0, 0, 0, 0);
+      __nv_bfloat16* oe = reinterpret_cast<__nv_bfloat16*>(&o);
+      float vf[8];
+      float am = 0.f;
+      if (is_live) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          float z = zf[u][j];
+#pragma unroll
+          for (int q = 0; q < KM; ++q) if (q < cl.k) { z -= ceq[q] * __ldg(cl.d + (long long)q * n + i * 8 + j); }
+          oe[j] = __float2bfloat16(z);
+          vf[j] = __bfloat162float(oe[j]);
+          am = fmaxf(am, fabsf(vf[j]));
+        }
+      } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) vf[j] = 0.f;
+      }
+      if constexpr (WRITE_Y) yr[i] = o;
+      am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+      am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+      const float amc = fmaxf(am, 1e-4f);
+      const unsigned bits = __float_as_uint(amc * (1.0f / 448.0f));
+      const uint32_t e = (unsigned)((int)((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0));
+      const float sc = __uint_as_float(e << 23);
+      uint8_t qb[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) qb[j] = __nv_fp8_e4m3(fminf(fmaxf(vf[j] / sc, -448.f), 448.f)).__x;
+      *reinterpret_cast<uint2*>(yqr + i * 8) = *reinterpret_cast<const uint2*>(qb);
+      if ((threadIdx.x & 3) == 0) ysr[i >> 2] = (uint8_t)e;
+    }
+  };
+  if (live0 || pad0) emit_q8(r0, live0, zf0, ce0);
+  if (live1 || pad1) emit_q8(r0 + 1, live1, zf1, ce1);
+}
+
 // grid (rows, H): one CTA per (row, head), one thread per rotary pair; the plain dims are copied
 __global__ void rope_kernel(const __nv_bfloat16* x, const int64_t* __restrict__ pos, const float* __restrict__ freqs,
                             __nv_bfloat16* y, int H, int d, int rd, int inverse) {
@@ -472,6 +602,7 @@ __global__ void fp4_quant_kernel(const __nv_bfloat16* __restrict__ x, __nv_bfloa
   if (m > 5.f) q = 6.f;
   y[i] = __float2bfloat16(copysignf(q, c) * s);
 }
+
 // Engram gate (model.rs Model::engram after the wkv projection): per (row t, stream c) of h [T, hc, D] BF16 with
 // key = kv[t, c D : (c + 1) D], value = kv[t, hc D :] (BF16): rstd = rsqrt(mean(h^2) + eps) rsqrt(mean(key^2) + eps),
 // dot = sum(h qk key) rstd / sqrt(D), gate = sigmoid(sign(dot) sqrt(max(|dot|, 1e-6))), out = bf16(h + gate value).
@@ -670,6 +801,18 @@ int ds41_rms_norm_cl(const void* x, const void* w, void* y, int rows, int n, flo
     return (int)cudaGetLastError();
   }
   pdl_launch(rms_norm_vec_kernel, dim3(rows), dim3(threads), 0, st, (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (__nv_bfloat16*)y, n, eps, c);
+  return (int)cudaGetLastError();
+}
+int ds41_rms_norm_cl_q8(const void* x, const void* w, void* y, void* yq, void* ys, int rows, int pad_rows, int n, float eps, const SparkClamp* cl, cudaStream_t st) {
+  if (pad_rows < rows || pad_rows < 1) return 0;
+  static const bool on = !(std::getenv("DS41_NORM_Q8") && std::getenv("DS41_NORM_Q8")[0] == '0');
+  if (!on || n % 32 || n > 8 * 2 * 512 || std::getenv("DS41_RMS_GENERIC")) return -1;
+  const int nv = n / 8, threads = ((nv + 1) / 2 + 31) / 32 * 32;
+  SparkClamp c{};
+  if (cl && cl->d) c = *cl;
+  if (c.k > 4) return -1;
+  if (y) pdl_launch((rms_norm_cl2_q8_kernel<4, true>), dim3((pad_rows + 1) / 2), dim3(threads), 0, st, (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (__nv_bfloat16*)y, (uint8_t*)yq, (uint8_t*)ys, rows, pad_rows, n, eps, c);
+  else pdl_launch((rms_norm_cl2_q8_kernel<4, false>), dim3((pad_rows + 1) / 2), dim3(threads), 0, st, (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (__nv_bfloat16*)nullptr, (uint8_t*)yq, (uint8_t*)ys, rows, pad_rows, n, eps, c);
   return (int)cudaGetLastError();
 }
 int ds41_rope(const void* x, const int64_t* pos, const float* freqs, void* y, int rows, int H, int d, int rd, int inverse, cudaStream_t st) {

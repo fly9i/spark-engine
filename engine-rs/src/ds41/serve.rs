@@ -673,9 +673,16 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     // the same bits as 4096-token chunks (10-25: cold ~29.6k-token prompts 7345 -> ~7120 ms; 8192 one-piece chunks were
     // slower: 1285 vs 1159 tok/s at 8k, before the sub-chunks)
     let chunk = env_i64("DS41_PREFILL_CHUNK", 8192) as usize;
+    // DS41_PREFILL_CHUNK_IDLE (default 16384 when DS41_PREFILL_CHUNK is unset, else chunk): when no sequence is
+    // decoding, prefill runs 4 x 4096 grouped sub-chunks (one routed-expert pass / 16K); when decodes are active,
+    // prefill stays at `chunk` (8192) to keep decode ITL low.
+    let chunk_idle = match std::env::var("DS41_PREFILL_CHUNK_IDLE").ok().and_then(|v| v.parse::<i64>().ok()) {
+        Some(v) => v.max(chunk as i64) as usize,
+        None => if std::env::var("DS41_PREFILL_CHUNK").is_ok() { chunk } else { 16384.max(chunk) },
+    };
     let eos: Vec<i64> = std::env::var("DS41_EOS").unwrap_or_else(|_| "1".into()).split(',').map(|v| v.parse().unwrap()).collect();
     // warm-up stores: their own small KV (the pool is sized after the warm-up)
-    let warm_cap = (chunk as i64 + 1024 + granule - 1) / granule * granule;
+    let warm_cap = (chunk_idle as i64 + 1024 + granule - 1) / granule * granule;
     let mut stores: Vec<Store> = (0..n_stores).map(|_| Store { seq: m.new_seq(warm_cap), lease: None, history: vec![], busy: false, used: 0, segs: vec![] }).collect();
     let mut ctrl = Ctrl::open(tp.rank, tp.world);
     let mut pc = if pcache::requested() { pc_open(tp.rank, tp.world, &mut ctrl, ckpt, hash) } else { None };
@@ -701,7 +708,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     {
         let tw = Instant::now();
         super::mem::warming(true);
-        let ids: Vec<i64> = (0..chunk as i64).map(|i| 1000 + (i * 7919) % 100000).collect();
+        let ids: Vec<i64> = (0..chunk_idle as i64).map(|i| 1000 + (i * 7919) % 100000).collect();
         for s in 0..n_stores { let _ = step(&m, &mut stores, s, &ids[..64.min(ids.len())], true, true, &[], None); }
         // the vision encoder at its largest image (rank 0; no collectives): kernels chosen, its working set cached
         if let Some(v) = &vision { let _ = v.span(&Tensor::zeros([1, 1302, 1302, 3], (Kind::Uint8, dev))); }
@@ -1088,8 +1095,9 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             let save_at = if pc.is_some() && a.prompt.len() >= pc_min { a.prompt.len() - 1 } else { usize::MAX };
             // the chunk starting at prompt position d (the next one's too: its engram prefetch must ask for exactly its
             // rows, else layer 1 gathers them synchronously, a cold NVMe read for new text, +0.2-0.3 s at 32k)
+            let cur_chunk = if decoding { chunk } else { chunk_idle };
             let chunk_at = |d: usize| {
-                let mut n = chunk.min(a.prompt.len() - d);
+                let mut n = cur_chunk.min(a.prompt.len() - d);
                 for cut in [a.fork_at, save_at] { if d < cut && d + n > cut { n = cut - d; } }
                 n
             };
@@ -1098,7 +1106,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             // size), so a later prompt sharing a prefix restores the last one on its first repeat (each adds the fixed-size
             // state, ~10 MB; the rows are the shared segments). Encoder-only chunks only (the prompt's last chunk replays the
             // decoder and is saved at its end anyway).
-            let every = env_i64("DS41_PCACHE_EVERY", 512).max(0) as usize;
+            let every = env_i64("DS41_PCACHE_EVERY", if cur_chunk >= 8192 { 2048 } else { 512 }).max(0) as usize;
             let ck: Vec<i64> = if pc.is_some() && every > 0 && a.prompt.len() >= pc_min && a.done_prompt + n < a.prompt.len() {
                 ((a.done_prompt / every + 1) * every..a.done_prompt + n).step_by(every).filter(|&p| p >= pc_min).map(|p| p as i64).collect()
             } else { vec![] };

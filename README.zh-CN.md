@@ -58,6 +58,18 @@ v0.3.17+ 支持单台 DGX Spark 运行 **Qwen4-35B-A3B**：默认运行官方 FP
 
 1207 新版 MTP 吞吐为 `decode_bench.py`（256 tokens，T = 1.0 开思考采样 + 散文 T = 0.0 贪心）；旧版 12-04 数据为 T = 0.7 开思考采样。开启 `QWEN4_PLE_NVME=1` 可将 20.48 GB FP8 n-gram 表留在 NVMe 上以 `O_DIRECT` 按需读（输出逐位不变，省 19.1 GiB、启动快约 2.3 s、预填不退、官方解码慢 1.4–3.1%）。因 128 GB 统一内存放得下官方 FP8 权重，本项目默认路径以保真为先（默认只开逐位不变的 L0 优化，舍入级 L1 与有损配方均为可选并附 KL 与代价，详见 [质量取向](docs/qwen4.zh-CN.md#6-质量取向)）。
 
+### DeepSeek-V4.1-Flash 统一 TP3 + TP2 预填与解码优化：v0.3.22（2026-12-10）
+
+`v0.3.22` 为 **TP3（三机）与 TP2（双机）** 同一份代码带来了全栈预填与解码优化：MoE 路由与 KV 压缩器原生 BF16×BF16→FP32 Tensor Core GEMM（`DS41_BF16_TC_GEMM=1`）、双缓冲零溢出单遍 Online FlashAttention（`DS41_ATTN_ONLINE=1`）+ 融合逆 RoPE/`act_quant32`、16K 序列并行零停顿 `reduce-scatter`/front-attention 重叠流水线（`DS41_CED_GROUP=4`、`DS41_SP_FRONT_PIPE=1`、`DS41_SP_WOA_EXCH`）、`fp8_gemm_mx4`、硬件 `mma_mx_bid`、小 batch warp-shuffle 分组核（`DS41_GROUP_SMALL=1`），以及 TP2 提前异步冷专家预取与线上 `DS41_PCACHE_EVERY=2048` 降频——**理论无精度损失**，且保留一键 L0 逐比特回退（`DS41_ATTN_ONLINE=0 DS41_BF16_TC_GEMM=0`）：
+
+| DeepSeek-V4.1-Flash（v0.3.21 → **v0.3.22**） | 基线（`v0.3.21`） | **v0.3.22** | 提升 |
+| --- | ---: | ---: | ---: |
+| TP3 离线 32K 预填（真实文本，ABBA） | 5,880 tok/s（`5,573 ms`） | **7,252 tok/s**（`4,519 ms`） | **+23.3%** |
+| TP3 离线 131K 预填 | 5,626 tok/s（`23,299 ms`） | **6,888 tok/s**（`19,030 ms`） | **+22.4%** |
+| TP3 线上 HTTP 32K / 131K 预填（含 1M KV + 前缀缓存落盘） | ~5,600 / 5,616 tok/s | **6,604 / 6,594 tok/s** | **+17.4–17.9%** |
+| TP3 离线并发解码 `B=4` | 95.8 tok/s（`41.78 ms/step`） | **100.2 tok/s**（`39.94 ms/step`） | **+4.6%** |
+| TP2 离线 32K 预填（`ExpertCache S2 + SPLIT`） | 3,571–3,651 tok/s | **4,486–4,548 tok/s** | **+24–27%** |
+
 ### DeepSeek-V4.1-Flash 双机 TP2 模式：v0.3.20（2026-12-09）
 
 同一个 `spark-engine` 二进制现已同时支持 **三台 DGX Spark（TP3，默认）** 与 **两台 DGX Spark（TP2）**，仅通过配置（`DS41_WORLD=2` 或 `start.sh ds41-tp2`）切换（[docs/ds41.zh-CN.md](docs/ds41.zh-CN.md#9-双机-tp2-模式冷专家-nvme-s2-缓存)）。TP3 路径完全不变、零回退（4 路实测 `137.7 / 262.9 / 200.2 tok/s`，`serve_test` 9/9 + Vision 全通过）。
