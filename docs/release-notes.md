@@ -24,7 +24,7 @@ Changes since v0.3.21: **Unified TP3 + TP2 DeepSeek-V4.1-Flash prefill & decode 
   - **Batched decode `B=4`**: `41.78 ms/step (95.8 tok/s)` → **`39.94–40.07 ms/step (99.8–100.2 tok/s, +4.6%)`**; **decode `B=1`**: `25.65 → 24.91–25.42 ms/tok` (`39.3–40.1 tok/s`; 32K tail `26.83 ms = 37.3 tok/s`).
 - **TP3 served HTTP (`1M KV + Vision + DSpark + NVMe prefix cache`, wall-clock end-to-end)**:
   - **32K cold / warm**: **`6,034` / `6,507–6,604 tok/s`** (up from `4,751` / `~5,600 tok/s`); **131K**: **`6,594 tok/s`** (up from `5,616 tok/s`).
-  - **Live decode (warm `c1 / c2 / c3 / c4`)**: `prose` **`78.2–79.5 / 102.0 / 123.9 / 136.7 tok/s`** (cold `c1` `70.1`), `structured` **`144.4 / 258.5 / 217.9 / 263.1 tok/s`**, `code` **`118.8–121.1 / 133.1 / 163.3 / 186.7 tok/s`**.
+  - **Live decode (clean `DS41_GLOBAL_LOOKUP=0`, warm Engram cache, `c1 / c2 / c3 / c4`)**: `prose` **`71.1 / 108.4 / 122.7 / 139.6 tok/s`**, `structured` **`140.0 / 197.0 / 228.6 / 262.8 tok/s`**, `code` **`111.2 / 144.3 / 167.3 / 185.8 tok/s`**.
 - **TP2 offline & served HTTP (`2× DGX Spark`, unified binary, `ExpertCache S2 + SPLIT`)**:
   - **Offline 32K prefill**: `8,974–9,176 ms (3,571–3,651 tok/s)` → **`7,205–7,305 ms (4,486–4,548 tok/s, +24%–27%)`**.
   - **Served HTTP prefill (`4K / 8K / 16K / 32K`, wall-clock)**: **`1,449 / 2,343 / 2,621 / 3,436–3,523 tok/s`** (`4K` +26.5%, `8K` +24.6% vs `v0.3.20`).
