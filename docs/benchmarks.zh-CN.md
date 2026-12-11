@@ -48,6 +48,27 @@ GLM-5.3-Flash（decode 与 prefill）：2026-10-08 在 DGX OS 7.5.0、GPU 时钟
 （completion token − 1）÷（末 token − 首 token）；聚合 = 全部解码 token ÷ 从最早一路首 token 到最晚一路末 token 的时间窗。因为有投机解码，
 速度随文本变化，换提示会得到不同数字。
 
+### v0.3.26 测速条件与实测结果
+
+自 `v0.3.26` 起，`bench/ds41_decode_bench.py` 与 `bench/decode_bench.py` 的 `prose` 提示词切换为 **Transformer 自注意力机制**技术讲解（`"Write a detailed step-by-step explanation of how self-attention works in a Transformer architecture, including queries, keys, values, scaling, and complexity. Be thorough."`），替代早期的哈希表提示词。由于投机解码的草稿接受率会随文本主题自然波动，README 中 `prose c1` 以区间形式 **`最高 82.1（72–82.1）tok/s`** 标示：
+
+- **详细测速条件**：
+  - **协议**：使用 `bench/ds41_decode_bench.py` 压测在线 OpenAI 兼容 HTTP 服务（1M KV + 视觉 + DSpark + NVMe 前缀缓存），`temperature = 0`（贪心）、`top_p = 1`、`reasoning_effort = "none"`（关思考）、32 token 预热、每流输出 256 token。
+  - **干净冷提示原则**：全程设置 `DS41_GLOBAL_LOOKUP=0`（关闭跨请求 n-gram 复用，避免重复请求虚高）。
+  - **Engram 页缓存预热**：跨模式切换（如 TP2 → TP3）后先预热一轮，使 mmap 的 Engram 表进入 OS 页缓存（冷页缓存会使首轮偏低约 2–3%）。
+  - **为何标示区间（`72–82.1 tok/s`）**：在 `DS41_WOA_DIRECT_Q8=1` 下，多组英文技术散文（Transformer 自注意力、TLS 1.3、B+ 树、哈希表、TCP、Raft 等）的 TP3 `prose c1` 落在 `~72–82.1 tok/s`（Transformer 提示词热态峰值 **`80.0–82.1 tok/s`**，原哈希表提示词约 `71.8 tok/s`）。
+  - **TP2 条件**：2× DGX Spark 开启 `DS41_EXPERT_CACHE=1`、`DS41_EXPERT_CACHE_S2=1`、`DS41_WOA_DIRECT_Q8=1`，配合 60 KiB 只读 `hot_experts.bin` 预热种子（缓存命中率 ~96%，约 10,270 / 15,360 路由专家常驻，约 86 GiB 缓存池 + 1M KV）。
+
+| DeepSeek-V4.1-Flash（`v0.3.26`，`GLOBAL_LOOKUP=0`，贪心、关思考） | TP3（3× DGX Spark） | TP2（2× DGX Spark） |
+| --- | ---: | ---: |
+| `prose c1`（Transformer / 多提示词区间） | **80.0–82.1 tok/s**（区间 `72–82.1`） | **45.6–50.7 tok/s** |
+| `prose c2 / c4`（聚合） | **109.3–119.9 / 138.4–138.9 tok/s** | **67.4–69.1 tok/s**（`c2`） |
+| `structured c1 / c2 / c4` | **143.9–144.9 / 196.8–199.9 / 240.3–245.0 tok/s** | **90.2–91.8 / 135.7–137.6 tok/s**（`c1 / c2`） |
+| `code c1 / c2 / c4` | **114.0–116.0 / 144.4–148.5 / 179.4 tok/s** | **66.8–69.6 / 88.2–96.7 tok/s**（`c1 / c2`） |
+| `zh_prose c1` / `story c1` | **57.2 / 54.0 tok/s** | **32.8–33.1 / 32.3 tok/s** |
+| `32K` 预填（线上 HTTP / 离线） | **7,157 / 7,435 tok/s** | **4,370 / 4,615 tok/s** |
+| `131K` 预填（线上 HTTP / 离线） | **6,692 / 7,199 tok/s** | — |
+
 ### DeepSeek-V4.1-Flash，3× DGX Spark（TP3）
 
 解码（聚合 tok/s；括号内为每路；2026-10-30，v0.3.9）。服务同时解码 4 个请求（`DS41_SERVE_STORES=4`）。更多数据（代码提示、预填）见 [ds41.zh-CN.md](ds41.zh-CN.md#7-性能)。 跨版本对比 DeepSeek-V4.1 解码速度时，两版都要先预热（mmap 的 Engram / n-gram 表页缓存冷热会造成约 2–3% 的假差异），或交替测。

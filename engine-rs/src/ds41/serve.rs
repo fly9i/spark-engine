@@ -98,6 +98,7 @@ fn seqs_of<'a>(stores: &'a mut [Store], sidx: &[usize]) -> Vec<&'a mut Seq> {
 }
 fn spec_draft(m: &Model, stores: &mut [Store], sidx: &[usize], toks: &[i64], temps: &[f32], seeds: &[u64]) -> (Vec<Vec<i64>>, Vec<Vec<f32>>) {
     let seqs = seqs_of(stores, sidx);
+    m.prefetch_layer0_early(toks);
     m.engram_early(&seqs, toks);
     m.mtp_draft(&seqs, toks, temps, seeds)
 }
@@ -119,18 +120,35 @@ fn chain2_max_batch() -> usize {
     static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *B.get_or_init(|| std::env::var("DS41_CHAIN2_MAX_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 4))
 }
-fn chain2_conf_bias() -> f32 {
-    static B: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *B.get_or_init(|| std::env::var("DS41_CHAIN2_CONF_BIAS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
+fn chain2_conf_bias() -> &'static [f32] {
+    static B: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    B.get_or_init(|| {
+        if let Ok(v) = std::env::var("DS41_CHAIN2_CONF_BIAS") {
+            let parsed: Vec<f32> = v.split(',').filter_map(|t| t.trim().parse::<f32>().ok()).collect();
+            if !parsed.is_empty() { return parsed; }
+        }
+        vec![1.0, 1.0, 0.0]
+    })
 }
 fn spec_draft_branches(
     m: &Model, stores: &mut [Store], sidx: &[usize], toks: &[i64], temps: &[f32], seeds: &[u64],
 ) -> (Vec<Vec<i64>>, Vec<Vec<f32>>, Vec<Option<super::tree::DraftBranch>>) {
     let (mut drafts, mut confs, branches) = {
         let seqs = seqs_of(stores, sidx);
+        m.prefetch_layer0_early(toks);
         m.engram_early(&seqs, toks);
         m.mtp_draft_branches(&seqs, toks, temps, seeds)
     };
+    if m.expert_cache.is_some() {
+        let mut early: Vec<i64> = Vec::with_capacity(toks.len() * 4);
+        for (b, &tk) in toks.iter().enumerate() {
+            early.push(tk);
+            if let Some(d) = drafts.get(b) {
+                early.extend_from_slice(&d[..d.len().min(3)]);
+            }
+        }
+        m.prefetch_layer0_early(&early);
+    }
     let diag = super::spec::rs_on() || super::spec::stats_on() || super::spec::ranks_on();
     let blk = m.c.dspark_block as usize;
     if dspark_chain2_on() && !diag && sidx.len() <= chain2_max_batch() && blk > 0 {
@@ -160,7 +178,7 @@ fn spec_draft_branches(
             for (ci, &b) in chunk.iter().enumerate() {
                 let take = max_extra.min(d2[ci].len()).min(c2[ci].len());
                 drafts[b].extend_from_slice(&d2[ci][..take]);
-                confs[b].extend(c2[ci][..take].iter().map(|&x| x + bias));
+                confs[b].extend(c2[ci][..take].iter().enumerate().map(|(j, &x)| x + bias[j.min(bias.len() - 1)]));
             }
         }
     }
@@ -351,7 +369,7 @@ fn spec_cost() -> (f64, f64, f64) {
 fn spec_calib(temp: f32) -> (f64, f64) {
     static C: std::sync::OnceLock<[(f64, f64); 2]> = std::sync::OnceLock::new();
     let c = C.get_or_init(|| {
-        let mut c = [(1.165, 0.085), (1.0, 0.0)];
+        let mut c = [(1.165, 0.085), (0.90, 0.05)];
         if let Ok(v) = std::env::var("DS41_SPEC_CALIB") {
             for (i, part) in v.split(';').take(2).enumerate() {
                 let x: Vec<f64> = part.split(',').filter_map(|t| t.trim().parse().ok()).collect();

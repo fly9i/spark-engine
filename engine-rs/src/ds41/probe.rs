@@ -26,6 +26,7 @@ fn compare(name: &str, golden: &Tensor, ours: &Tensor) -> serde_json::Value {
 }
 
 pub fn golden(ckpt: &Path, golden: &Path, hash: &str, out: &Path, decode_tail: i64) {
+    super::expert_cache::suppress_hot_save();
     let _g = tch::no_grad_guard();
     let tp = crate::tp::init_from_env();
     crate::tp::set_tf32(false);

@@ -88,6 +88,19 @@ extern "C" {
     fn rs_current_stream() -> *mut std::ffi::c_void;
 }
 
+static HOT_SAVE_SUPPRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Prevent offline/diagnostic tools (such as `ds41-golden`) from overwriting persisted `hot_experts.bin`.
+pub fn suppress_hot_save() {
+    HOT_SAVE_SUPPRESS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn hot_save_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !HOT_SAVE_SUPPRESS.load(std::sync::atomic::Ordering::Relaxed)
+        && *E.get_or_init(|| std::env::var("DS41_EXPERT_HOT_SAVE").map_or(true, |v| v != "0"))
+}
+
 /// Whether cold-expert NVMe streaming cache is enabled (`DS41_EXPERT_CACHE=1`).
 pub fn enabled() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -182,6 +195,70 @@ fn probation_slots() -> usize {
 pub fn split_verify_on() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *E.get_or_init(|| std::env::var("DS41_EXPERT_SPLIT_VERIFY").map_or(true, |v| v != "0"))
+}
+
+/// Minimum verify row count to activate Split-MoE overlap (`DS41_EXPERT_SPLIT_MIN_ROWS`, default 1).
+fn split_min_rows() -> i64 {
+    static N: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS41_EXPERT_SPLIT_MIN_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1))
+}
+/// Minimum resident hot experts to trigger Split-MoE overlap (`DS41_EXPERT_SPLIT_MIN_HOT`, default 4).
+fn split_min_hot() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS41_EXPERT_SPLIT_MIN_HOT").ok().and_then(|v| v.parse().ok()).unwrap_or(4).max(1))
+}
+/// Minimum cold NVMe misses to trigger Split-MoE overlap (`DS41_EXPERT_SPLIT_MIN_MISS`, default 1).
+fn split_min_miss() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS41_EXPERT_SPLIT_MIN_MISS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1))
+}
+/// Energy-weighted & multiplicity-aware LFU touch (`DS41_EXPERT_ENERGY_LFU`, default 1):
+/// weights LFU increments by batch multiplicity and squared routing energy sum(w^2) to protect Zipf hot experts.
+fn energy_lfu_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_ENERGY_LFU").map_or(true, |v| v != "0"))
+}
+/// Decayed-LFU windowed eviction inside the probation ring (`DS41_EXPERT_PROB_LFU`, default 1):
+/// replaces blind FIFO inside `[main_slots..slots)` so decode-hot experts admitted during prefill are not blindly evicted.
+fn prob_lfu_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_PROB_LFU").map_or(true, |v| v != "0"))
+}
+/// Row-decay & squared-energy prefetch prioritization (`DS41_EXPERT_PREFETCH_ENERGY`, default 1):
+/// prioritizes anchor / near-anchor high-energy experts over noisy speculative tail rows.
+fn prefetch_energy_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_PREFETCH_ENERGY").map_or(true, |v| v != "0"))
+}
+
+/// Logical S3-FIFO tiering + Ghost queue + SpecMD reuse-distance admission (`DS41_EXPERT_S3FIFO`, default 1):
+fn s3fifo_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_S3FIFO").map_or(true, |v| v != "0"))
+}
+
+/// AdapMoE + FATE layer-wise skew & shallow-layer eviction protection (`DS41_EXPERT_LAYER_PROT`, default 1):
+fn layer_prot_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_LAYER_PROT").map_or(true, |v| v != "0"))
+}
+
+/// ExpertFlow adaptive confidence gating + per-layer precision EMA + NVMe queue backpressure (`DS41_EXPERT_ADAPT_PF`, default 1):
+fn adapt_pf_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_ADAPT_PF").map_or(true, |v| v != "0"))
+}
+
+/// MoE-SpeQ early L0 + coact-L1 speculative prefetch (`DS41_EXPERT_EARLY_L0`, default 1):
+pub fn early_l0_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| prefetch_l0_on() && std::env::var("DS41_EXPERT_EARLY_L0").map_or(true, |v| v != "0"))
+}
+
+/// Prefix-cache coupled hot-expert restoration (`DS41_EXPERT_PCACHE_WARM`, default 1):
+pub fn pcache_warm_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| prefetch_on() && std::env::var("DS41_EXPERT_PCACHE_WARM").map_or(true, |v| v != "0"))
 }
 
 fn prefetch_min_w() -> f32 {
@@ -619,6 +696,14 @@ impl IoCoordinator {
         }
         let g = self.state.0.lock().unwrap();
         g.reqs.contains_key(&key)
+    }
+
+    fn demand_busy(&self) -> bool {
+        if let Some(ur) = &self.uring {
+            return ur.in_flight.values().any(|r| r.is_demand && !r.abandoned);
+        }
+        let g = self.state.0.lock().unwrap();
+        !g.demand_q.is_empty() || g.reqs.values().any(|r| r.is_demand && !r.abandoned)
     }
 
     /// Submit predicted misses for a future layer (best-effort; skips if already in flight/completed or no free staging buffer).
@@ -1223,6 +1308,20 @@ struct CacheInner {
     slot_score: Vec<f32>,
     slot_stamp: Vec<u64>,
     pin_stamp: Vec<u64>,
+    /// S3-FIFO logical tier per slot: 0 = probation (small queue), 1 = main (protected)
+    slot_tier: Vec<u8>,
+    prob_count: usize,
+    prob_cap: usize,
+    /// Ghost queue & SpecMD reuse-distance trackers per global expert key
+    ghost_clock: Vec<u64>,
+    last_seen: Vec<u64>,
+    reuse_ema: Vec<f32>,
+    /// AdapMoE + FATE per-layer miss EMA & eviction protection weight
+    layer_miss_ema: Vec<f32>,
+    mean_miss_ema: f32,
+    layer_prot: Vec<f32>,
+    /// ExpertFlow per-layer online prefetch precision EMA
+    pf_prec_ema: Vec<f32>,
     free_slots: Vec<i32>,
     clock: u64,
     pin_gen: u64,
@@ -1395,6 +1494,16 @@ impl ExpertCache {
             slot_score: vec![0.0; slots],
             slot_stamp: vec![0; slots],
             pin_stamp: vec![0; slots],
+            slot_tier: vec![1u8; slots],
+            prob_count: 0,
+            prob_cap: probation_slots().min(192).min((slots / 8).max(32)),
+            ghost_clock: vec![0u64; total_experts],
+            last_seen: vec![0u64; total_experts],
+            reuse_ema: vec![0.0f32; total_experts],
+            layer_miss_ema: vec![0.04f32; meta.n_layers],
+            mean_miss_ema: 0.04f32,
+            layer_prot: (0..meta.n_layers).map(|l| match l { 0 => 1.45, 1 => 1.25, 2 => 1.12, _ => 1.0 }).collect(),
+            pf_prec_ema: vec![0.45f32; meta.n_layers],
             free_slots,
             clock: 1,
             pin_gen: 1,
@@ -1476,6 +1585,7 @@ impl ExpertCache {
     }
 
     fn save_hot_hits_locked(&self, hits: &[u32]) {
+        if !hot_save_on() { return; }
         let Some(path) = self.hot_path.as_ref() else { return };
         let tmp = path.with_extension("bin.tmp");
         let mut bytes = Vec::with_capacity(hits.len() * 4);
@@ -1572,6 +1682,16 @@ impl ExpertCache {
             let ev = super::kern::Event::new();
             ev.record();
             g.io.release_bufs(&bufs, ev);
+        }
+        // Tag the lowest-scoring `prob_cap` pre-warmed slots as S3-FIFO probation (`tier = 0`)
+        // so initial cold decode misses never evict top hot-list MAIN experts!
+        if s3fifo_on() && g.prob_cap > 0 {
+            let mut order: Vec<usize> = (0..self.slots).filter(|&s| g.key_of_slot[s] >= 0).collect();
+            order.sort_unstable_by(|&a, &b| g.slot_score[a].total_cmp(&g.slot_score[b]).then_with(|| a.cmp(&b)));
+            for s in order.into_iter().take(g.prob_cap) {
+                g.slot_tier[s] = 0;
+                g.prob_count += 1;
+            }
         }
         // Upload initial slot_of_e tables for every layer
         for l in 0..self.meta.n_layers {
@@ -1702,18 +1822,45 @@ impl ExpertCache {
             main_slots
         };
         let mut chosen = usize::MAX;
-        for _ in 0..prob_len {
-            if g.pin_stamp[idx] != pin {
-                chosen = idx;
+        if prob_lfu_on() {
+            let clock = g.clock;
+            let win = 16usize.min(prob_len);
+            let mut scanned = 0usize;
+            let mut best_score = f32::MAX;
+            let mut best_stamp = u64::MAX;
+            for _ in 0..prob_len {
+                if g.pin_stamp[idx] != pin {
+                    let age = clock.saturating_sub(g.slot_stamp[idx]).min((DECAY_LUT_LEN - 1) as u64) as usize;
+                    let eff = g.slot_score[idx] * g.decay_lut[age];
+                    if eff < best_score || (eff == best_score && g.slot_stamp[idx] < best_stamp) {
+                        best_score = eff;
+                        best_stamp = g.slot_stamp[idx];
+                        chosen = idx;
+                    }
+                    scanned += 1;
+                    if scanned >= win {
+                        idx += 1;
+                        if idx >= slots { idx = main_slots; }
+                        break;
+                    }
+                }
+                idx += 1;
+                if idx >= slots { idx = main_slots; }
+            }
+        } else {
+            for _ in 0..prob_len {
+                if g.pin_stamp[idx] != pin {
+                    chosen = idx;
+                    idx += 1;
+                    if idx >= slots {
+                        idx = main_slots;
+                    }
+                    break;
+                }
                 idx += 1;
                 if idx >= slots {
                     idx = main_slots;
                 }
-                break;
-            }
-            idx += 1;
-            if idx >= slots {
-                idx = main_slots;
             }
         }
         g.prob_cursor = idx;
@@ -1727,6 +1874,172 @@ impl ExpertCache {
             g.slot_shadow[ok / n_experts][ok % n_experts] = -1;
         }
         chosen
+    }
+
+    /// Evict the weakest unpinned slot belonging to `target_tier` (0=PROB, 1=MAIN), applying AdapMoE+FATE
+    /// per-layer protection weights and recording the evicted key in the Ghost queue.
+    fn evict_from_tier(g: &mut CacheInner, target_tier: u8, slots: usize, ne: usize) -> Option<usize> {
+        let clock = g.clock;
+        let pin = g.pin_gen;
+        let lprot = layer_prot_on();
+        let win = if target_tier == 0 { 24usize } else { EVICT_WINDOW };
+        let mut idx = if target_tier == 0 { g.prob_cursor % slots } else { g.evict_cursor % slots };
+        let mut best_slot = usize::MAX;
+        let mut best_score = f32::MAX;
+        let mut best_stamp = u64::MAX;
+        let mut scanned = 0usize;
+        for _ in 0..slots {
+            if g.slot_tier[idx] == target_tier && g.pin_stamp[idx] != pin {
+                let age = clock.saturating_sub(g.slot_stamp[idx]).min((DECAY_LUT_LEN - 1) as u64) as usize;
+                let ok = g.key_of_slot[idx];
+                let lm = if lprot && ok >= 0 { g.layer_prot[(ok as usize) / ne] } else { 1.0 };
+                let eff = g.slot_score[idx] * g.decay_lut[age] * lm;
+                if eff < best_score || (eff == best_score && g.slot_stamp[idx] < best_stamp) {
+                    best_score = eff;
+                    best_stamp = g.slot_stamp[idx];
+                    best_slot = idx;
+                }
+                scanned += 1;
+                if scanned >= win {
+                    idx += 1;
+                    if idx >= slots { idx = 0; }
+                    break;
+                }
+            }
+            idx += 1;
+            if idx >= slots { idx = 0; }
+        }
+        if target_tier == 0 { g.prob_cursor = idx; } else { g.evict_cursor = idx; }
+        if best_slot >= slots {
+            return None;
+        }
+        let old_key = g.key_of_slot[best_slot];
+        if old_key >= 0 {
+            let ok = old_key as usize;
+            g.ghost_clock[ok] = clock;
+            g.slot_of_key[ok] = -1;
+            g.slot_shadow[ok / ne][ok % ne] = -1;
+            if g.slot_tier[best_slot] == 0 {
+                g.prob_count = g.prob_count.saturating_sub(1);
+            }
+        }
+        Some(best_slot)
+    }
+
+    /// Unified S3-FIFO + Ghost + Layer-Protected slot allocator (zero-copy logical tiering!).
+    /// Returns `(slot, initial_score)`.
+    fn alloc_slot_s3(
+        g: &mut CacheInner,
+        key: usize,
+        hit_cnt: u32,
+        is_prefill: bool,
+        main_slots: usize,
+        slots: usize,
+        ne: usize,
+    ) -> (usize, f32) {
+        if !s3fifo_on() {
+            let slot = if is_prefill {
+                Self::alloc_or_evict_probation(g, main_slots, slots, ne)
+            } else {
+                Self::alloc_or_evict_slot(g, main_slots, ne)
+            };
+            return (slot, 1.0);
+        }
+        let layer = key / ne;
+        let ghost_hit = g.ghost_clock[key] > 0 && g.clock.saturating_sub(g.ghost_clock[key]) <= 2400;
+        let admit_main = !is_prefill && (ghost_hit || hit_cnt >= 2 || (layer_prot_on() && layer <= 2));
+        if let Some(s) = g.free_slots.pop() {
+            let su = s as usize;
+            if admit_main {
+                g.slot_tier[su] = 1;
+                return (su, if ghost_hit { 1.8 } else if hit_cnt >= 2 { 1.5 } else { 1.2 });
+            } else {
+                g.slot_tier[su] = 0;
+                g.prob_count += 1;
+                return (su, 1.0);
+            }
+        }
+        if admit_main {
+            let slot = if g.prob_count > g.prob_cap {
+                Self::evict_from_tier(g, 0, slots, ne).or_else(|| Self::evict_from_tier(g, 1, slots, ne))
+            } else {
+                Self::evict_from_tier(g, 1, slots, ne).or_else(|| Self::evict_from_tier(g, 0, slots, ne))
+            }.expect("all expert cache slots are pinned");
+            g.slot_tier[slot] = 1;
+            let init_s = if ghost_hit { 1.8 } else if hit_cnt >= 2 { 1.5 } else { 1.2 };
+            (slot, init_s)
+        } else {
+            let slot = if g.prob_count >= g.prob_cap {
+                Self::evict_from_tier(g, 0, slots, ne).or_else(|| Self::evict_from_tier(g, 1, slots, ne))
+            } else {
+                Self::evict_from_tier(g, 1, slots, ne).or_else(|| Self::evict_from_tier(g, 0, slots, ne))
+            }.expect("all expert cache slots are pinned");
+            g.slot_tier[slot] = 0;
+            g.prob_count += 1;
+            (slot, 1.0)
+        }
+    }
+
+    fn update_layer_stats_locked(g: &mut CacheInner, layer: usize, uniq_len: usize, miss_len: usize, pf_good: usize, pf_bad: usize) {
+        if layer_prot_on() && uniq_len > 0 {
+            let mr = miss_len as f32 / uniq_len as f32;
+            let old = g.layer_miss_ema[layer];
+            let nw = 0.98 * old + 0.02 * mr;
+            g.layer_miss_ema[layer] = nw;
+            g.mean_miss_ema = (g.mean_miss_ema + (nw - old) / g.layer_miss_ema.len() as f32).max(0.005);
+            let base = match layer { 0 => 1.45, 1 => 1.25, 2 => 1.12, _ => 1.0 };
+            g.layer_prot[layer] = base * (nw / g.mean_miss_ema).clamp(0.85, 1.40);
+        }
+        if adapt_pf_on() && (pf_good + pf_bad) > 0 {
+            let prec = pf_good as f32 / (pf_good + pf_bad) as f32;
+            g.pf_prec_ema[layer] = 0.92 * g.pf_prec_ema[layer] + 0.08 * prec;
+        }
+    }
+
+    /// Snapshot top-`max_k` highest-score resident global expert keys for `pcache` session hot-set persistence.
+    pub fn snapshot_hot_keys(&self, max_k: usize) -> Vec<u32> {
+        if !pcache_warm_on() || max_k == 0 {
+            return Vec::new();
+        }
+        let g = self.inner.lock().unwrap();
+        let clock = g.clock;
+        let mut scored: Vec<(u32, f32)> = Vec::with_capacity(256);
+        for s in 0..self.slots {
+            let k = g.key_of_slot[s];
+            if k < 0 { continue; }
+            let age = clock.saturating_sub(g.slot_stamp[s]);
+            if age > 2000 { continue; }
+            let eff = g.slot_score[s] * g.decay_lut[(age as usize).min(DECAY_LUT_LEN - 1)];
+            scored.push((k as u32, eff));
+        }
+        scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        scored.truncate(max_k);
+        scored.into_iter().map(|(k, _)| k).collect()
+    }
+
+    /// Asynchronously prefetch uncached global expert keys (e.g. restored from `pcache` hot-expert metadata).
+    pub fn prefetch_keys_async(&self, keys: &[usize], max_k: usize) {
+        if !pcache_warm_on() || keys.is_empty() || max_k == 0 {
+            return;
+        }
+        let total = self.meta.n_layers * self.meta.n_experts;
+        let mut g = self.inner.lock().unwrap();
+        if adapt_pf_on() && g.io.demand_busy() {
+            return;
+        }
+        let mut to_fetch = Vec::with_capacity(max_k);
+        for &k in keys {
+            if k < total && g.slot_of_key[k] < 0 && !to_fetch.contains(&k) {
+                to_fetch.push(k);
+                if to_fetch.len() >= max_k {
+                    break;
+                }
+            }
+        }
+        if !to_fetch.is_empty() {
+            let n = g.io.enqueue_prefetch(&to_fetch, false);
+            g.stats.prefetch_issued += n as u64;
+        }
     }
 
     /// Install the precomputed Layer-0 token_id -> (top6 experts, u8 quantized weights) table.
@@ -1752,6 +2065,10 @@ impl ExpertCache {
         let mut scores = [0.0f32; 384];
         let mut cands: Vec<usize> = Vec::with_capacity(32);
         let mut g = self.inner.lock().unwrap();
+        if adapt_pf_on() && g.io.demand_busy() {
+            return;
+        }
+        let mut l0_top: Vec<usize> = Vec::with_capacity(8);
         for &tid in toks {
             if tid < 0 || (tid as usize) >= tab.len() {
                 continue;
@@ -1759,7 +2076,13 @@ impl ExpertCache {
             let (es, ws) = tab[tid as usize];
             for j in 0..6 {
                 let eu = es[j] as usize;
-                if eu >= ne || g.slot_of_key[eu] >= 0 {
+                if eu >= ne {
+                    continue;
+                }
+                if j < 2 && l0_top.len() < 8 && !l0_top.contains(&eu) {
+                    l0_top.push(eu);
+                }
+                if g.slot_of_key[eu] >= 0 {
                     continue;
                 }
                 let w = ws[j] as f32 / 255.0;
@@ -1768,9 +2091,6 @@ impl ExpertCache {
                 }
                 scores[eu] += w;
             }
-        }
-        if cands.is_empty() {
-            return;
         }
         cands.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
         let mut keys = Vec::with_capacity(max_k);
@@ -1781,6 +2101,18 @@ impl ExpertCache {
             keys.push(eu); // layer 0 -> key == expert id
             if keys.len() >= max_k {
                 break;
+            }
+        }
+        if early_l0_on() && keys.len() < max_k && self.meta.n_layers > 1 && !l0_top.is_empty() {
+            let mut l1_scores = [0.0f32; 384];
+            let mut l1_cands: Vec<usize> = Vec::with_capacity(16);
+            g.coact.boost_next(0, &l0_top, &mut l1_scores, &mut l1_cands, &g.slot_of_key);
+            l1_cands.sort_unstable_by(|&a, &b| l1_scores[b].total_cmp(&l1_scores[a]).then_with(|| a.cmp(&b)));
+            let spare = (max_k - keys.len()).min(2);
+            for eu in l1_cands.into_iter().take(spare) {
+                if l1_scores[eu] >= 0.14 {
+                    keys.push(ne + eu);
+                }
             }
         }
         if !keys.is_empty() {
@@ -1863,17 +2195,41 @@ impl ExpertCache {
             return Vec::new();
         }
         let nbase = nl * ne;
-        let lim = lim_override.unwrap_or_else(|| max_prefetch_experts(rows));
+        let mut lim = lim_override.unwrap_or_else(|| max_prefetch_experts(rows));
         if lim == 0 {
             return Vec::new();
         }
         let r = (rows as usize).max(1);
         let k_per_row = (pred.len() / r).max(1);
         let rcap = prefetch_rank_cap().min(k_per_row);
-        let min_w = prefetch_min_w().max(min_w_floor);
+        let mut min_w = prefetch_min_w().max(min_w_floor);
+        if adapt_pf_on() {
+            let prec = g.pf_prec_ema[nl];
+            if prec < 0.22 {
+                lim = lim.min(1);
+                min_w = (min_w * 1.45).max(0.18);
+            } else if prec < 0.35 {
+                lim = lim.min(2);
+                min_w = (min_w * 1.18).max(0.14);
+            } else if prec > 0.58 {
+                min_w = (min_w * 0.90).max(0.08);
+            }
+            if let Some(ws) = wts {
+                let top1_w = ws.iter().take(k_per_row).copied().fold(0.0f32, f32::max);
+                if top1_w > 0.0 && top1_w < 0.14 {
+                    lim = (lim / 2).max(1);
+                }
+            }
+        }
         let mut scores = [0.0f32; 384];
         let mut cands: Vec<usize> = Vec::with_capacity(32);
+        let pf_e = prefetch_energy_on();
         for rr in 0..r {
+            let row_w = if !pf_e || r <= 1 {
+                1.0f32
+            } else {
+                match rr { 0 => 1.0, 1 => 0.85, 2 => 0.65, _ => 0.50 }
+            };
             for kk in 0..rcap {
                 let idx = rr * k_per_row + kk;
                 let e = pred[idx];
@@ -1895,7 +2251,7 @@ impl ExpertCache {
                 if scores[eu] == 0.0 {
                     cands.push(eu);
                 }
-                scores[eu] += w;
+                scores[eu] += if pf_e { w * w * row_w } else { w };
             }
         }
         if let Some((cl, active)) = cur_layer_active {
@@ -1935,6 +2291,7 @@ impl ExpertCache {
         &self,
         layer: usize,
         active_experts: &[i64],
+        active_wts: Option<&[f32]>,
         next_pred: Option<(usize, &[i64], Option<&[f32]>, i64)>,
         next2_pred: Option<(usize, &[i64], Option<&[f32]>, i64)>,
     ) -> &Tensor {
@@ -1942,17 +2299,28 @@ impl ExpertCache {
         let ne = self.meta.n_experts;
         let base = layer * ne;
         // Deduplicate active experts in deterministic ascending order (identical across TP ranks!)
-        let mut seen = [false; 384];
+        let mut hit_cnt = [0u32; 384];
+        let mut hit_e2 = [0.0f32; 384];
         let mut uniq = Vec::with_capacity(active_experts.len().min(ne));
-        for &e in active_experts {
+        for (idx_i, &e) in active_experts.iter().enumerate() {
+            if e < 0 { continue; }
             let eu = e as usize;
-            if eu < ne && !seen[eu] {
-                seen[eu] = true;
-                uniq.push(eu);
+            if eu < ne {
+                if hit_cnt[eu] == 0 {
+                    uniq.push(eu);
+                }
+                hit_cnt[eu] += 1;
+                if let Some(ws) = active_wts {
+                    if idx_i < ws.len() {
+                        let w = ws[idx_i];
+                        hit_e2[eu] += w * w;
+                    }
+                }
             }
         }
         uniq.sort_unstable();
 
+        let el_on = energy_lfu_on();
         let mut g = self.inner.lock().unwrap();
         g.coact.observe(layer, &uniq);
         g.clock += 1;
@@ -1965,12 +2333,29 @@ impl ExpertCache {
         let mut misses = Vec::new();
         for &e in &uniq {
             let k = base + e;
-            g.key_hits[k] = g.key_hits[k].saturating_add(1);
+            let inc_hits = if el_on { hit_cnt[e] } else { 1 };
+            g.key_hits[k] = g.key_hits[k].saturating_add(inc_hits);
             let s = g.slot_of_key[k];
+            let prev_seen = g.last_seen[k];
+            let mut periodic_bonus = 0.0f32;
+            if s3fifo_on() && prev_seen > 0 && clock > prev_seen {
+                let dt = (clock - prev_seen) as f32;
+                let ema = if g.reuse_ema[k] == 0.0 { dt } else { 0.7 * g.reuse_ema[k] + 0.3 * dt };
+                g.reuse_ema[k] = ema;
+                if ema <= 600.0 { periodic_bonus = 0.5; }
+            }
+            g.last_seen[k] = clock;
             if s >= 0 {
                 let su = s as usize;
                 let age = clock.saturating_sub(g.slot_stamp[su]).min((DECAY_LUT_LEN - 1) as u64) as usize;
-                g.slot_score[su] = g.slot_score[su] * g.decay_lut[age] + 1.0;
+                let mut promo_bonus = 0.0f32;
+                if s3fifo_on() && g.slot_tier[su] == 0 {
+                    g.slot_tier[su] = 1;
+                    g.prob_count = g.prob_count.saturating_sub(1);
+                    promo_bonus = 1.5;
+                }
+                let boost = if el_on { 0.5 + 0.5 * (hit_cnt[e] as f32) + 4.0 * hit_e2[e] } else { 1.0 };
+                g.slot_score[su] = g.slot_score[su] * g.decay_lut[age] + boost + promo_bonus + periodic_bonus;
                 g.slot_stamp[su] = clock;
                 g.pin_stamp[su] = pin;
                 g.stats.cache_hits += 1;
@@ -1988,6 +2373,7 @@ impl ExpertCache {
         g.stats.prefetch_abandoned += abandoned as u64;
         g.stats.prefetch_dropped += dropped as u64;
         g.stats.demand_misses += misses.len() as u64;
+        Self::update_layer_stats_locked(&mut g, layer, uniq.len(), misses.len(), ready.len() + promoted, abandoned + dropped);
 
         let mut dirty = false;
         if !misses.is_empty() {
@@ -2001,10 +2387,11 @@ impl ExpertCache {
                 let mut copies = Vec::with_capacity(ready.len());
                 let mut bufs = Vec::with_capacity(ready.len());
                 for (k, buf_id) in ready.drain(..) {
-                    let slot = Self::alloc_or_evict_slot(g, self.main_slots, ne);
+                    let hc = hit_cnt[k - base];
+                    let (slot, init_s) = Self::alloc_slot_s3(g, k, hc, false, self.main_slots, self.slots, ne);
                     g.slot_of_key[k] = slot as i32;
                     g.key_of_slot[slot] = k as i32;
-                    g.slot_score[slot] = 1.0;
+                    g.slot_score[slot] = init_s;
                     g.slot_stamp[slot] = clock;
                     g.pin_stamp[slot] = pin;
                     g.slot_shadow[layer][k - base] = slot as i32;
@@ -2088,7 +2475,7 @@ impl ExpertCache {
                 }
             }
         }
-        if !pkeys.is_empty() {
+        if !pkeys.is_empty() && !(adapt_pf_on() && g.io.demand_busy()) {
             let n = g.io.enqueue_prefetch(&pkeys, false);
             g.stats.prefetch_issued += n as u64;
         }
@@ -2096,7 +2483,7 @@ impl ExpertCache {
         g.stats.io_wait_us += t0.elapsed().as_micros() as u64;
         if g.stats.calls % 16000 == 0 {
             self.save_hot_hits_locked(&g.key_hits);
-            g.coact.save();
+            if hot_save_on() { g.coact.save(); }
         }
         if log_on() && g.stats.calls % 4000 == 0 {
             let s = &g.stats;
@@ -2117,7 +2504,7 @@ impl ExpertCache {
     /// Falls back to `(None, Some(slot_all))` when split is disabled or hot/cold counts are too small.
     pub fn begin_layer_split(&self, layer: usize, active_experts: &[i64]) -> (Option<(&Tensor, SplitPrefill)>, Option<&Tensor>) {
         if !split_prefill_on() {
-            return (None, Some(self.ensure_layer(layer, active_experts, None, None)));
+            return (None, Some(self.ensure_layer(layer, active_experts, None, None, None)));
         }
         let t0 = Instant::now();
         let ne = self.meta.n_experts;
@@ -2182,10 +2569,10 @@ impl ExpertCache {
             let mut copies = Vec::with_capacity(ready.len());
             let mut bufs = Vec::with_capacity(ready.len());
             for (k, buf_id) in ready.drain(..) {
-                let slot = Self::alloc_or_evict_probation(&mut g, self.main_slots, self.slots, ne);
+                let (slot, init_s) = Self::alloc_slot_s3(&mut g, k, 1, true, self.main_slots, self.slots, ne);
                 g.slot_of_key[k] = slot as i32;
                 g.key_of_slot[slot] = k as i32;
-                g.slot_score[slot] = 1.0;
+                g.slot_score[slot] = init_s;
                 g.slot_stamp[slot] = clock;
                 g.pin_stamp[slot] = pin;
                 g.slot_shadow[layer][k - base] = slot as i32;
@@ -2226,10 +2613,10 @@ impl ExpertCache {
                         let mut copies = Vec::with_capacity(ready.len());
                         let mut bufs = Vec::with_capacity(ready.len());
                         for (k, buf_id) in ready.drain(..) {
-                            let slot = Self::alloc_or_evict_probation(&mut g, self.main_slots, self.slots, ne);
+                            let (slot, init_s) = Self::alloc_slot_s3(&mut g, k, 1, true, self.main_slots, self.slots, ne);
                             g.slot_of_key[k] = slot as i32;
                             g.key_of_slot[slot] = k as i32;
-                            g.slot_score[slot] = 1.0;
+                            g.slot_score[slot] = init_s;
                             g.slot_stamp[slot] = clock;
                             g.pin_stamp[slot] = pin;
                             g.slot_shadow[layer][k - base] = slot as i32;
@@ -2294,10 +2681,10 @@ impl ExpertCache {
             let mut copies = Vec::with_capacity(ready.len());
             let mut bufs = Vec::with_capacity(ready.len());
             for (k, buf_id) in ready.drain(..) {
-                let slot = Self::alloc_or_evict_probation(g, self.main_slots, self.slots, ne);
+                let (slot, init_s) = Self::alloc_slot_s3(g, k, 1, true, self.main_slots, self.slots, ne);
                 g.slot_of_key[k] = slot as i32;
                 g.key_of_slot[slot] = k as i32;
-                g.slot_score[slot] = 1.0;
+                g.slot_score[slot] = init_s;
                 g.slot_stamp[slot] = sp.clock;
                 g.pin_stamp[slot] = sp.pin;
                 let e = k - base;
@@ -2343,7 +2730,7 @@ impl ExpertCache {
         g.stats.io_wait_us += sp.t0.elapsed().as_micros() as u64;
         if g.stats.calls % 16000 == 0 {
             self.save_hot_hits_locked(&g.key_hits);
-            g.coact.save();
+            if hot_save_on() { g.coact.save(); }
         }
         if log_on() && g.stats.calls % 4000 == 0 {
             let s = &g.stats;
@@ -2369,28 +2756,40 @@ impl ExpertCache {
         &self,
         layer: usize,
         active_experts: &[i64],
+        active_wts: Option<&[f32]>,
         rows: i64,
         next_pred: Option<(usize, &[i64], Option<&[f32]>, i64)>,
         next2_pred: Option<(usize, &[i64], Option<&[f32]>, i64)>,
     ) -> Option<(&Tensor, SplitVerify)> {
-        if !split_verify_on() || rows < 4 {
-            let _ = self.ensure_layer(layer, active_experts, next_pred, next2_pred);
+        if !split_verify_on() || rows < split_min_rows() {
+            let _ = self.ensure_layer(layer, active_experts, active_wts, next_pred, next2_pred);
             return None;
         }
         let t0 = Instant::now();
         let ne = self.meta.n_experts;
         let base = layer * ne;
-        let mut seen = [false; 384];
+        let mut hit_cnt = [0u32; 384];
+        let mut hit_e2 = [0.0f32; 384];
         let mut uniq = Vec::with_capacity(active_experts.len().min(ne));
-        for &e in active_experts {
+        for (idx_i, &e) in active_experts.iter().enumerate() {
+            if e < 0 { continue; }
             let eu = e as usize;
-            if eu < ne && !seen[eu] {
-                seen[eu] = true;
-                uniq.push(eu);
+            if eu < ne {
+                if hit_cnt[eu] == 0 {
+                    uniq.push(eu);
+                }
+                hit_cnt[eu] += 1;
+                if let Some(ws) = active_wts {
+                    if idx_i < ws.len() {
+                        let w = ws[idx_i];
+                        hit_e2[eu] += w * w;
+                    }
+                }
             }
         }
         uniq.sort_unstable();
 
+        let el_on = energy_lfu_on();
         let mut g = self.inner.lock().unwrap();
         g.coact.observe(layer, &uniq);
         g.clock += 1;
@@ -2404,12 +2803,29 @@ impl ExpertCache {
         let mut misses = Vec::new();
         for &e in &uniq {
             let k = base + e;
-            g.key_hits[k] = g.key_hits[k].saturating_add(1);
+            let inc_hits = if el_on { hit_cnt[e] } else { 1 };
+            g.key_hits[k] = g.key_hits[k].saturating_add(inc_hits);
             let s = g.slot_of_key[k];
+            let prev_seen = g.last_seen[k];
+            let mut periodic_bonus = 0.0f32;
+            if s3fifo_on() && prev_seen > 0 && clock > prev_seen {
+                let dt = (clock - prev_seen) as f32;
+                let ema = if g.reuse_ema[k] == 0.0 { dt } else { 0.7 * g.reuse_ema[k] + 0.3 * dt };
+                g.reuse_ema[k] = ema;
+                if ema <= 600.0 { periodic_bonus = 0.5; }
+            }
+            g.last_seen[k] = clock;
             if s >= 0 {
                 let su = s as usize;
                 let age = clock.saturating_sub(g.slot_stamp[su]).min((DECAY_LUT_LEN - 1) as u64) as usize;
-                g.slot_score[su] = g.slot_score[su] * g.decay_lut[age] + 1.0;
+                let mut promo_bonus = 0.0f32;
+                if s3fifo_on() && g.slot_tier[su] == 0 {
+                    g.slot_tier[su] = 1;
+                    g.prob_count = g.prob_count.saturating_sub(1);
+                    promo_bonus = 1.5;
+                }
+                let boost = if el_on { 0.5 + 0.5 * (hit_cnt[e] as f32) + 4.0 * hit_e2[e] } else { 1.0 };
+                g.slot_score[su] = g.slot_score[su] * g.decay_lut[age] + boost + promo_bonus + periodic_bonus;
                 g.slot_stamp[su] = clock;
                 g.pin_stamp[su] = pin;
                 g.stats.cache_hits += 1;
@@ -2427,6 +2843,7 @@ impl ExpertCache {
         g.stats.prefetch_abandoned += abandoned as u64;
         g.stats.prefetch_dropped += dropped as u64;
         g.stats.demand_misses += misses.len() as u64;
+        Self::update_layer_stats_locked(&mut g, layer, uniq.len(), misses.len(), ready.len() + promoted, abandoned + dropped);
 
         let mut remaining: Vec<usize> = misses.iter().copied().filter(|k| !ready.iter().any(|(rk, _)| rk == k)).collect();
         remaining.sort_by_key(|&k| if g.io.is_in_flight(k) { 0u8 } else { 1u8 });
@@ -2437,10 +2854,11 @@ impl ExpertCache {
             let mut copies = Vec::with_capacity(ready.len());
             let mut bufs = Vec::with_capacity(ready.len());
             for (k, buf_id) in ready.drain(..) {
-                let slot = Self::alloc_or_evict_slot(&mut g, self.main_slots, ne);
+                let hc = hit_cnt[k - base];
+                let (slot, init_s) = Self::alloc_slot_s3(&mut g, k, hc, false, self.main_slots, self.slots, ne);
                 g.slot_of_key[k] = slot as i32;
                 g.key_of_slot[slot] = k as i32;
-                g.slot_score[slot] = 1.0;
+                g.slot_score[slot] = init_s;
                 g.slot_stamp[slot] = clock;
                 g.pin_stamp[slot] = pin;
                 g.slot_shadow[layer][k - base] = slot as i32;
@@ -2456,7 +2874,7 @@ impl ExpertCache {
         }
 
         // Fast path: 0-1 cold misses -> finish synchronously so caller runs zero-overhead captured graph s3b!
-        if hot_count < 8 || remaining.len() < 2 {
+        if hot_count < split_min_hot() || remaining.len() < split_min_miss() {
             if !remaining.is_empty() {
                 g.io.fetch_demand_batch(&remaining, &mut ready);
                 if !ready.is_empty() {
@@ -2464,10 +2882,11 @@ impl ExpertCache {
                     let mut copies = Vec::with_capacity(ready.len());
                     let mut bufs = Vec::with_capacity(ready.len());
                     for (k, buf_id) in ready.drain(..) {
-                        let slot = Self::alloc_or_evict_slot(&mut g, self.main_slots, ne);
+                        let hc = hit_cnt[k - base];
+                        let (slot, init_s) = Self::alloc_slot_s3(&mut g, k, hc, false, self.main_slots, self.slots, ne);
                         g.slot_of_key[k] = slot as i32;
                         g.key_of_slot[slot] = k as i32;
-                        g.slot_score[slot] = 1.0;
+                        g.slot_score[slot] = init_s;
                         g.slot_stamp[slot] = clock;
                         g.pin_stamp[slot] = pin;
                         g.slot_shadow[layer][k - base] = slot as i32;
@@ -2505,14 +2924,14 @@ impl ExpertCache {
                     }
                 }
             }
-            if !pkeys.is_empty() {
+            if !pkeys.is_empty() && !(adapt_pf_on() && g.io.demand_busy()) {
                 let n = g.io.enqueue_prefetch(&pkeys, false);
                 g.stats.prefetch_issued += n as u64;
             }
             g.stats.io_wait_us += t0.elapsed().as_micros() as u64;
             if g.stats.calls % 16000 == 0 {
                 self.save_hot_hits_locked(&g.key_hits);
-                g.coact.save();
+                if hot_save_on() { g.coact.save(); }
             }
             if log_on() && g.stats.calls % 4000 == 0 {
                 let s = &g.stats;
@@ -2536,7 +2955,7 @@ impl ExpertCache {
         let cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
         Some((
             &self.slot_devs_aux[0],
-            SplitVerify { layer, uniq, remaining, cur_pending, ready, clock, pin, t0 },
+            SplitVerify { layer, uniq, hit_cnt, remaining, cur_pending, ready, clock, pin, t0 },
         ))
     }
 
@@ -2559,13 +2978,13 @@ impl ExpertCache {
             let mut copies = Vec::with_capacity(ready.len());
             let mut bufs = Vec::with_capacity(ready.len());
             for (k, buf_id) in ready.drain(..) {
-                let slot = Self::alloc_or_evict_slot(g, self.main_slots, ne);
+                let e = k - base;
+                let (slot, init_s) = Self::alloc_slot_s3(g, k, sv.hit_cnt[e], false, self.main_slots, self.slots, ne);
                 g.slot_of_key[k] = slot as i32;
                 g.key_of_slot[slot] = k as i32;
-                g.slot_score[slot] = 1.0;
+                g.slot_score[slot] = init_s;
                 g.slot_stamp[slot] = sv.clock;
                 g.pin_stamp[slot] = sv.pin;
-                let e = k - base;
                 g.slot_shadow[layer][e] = slot as i32;
                 cold_slots[e] = slot as i32;
                 copies.push((buf_id, slot as i32));
@@ -2626,14 +3045,14 @@ impl ExpertCache {
                 }
             }
         }
-        if !pkeys.is_empty() {
+        if !pkeys.is_empty() && !(adapt_pf_on() && g.io.demand_busy()) {
             let n = g.io.enqueue_prefetch(&pkeys, false);
             g.stats.prefetch_issued += n as u64;
         }
         g.stats.io_wait_us += sv.t0.elapsed().as_micros() as u64;
         if g.stats.calls % 16000 == 0 {
             self.save_hot_hits_locked(&g.key_hits);
-            g.coact.save();
+            if hot_save_on() { g.coact.save(); }
         }
         if log_on() && g.stats.calls % 4000 == 0 {
             let s = &g.stats;
@@ -2674,6 +3093,7 @@ pub struct SplitPrefill {
 pub struct SplitVerify {
     layer: usize,
     uniq: Vec<usize>,
+    hit_cnt: [u32; 384],
     remaining: Vec<usize>,
     cur_pending: Vec<usize>,
     ready: Vec<(usize, usize)>,
@@ -2687,7 +3107,7 @@ impl Drop for ExpertCache {
         if let Ok(g) = self.inner.lock() {
             if g.stats.calls > 0 {
                 self.save_hot_hits_locked(&g.key_hits);
-                g.coact.save();
+                if hot_save_on() { g.coact.save(); }
             }
         }
     }

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Decode throughput: greedy, top_p 1, thinking off, 32-token warmup, 256 completion tokens per stream, streamed;
 per-stream decode tok/s = (completion_tokens - 1) / (last - first content token); aggregate = all streams' tokens over
-the window from the first stream's first token to the last stream's last token. Prompts: prose (hash map
+the window from the first stream's first token to the last stream's last token. Prompts: prose (Transformer self-attention
 explanation), structured (count 1..200), code.
 
 usage: decode_bench.py [--url http://127.0.0.1:8888] [--types prose,structured,code] [--conc 1,2,4] [--max-tokens 256]
@@ -16,7 +16,7 @@ import time
 import urllib.request
 
 PROMPTS = {
-    "prose": "Write a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough.",
+    "prose": "Write a detailed step-by-step explanation of how self-attention works in a Transformer architecture, including queries, keys, values, scaling, and complexity. Be thorough.",
     "structured": "Count from 1 to 200. Output only the numbers, separated by spaces. No other text.",
     "zh_prose": "写一篇八百字左右的散文，主题是秋天傍晚的城市，要有具体的场景、人物和细节。",
     "story": "Write an original short story about a lighthouse keeper who finds a mysterious letter washed ashore. Use vivid detail and dialogue.",

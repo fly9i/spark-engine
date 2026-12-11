@@ -13,30 +13,49 @@ export GLM53_TP_RANK=$rank GLM53_TP_WORLD=$world GLM53_MASTER_ADDR=$master GLM53
 # TP3 keeps all routed experts RAM-resident unless DS41_EXPERT_CACHE=1 is explicitly set in spark.env.
 if [[ $world == 2 ]]; then
   shards=${DS41_SHARDS_TP2:-${DS41_SHARDS:?}}
+  # First-deploy hot-list seeding: copy read-only 60 KiB seed if local hot_experts.bin is missing
+  seed_hot=${DS41_HOT_SEED:-$here/seed/hot_experts_1017.bin}
+  if [[ -f "$seed_hot" && ! -f "$shards/rank$rank/hot_experts.bin" ]]; then
+    cp "$seed_hot" "$shards/rank$rank/hot_experts.bin" 2>/dev/null || true
+  fi
+  # TP2 optimal defaults (see engine-rs/serve/ds41-tp2.env.example):
+  # lossless S2 expert cache + S3-FIFO/AdapMoE/ExpertFlow/Early-L0/Split-Verify + BF16 AR + direct MXFP8 wo_a
   export DS41_EXPERT_CACHE=${DS41_EXPERT_CACHE:-1} \
     DS41_EXPERT_CACHE_S2=${DS41_EXPERT_CACHE_S2:-1} \
     DS41_EXPERT_IO_URING=${DS41_EXPERT_IO_URING:-0} \
     DS41_EXPERT_COACT=${DS41_EXPERT_COACT:-0} \
     DS41_EXPERT_PREFETCH=${DS41_EXPERT_PREFETCH:-1} \
     DS41_EXPERT_PREFETCH_K1=${DS41_EXPERT_PREFETCH_K1:-3} \
-    DS41_EXPERT_PREFETCH_KV=${DS41_EXPERT_PREFETCH_KV:-8} \
+    DS41_EXPERT_PREFETCH_KV=${DS41_EXPERT_PREFETCH_KV:-4} \
     DS41_EXPERT_PREFETCH_S1=${DS41_EXPERT_PREFETCH_S1:-1} \
     DS41_EXPERT_PREFETCH_S2=${DS41_EXPERT_PREFETCH_S2:-0} \
     DS41_EXPERT_PREFETCH_L2=${DS41_EXPERT_PREFETCH_L2:-0} \
     DS41_EXPERT_PREFETCH_L2_IDLE=${DS41_EXPERT_PREFETCH_L2_IDLE:-0} \
     DS41_EXPERT_PREFETCH_L0=${DS41_EXPERT_PREFETCH_L0:-1} \
     DS41_EXPERT_SCAN_RESIST=${DS41_EXPERT_SCAN_RESIST:-1} \
-    DS41_EXPERT_PREFETCH_MIN_W=${DS41_EXPERT_PREFETCH_MIN_W:-0.06} \
+    DS41_EXPERT_PREFETCH_MIN_W=${DS41_EXPERT_PREFETCH_MIN_W:-0.12} \
+    DS41_EXPERT_PREFETCH_RANK_CAP=${DS41_EXPERT_PREFETCH_RANK_CAP:-4} \
     DS41_EXPERT_PIECE_KB=${DS41_EXPERT_PIECE_KB:-1024} \
     DS41_EXPERT_SPLIT_PREFILL=${DS41_EXPERT_SPLIT_PREFILL:-1} \
     DS41_EXPERT_SPLIT_VERIFY=${DS41_EXPERT_SPLIT_VERIFY:-1} \
     DS41_CACHE_MID_GRAPH=${DS41_CACHE_MID_GRAPH:-0} \
     DS41_EXPERT_IO_THREADS=${DS41_EXPERT_IO_THREADS:-16} \
     DS41_EXPERT_CACHE_HEADROOM_GB=${DS41_EXPERT_CACHE_HEADROOM_GB:-9.0} \
-    DS41_SPEC_COST=${DS41_SPEC_COST:-28.0,0.5,4.5} \
+    DS41_SPEC_COST=${DS41_SPEC_COST:-38.0,0.5,6.6} \
+    DS41_CHAIN2_MIN_P=${DS41_CHAIN2_MIN_P:-0.88} \
+    DS41_CHAIN2_MAX_D=${DS41_CHAIN2_MAX_D:-8} \
+    DS41_CHAIN2_CONF_BIAS=${DS41_CHAIN2_CONF_BIAS:-1.0,1.0,0.0} \
+    DS41_WOA_DIRECT_Q8=${DS41_WOA_DIRECT_Q8:-1} \
     DS41_KV_TOKENS=${DS41_KV_TOKENS:-1100000}
 else
   shards=${DS41_SHARDS:?}
+  # TP3 optimal defaults (see engine-rs/serve/ds41-tp3.env.example):
+  # 100% RAM-resident routed experts + 43/43 direct MXFP8 wo_a + calibrated TP3 spec cost
+  export DS41_SPEC_COST=${DS41_SPEC_COST:-25.0,0.5,3.5} \
+    DS41_CHAIN2_MIN_P=${DS41_CHAIN2_MIN_P:-0.88} \
+    DS41_CHAIN2_MAX_D=${DS41_CHAIN2_MAX_D:-8} \
+    DS41_CHAIN2_CONF_BIAS=${DS41_CHAIN2_CONF_BIAS:-1.0,1.0,0.0} \
+    DS41_WOA_DIRECT_Q8=${DS41_WOA_DIRECT_Q8:-1}
 fi
 # transport: every collective goes over the engine's N-way RDMA (subnet-paired links); no NCCL group (GLM53_TP_NCCL=0:
 # the ranks meet at rank 0's TCP store over the direct links). GLM53_TP_NCCL=1 (debugging) needs SPARK_TP3_IFNAME.

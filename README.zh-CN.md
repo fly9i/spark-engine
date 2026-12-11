@@ -11,7 +11,7 @@ MoE 模型，带投机解码、支持 1M token 上下文：
 - **DeepSeek-V4.1-Flash**（官方 MXFP4/FP8 检查点，`-1017`）：**两台或三台 DGX Spark**（TP3 全内存常驻，或 TP2 无损
   2-bit `S2` 冷专家 NVMe 缓存 + 1M 内存 KV），DSpark 投机解码、Engram 表从 NVMe 流式读取、图片输入；
 - **Qwen3.8-Flash-Next**（EXL3 4-bit）：**单台 DGX Spark**，原生 MTP 草稿、图片/视频输入、完整混合架构；
-- **Qwen4-35B-A3B**(官方 FP8 检查点,或 6 bit / 4 bit EXL3 配方 `E6AH-X6` / `E4AH-X6`):**单台 DGX Spark**,MTP 草稿、图片/视频输入、官方提示编码([docs/qwen4.zh-CN.md](docs/qwen4.zh-CN.md))。
+- **Qwen4-35B-A3B**（**推荐权重：`E6AH-X6` 6-bit 主干 / 6-bit 路由专家版本**，直接从原始 FP16/BF16 量化而来，损失较官方 FP8 更小、速度更快、显存更省；同时支持官方 FP8 与 `E4AH-X6`）：**单台 DGX Spark**，原生 MTP 草稿、支持 **NVMe Engram/PLE 流式读取（`QWEN4_PLE_NVME=1`）** 与 **NVMe 前缀缓存（`QWEN_PCACHE=1`）**、图片/视频输入与官方提示编码（[docs/qwen4.zh-CN.md](docs/qwen4.zh-CN.md)）。
 
 所有影响性能的部分都是本项目自研代码——EXL3 的 GEMM/MoE 内核、GDN/KDA 线性注意力与稀疏注意力内核、投机解码状态机、
 RDMA all-reduce、FP8 KV、NVMe 前缀缓存、服务前端。只链接 PyTorch 的 libtorch（张量胶水、cuBLAS、NCCL）和 EXL3 反量化
@@ -30,20 +30,38 @@ DeepSeek 预填 2026-10-30，Qwen 预填 2026-10-29，启动 2026-10-28。更多
 | --- | --- | --- | --- |
 | 硬件 | 2× DGX Spark（TP2，RoCE）；也支持 3× | 3× DGX Spark（TP3，RoCE 全互连）；也支持 2×（TP2） | 1× DGX Spark |
 | 架构 | 45 层：KDA 线性注意力 + MLA/DSA 稀疏注意力，288 专家 MoE | 40 层（20 编码器 + 20 解码器）：带分层 indexer 的压缩稀疏注意力，384 专家 top-6 MoE，Engram n-gram 表，mHC | 48 层：门控 DeltaNet + QSA 稀疏注意力，512 专家 top-10 MoE，逐层 n-gram |
-| **解码 — prose，贪心、关思考**（1/2/3/4 路） | 52.9 / 66.5 / 73.3 / 82.9 tok/s | **78.1 / 101.5 / 120.2 / 135.2 tok/s**（`v0.3.23` TP3；400 tok **79.4**） | 68.4 / 98.0 / 122.4 / 139.2 tok/s |
-| **解码 — structured，贪心、关思考**（1/2/3/4 路） | 92.5 / 119.1 / 158.0 / 168.0 tok/s | **144.9 / 199.9 / 209.7 / 245.0 tok/s**（`v0.3.23` TP3） | 157.8 / 230.7 / 280.1 / 310.3 tok/s |
+| **解码 — prose，贪心、关思考**（1/2/3/4 路） | 52.9 / 66.5 / 73.3 / 82.9 tok/s | **最高 82.1（72–82.1）/ 109.3–119.9 / 120.2 / 138.4–138.9 tok/s**（`v0.3.26` TP3；[测速条件](docs/benchmarks.zh-CN.md#v0326-测速条件与实测结果)） | 68.4 / 98.0 / 122.4 / 139.2 tok/s |
+| **解码 — structured，贪心、关思考**（1/2/3/4 路） | 92.5 / 119.1 / 158.0 / 168.0 tok/s | **143.9–144.9 / 196.8–199.9 / 209.7 / 240.3–245.0 tok/s**（`v0.3.26` TP3） | 157.8 / 230.7 / 280.1 / 310.3 tok/s |
 | **解码 — prose，T 1、开思考**（1/2/3/4 路） | 未测 | 57.2 / 82.2 / 95.0 / 105.5 tok/s | 51.2 / 74.3 / 90.9 / 103.8 tok/s |
 | **解码 — structured，T 1、开思考**（1/2/3/4 路） | 未测 | 109.2 / 153.3 / 153.5 / 180.9 tok/s | 122.7 / 78.1 / 100.9 / 108.0 tok/s |
-| **prefill** | ~1,560 tok/s（10K–55K 提示） | **v0.3.23**：TP3 离线 **7,435 tok/s** / 线上 **7,157 tok/s**（32K），131K 离线 **7,199** / 线上 **6,692 tok/s**；TP2 32K 离线 **4,615** / 线上 **4,370 tok/s**；支持 1M 上下文 | ~2,000 tok/s（13K–77K 提示） |
+| **prefill** | ~1,560 tok/s（10K–55K 提示） | **v0.3.26**：TP3 离线 **7,435 tok/s** / 线上 **7,157 tok/s**（32K），131K 离线 **7,199** / 线上 **6,692 tok/s**；TP2 32K 离线 **4,615** / 线上 **4,370 tok/s**；支持 1M 上下文 | ~2,000 tok/s（13K–77K 提示） |
 | **TTFT**（短提示） | ~370 ms | **~167 ms**（`v0.3.23` TP3）；7K 提示从 NVMe 前缀缓存恢复时 185 ms | ~140 ms |
 | **启动**（加载→可服务） | ~33 s | ~16 s（冷启动，分片直接从 NVMe 读） | ~19 s（冷启动） |
 | 投机解码 | DFlash2 草稿器，树/链验证 | DSpark（检查点自带的草稿级），每序列草稿数由代价模型决定 | 原生 MTP + prompt-lookup |
 
 "prose" = 长篇解释（草稿接受率低）；"structured" = 从 1 数到 200（接受率高）。因为有投机，解码速度和文本相关。
 
-### Qwen4-35B-A3B：v0.3.17–v0.3.19（2026-12-08 同步官方 1207 新版 MTP 实测）
+### DeepSeek-V4.1-Flash TP2/TP3 无损深度优化：v0.3.26（2026-12-11）
 
-v0.3.17+ 支持单台 DGX Spark 运行 **Qwen4-35B-A3B**：默认运行官方 FP8 检查点，也可用两个推荐量化配方——**`E6AH-X6`**（6 bit 主干 + 6 bit 路由专家）与 **`E4AH-X6`**（4 bit 主干 + 6 bit 路由专家），由官方检查点叠加 Hugging Face 覆盖文件拼装。Qwen 官方在 2026-12-07 更新了新版 MTP 权重（`Qwen/Qwen4-35B-A3B-FP8` rev `96ea0a85`，仅替换 31–33 号分片，主干权重不变）；现有 EXL3 覆盖包均跳过 MTP 层，更新官方 FP8 底包后即可自动吃上新版 MTP 提速，无需重算量化。同一二进制、一台 DGX Spark（完整表格、更新前基线、测量方法与代价见 [docs/qwen4.zh-CN.md](docs/qwen4.zh-CN.md)）：
+`v0.3.26` 为 **DeepSeek-V4.1-Flash** 的 **TP2（双机）与 TP3（三机）** 带来新一轮**数学无损**解码与专家缓存/预取优化（58/58 单元测试、TP3/TP2 `ds41-golden` `decode top1 = 100%` 且单/批一致性 `0.000e0`、`DS41_VERIFY_HEAD_CHECK=1` 零差异）：
+
+- **43/43 全层注意力直出 MXFP8 `wo_a`（`DS41_WOA_DIRECT_Q8=1`，TP3/TP2 默认开启）**：`sparse_attn_kernel` / `attn_fin_kernel` 与 `rope_act_quant_q8_kernel` 直接输出 MXFP8 `(oq, os)` 送入原生 SM121 `mma_mx` 分组 `wo_a`（`fp8_gemv_mx_grouped_f32`，`REG: 128, STACK: 0`），注意力输出写带宽减半、**零额外 `act_quant` kernel launch**，TP3 线上 `decode_bench` 胜出 **11/14** 场景（`prose c1/c2/c4 +4.1%/+6.7%/+3.1%`、`structured c1 +4.0%`、`code c1/c2/c4 +2.4–2.7%`、`zh_prose +9.8%`）。
+- **TP2 六项无损 MoE 专家缓存与预取升级**：零拷贝逻辑 **S3-FIFO** 分层（probation=192 + Ghost 队列 + SpecMD 复用间隔 EMA）、**AdapMoE + FATE** 浅层淘汰保护、**ExpertFlow** 逐层在线预取精准度 EMA 与 NVMe 队列反压、**MoE-SpeQ** MTP 草稿前提前 Layer-0 Token 预取、能量+重数 LFU 与行衰减预取排序、精细化预取门控（`KV=4, MIN_W=0.12, RANK_CAP=4, COACT=0`，无效 NVMe 预取大降 **−47%**），并打通全缓存路径 BF16 RDMA All-Reduce（`DS41_MOE_AR_B16=1`）。
+- **首次部署热清单种子与 TP2/TP3 独立配置**：随仓提供 60 KiB 只读预热种子（`engine-rs/serve/seed/hot_experts_1017.bin`），TP2 首次启动缺省自动拷入本地（开箱即达 ~96% 命中率），`ds41-golden` 自动禁止覆写热清单防污染（`DS41_EXPERT_HOT_SAVE=0`）；引入逐偏移 `DS41_CHAIN2_CONF_BIAS=1.0,1.0,0.0` 与采样温度校准 `DS41_SPEC_CALIB=0.90,0.05`；提供独立的 `engine-rs/serve/ds41-tp3.env.example` 与 `ds41-tp2.env.example`。
+
+| DeepSeek-V4.1-Flash（**v0.3.26**，热态，`GLOBAL_LOOKUP=0`，贪心、关思考） | TP3（3× DGX Spark） | TP2（2× DGX Spark，S2 NVMe 缓存 + 1M KV） |
+| --- | ---: | ---: |
+| 线上 HTTP 解码 `prose c1`（测速条件见 [docs/benchmarks.zh-CN.md](docs/benchmarks.zh-CN.md#v0326-测速条件与实测结果)） | **最高 82.1（72–82.1）tok/s** | **45.6–50.7 tok/s**（较 v0.3.23 +8%～+21%） |
+| 线上 HTTP 解码 `prose c2 / c4` | **109.3–119.9 / 138.4–138.9 tok/s** | **67.4–69.1 tok/s**（`c2`） |
+| 线上 HTTP 解码 `structured c1 / c2 / c4` | **143.9–144.9 / 196.8–199.9 / 240.3–245.0 tok/s** | **90.2–91.8 / 135.7–137.6 tok/s**（`c1 / c2`） |
+| 线上 HTTP 解码 `code c1 / c2 / c4` | **114.0–116.0 / 144.4–148.5 / 179.4 tok/s** | **66.8–69.6 / 88.2–96.7 tok/s**（`c1 / c2`） |
+| 预填（`32K` 线上 / 离线；TP3 `131K`） | **7,157 / 7,435 tok/s**（32K）· **6,692 / 7,199**（131K） | **4,370 / 4,615 tok/s**（32K） |
+
+### Qwen4-35B-A3B：v0.3.17–v0.3.26（同步官方 1207 新版 MTP 与 v0.3.24 优化）
+
+> **Qwen4-35B-A3B 推荐权重**：强烈推荐使用 **`E6AH-X6`（6-bit 主干 / 6-bit 路由专家）**——由原始 **FP16/BF16** 权重直接量化而来（而非二次量化自 FP8）。相比官方 FP8，**量化损失更小**（对原始 BF16 留出集 KL：`0.0215–0.0249` vs FP8 `0.0262–0.0277`）、**解码与预填更快**（`prose c1/c4 96.9 / 193.1 tok/s`、`structured 138.5 / 257.4`、`code 126.5 / 225.5`、`4K/16K/64K` 线上预填 `3,389 / 3,211 / 3,139 tok/s`、离线 12K `3,839 tok/s`）、**省 ~10 GiB 显存**（`74.4 GiB`，开启 NVMe PLE 后仅 **`55.3 GiB`**），同时完整支持 **NVMe Engram/PLE 流式读取（`QWEN4_PLE_NVME=1`）** 与 **NVMe 前缀缓存（`QWEN_PCACHE=1`，19K 对话恢复 TTFT `7.5 s → 0.22 s`）**。
+
+单台 DGX Spark 运行 **Qwen4-35B-A3B** 支持官方 FP8 检查点，以及两个 EXL3 量化配方——**`E6AH-X6`**（**推荐**：6 bit 主干 + 6 bit 路由专家）与 **`E4AH-X6`**（4 bit 主干 + 6 bit 路由专家），由官方检查点叠加 Hugging Face 覆盖文件拼装。Qwen 官方在 2026-12-07 更新了新版 MTP 权重（`Qwen/Qwen4-35B-A3B-FP8` rev `96ea0a85`，仅替换 31–33 号分片，主干权重不变）；现有 EXL3 覆盖包均跳过 MTP 层，更新官方 FP8 底包后即可自动吃上新版 MTP 提速，无需重算量化。同一二进制、一台 DGX Spark（完整表格、更新前基线、测量方法与代价见 [docs/qwen4.zh-CN.md](docs/qwen4.zh-CN.md)）：
 
 | | 官方 FP8（默认） | `E6AH-X6` | `E4AH-X6` |
 | --- | ---: | ---: | ---: |

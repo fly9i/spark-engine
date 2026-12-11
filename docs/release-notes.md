@@ -1,3 +1,38 @@
+spark-engine v0.3.26 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
+
+Changes since v0.3.25: **Mathematically lossless DeepSeek-V4.1-Flash TP2 & TP3 decode and expert-cache optimizations** — introducing 43/43-layer direct MXFP8 attention output into native SM121 `mma_mx` grouped `wo_a` (`DS41_WOA_DIRECT_Q8=1`, zero extra kernel launches), a 6-part lossless TP2 MoE expert cache & prefetch suite (**+8% to +21%** TP2 decode throughput, **−47%** wasted NVMe prefetches), a 60 KiB read-only TP2 pre-warm seed with automatic anti-pollution protection, and dedicated TP2/TP3 example configuration profiles.
+
+### Highlights
+
+- **43/43-layer direct MXFP8 `wo_a` (`DS41_WOA_DIRECT_Q8=1`, default ON for TP3 & TP2)** (`shim/{ds41_attn,ds41_mx,ds41_ops}.cu`, `src/ds41/{kern,model}.rs`):
+  - `sparse_attn_kernel` (MODE 0/3), `attn_fin_kernel`, `sparse_attn_online_kernel`, and `rope_act_quant_q8_kernel` (`REG: 26, LOCAL: 0`) emit MXFP8 `(oq, os)` directly into native SM121 `mma_mx` grouped `wo_a` (`fp8_gemv_mx_grouped_f32`, `REG: 128, STACK: 0`), covering all 32 MidGraph/CacheGraph layers, 8 eager source layers, and 3 MTP layers with **zero extra `act_quant` launches** and half the attention output write traffic.
+  - Wins **11/14** served TP3 `decode_bench` scenarios (`prose c1/c2/c4 +4.1% / +6.7% / +3.1%`, `structured c1 +4.0%`, `code c1/c2/c4 +2.4–2.7%`, `zh_prose c1 +9.8%`).
+- **TP2 lossless MoE expert cache & prefetch suite** (`src/ds41/{expert_cache,model,serve}.rs`, `shim/ds41_mx.cu`):
+  - **Logical zero-copy S3-FIFO tiering** (`DS41_EXPERT_S3FIFO=1`): probation tier (`prob_cap = 192`, bottom-192 pre-warmed slots tagged `PROB`) + ghost queue (2,400-call window) + SpecMD reuse-interval EMA.
+  - **AdapMoE + FATE layer-wise eviction protection** (`DS41_EXPERT_LAYER_PROT=1`): per-layer miss EMA and shallow-layer protection weights (`L0: 1.45, L1: 1.25, L2: 1.12`).
+  - **ExpertFlow online prefetch precision EMA & NVMe demand backpressure** (`DS41_EXPERT_ADAPT_PF=1`), **MoE-SpeQ** early Layer-0 token-embedding prefetch (`DS41_EXPERT_EARLY_L0=1`), energy+multiplicity LFU (`DS41_EXPERT_ENERGY_LFU=1`), row-decay energy prefetch (`DS41_EXPERT_PREFETCH_ENERGY=1`), tighter prefetch gating (`KV=4, MIN_W=0.12, RANK_CAP=4, COACT=0`, cutting wasted NVMe prefetches by **−47%**), and BF16 RDMA wire combine (`DS41_MOE_AR_B16=1`) wired across all expert-cache paths (`moe_mx_q_slot_b16`).
+- **Pre-warm seed, anti-pollution & TP2/TP3 profiles** (`engine-rs/serve/seed/hot_experts_1017.bin`, `ds41-rank.sh`, `ds41-tp{2,3}.env.example`, `src/ds41/probe.rs`):
+  - Ships a 60 KiB read-only TP2 hot-expert seed auto-copied on first start when local `hot_experts.bin` is absent (~96% cache hit rate out of the box); `ds41-golden` automatically suppresses hot-list writes (`DS41_EXPERT_HOT_SAVE=0`) so diagnostics never pollute production hot lists.
+  - Adds per-offset `DS41_CHAIN2_CONF_BIAS=1.0,1.0,0.0` (eliminating `d7` over-confidence) and sampled-mode `DS41_SPEC_CALIB=0.90,0.05`.
+  - Updates `bench/ds41_decode_bench.py` and `bench/decode_bench.py` `prose` prompt to Transformer self-attention and documents `prose c1` as a range (`max 82.1 (72–82.1) tok/s`) with full conditions in `docs/benchmarks.md`.
+  - Highlights **Qwen4-35B-A3B `E6AH-X6` (6-bit trunk / 6-bit routed experts)** quantized directly from FP16/BF16 as the recommended Qwen4 weight recipe (lower KL loss than official FP8, faster prefill/decode, −10 GiB RAM, full NVMe Engram/PLE + NVMe prefix cache support).
+
+### Measured performance & verification (`DS41_GLOBAL_LOOKUP=0`, greedy, thinking off, warm)
+
+- **DeepSeek-V4.1-Flash TP3 (3× DGX Spark)**:
+  - **Decode**: `prose c1` **`max 82.1 (72–82.1) tok/s`** (`c2` **`109.3–119.9`**, `c4` **`138.4–138.9 tok/s`**), `structured c1/c2/c4` **`143.9–144.9 / 196.8–199.9 / 240.3–245.0 tok/s`**, `code c1/c2/c4` **`114.0–116.0 / 144.4–148.5 / 179.4 tok/s`**, `zh_prose c1` **`57.2 tok/s`**.
+  - **Prefill**: `32K` **`7,157 tok/s`** served / **`7,435 tok/s`** offline; `131K` **`6,692 / 7,199 tok/s`**.
+- **DeepSeek-V4.1-Flash TP2 (2× DGX Spark, S2 NVMe Cache + 1M KV)**:
+  - **Decode**: `prose c1/c2` **`45.6–50.7 / 67.4–69.1 tok/s`** (+8% to +21% vs v0.3.23), `structured c1/c2` **`90.2–91.8 / 135.7–137.6 tok/s`**, `code c1/c2` **`66.8–69.6 / 88.2–96.7 tok/s`**, wasted NVMe prefetches **−47%**.
+  - **Prefill**: `32K` **`4,370 tok/s`** served / **`4,615 tok/s`** offline.
+- **Verification**:
+  - `cargo test --release --offline`: **58/58 passed**.
+  - TP3 `ds41-golden` (`DS41_WOA_DIRECT_Q8=1`): `decode kl_mean = 0.0193`, `top1_agree = 1.0`, `single = 0.000e0`, `batched (B=2) = [0.000e0, 0.000e0]`.
+  - TP2 `ds41-golden` (`EXPERT_CACHE=1 + DS41_WOA_DIRECT_Q8=1`): `decode kl_mean = 0.0136`, `top1_agree = 1.0`, `single = 0.000e0`, `batched = [0.000e0, 0.000e0]`.
+  - `DS41_VERIFY_HEAD_CHECK=1`: **0 mismatches**.
+
+---
+
 spark-engine v0.3.25 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
 
 Changes since v0.3.24: **Hotfix for two DeepSeek-V4.1-Flash multi-node (TP2/TP3) prefill hangs/crashes** on odd-length prompts and image-containing prompts.

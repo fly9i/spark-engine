@@ -745,6 +745,34 @@ __global__ void rope_act_quant_kernel(const __nv_bfloat16* __restrict__ x, const
   const __nv_fp8_e4m3 f8(q);
   out[e] = __float2bfloat16(float(f8) * sc);
 }
+__global__ void rope_act_quant_q8_kernel(const __nv_bfloat16* __restrict__ x, const int64_t* __restrict__ pos, const float* __restrict__ freqs,
+                                         uint8_t* __restrict__ oq, uint8_t* __restrict__ os, long long blocks, int H, int d, int rd, int inverse) {
+  pdl_entry();
+  const long long b = (long long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (b >= blocks) return;
+  const long long e = b * 32 + lane;
+  const int c = (int)(e % d), plain = d - rd;
+  float v;
+  if (c < plain) v = __bfloat162float(x[e]);
+  else {
+    const int j = (c - plain) / 2, odd = (c - plain) & 1;
+    const long long o = e - odd;
+    const float p = (float)pos[e / ((long long)H * d)];
+    const float ang = __fmul_rn(p, freqs[j]);
+    const float cs = cosf(ang), sn = inverse ? -sinf(ang) : sinf(ang);
+    const float re = __bfloat162float(x[o]), im = __bfloat162float(x[o + 1]);
+    v = __bfloat162float(odd ? __float2bfloat16(__fadd_rn(__fmul_rn(re, sn), __fmul_rn(im, cs))) : __float2bfloat16(__fsub_rn(__fmul_rn(re, cs), __fmul_rn(im, sn))));
+  }
+  float a = fabsf(v);
+  for (int k = 16; k; k >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, k));
+  a = fmaxf(a, 1e-4f);
+  const unsigned bits = __float_as_uint(a * (1.0f / 448.0f));
+  const unsigned eb = (unsigned)((int)((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0));
+  const float sc = __uint_as_float(eb << 23);
+  oq[e] = __nv_fp8_e4m3(fminf(fmaxf(v / sc, -448.f), 448.f)).__x;
+  if (lane == 0) os[b] = (uint8_t)eb;
+}
 // MoE routing (model.py Gate, sqrtsoftplus): s = sqrt(softplus(logit)) (softplus threshold 20 like torch), experts =
 // top-k of s + bias (descending; lower index first on ties), weights = s[experts] / (sum + 1e-20) (k > 1) * scale.
 // One warp per row, E <= 384 (12 per lane), k <= 8.
@@ -1237,6 +1265,13 @@ int ds41_rope_act_quant(const void* x, const int64_t* pos, const float* freqs, v
   if (rd % 2 || rd > d || (d - rd) % 8 || d % 32) return 1;
   const long long blocks = (long long)rows * H * d / 32;
   pdl_launch(rope_act_quant_kernel, dim3((unsigned)((blocks + 7) / 8)), dim3(256), 0, st, (const __nv_bfloat16*)x, pos, freqs, (__nv_bfloat16*)y, blocks, H, d, rd, inverse);
+  return (int)cudaGetLastError();
+}
+int ds41_rope_act_quant_q8(const void* x, const int64_t* pos, const float* freqs, void* oq, void* os, int rows, int H, int d, int rd, int inverse, cudaStream_t st) {
+  if (rows < 1) return 0;
+  if (rd % 2 || rd > d || (d - rd) % 8 || d % 32) return 1;
+  const long long blocks = (long long)rows * H * d / 32;
+  pdl_launch(rope_act_quant_q8_kernel, dim3((unsigned)((blocks + 7) / 8)), dim3(256), 0, st, (const __nv_bfloat16*)x, pos, freqs, (uint8_t*)oq, (uint8_t*)os, blocks, H, d, rd, inverse);
   return (int)cudaGetLastError();
 }
 }

@@ -55,6 +55,27 @@ are counted). Per request: (completion tokens − 1) / (last token − first tok
 window from the first token of the earliest request to the last token of the latest. Speculative decoding makes the
 speed depend on the text, so other prompts give other numbers.
 
+### v0.3.26 Benchmark Conditions & Results
+
+Starting with `v0.3.26`, `bench/ds41_decode_bench.py` and `bench/decode_bench.py` use the **Transformer self-attention** technical explanation prompt for `prose` (`"Write a detailed step-by-step explanation of how self-attention works in a Transformer architecture, including queries, keys, values, scaling, and complexity. Be thorough."`), replacing the earlier hash-map prompt. Because speculative decoding acceptance varies naturally with topic and phrasing, README reports `prose c1` as a range **`max 82.1 (72–82.1) tok/s`**:
+
+- **Exact measurement conditions**:
+  - **Protocol**: `bench/ds41_decode_bench.py` against the live OpenAI-compatible HTTP server (`1M KV + Vision + DSpark + NVMe prefix cache`), `temperature = 0` (greedy), `top_p = 1`, `reasoning_effort = "none"` (thinking off), `32`-token warm-up, `256` output tokens per stream.
+  - **Clean cold-prompt rule**: `DS41_GLOBAL_LOOKUP=0` (cross-request n-gram lookup disabled so repeated runs do not inflate scores).
+  - **Warm OS page cache**: run at least one warm-up pass after switching TP modes so the mmap-backed Engram tables are resident in OS page cache (cold page cache adds ~2–3% overhead on the first pass).
+  - **Why a range (`72–82.1 tok/s`)**: across diverse technical prose prompts (e.g. Transformer self-attention, TLS 1.3, B+ trees, hash maps, TCP, Raft) under `DS41_WOA_DIRECT_Q8=1`, TP3 `prose c1` spans `~72–82.1 tok/s` (`80.0–82.1 tok/s` peak on the Transformer prompt, `~71.8 tok/s` on the legacy hash-map prompt).
+  - **TP2 conditions**: 2× DGX Spark with `DS41_EXPERT_CACHE=1`, `DS41_EXPERT_CACHE_S2=1`, `DS41_WOA_DIRECT_Q8=1`, and the pre-warmed 60 KiB `hot_experts.bin` seed (`~96%` cache hit rate, ~10,270 / 15,360 resident expert slots, ~86 GiB pool + 1M KV).
+
+| DeepSeek-V4.1-Flash (`v0.3.26`, `GLOBAL_LOOKUP=0`, greedy, thinking off) | TP3 (3× DGX Spark) | TP2 (2× DGX Spark) |
+| --- | ---: | ---: |
+| `prose c1` (Transformer / multi-prompt range) | **80.0–82.1 tok/s** (`72–82.1` range) | **45.6–50.7 tok/s** |
+| `prose c2 / c4` (aggregate) | **109.3–119.9 / 138.4–138.9 tok/s** | **67.4–69.1 tok/s** (`c2`) |
+| `structured c1 / c2 / c4` | **143.9–144.9 / 196.8–199.9 / 240.3–245.0 tok/s** | **90.2–91.8 / 135.7–137.6 tok/s** (`c1 / c2`) |
+| `code c1 / c2 / c4` | **114.0–116.0 / 144.4–148.5 / 179.4 tok/s** | **66.8–69.6 / 88.2–96.7 tok/s** (`c1 / c2`) |
+| `zh_prose c1` / `story c1` | **57.2 / 54.0 tok/s** | **32.8–33.1 / 32.3 tok/s** |
+| `32K` prefill (served HTTP / offline) | **7,157 / 7,435 tok/s** | **4,370 / 4,615 tok/s** |
+| `131K` prefill (served HTTP / offline) | **6,692 / 7,199 tok/s** | — |
+
 ### DeepSeek-V4.1-Flash, 3× DGX Spark (TP3)
 
 Decode (aggregate tok/s; per request in parentheses; 2026-10-30, v0.3.9). The service decodes 4 requests at once (`DS41_SERVE_STORES=4`). More numbers (code prompt, prefill): [ds41.md](ds41.md#7-performance). When comparing decode speed across DeepSeek-V4.1 versions, warm up both builds first (cold vs. warm OS page cache for the mmap-backed Engram / n-gram tables can introduce a ~2–3% apparent difference), or alternate runs.

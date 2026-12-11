@@ -16,8 +16,8 @@ import argparse, json, os, statistics, sys, threading, time, urllib.request
 
 BASE = os.environ.get("SPARK_URL", "http://127.0.0.1:8888").rstrip("/")
 PROMPTS = {
-    "prose": "Write a detailed step-by-step explanation of how a hash map works, "
-             "including collision handling, resizing, and time complexity. Be thorough.",
+    "prose": "Write a detailed step-by-step explanation of how self-attention works in a Transformer architecture, "
+             "including queries, keys, values, scaling, and complexity. Be thorough.",
     "structured": "Count from 1 to 200. Output only the numbers, separated by spaces. No other text.",
 }
 

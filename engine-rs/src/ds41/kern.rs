@@ -8,6 +8,8 @@ extern "C" {
     fn ds41_act_quant32(x: *const std::ffi::c_void, out: *mut std::ffi::c_void, numel: i64, st: *mut std::ffi::c_void) -> i32;
     fn ds41_fp8_gemv_ex(x: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, y: *mut f32, m: i32, n: i32, k: i32, xs: i32, rpg: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_fp8_gemv_bx(x: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, y: *mut f32, m: i32, n: i32, k: i32, xs: i32, rpg: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_fp8_gemv_mx_grouped_q8(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, yq: *mut std::ffi::c_void, ys: *mut std::ffi::c_void, m: i32, n: i32, k: i32, xs: i32, rpg: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_fp8_gemv_mx_grouped_f32(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, y: *mut f32, m: i32, n: i32, k: i32, xs: i32, rpg: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_route(logits: *const f32, bias: *const f32, idx: *mut i64, w: *mut f32, t: i32, e: i32, k: i32, scale: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_engram_gate(h: *const std::ffi::c_void, kv: *const std::ffi::c_void, qk: *const f32, qk_stride: i32, out: *mut std::ffi::c_void,
                         t: i32, hc: i32, d: i32, eps: f32, st: *mut std::ffi::c_void) -> i32;
@@ -96,8 +98,13 @@ extern "C" {
     fn ds41_topk_idx(score: *const std::ffi::c_void, pos: *const i64, ratio: i32, t: i32, tc: i32, k: i32, offset: i64, out: *mut i64, st: *mut std::ffi::c_void) -> i32;
     fn ds41_sparse_attn_multi(q: *const std::ffi::c_void, seqs: *const AttnSeq, nseq: i32, w: i32, pos: *const i64, sink: *const f32, out: *mut std::ffi::c_void,
                               h: i32, scale: f32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_sparse_attn_raq_q8(q: *const std::ffi::c_void, a: *const std::ffi::c_void, na: i32, b: *const std::ffi::c_void, nb: i32,
+                               c: *const std::ffi::c_void, w: i32, start: i64, lo: i64, pos: *const i64, idx: *const i64, sink: *const f32, freqs: *const f32,
+                               oq: *mut std::ffi::c_void, os: *mut std::ffi::c_void, t: i32, h: i32, k: i32, scale: f32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
     fn ds41_sparse_attn_multi_raq(q: *const std::ffi::c_void, seqs: *const AttnSeq, nseq: i32, w: i32, pos: *const i64, sink: *const f32, freqs: *const f32, out: *mut std::ffi::c_void,
                                   h: i32, scale: f32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_sparse_attn_multi_raq_q8(q: *const std::ffi::c_void, seqs: *const AttnSeq, nseq: i32, w: i32, pos: *const i64, sink: *const f32, freqs: *const f32, oq: *mut std::ffi::c_void, os: *mut std::ffi::c_void,
+                                     h: i32, scale: f32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
     fn ds41_bf16_gemv(x: *const std::ffi::c_void, w: *const std::ffi::c_void, y: *mut f32, m: i32, n: i32, k: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_rms_norm(x: *const std::ffi::c_void, w: *const std::ffi::c_void, y: *mut std::ffi::c_void, rows: i32, n: i32, eps: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_rms_norm_cl(x: *const std::ffi::c_void, w: *const std::ffi::c_void, y: *mut std::ffi::c_void, rows: i32, n: i32, eps: f32, cl: *const std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
@@ -107,6 +114,7 @@ extern "C" {
     fn ds41_mtp_seed_kv_commit(kv_all: *const std::ffi::c_void, ws: *const *const std::ffi::c_void, freqs: *const *const f32, wins: *const *mut std::ffi::c_void, rows: i32, n_mtp: i32, d: i32, rd: i32, pos0: i64, window: i64, eps: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_rope(x: *const std::ffi::c_void, pos: *const i64, freqs: *const f32, y: *mut std::ffi::c_void, rows: i32, h: i32, d: i32, rd: i32, inverse: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_rope_act_quant(x: *const std::ffi::c_void, pos: *const i64, freqs: *const f32, y: *mut std::ffi::c_void, rows: i32, h: i32, d: i32, rd: i32, inverse: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_rope_act_quant_q8(x: *const std::ffi::c_void, pos: *const i64, freqs: *const f32, oq: *mut std::ffi::c_void, os: *mut std::ffi::c_void, rows: i32, h: i32, d: i32, rd: i32, inverse: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_moe_ws_bytes(r: i32, i: i32, topk: i32, e: i32) -> usize;
     #[allow(clippy::too_many_arguments)]
     fn ds41_moe(xq: *const std::ffi::c_void, r: i32, idx: *const i64, rw: *const f32, w1: *const std::ffi::c_void, s1: *const std::ffi::c_void,
@@ -531,9 +539,67 @@ pub fn gemv_bx_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::O
 pub fn woa_bx32_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_WOA_BX32").map_or(true, |v| v != "0")) }
 /// Largest row count of fp8_gemv_grouped.
 pub fn grouped_max_rows() -> i64 { if gemv_bx_on() { if woa_bx32_on() { 32 } else { 16 } } else { 8 } }
+/// DS41_WOA_DIRECT_Q8=1: emit direct MXFP8 (oq, os) from sparse_attn/rope_act_quant into native SM121 mma_mx wo_a (0 extra launches).
+pub fn woa_direct_q8_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_WOA_DIRECT_Q8").map_or(false, |v| v != "0")) }
+pub fn fp8_gemv_mx_grouped_from_q8(aq: &Tensor, as_: &Tensor, w: &Tensor, ws: &Tensor, rpg: i64) -> Option<(Tensor, Tensor)> {
+    let (m, xs) = (aq.size()[0], aq.size()[1]);
+    let (n, k) = (w.size()[0], w.size()[1]);
+    if m < 1 || m > 32 || (k & 63) != 0 || (n & 7) != 0 || rpg <= 0 || (rpg & 7) != 0 || (xs & 31) != 0 || xs != (n / rpg) * k {
+        return None;
+    }
+    let y = Tensor::empty([m, n], (Kind::Float, aq.device()));
+    let rc = unsafe {
+        ds41_fp8_gemv_mx_grouped_f32(
+            aq.data_ptr(), as_.data_ptr(), w.data_ptr(), ws.data_ptr(),
+            y.data_ptr() as *mut f32,
+            m as i32, n as i32, k as i32, xs as i32, rpg as i32, rs_current_stream(),
+        )
+    };
+    if rc != 0 { return None; }
+    f32_to_act_quant_fp8(&y)
+}
 
 /// Grouped (block-diagonal) FP8 GEMV: W [G * rpg, k] whose row group g reads the input's g-th k elements; x [m, G * k]
 /// (m <= grouped_max_rows()) -> FP32 [m, G * rpg] (wo_a's groups in one launch).
+/// Grouped block-scaled MXFP8 GEMV for `wo_a` with fused `f32 -> bf16 -> act_quant_fp8` epilogue.
+/// Takes `x` [m, gl * k] (already act_quant'd BF16), pre-quantizes into (aq, as_), and emits (yq, ys) directly for `wo_b`.
+pub fn fp8_gemv_mx_grouped_q8(x: &Tensor, w: &Tensor, ws: &Tensor, rpg: i64) -> Option<(Tensor, Tensor)> {
+    static MODE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    // 0: off (fp8_gemv_bx), 1: S=8 MXFP8 grouped -> f32_to_act_quant_fp8 (default), 2: S=2 fused q8
+    let mode = *MODE.get_or_init(|| std::env::var("DS41_WOA_MX_Q8").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if mode == 0 {
+        return None;
+    }
+    let (m, xs) = (x.size()[0], x.size()[1]);
+    let (n, k) = (w.size()[0], w.size()[1]);
+    if m < 1 || m > 32 || (k & 127) != 0 || (n & 31) != 0 || rpg <= 0 || (rpg & 31) != 0 || (xs & 31) != 0 || xs != (n / rpg) * k {
+        return None;
+    }
+    let (aq, as_) = act_quant_fp8(x);
+    let dev = x.device();
+    if mode == 2 {
+        let yq = Tensor::empty([m, n], (Kind::Uint8, dev));
+        let ys = Tensor::empty([m, n / 32], (Kind::Uint8, dev));
+        let rc = unsafe {
+            ds41_fp8_gemv_mx_grouped_q8(
+                aq.data_ptr(), as_.data_ptr(), w.data_ptr(), ws.data_ptr(),
+                yq.data_ptr(), ys.data_ptr(),
+                m as i32, n as i32, k as i32, xs as i32, rpg as i32, rs_current_stream(),
+            )
+        };
+        return (rc == 0).then_some((yq, ys));
+    }
+    let y = Tensor::empty([m, n], (Kind::Float, dev));
+    let rc = unsafe {
+        ds41_fp8_gemv_mx_grouped_f32(
+            aq.data_ptr(), as_.data_ptr(), w.data_ptr(), ws.data_ptr(),
+            y.data_ptr() as *mut f32,
+            m as i32, n as i32, k as i32, xs as i32, rpg as i32, rs_current_stream(),
+        )
+    };
+    if rc != 0 { return None; }
+    f32_to_act_quant_fp8(&y)
+}
 pub fn fp8_gemv_grouped(x: &Tensor, w: &Tensor, ws: &Tensor, rpg: i64) -> Tensor {
     let (m, gk) = (x.size()[0], x.size()[1]);
     let n = w.size()[0];
@@ -875,6 +941,32 @@ pub fn sparse_attn_into_raq(q: &Tensor, pools: [Option<&Tensor>; 3], window: Opt
     Some(out)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_attn_into_raq_q8(q: &Tensor, pools: [Option<&Tensor>; 3], window: Option<(i64, i64, &Tensor)>, lo: i64, idx: &Tensor, sink: &Tensor, scale: f64, oq: &Tensor, os: &Tensor, pos_raq: &Tensor, freqs: &Tensor) -> bool {
+    let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
+    let w = window.map_or(0, |x| x.0);
+    let k = w + idx.size()[1];
+    if h > 32 || d != 512 || k == 0 || !oq.is_contiguous() || !os.is_contiguous() || oq.kind() != Kind::Uint8 || os.kind() != Kind::Uint8 || oq.size() != [t, h * d] || os.size() != [t, h * d / 32] {
+        return false;
+    }
+    let q = q.to_kind(Kind::BFloat16).contiguous();
+    let p: Vec<Option<Tensor>> = pools.iter().map(|p| p.map(|x| x.to_kind(Kind::BFloat16).contiguous())).collect();
+    let rows = |i: usize| p[i].as_ref().map_or(0, |x| x.size()[0] as i32);
+    let ptr = |i: usize| p[i].as_ref().map_or(std::ptr::null(), |x| x.data_ptr() as *const std::ffi::c_void);
+    let idx = idx.to_kind(Kind::Int64).contiguous();
+    let pos = window.map(|x| x.2.to_kind(Kind::Int64).contiguous()).unwrap_or_else(|| pos_raq.to_kind(Kind::Int64).contiguous());
+    let freqs = freqs.to_kind(Kind::Float).contiguous();
+    let sink = sink.to_kind(Kind::Float).contiguous();
+    let wsb = unsafe { ds41_sparse_attn_ws_bytes(t as i32, h as i32) } as i64;
+    let ws = (wsb > 0).then(|| Tensor::empty([wsb], (Kind::Uint8, q.device())));
+    let wp = ws.as_ref().map_or(std::ptr::null_mut(), |x| x.data_ptr());
+    let rc = unsafe {
+        ds41_sparse_attn_raq_q8(q.data_ptr(), ptr(0), rows(0), ptr(1), rows(1), ptr(2), w as i32, window.map_or(0, |x| x.1), lo,
+            pos.data_ptr() as *const i64, idx.data_ptr() as *const i64, sink.data_ptr() as *const f32, freqs.data_ptr() as *const f32,
+            oq.data_ptr(), os.data_ptr(), t as i32, h as i32, k as i32, scale as f32, wp, rs_current_stream())
+    };
+    rc == 0
+}
 /// One sequence of sparse_attn_multi (shim Ds41AttnSeq).
 #[repr(C)]
 pub struct AttnSeq { a: *const std::ffi::c_void, b: *const std::ffi::c_void, c: *const std::ffi::c_void, idx: *const i64, start: i64, lo: i64, na: i32, n: i32, k: i32, pad: i32, anc: *const u8 }
@@ -958,6 +1050,8 @@ extern "C" {
                                   h: i32, scale: f32, ws: *mut std::ffi::c_void, md: *const std::ffi::c_void, fused: *mut i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_sparse_attn_multi_dev_raq(q: *const std::ffi::c_void, seqs: *const AttnSeq, nseq: i32, w: i32, pos: *const i64, sink: *const f32, freqs: *const f32, out: *mut std::ffi::c_void,
                                       h: i32, scale: f32, ws: *mut std::ffi::c_void, md: *const std::ffi::c_void, fused: *mut i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_sparse_attn_multi_dev_raq_q8(q: *const std::ffi::c_void, seqs: *const AttnSeq, nseq: i32, w: i32, pos: *const i64, sink: *const f32, freqs: *const f32, oq: *mut std::ffi::c_void, os: *mut std::ffi::c_void,
+                                         h: i32, scale: f32, ws: *mut std::ffi::c_void, md: *const std::ffi::c_void, fused: *mut i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_attn_multi_build(seqs: *const AttnSeq, nseq: i32, w: i32, pos: *const i64, h: i32, out: *mut std::ffi::c_void) -> i32;
     fn ds41_attn_multi_bytes() -> usize;
     fn ds41_mtp_mid_desc_bytes() -> usize;
@@ -1056,6 +1150,40 @@ pub fn sparse_attn_multi_dev_raq(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&
         assert_eq!(unsafe { ds41_sparse_attn_multi_dev(q.data_ptr(), desc.as_ptr(), desc.len() as i32, w as i32, pos.data_ptr() as *const i64, sink.data_ptr() as *const f32,
             out.data_ptr(), h as i32, scale as f32, ws.data_ptr(), md, &mut fused, rs_current_stream()) }, 0, "ds41_sparse_attn_multi_dev");
     }
+    fused != 0
+}
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+pub fn sparse_attn_multi_raq_q8(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&Tensor>, &Tensor, i64, i64)], w: i64, pos: &Tensor, sink: &Tensor, scale: f64, oq: &Tensor, os: &Tensor, freqs: &Tensor) -> bool {
+    let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
+    let bf = |x: &Tensor| x.kind() == Kind::BFloat16 && x.is_contiguous();
+    if d != 512 || h > 32 || t > 16 || !bf(q) || !oq.is_contiguous() || !os.is_contiguous() || oq.kind() != Kind::Uint8 || os.kind() != Kind::Uint8 || oq.size() != [t, h * d] || os.size() != [t, h * d / 32] || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
+    if seqs.iter().any(|(a, b, c, i, _, _)| !bf(a) || !bf(b) || c.is_some_and(|c| !bf(c)) || i.kind() != Kind::Int64 || !i.is_contiguous()) { return false; }
+    if seqs.iter().map(|s| s.1.size()[0]).sum::<i64>() != t { return false; }
+    let desc = attn_descs(seqs, w);
+    let sink = sink.to_kind(Kind::Float).contiguous();
+    let freqs = freqs.to_kind(Kind::Float).contiguous();
+    let wsb = unsafe { ds41_sparse_attn_ws_bytes(t as i32, h as i32) } as i64;
+    let ws = Tensor::empty([wsb], (Kind::Uint8, q.device()));
+    let rc = unsafe {
+        ds41_sparse_attn_multi_raq_q8(q.data_ptr(), desc.as_ptr(), desc.len() as i32, w as i32, pos.data_ptr() as *const i64, sink.data_ptr() as *const f32,
+            freqs.data_ptr() as *const f32, oq.data_ptr(), os.data_ptr(), h as i32, scale as f32, ws.data_ptr(), rs_current_stream())
+    };
+    rc == 0
+}
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_attn_multi_dev_raq_q8(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&Tensor>, &Tensor, i64, i64)], w: i64, pos: &Tensor, sink: &Tensor, scale: f64, oq: &Tensor, os: &Tensor, md: *const std::ffi::c_void, freqs: &Tensor) -> bool {
+    let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
+    assert!(q.is_contiguous() && oq.is_contiguous() && os.is_contiguous() && oq.size() == [t, h * d] && os.size() == [t, h * d / 32] && t <= 16 && pos.is_contiguous());
+    let desc = attn_descs(seqs, w);
+    let sink = sink.to_kind(Kind::Float).contiguous();
+    let freqs = freqs.to_kind(Kind::Float).contiguous();
+    let wsb = unsafe { ds41_sparse_attn_ws_bytes(t as i32, h as i32) } as i64;
+    let ws = Tensor::empty([wsb], (Kind::Uint8, q.device()));
+    let mut fused = 0i32;
+    assert_eq!(unsafe {
+        ds41_sparse_attn_multi_dev_raq_q8(q.data_ptr(), desc.as_ptr(), desc.len() as i32, w as i32, pos.data_ptr() as *const i64, sink.data_ptr() as *const f32,
+            freqs.data_ptr() as *const f32, oq.data_ptr(), os.data_ptr(), h as i32, scale as f32, ws.data_ptr(), md, &mut fused, rs_current_stream())
+    }, 0, "ds41_sparse_attn_multi_dev_raq_q8");
     fused != 0
 }
 // win_commit of every row into its own sequence's ring: rings = device array of t ring pointers (rewritten per replay).
@@ -1376,6 +1504,17 @@ pub fn rope_act_quant(x: &Tensor, pos: &Tensor, freqs: &Tensor, rd: i64, inverse
     let pos = pos.to_kind(Kind::Int64).contiguous();
     assert_eq!(unsafe { ds41_rope_act_quant(x.data_ptr(), pos.data_ptr() as *const i64, freqs.data_ptr() as *const f32, y.data_ptr(), n as i32, h as i32, d as i32, rd as i32, inverse as i32, rs_current_stream()) }, 0, "ds41_rope_act_quant");
     y
+}
+pub fn rope_act_quant_q8(x: &Tensor, pos: &Tensor, freqs: &Tensor, rd: i64, inverse: bool) -> (Tensor, Tensor) {
+    let sz = x.size();
+    let (n, d) = (sz[0], *sz.last().unwrap());
+    let h = x.numel() as i64 / n / d;
+    let x = x.contiguous();
+    let oq = Tensor::empty([n, h * d], (Kind::Uint8, x.device()));
+    let os = Tensor::empty([n, h * d / 32], (Kind::Uint8, x.device()));
+    let pos = pos.to_kind(Kind::Int64).contiguous();
+    assert_eq!(unsafe { ds41_rope_act_quant_q8(x.data_ptr(), pos.data_ptr() as *const i64, freqs.data_ptr() as *const f32, oq.data_ptr(), os.data_ptr(), n as i32, h as i32, d as i32, rd as i32, inverse as i32, rs_current_stream()) }, 0, "ds41_rope_act_quant_q8");
+    (oq, os)
 }
 pub fn rope_inplace(x: &Tensor, pos: &Tensor, freqs: &Tensor, rd: i64, inverse: bool) {
     let sz = x.size();
@@ -1904,9 +2043,43 @@ pub fn moe_mx_q_rows_slot(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, p
 
 /// `moe_mx_slot` variant for captured CUDA graph `s3b`: takes pre-quantized `(xq, xs)`, pre-routed `(idx, rw)`,
 /// pre-computed shared expert `ys`, and fixed-address `slot_of_e`, returning `y [R, 5120]` FP32.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn moe_mx_slot_graph(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, ys: &Tensor, pool: CachePoolPtrs, slot_of_e: &Tensor, i: i64, e: i64) -> Tensor {
     moe_mx_q_slot(xq, xs, idx, rw, pool, slot_of_e, i, e, Some(ys))
+}
+
+/// `moe_mx_q_slot` emitting BF16 directly via `combine_kernel_b16` so TP2 cold-expert cache decode/verify
+/// uses BF16-on-wire `ar_b16_wire` (2x less RDMA traffic, matching TP3 `moe_mx_par_q_b16`).
+/// Returns `None` if `col_passes > 1` (large prefill chunks fall back to FP32 `moe_mx_q_slot`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_mx_q_slot_b16(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, pool: CachePoolPtrs, slot_of_e: &Tensor, i: i64, e: i64, add: Option<&Tensor>) -> Option<Tensor> {
+    let r = xq.size()[0];
+    let topk = idx.size()[1];
+    if unsafe { ds41_moe_mx_col_passes(r as i32, topk as i32, e as i32) } != 1 { return None; }
+    let (xq, xs) = (xq.contiguous(), xs.contiguous());
+    let idx = idx.to_kind(Kind::Int64).contiguous();
+    let rw = rw.to_kind(Kind::Float).contiguous();
+    let add = add.map(|a| a.to_kind(Kind::Float).contiguous());
+    let y = Tensor::empty([r, 5120], (Kind::BFloat16, xq.device()));
+    let ws = Tensor::empty([unsafe { ds41_moe_mx_ws_bytes(r as i32, i as i32, topk as i32, e as i32) } as i64], (Kind::Uint8, xq.device()));
+    let add_p = add.as_ref().map_or(std::ptr::null(), |a| a.data_ptr() as *const f32);
+    let rc = unsafe {
+        match pool {
+            CachePoolPtrs::Raw(p) => ds41_moe_mx_slot(
+                xq.data_ptr(), xs.data_ptr(), r as i32, idx.data_ptr() as *const i64, rw.data_ptr() as *const f32,
+                p[0], p[1], p[2], p[3], p[4], p[5], slot_of_e.data_ptr() as *const i32, i as i32,
+                std::ptr::null(), std::ptr::null_mut(), ws.data_ptr(), topk as i32, e as i32, 1, rs_current_stream(),
+            ),
+            CachePoolPtrs::S2 { w1, d1, c1, r1, w3, d3, c3, r3, w2, d2, c2, r2 } => ds41_moe_mx_slot_s2(
+                xq.data_ptr(), xs.data_ptr(), r as i32, idx.data_ptr() as *const i64, rw.data_ptr() as *const f32,
+                w1, d1, c1, r1, w3, d3, c3, r3, w2, d2, c2, r2, slot_of_e.data_ptr() as *const i32, i as i32,
+                std::ptr::null(), std::ptr::null_mut(), ws.data_ptr(), topk as i32, e as i32, 1, rs_current_stream(),
+            ),
+        }
+    };
+    assert_eq!(rc, 0, "ds41_moe_mx_slot_b16");
+    assert_eq!(unsafe { ds41_moe_mx_combine_b16(ws.data_ptr(), r as i32, i as i32, topk as i32, e as i32, add_p, y.data_ptr(), rs_current_stream()) }, 0, "ds41_moe_mx_combine_b16 (slot)");
+    Some(y)
 }
 
 /// `moe_mx_q` with the combine left for later, by row ranges (MoeRows::combine): None when the call's down / combine

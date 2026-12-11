@@ -14,8 +14,7 @@ models through one OpenAI-compatible API, with speculative decoding and 1M-token
   tables streamed from NVMe and image input;
 - **Qwen3.8-Flash-Next** (EXL3 4-bit) on **one DGX Spark**, with native MTP drafting, image/video input and the full
   hybrid stack;
-- **Qwen4-35B-A3B** (the official FP8 checkpoint, or the 6-bit / 4-bit EXL3 recipes `E6AH-X6` / `E4AH-X6`) on **one DGX
-  Spark**, with MTP drafting, image/video input and the official prompt encoding ([docs/qwen4.md](docs/qwen4.md)).
+- **Qwen4-35B-A3B** (**recommended: `E6AH-X6` 6-bit trunk / 6-bit routed experts** quantized directly from original FP16/BF16 — smaller KL loss than official FP8 and faster; official FP8 and `E4AH-X6` also supported) on **one DGX Spark**, with MTP drafting, **NVMe Engram/PLE streaming (`QWEN4_PLE_NVME=1`)**, **NVMe prefix cache (`QWEN_PCACHE=1`)**, image/video input and the official prompt encoding ([docs/qwen4.md](docs/qwen4.md)).
 
 Everything that matters for performance is the project's own code — the EXL3 GEMM/MoE kernels, the GDN/KDA linear-attention
 and sparse-attention kernels, the speculative-decoding state machine, the RDMA all-reduce, FP8 KV, the NVMe prefix cache
@@ -40,11 +39,11 @@ clock sampled every second, no throttling recorded); GLM's column is older (DGX 
 | --- | --- | --- | --- |
 | Hardware | 2× DGX Spark (TP2, RoCE); 3× also supported | 3× DGX Spark (TP3, RoCE mesh); 2× (TP2) also supported | 1× DGX Spark |
 | Architecture | 45 layers: KDA linear-attn + MLA/DSA sparse-attn, 288-expert MoE | 40 layers (20 encoder + 20 decoder): compressed sparse attention with a hierarchical indexer, 384-expert top-6 MoE, Engram n-gram tables, mHC | 48 layers: gated-DeltaNet + QSA sparse-attn, 512-expert top-10 MoE, per-layer n-gram |
-| **Decode — prose, greedy, thinking off** (1/2/3/4 streams) | 52.9 / 66.5 / 73.3 / 82.9 tok/s | **78.1 / 101.5 / 120.2 / 135.2 tok/s** (`v0.3.23`, TP3; **79.4** @ 400 tok) | 68.4 / 98.0 / 122.4 / 139.2 tok/s |
-| **Decode — structured, greedy, thinking off** (1/2/3/4 streams) | 92.5 / 119.1 / 158.0 / 168.0 tok/s | **144.9 / 199.9 / 209.7 / 245.0 tok/s** (`v0.3.23`, TP3) | 157.8 / 230.7 / 280.1 / 310.3 tok/s |
+| **Decode — prose, greedy, thinking off** (1/2/3/4 streams) | 52.9 / 66.5 / 73.3 / 82.9 tok/s | **max 82.1 (72–82.1) / 109.3–119.9 / 120.2 / 138.4–138.9 tok/s** (`v0.3.26`, TP3; [details](docs/benchmarks.md#v0326-benchmark-conditions--results)) | 68.4 / 98.0 / 122.4 / 139.2 tok/s |
+| **Decode — structured, greedy, thinking off** (1/2/3/4 streams) | 92.5 / 119.1 / 158.0 / 168.0 tok/s | **143.9–144.9 / 196.8–199.9 / 209.7 / 240.3–245.0 tok/s** (`v0.3.26`, TP3) | 157.8 / 230.7 / 280.1 / 310.3 tok/s |
 | **Decode — prose, T 1, thinking on** (1/2/3/4 streams) | not measured | 57.2 / 82.2 / 95.0 / 105.5 tok/s | 51.2 / 74.3 / 90.9 / 103.8 tok/s |
 | **Decode — structured, T 1, thinking on** (1/2/3/4 streams) | not measured | 109.2 / 153.3 / 153.5 / 180.9 tok/s | 122.7 / 78.1 / 100.9 / 108.0 tok/s |
-| **Prefill** | ~1,560 tok/s (10K–55K prompts) | **v0.3.23**: up to **7,435 tok/s** offline / **7,157 tok/s** served (32K) and **7,199 / 6,692 tok/s** (131K) on TP3; **4,615 / 4,370 tok/s** (32K) on TP2; 1M-token context supported | ~2,000 tok/s (13K–77K prompts) |
+| **Prefill** | ~1,560 tok/s (10K–55K prompts) | **v0.3.26**: up to **7,435 tok/s** offline / **7,157 tok/s** served (32K) and **7,199 / 6,692 tok/s** (131K) on TP3; **4,615 / 4,370 tok/s** (32K) on TP2; 1M-token context supported | ~2,000 tok/s (13K–77K prompts) |
 | **TTFT** (short prompt) | ~370 ms | **~167 ms** (`v0.3.23`, TP3); 185 ms for a 7K prompt restored from the NVMe prefix cache | ~140 ms |
 | **Startup** (load → serving) | ~33 s | ~16 s (cold start, shards read from NVMe) | ~19 s (cold start) |
 | Speculative decoding | DFlash2 drafter, tree/chain verify | DSpark (the checkpoint's draft stages), drafts per sequence from a cost model | native MTP + prompt-lookup |
@@ -52,11 +51,27 @@ clock sampled every second, no throttling recorded); GLM's column is older (DGX 
 "Prose" = a long explanation (lower draft acceptance); "structured" = counting 1–200 (high acceptance). Decode speed depends on the text
 because of speculation.
 
-### Qwen4-35B-A3B on v0.3.17–v0.3.19 (updated 2026-12-08 for official 1207 MTP weights)
+### DeepSeek-V4.1-Flash Lossless TP2 & TP3 Optimization on v0.3.26 (2026-12-11)
 
-New in v0.3.17+: **Qwen4-35B-A3B** on one DGX Spark — the official FP8 checkpoint by default, or one of two recommended
-quantized recipes, **`E6AH-X6`** (6-bit trunk + 6-bit routed experts) and **`E4AH-X6`** (4-bit trunk + 6-bit routed
-experts), assembled from the official checkpoint plus overlay files on Hugging Face. On 2026-12-07 Qwen updated the
+`v0.3.26` delivers **mathematically lossless** decode and cache/prefetch optimizations for **DeepSeek-V4.1-Flash** across both **TP2 (2× DGX Spark)** and **TP3 (3× DGX Spark)** (58/58 unit tests, TP3 & TP2 `ds41-golden` `decode top1 = 100%` and `0.000e0` single/batched parity, `DS41_VERIFY_HEAD_CHECK=1` 0 mismatches):
+
+- **43/43-layer direct MXFP8 `wo_a` (`DS41_WOA_DIRECT_Q8=1`, default ON for TP3 & TP2)**: `sparse_attn_kernel` / `attn_fin_kernel` and `rope_act_quant_q8_kernel` emit MXFP8 `(oq, os)` directly into native SM121 `mma_mx` grouped `wo_a` (`fp8_gemv_mx_grouped_f32`, `REG: 128, STACK: 0`), halving attention output write traffic with **zero** extra `act_quant` launches — winning **11/14** served TP3 scenarios (`prose c1/c2/c4` `+4.1% / +6.7% / +3.1%`, `structured c1` `+4.0%`, `code c1/c2/c4` `+2.4–2.7%`, `zh_prose c1` `+9.8%`).
+- **TP2 SOTA lossless MoE expert cache & prefetch suite**: logical zero-copy **S3-FIFO** tiering (probation=192 + ghost queue + SpecMD reuse-interval EMA), **AdapMoE + FATE** shallow-layer eviction protection, **ExpertFlow** online per-layer prefetch precision EMA & NVMe demand backpressure, **MoE-SpeQ** early Layer-0 token-embedding prefetch before MTP drafting, energy+multiplicity LFU & row-decay prefetch, tighter prefetch gating (`KV=4, MIN_W=0.12, RANK_CAP=4, COACT=0`, cutting wasted NVMe prefetches by **−47%**), and BF16 RDMA wire combine (`DS41_MOE_AR_B16=1`) across all expert-cache paths.
+- **First-deploy hot-list seed & TP2/TP3 profile separation**: ships a 60 KiB read-only pre-warm seed (`engine-rs/serve/seed/hot_experts_1017.bin`) auto-copied on first TP2 startup when missing (starting at ~96% cache hit rate immediately), suppresses hot-list writes automatically in `ds41-golden` (`DS41_EXPERT_HOT_SAVE=0`), adds per-offset `DS41_CHAIN2_CONF_BIAS=1.0,1.0,0.0` + sampled `DS41_SPEC_CALIB=0.90,0.05`, and provides standalone `engine-rs/serve/ds41-tp3.env.example` & `ds41-tp2.env.example`.
+
+| DeepSeek-V4.1-Flash (**v0.3.26**, warm, `GLOBAL_LOOKUP=0`, greedy, thinking off) | TP3 (3× DGX Spark) | TP2 (2× DGX Spark, S2 NVMe Cache + 1M KV) |
+| --- | ---: | ---: |
+| Served HTTP decode `prose c1` (see [docs/benchmarks.md](docs/benchmarks.md#v0326-benchmark-conditions--results)) | **max 82.1 (72–82.1) tok/s** | **45.6–50.7 tok/s** (+8% to +21% vs v0.3.23) |
+| Served HTTP decode `prose c2 / c4` | **109.3–119.9 / 138.4–138.9 tok/s** | **67.4–69.1 tok/s** (`c2`) |
+| Served HTTP decode `structured c1 / c2 / c4` | **143.9–144.9 / 196.8–199.9 / 240.3–245.0 tok/s** | **90.2–91.8 / 135.7–137.6 tok/s** (`c1 / c2`) |
+| Served HTTP decode `code c1 / c2 / c4` | **114.0–116.0 / 144.4–148.5 / 179.4 tok/s** | **66.8–69.6 / 88.2–96.7 tok/s** (`c1 / c2`) |
+| Prefill (`32K` served / offline; `131K` TP3) | **7,157 / 7,435 tok/s** (32K) · **6,692 / 7,199** (131K) | **4,370 / 4,615 tok/s** (32K) |
+
+### Qwen4-35B-A3B on v0.3.17–v0.3.26 (updated for official 1207 MTP weights & v0.3.24 optimizations)
+
+> **Recommended weights for Qwen4-35B-A3B**: **`E6AH-X6` (6-bit trunk / 6-bit routed experts)** — quantized directly from the original **FP16/BF16** weights (not from FP8). Compared with the official FP8 checkpoint, `E6AH-X6` achieves **smaller quantization loss against the original BF16 reference** (`held-out KL 0.0215–0.0249` vs FP8 `0.0262–0.0277`), **faster decode & prefill** (`prose c1/c4 96.9 / 193.1 tok/s`, `structured 138.5 / 257.4`, `code 126.5 / 225.5`, `4K/16K/64K` served prefill `3,389 / 3,211 / 3,139 tok/s`, offline 12K `3,839 tok/s`), and **−10 GiB lower RAM** (`74.4 GiB`, or **`55.3 GiB`** with NVMe Engram/PLE), while supporting both **NVMe Engram/PLE streaming (`QWEN4_PLE_NVME=1`)** and **NVMe Prefix Cache (`QWEN_PCACHE=1`, 19K-token restore TTFT `7.5 s → 0.22 s`)**.
+
+**Qwen4-35B-A3B** on one DGX Spark runs either the official FP8 checkpoint or the quantized EXL3 recipes **`E6AH-X6`** (**recommended**: 6-bit trunk + 6-bit routed experts) and **`E4AH-X6`** (4-bit trunk + 6-bit routed experts), assembled from the official checkpoint plus overlay files on Hugging Face. On 2026-12-07 Qwen updated the
 official MTP weights (`Qwen/Qwen4-35B-A3B-FP8` rev `96ea0a85`, shards 31–33; main weights unchanged); existing EXL3
 overlays skip MTP and inherit the speedup automatically once the official FP8 base is updated. Same binary, one DGX
 Spark (full tables, pre-1207 baseline, method and costs: [docs/qwen4.md](docs/qwen4.md)):
