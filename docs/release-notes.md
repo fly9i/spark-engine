@@ -1,3 +1,14 @@
+spark-engine v0.3.28 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
+
+### DeepSeek-V4.1-Flash serving updates since v0.3.27
+
+- TP3 now defaults to `DS41_BATCH_INVARIANT=1`. Four-stream aggregate throughput improved by 8.7% for prose, 8.6% for code and 11.9% for structured output in short greedy tests. QA throughput declined by 1.0%. See [benchmark details](https://github.com/fly9i/spark-engine/blob/v0.3.28/docs/ds41.md).
+- TP2 keeps batch invariance off and reserves 10.5 GiB of headroom when sizing the expert cache automatically. The tested configuration allocated a 1,100,032-token KV pool with a 1,048,576-token context limit. Check the startup log for capacity on your system.
+- The launcher now forwards explicit tuning settings across ranks, including both speculative calibration pairs. Existing explicit overrides still apply. Update the serving scripts on every node and review your spark.env against the examples.
+- Use `python3 bench/ds41_spec_rounds.py LOG` to summarize completed speculative decoding logs.
+
+---
+
 spark-engine v0.3.27 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
 
 Changes since v0.3.26: **Lossless (L0) DeepSeek-V4.1-Flash TP2 prefill & expert-cache refinements** — overlapping cold-expert NVMe reads with shared-expert compute on decoder replay and short prefills, wrapping non-last encoder layer 19 prefetch to layer 0 instead of wasting NVMe reads on layer 20, protecting 16K idle prefill grouping against explicit default `DS41_PREFILL_CHUNK=8192`, and honoring explicit `DS41_EXPERT_PROBATION_SLOTS` overrides.
