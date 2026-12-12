@@ -17,6 +17,8 @@ MoE 模型，带投机解码、支持 1M token 上下文：
 RDMA all-reduce、FP8 KV、NVMe 前缀缓存、服务前端。只链接 PyTorch 的 libtorch（张量胶水、cuBLAS、NCCL）和 EXL3 反量化
 内核。一个二进制跑所有模型，`start.sh glm|glm3|ds41|ds41-tp2|ds41-tp3|qwen|qwen4` 选一个。
 
+**DeepSeek-V4.1 服务更新**。TP3 默认开启批不变计算，TP2 调整专家缓存自动预算。详见[实测、配置与逐轮统计](docs/ds41.zh-CN.md)。
+
 ## 概览
 
 **解码测速方法**（DeepSeek 2026-10-30，v0.3.9；Qwen 2026-10-29，v0.3.8；与 DGX Spark 社区常用的方法一致）：用 `bench/decode_bench.py` 测运行中的服务，两种提示——

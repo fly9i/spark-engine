@@ -15,13 +15,26 @@ wait_memory "$world"
 # ready file holds the context limit
 # (wait only for the ssh launches: rank 0 is a job of this shell too and runs until stopped, so a bare `wait`
 # never returned and the front end was never started)
+# Workers source their own spark.env. Keep explicit tuning values from the launcher
+# consistent across ranks, including the two semicolon-separated calibration pairs.
+tuning=()
+for name in DS41_BATCH_INVARIANT DS41_SPEC_COST DS41_SPEC_CALIB DS41_SPEC_MAX_BATCH DS41_SPEC_MAX_ROWS \
+    DS41_CHAIN2_MIN_P DS41_CHAIN2_MAX_D DS41_CHAIN2_CONF_BIAS DS41_CHAIN2_MAX_BATCH \
+    DS41_MOE_AR_B16 DS41_GLOBAL_LOOKUP DS41_GEMV32 DS41_HC32 DS41_WOA_DIRECT_Q8 \
+    DS41_EXPERT_S3FIFO DS41_EXPERT_LAYER_PROT DS41_EXPERT_ENERGY_LFU DS41_EXPERT_ADAPT_PF \
+    DS41_EXPERT_EARLY_L0 DS41_EXPERT_PREFETCH_ENERGY DS41_EXPERT_PREFILL_PF DS41_EXPERT_CACHE_HEADROOM_GB \
+    DS41_PREFILL_CHUNK DS41_PREFILL_CHUNK_IDLE DS41_MIX_DECODE_SHARE DS41_WARM_DEFER; do
+  if [[ -n ${!name:-} ]]; then tuning+=("$name=${!name}"); fi
+done
 launches=()
 for ((r = world - 1; r >= 1; r--)); do
-  ssh "${ssho[@]}" "${WORKERS[$r]}" "SPARK_ENV=$SPARK_ENV nohup bash $here/ds41-rank.sh $r /tmp/spark-ds41-unused.sock ${MASTERS[$r]} $world > /tmp/spark-ds41-rank$r.log 2>&1 < /dev/null &" &
+  printf -v worker_cmd '%q ' env "SPARK_ENV=$SPARK_ENV" nohup bash "$here/ds41-rank.sh" \
+    "$r" /tmp/spark-ds41-unused.sock "${MASTERS[$r]}" "$world" "${tuning[@]}"
+  ssh "${ssho[@]}" "${WORKERS[$r]}" "$worker_cmd > /tmp/spark-ds41-rank$r.log 2>&1 < /dev/null &" &
   launches+=($!)
 done
 rm -f /tmp/spark-ds41-rank0.log
-nohup bash "$here/ds41-rank.sh" 0 "$socket" "${MASTERS[0]}" "$world" > /tmp/spark-ds41-rank0.log 2>&1 < /dev/null &
+nohup bash "$here/ds41-rank.sh" 0 "$socket" "${MASTERS[0]}" "$world" "${tuning[@]}" > /tmp/spark-ds41-rank0.log 2>&1 < /dev/null &
 wait "${launches[@]}"
 ready=/tmp/spark-ds41-ready.$SPARK_PORT; rm -f "$ready"
 vision=$([[ ${DS41_VISION:-1} == 1 ]] && echo on || echo off)

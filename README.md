@@ -21,6 +21,8 @@ and sparse-attention kernels, the speculative-decoding state machine, the RDMA a
 and the serving front end. It links only PyTorch's libtorch (tensor plumbing, cuBLAS, NCCL) and the EXL3 dequant kernels.
 One binary runs every model; `start.sh glm|glm3|ds41|ds41-tp2|ds41-tp3|qwen|qwen4` picks one.
 
+**DeepSeek-V4.1 serving update**. TP3 enables batch invariance and TP2 reserves more memory during expert cache sizing. See [measurements, configuration and round statistics](docs/ds41.md).
+
 ## At a glance
 
 **How decode is measured** (DeepSeek 2026-10-30, v0.3.9; Qwen 2026-10-29, v0.3.8; the method commonly used for DGX Spark):

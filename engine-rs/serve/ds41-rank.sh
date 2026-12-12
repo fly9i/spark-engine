@@ -6,6 +6,11 @@ for v in ${!GLM53_@}; do unset "$v"; done
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 rank=${1:?rank 0, 1 or 2}; socket=${2:?socket path}; master=${3:?address of rank 0}; world=${4:-${DS41_WORLD:-3}}
 [[ $world == 2 || $world == 3 ]] || { echo "DS41_WORLD must be 2 or 3 (got $world)" >&2; exit 1; }
+# The launcher forwards explicit numeric tuning overrides after each rank loads spark.env.
+for setting in "${@:5}"; do
+  [[ $setting =~ ^DS41_[A-Z0-9_]+= ]] || { echo "invalid DS41 setting" >&2; exit 2; }
+  export "$setting"
+done
 export SPARK_PYTHON=$py
 source "$SPARK_HOME/scripts/env.sh"
 export GLM53_TP_RANK=$rank GLM53_TP_WORLD=$world GLM53_MASTER_ADDR=$master GLM53_MASTER_PORT=${DS41_MASTER_PORT:-29961}
@@ -40,7 +45,7 @@ if [[ $world == 2 ]]; then
     DS41_EXPERT_SPLIT_VERIFY=${DS41_EXPERT_SPLIT_VERIFY:-1} \
     DS41_CACHE_MID_GRAPH=${DS41_CACHE_MID_GRAPH:-0} \
     DS41_EXPERT_IO_THREADS=${DS41_EXPERT_IO_THREADS:-16} \
-    DS41_EXPERT_CACHE_HEADROOM_GB=${DS41_EXPERT_CACHE_HEADROOM_GB:-9.0} \
+    DS41_EXPERT_CACHE_HEADROOM_GB=${DS41_EXPERT_CACHE_HEADROOM_GB:-10.5} \
     DS41_SPEC_COST=${DS41_SPEC_COST:-38.0,0.5,6.6} \
     DS41_CHAIN2_MIN_P=${DS41_CHAIN2_MIN_P:-0.88} \
     DS41_CHAIN2_MAX_D=${DS41_CHAIN2_MAX_D:-8} \
@@ -66,12 +71,13 @@ if [[ -n ${SPARK_TP3_IFNAME:-} ]]; then export NCCL_SOCKET_IFNAME=$SPARK_TP3_IFN
 export GLM53_RDMA_ARN_ROWS_PIPE=${GLM53_RDMA_ARN_ROWS_PIPE:-12} GLM53_COMM_STREAM_PRIO=${GLM53_COMM_STREAM_PRIO:-1} DS41_MOE_OUT_MB=${DS41_MOE_OUT_MB:-$([[ "$world" == "3" ]] && echo 2048 || echo 1024)}
 # serving: 4 sequences, DSpark speculative decoding (the draft stages take ~2.7 GiB per rank), NVMe prefix cache, image input
 # (rank 0 loads the vision encoder, ~1 GiB). Small per-capture cuBLAS workspaces shared by the graphs.
-# DS41_BATCH_INVARIANT=0 (default here since v0.3.23, mathematically lossless): uses the fastest decode/verify kernels;
-# set DS41_BATCH_INVARIANT=1 in spark.env if strict cross-batch bit-identity (up to 32 rows) is required.
+# Select batch-independent math on TP3. TP2 uses a separate expert-cache path.
+batch_inv=0
+if [[ $world == 3 ]]; then batch_inv=1; fi
 # DS41_SPEC_TREE=0 (default here since v0.3.23): single-chain speculative verify gives higher single-stream throughput;
 # set DS41_SPEC_TREE=1 in spark.env to re-enable top-2 tree branching.
 export DS41_SERVE_STORES=${DS41_SERVE_STORES:-4} DS41_MTP=${DS41_MTP:-1} DS41_SPEC=${DS41_SPEC:-1} \
-  DS41_BATCH_INVARIANT=${DS41_BATCH_INVARIANT:-0} DS41_SPEC_TREE=${DS41_SPEC_TREE:-0} \
+  DS41_BATCH_INVARIANT=${DS41_BATCH_INVARIANT:-$batch_inv} DS41_SPEC_TREE=${DS41_SPEC_TREE:-0} \
   DS41_PCACHE=${DS41_PCACHE:-1} \
   DS41_VISION=${DS41_VISION:-1} DS41_PCACHE_DIR=${DS41_PCACHE_DIR:-$SPARK_HOME/var/ds41-prefix-cache}
 export CUBLAS_WORKSPACE_CONFIG=:16:8 GLM53_GRAPH_SHARED_WS=1

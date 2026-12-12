@@ -364,7 +364,7 @@ fn spec_cost() -> (f64, f64, f64) {
     })
 }
 /// The acceptance model of choose_drafts: P(draft accepted | its predecessors accepted) = sigmoid(a conf + b), (a, b)
-/// per temperature class (greedy, sampled), DS41_SPEC_CALIB="a0,b0;a1,b1" (default 1.165,0.085;1,0: greedy fitted
+/// per temperature class (greedy, sampled), DS41_SPEC_CALIB="a0,b0;a1,b1" (default 1.165,0.085;0.90,0.05: greedy fitted
 /// with bench/ds41/spec_calib.py on DS41_SPEC_LOG rounds under DS41_DRAFT_HEAD_FP4=1). Only the number of verified drafts changes.
 fn spec_calib(temp: f32) -> (f64, f64) {
     static C: std::sync::OnceLock<[(f64, f64); 2]> = std::sync::OnceLock::new();
