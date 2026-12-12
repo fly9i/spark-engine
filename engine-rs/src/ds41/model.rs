@@ -248,19 +248,23 @@ impl FfnQ8 {
         }
         let _ = (n, l);
     }
+    /// Prefill next-layer cold-expert prefetch count (`DS41_EXPERT_PREFILL_PF`, default 256).
+    fn prefill_pf_next() -> usize {
+        static PF_NEXT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *PF_NEXT.get_or_init(|| std::env::var("DS41_EXPERT_PREFILL_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(256))
+    }
     /// The MoE of the gathered rows [0, t) (the shared expert part by part as each part's rows arrive -- row by row:
     /// the same bits as over all rows; it runs under the later parts' gathers -- then the routed experts once), each
     /// part's reduce-scatter started as soon as its rows are combined (DS41_MOE_RS_PARTS, default on;
     /// the routed call's combine by row ranges, kern::MoeRows: bitwise the whole call); returns the parts' scatters.
-    fn moe_rs_deferred(self, m: &Model, moe: &Moe, parts: &[(i64, i64, i64, i64, i64)], t: i64) -> DeferredRs {
+    fn moe_rs_deferred(self, m: &Model, moe: &Moe, parts: &[(i64, i64, i64, i64, i64)], t: i64, next_layer: usize) -> DeferredRs {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| std::env::var("DS41_MOE_RS_PARTS").map_or(true, |v| v != "0"));
         let (q, s) = (self.q.narrow(0, 0, t), self.s.narrow(0, 0, t));
         let sm = &moe.shared;
         let ys = Tensor::empty([t, m.c.dim], (Kind::Float, m.dev));
         let (split, y_opt, add_rs) = if let (Some(cache), Some(lid)) = (&m.expert_cache, moe.layer_id) {
-            static PF_NEXT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            let pf_next = *PF_NEXT.get_or_init(|| std::env::var("DS41_EXPERT_PREFILL_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(256));
+            let pf_next = Self::prefill_pf_next();
             // Finish routing gathers first so begin_layer_split kicks off NVMe cold-expert reads BEFORE shared experts run!
             for p in self.pend { let _ = p.finish(); }
             let top = self.top.narrow(0, 0, t);
@@ -280,14 +284,14 @@ impl FfnQ8 {
                 (Some((slot_hot, sp_state)), _) => {
                     // Pass 1 (HOT): run cached experts + ys immediately on GPU while NVMe workers finish cold experts!
                     let y_hot = prof("moe.experts", || super::kern::moe_mx_q_slot(&q, &s, &top, &wts, cache.pool_ptrs(), slot_hot, il, m.c.n_experts, Some(&ys)));
-                    let slot_cold = prof("moe.excache", || cache.finish_layer_split(sp_state, pf_next));
+                    let slot_cold = prof("moe.excache", || cache.finish_layer_split(sp_state, next_layer, pf_next));
                     // Pass 2 (COLD): run newly-loaded cold experts and fuse combine onto y_hot inside reduce-scatter!
                     let sp = if on { prof("moe.experts", || super::kern::moe_mx_q_rows_slot(&q, &s, &top, &wts, cache.pool_ptrs(), slot_cold, il, m.c.n_experts, !moe_rs_comb())) } else { None };
                     let y = if sp.is_none() { Some(prof("moe.experts", || super::kern::moe_mx_q_slot(&q, &s, &top, &wts, cache.pool_ptrs(), slot_cold, il, m.c.n_experts, Some(&y_hot)))) } else { None };
                     (sp, y, y_hot)
                 }
                 (_, Some(slot_dev)) => {
-                    cache.prefetch_layer_missing(lid + 1, pf_next);
+                    cache.prefetch_layer_missing(next_layer, pf_next);
                     let sp = if on { prof("moe.experts", || super::kern::moe_mx_q_rows_slot(&q, &s, &top, &wts, cache.pool_ptrs(), slot_dev, il, m.c.n_experts, !moe_rs_comb())) } else { None };
                     let y = if sp.is_none() { Some(prof("moe.experts", || super::kern::moe_mx_q_slot(&q, &s, &top, &wts, cache.pool_ptrs(), slot_dev, il, m.c.n_experts, Some(&ys)))) } else { None };
                     (sp, y, ys)
@@ -3416,7 +3420,7 @@ impl Model {
         // (per-batch z rows would then be locally indexed in the row kernel).
         let mut z = None;
         if self.sp_eligible(t, enc) && two {
-            z = self.encoder_sp2(&mut h, &mut pre_mix, seq, &pos, start, &hashes, enc, sp_ids);
+            z = self.encoder_sp2(&mut h, &mut pre_mix, seq, &pos, start, &hashes, enc, last, sp_ids);
         } else if self.sp_eligible(t, enc) {
             self.encoder_sp(&mut h, &mut pre_mix, seq, &pos, start, &hashes, enc);
         } else if overlap_rows() > 0 && t >= 2 * overlap_rows() && self.sp.world > 1 && !crate::ablate::unfused_active() {
@@ -3482,7 +3486,7 @@ impl Model {
         let vl = vl_set(None);
         let mut pre_mix = Tensor::zeros([total, c.hc], (Kind::Float, dev));
         let _ = pre_mix.narrow(1, 0, 1).fill_(1.0);
-        let z = self.encoder_sp_parts(&mut h, &mut pre_mix, seq, &pos, &parts, &starts, &hashes, enc, &groups, hs0);
+        let z = self.encoder_sp_parts(&mut h, &mut pre_mix, seq, &pos, &parts, &starts, &hashes, enc, last, &groups, hs0);
         // DS41_INV_CNT: each chunk's own encoder counts for ced_finish
         let own = |o: i64, n: i64| gate_cnt().filter(|_| super::kern::inv_cnt_on()).map(|c| c.narrow(0, o, n).copy());
         let cnts: Vec<Option<Tensor>> = groups.iter().map(|&(o, t)| own(o, t)).collect();
@@ -3888,12 +3892,12 @@ impl Model {
     ///   A: front, gather, attention, scatter.. | B: (FFN scatter of the last layer) front, gather, attention, scatter..
     ///   | A: post, FFN front, gather | B: post, FFN front, gather | MoE, scatter A.., scatter B.. | A: post.
     #[allow(clippy::too_many_arguments)]
-    fn encoder_sp2(&self, h: &mut Tensor, pre_mix: &mut Tensor, seq: &mut Seq, pos: &Tensor, start: i64, hashes: &[Vec<i64>], enc: usize, ids: Option<&Tensor>) -> Option<Tensor> {
+    fn encoder_sp2(&self, h: &mut Tensor, pre_mix: &mut Tensor, seq: &mut Seq, pos: &Tensor, start: i64, hashes: &[Vec<i64>], enc: usize, last: bool, ids: Option<&Tensor>) -> Option<Tensor> {
         let t = pre_mix.size()[0];
         let ta = t / 2;
         let parts = [self.sp_part(0, ta), self.sp_part(ta, t - ta)];
         let hs0 = ids.and_then(|ids| self.sp_embed_parts(ids, &parts));
-        self.encoder_sp_parts(h, pre_mix, seq, pos, &parts, &[start, start + ta], hashes, enc, &[(0, t)], hs0)
+        self.encoder_sp_parts(h, pre_mix, seq, pos, &parts, &[start, start + ta], hashes, enc, last, &[(0, t)], hs0)
     }
 
     /// The sequence-parallel share of the part of `n` rows at row `a` of a pass: (a, n, rows per rank l, this rank's
@@ -3913,7 +3917,7 @@ impl Model {
     #[allow(clippy::too_many_arguments)]
     /// `hs0`: this rank's input rows of every part (sp_embed_parts; then h is not read).
     fn encoder_sp_parts(&self, h: &mut Tensor, pre_mix: &mut Tensor, seq: &mut Seq, pos: &Tensor, parts: &[(i64, i64, i64, i64, i64)], starts: &[i64],
-                        hashes: &[Vec<i64>], enc: usize, groups: &[(i64, i64)], hs0: Option<Vec<Tensor>>) -> Option<Tensor> {
+                        hashes: &[Vec<i64>], enc: usize, last: bool, groups: &[(i64, i64)], hs0: Option<Vec<Tensor>>) -> Option<Tensor> {
         extern "C" { fn rs_comm_mode(on: i32) -> i32; }
         let c = &self.c;
         let t = pre_mix.size()[0];
@@ -4138,7 +4142,9 @@ impl Model {
             drop(ffn_in);
             // Release layer l-1's MoeRows & add_rs before allocating layer l's MoE workspace.
             def_rs = None;
-            let drs: DeferredRs = if let Some(q) = q8 { q.moe_rs_deferred(self, &layer.moe, parts, t) } else {
+            // On non-last prefill chunks, layer enc-1 is followed by layer 0 of the next chunk (not decoder layer enc).
+            let next_layer = if layer.id + 1 == enc && !last { 0 } else { layer.id + 1 };
+            let drs: DeferredRs = if let Some(q) = q8 { q.moe_rs_deferred(self, &layer.moe, parts, t, next_layer) } else {
                 // a MoE group's gathers finished just before its router (the next group's still in flight under it)
                 let mut x2s: Vec<Option<SpPending>> = x2s.into_iter().map(Some).collect();
                 let mut ready = |g: usize| {
@@ -4146,7 +4152,7 @@ impl Model {
                     for (b, p) in parts.iter().enumerate() { if p.0 >= g0 && p.0 < g0 + gn { if let Some(x) = x2s[b].take() { let _ = x.finish(); } } }
                 };
                 let x2 = x2buf.narrow(0, 0, t);
-                let y2 = self.moe_groups(&layer.moe, &x2, groups, &mut ready);
+                let y2 = self.moe_groups(&layer.moe, &x2, groups, &mut ready, next_layer);
                 assert!(x2s.iter().all(|x| x.is_none()), "encoder_sp_parts: a gather outside the MoE groups");
                 DeferredRs::Plain { y: y2 }
             };
@@ -5081,7 +5087,7 @@ impl Model {
     /// the routed experts once over all rows (each row's output is its own; their weights read once for all groups).
     /// `ready(g)`: makes group g's rows of x available (waits for their gathers); each group's router runs as soon as
     /// its rows are there (the later groups' gathers under it).
-    pub(super) fn moe_groups(&self, m: &Moe, x: &Tensor, groups: &[(i64, i64)], ready: &mut dyn FnMut(usize)) -> Tensor {
+    pub(super) fn moe_groups(&self, m: &Moe, x: &Tensor, groups: &[(i64, i64)], ready: &mut dyn FnMut(usize), next_layer: usize) -> Tensor {
         let ex = &m.experts;
         let cached = self.expert_cache.is_some() && m.layer_id.is_some();
         if groups.len() == 1 || parity() || (!cached && ex.packed.is_none()) {
@@ -5093,27 +5099,32 @@ impl Model {
         let r: Vec<(Tensor, Tensor)> = groups.iter().enumerate().map(|(g, &(a, n))| { ready(g); prof("moe.route", || self.moe_route(m, &x.narrow(0, a, n))) }).collect();
         let top = Tensor::cat(&r.iter().map(|v| v.0.shallow_clone()).collect::<Vec<_>>(), 0);
         let wts = Tensor::cat(&r.iter().map(|v| v.1.shallow_clone()).collect::<Vec<_>>(), 0);
-        // the shared expert over all rows at once when every group would take the many-row FP8 GEMM (one kernel for any
-        // M > 64, each output row computed alone; act_quant / swiglu_quant per row): the same values per group
-        let ys = if ops_fused() && gemv_on() && moe_mx_on() && groups.iter().all(|g| g.1 > 64) { prof("moe.shared", || self.moe_shared(m, x)) }
-                 else { Tensor::cat(&groups.iter().map(|&(a, n)| prof("moe.shared", || self.moe_shared(m, &x.narrow(0, a, n)))).collect::<Vec<_>>(), 0) };
         let y = if let (Some(cache), Some(lid)) = (&self.expert_cache, m.layer_id) {
+            let pf_next = FfnQ8::prefill_pf_next();
             let topv: Vec<i64> = Vec::<i64>::try_from(top.to_device(Device::Cpu).view(-1)).unwrap();
-            let (xq, xs) = super::kern::act_quant_fp8(x);
             let il = self.sp.i1 - self.sp.i0;
-            match cache.begin_layer_split(lid, &topv) {
+            // Kick off NVMe cold-expert reads BEFORE shared experts & act_quant run on GPU!
+            let split_res = cache.begin_layer_split(lid, &topv);
+            let ys = if ops_fused() && gemv_on() && moe_mx_on() && groups.iter().all(|g| g.1 > 64) { prof("moe.shared", || self.moe_shared(m, x)) }
+                     else { Tensor::cat(&groups.iter().map(|&(a, n)| prof("moe.shared", || self.moe_shared(m, &x.narrow(0, a, n)))).collect::<Vec<_>>(), 0) };
+            let (xq, xs) = super::kern::act_quant_fp8(x);
+            match split_res {
                 (Some((slot_hot, sp_state)), _) => {
                     let y_hot = prof("moe.experts", || super::kern::moe_mx_q_slot(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_hot, il, self.c.n_experts, Some(&ys)));
-                    let slot_cold = prof("moe.excache", || cache.finish_layer_split(sp_state, 64));
+                    let slot_cold = prof("moe.excache", || cache.finish_layer_split(sp_state, next_layer, pf_next));
                     prof("moe.experts", || super::kern::moe_mx_q_slot(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_cold, il, self.c.n_experts, Some(&y_hot)))
                 }
                 (_, Some(slot_dev)) => {
-                    cache.prefetch_layer_missing(lid + 1, 64);
+                    cache.prefetch_layer_missing(next_layer, pf_next);
                     prof("moe.experts", || super::kern::moe_mx_q_slot(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_dev, il, self.c.n_experts, Some(&ys)))
                 }
                 _ => unreachable!(),
             }
         } else {
+            // the shared expert over all rows at once when every group would take the many-row FP8 GEMM (one kernel for any
+            // M > 64, each output row computed alone; act_quant / swiglu_quant per row): the same values per group
+            let ys = if ops_fused() && gemv_on() && moe_mx_on() && groups.iter().all(|g| g.1 > 64) { prof("moe.shared", || self.moe_shared(m, x)) }
+                     else { Tensor::cat(&groups.iter().map(|&(a, n)| prof("moe.shared", || self.moe_shared(m, &x.narrow(0, a, n)))).collect::<Vec<_>>(), 0) };
             let p = ex.packed.as_ref().unwrap();
             let w = [&p[0], &p[1], &p[2], &p[3], &p[4], &p[5]];
             prof("moe.experts", || if moe_mx_on() { super::kern::moe_mx(x, &top, &wts, w, Some(&ys)) }
@@ -5165,26 +5176,32 @@ impl Model {
                     }
                 }
             }
-            let pred_opt = (lid + 1 < self.layers.len() && t <= 32 && super::expert_cache::prefetch_s1_on())
-                .then(|| self.moe_route(&self.layers[lid + 1].moe, x));
-            let ys = prof("moe.shared", || self.moe_shared(m, x));
-            let (xq, xs) = super::kern::act_quant_fp8(x);
-            let topv: Vec<i64> = Vec::<i64>::try_from(top.to_device(Device::Cpu).view(-1)).unwrap();
             let il = self.sp.i1 - self.sp.i0;
             let y = if t > 32 {
-                match cache.begin_layer_split(lid, &topv) {
+                let pf_next = FfnQ8::prefill_pf_next();
+                let topv: Vec<i64> = Vec::<i64>::try_from(top.to_device(Device::Cpu).view(-1)).unwrap();
+                // Kick off NVMe cold-expert reads BEFORE shared experts & act_quant run on GPU (overlaps decoder replay & short prefill)!
+                let split_res = cache.begin_layer_split(lid, &topv);
+                let ys = prof("moe.shared", || self.moe_shared(m, x));
+                let (xq, xs) = super::kern::act_quant_fp8(x);
+                match split_res {
                     (Some((slot_hot, sp_state)), _) => {
                         let y_hot = prof("moe.experts", || super::kern::moe_mx_q_slot(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_hot, il, c.n_experts, Some(&ys)));
-                        let slot_cold = prof("moe.excache", || cache.finish_layer_split(sp_state, 64));
+                        let slot_cold = prof("moe.excache", || cache.finish_layer_split(sp_state, lid + 1, pf_next));
                         prof("moe.experts", || super::kern::moe_mx_q_slot(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_cold, il, c.n_experts, Some(&y_hot)))
                     }
                     (_, Some(slot_dev)) => {
-                        cache.prefetch_layer_missing(lid + 1, 64);
+                        cache.prefetch_layer_missing(lid + 1, pf_next);
                         prof("moe.experts", || super::kern::moe_mx_q_slot(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_dev, il, c.n_experts, Some(&ys)))
                     }
                     _ => unreachable!(),
                 }
             } else {
+                let pred_opt = (lid + 1 < self.layers.len() && super::expert_cache::prefetch_s1_on())
+                    .then(|| self.moe_route(&self.layers[lid + 1].moe, x));
+                let ys = prof("moe.shared", || self.moe_shared(m, x));
+                let (xq, xs) = super::kern::act_quant_fp8(x);
+                let topv: Vec<i64> = Vec::<i64>::try_from(top.to_device(Device::Cpu).view(-1)).unwrap();
                 let predv: Option<(Vec<i64>, Vec<f32>)> = pred_opt.map(|(pt, pw)| {
                     (
                         Vec::<i64>::try_from(pt.to_device(Device::Cpu).view(-1)).unwrap(),

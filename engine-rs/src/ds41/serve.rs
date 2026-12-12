@@ -691,12 +691,15 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     // the same bits as 4096-token chunks (10-25: cold ~29.6k-token prompts 7345 -> ~7120 ms; 8192 one-piece chunks were
     // slower: 1285 vs 1159 tok/s at 8k, before the sub-chunks)
     let chunk = env_i64("DS41_PREFILL_CHUNK", 8192) as usize;
-    // DS41_PREFILL_CHUNK_IDLE (default 16384 when DS41_PREFILL_CHUNK is unset, else chunk): when no sequence is
-    // decoding, prefill runs 4 x 4096 grouped sub-chunks (one routed-expert pass / 16K); when decodes are active,
-    // prefill stays at `chunk` (8192) to keep decode ITL low.
+    // DS41_PREFILL_CHUNK_IDLE (default 16384 unless DS41_PREFILL_CHUNK is explicitly set to a non-default value):
+    // when no sequence is decoding, prefill runs 4 x 4096 grouped sub-chunks (one routed-expert pass / 16K);
+    // when decodes are active, prefill stays at `chunk` (8192) to keep decode ITL low.
     let chunk_idle = match std::env::var("DS41_PREFILL_CHUNK_IDLE").ok().and_then(|v| v.parse::<i64>().ok()) {
         Some(v) => v.max(chunk as i64) as usize,
-        None => if std::env::var("DS41_PREFILL_CHUNK").is_ok() { chunk } else { 16384.max(chunk) },
+        None => {
+            let custom_chunk = std::env::var("DS41_PREFILL_CHUNK").is_ok() && chunk != 8192;
+            if custom_chunk { chunk } else { 16384.max(chunk) }
+        }
     };
     let eos: Vec<i64> = std::env::var("DS41_EOS").unwrap_or_else(|_| "1".into()).split(',').map(|v| v.parse().unwrap()).collect();
     // warm-up stores: their own small KV (the pool is sized after the warm-up)
@@ -706,8 +709,11 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     let mut pc = if pcache::requested() { pc_open(tp.rank, tp.world, &mut ctrl, ckpt, hash) } else { None };
     let pc_min = pcache::min_tokens();
     let (al, rs) = crate::tp::graph::memory();
-    eprintln!("[ds41-serve] rank{} loaded in {:.0}s; {n_stores} stores; CUDA allocated {:.1} GiB, reserved {:.1} GiB",
+    eprintln!("[ds41-serve] rank{} loaded in {:.0}s; {n_stores} stores; prefill chunk {chunk}/{chunk_idle}; CUDA allocated {:.1} GiB, reserved {:.1} GiB",
               tp.rank, t0.elapsed().as_secs_f64(), al as f64 / (1u64 << 30) as f64, rs as f64 / (1u64 << 30) as f64);
+    if tp.rank == 0 && m.expert_cache.is_some() && chunk_idle < 16384 {
+        eprintln!("[ds41-serve] warning: TP2 expert cache active with prefill chunk_idle={chunk_idle} < 16384 (multiplies NVMe cold-expert reads; set DS41_PREFILL_CHUNK_IDLE=16384 for full prefill throughput)");
+    }
     let spec = spec_on() && m.mtp.is_some();
     super::spec::agree_flags(tp.rank, dev);
     let (max_rows, clamped) = spec_rows_agree(tp.rank, dev);

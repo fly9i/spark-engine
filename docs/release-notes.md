@@ -1,3 +1,30 @@
+spark-engine v0.3.27 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
+
+Changes since v0.3.26: **Lossless (L0) DeepSeek-V4.1-Flash TP2 prefill & expert-cache refinements** — overlapping cold-expert NVMe reads with shared-expert compute on decoder replay and short prefills, wrapping non-last encoder layer 19 prefetch to layer 0 instead of wasting NVMe reads on layer 20, protecting 16K idle prefill grouping against explicit default `DS41_PREFILL_CHUNK=8192`, and honoring explicit `DS41_EXPERT_PROBATION_SLOTS` overrides.
+
+### Highlights
+
+- **Overlap cold-expert NVMe reads with shared experts on decoder replay & short prefill (`src/ds41/model.rs`)**:
+  - In `moe_with_q8` (`t > 32`, covering the 20-layer 128-token CED decoder replay and short prompts) and `moe_groups`, `begin_layer_split` now starts asynchronous NVMe cold-expert reads **before** `moe_shared` and `act_quant_fp8` run on GPU, matching the `moe_rs_deferred` encoder path.
+  - Replaces the hardcoded `64`-expert next-layer prefetch cap in `moe_with_q8` and `moe_groups` with `DS41_EXPERT_PREFILL_PF` (default `256`).
+- **Wrap non-last chunk encoder layer 19 prefetch to layer 0 (`src/ds41/{model,expert_cache}.rs`)**:
+  - `finish_layer_split` now accepts an explicit `next_layer` target; on non-last multi-chunk prefill passes, encoder layer `enc - 1` (layer 19) prefetches layer `0` for the upcoming chunk instead of prefetching and immediately discarding ~618 MB of decoder layer 20 experts.
+- **TP2 prefill chunk guard & startup diagnostics (`src/ds41/serve.rs`)**:
+  - Explicitly setting `DS41_PREFILL_CHUNK=8192` (the default) no longer silently disables `DS41_PREFILL_CHUNK_IDLE=16384` (which previously doubled TP2 NVMe cold-expert reads on 32K+ prompts); non-default explicit values continue to be honored.
+  - Startup logs now print `prefill chunk <chunk>/<chunk_idle>` and emit a rank-0 warning in TP2 if `chunk_idle < 16384`.
+- **Honor explicit `DS41_EXPERT_PROBATION_SLOTS` override (`src/ds41/expert_cache.rs`)**:
+  - Keeps the default S3-FIFO probation cap at `192` when unset, while allowing explicit `DS41_EXPERT_PROBATION_SLOTS` overrides up to `slots / 2` instead of hard-clamping at `192`.
+
+### Verification (TP2, 2× DGX Spark, fixed `DS41_EXPERT_CACHE_SLOTS=10400`, real text)
+
+- **4K offline prefill (ABBA)**: `2011 ms → 1968 ms` (**−43 ms / +2.2%**).
+- **32K offline prefill (`DS41_PROFILE=1`)**: `moe.excache` NVMe wait `1205.1 / 1202.0 ms → 1181.7 / 1172.9 ms` (**−23 to −29 ms**).
+- **64K offline prefill (AB)**: `14858 / 14527 ms → 14762 / 14506 ms`.
+- **TP2 `ds41-golden`**: `2.828 s → 2.748 s`, `prefill kl_mean = 0.0228`, `decode top1_agree = 1.0`.
+- **Unit tests**: `cargo test` **58/58 passed**; served TP3 (`v0.3.27`) & TP2 smoke (`DS41_PREFILL_CHUNK=8192` → `prefill chunk 8192/16384`) verified.
+
+---
+
 spark-engine v0.3.26 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
 
 Changes since v0.3.25: **Mathematically lossless DeepSeek-V4.1-Flash TP2 & TP3 decode and expert-cache optimizations** — introducing 43/43-layer direct MXFP8 attention output into native SM121 `mma_mx` grouped `wo_a` (`DS41_WOA_DIRECT_Q8=1`, zero extra kernel launches), a 6-part lossless TP2 MoE expert cache & prefetch suite (**+8% to +21%** TP2 decode throughput, **−47%** wasted NVMe prefetches), a 60 KiB read-only TP2 pre-warm seed with automatic anti-pollution protection, and dedicated TP2/TP3 example configuration profiles.

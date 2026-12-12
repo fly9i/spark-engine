@@ -1496,7 +1496,10 @@ impl ExpertCache {
             pin_stamp: vec![0; slots],
             slot_tier: vec![1u8; slots],
             prob_count: 0,
-            prob_cap: probation_slots().min(192).min((slots / 8).max(32)),
+            prob_cap: match std::env::var("DS41_EXPERT_PROBATION_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) {
+                Some(v) => v.min((slots / 2).max(32)),
+                None => probation_slots().min(192).min((slots / 8).max(32)),
+            },
             ghost_clock: vec![0u64; total_experts],
             last_seen: vec![0u64; total_experts],
             reuse_ema: vec![0.0f32; total_experts],
@@ -2666,8 +2669,8 @@ impl ExpertCache {
 
     /// Split-MoE prefill phase 2: completes all cold expert NVMe reads while Pass 1 runs on GPU,
     /// scatters them into unpinned cache slots, uploads `slot_cold` (`aux[1]`, ONLY newly-loaded cold experts >= 0)
-    /// + full `slot_devs[layer]`, and starts full-throttle next-layer prefetch!
-    pub fn finish_layer_split(&self, mut sp: SplitPrefill, prefetch_next: usize) -> &Tensor {
+    /// + full `slot_devs[layer]`, and starts full-throttle prefetch for `next_layer`!
+    pub fn finish_layer_split(&self, mut sp: SplitPrefill, next_layer: usize, prefetch_next: usize) -> &Tensor {
         let ne = self.meta.n_experts;
         let layer = sp.layer;
         let base = layer * ne;
@@ -2744,7 +2747,7 @@ impl ExpertCache {
         }
         drop(g);
         if prefetch_next > 0 {
-            self.prefetch_layer_missing(layer + 1, prefetch_next);
+            self.prefetch_layer_missing(next_layer, prefetch_next);
         }
         &self.slot_devs_aux[1]
     }
