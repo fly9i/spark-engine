@@ -236,7 +236,14 @@ def lim(body):
 
 check("max_tokens default chat 8K", lim({"messages": m, "reasoning_effort": "none"})[0] == 8192)
 check("max_tokens default thinking 64K", lim({"messages": m})[0] == 65536)
-check("max_tokens default max effort 128K", lim({"messages": m, "reasoning_effort": "max"})[0] == 131072)
+max_budget = 262144 if hasattr(enc, "tokenize_prompt") else 131072
+for effort in ("max", "ultra", 100):
+    check(f"max_tokens default {effort}", lim({"messages": m, "reasoning_effort": effort})[0] == max_budget)
+for field in ("max_tokens", "max_completion_tokens"):
+    check(f"explicit {field} at max", lim({"messages": m, "reasoning_effort": "max", field: 256})[0] == 256)
+max_request = {"messages": m, "reasoning_effort": "max"}
+app.chat_prompt(max_request)
+check("max effort fits remaining context", app.limits(max_request, app.max_len - 512)[0] == 512)
 check("max_tokens explicit kept", lim({"messages": m, "max_tokens": 100})[0] == 100)
 check("thinking forces temperature 1.0", lim({"messages": m, "temperature": 0})[3]["temperature"] == 1.0)
 check("chat keeps temperature 0", lim({"messages": m, "temperature": 0, "reasoning_effort": "none"})[3]["temperature"] == 0)

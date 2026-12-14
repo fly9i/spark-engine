@@ -9,7 +9,7 @@ Reuses openai_server.py (HTTP, SSE, metrics, stop strings, reasoning split) and 
 - request conversion follows the official API (deepseek-ai/deepseek-recipe): reasoning effort levels map onto the 1-100
   budget like the official API (minimal/low 50, medium/high/xhigh 75, max/ultra 100; "none" turns thinking off, an
   integer 1-100 passes through), a top-level `thinking: {type: enabled|disabled|adaptive}` decides the mode, thinking
-  mode samples at temperature 1.0, the default max_tokens is 8K / 64K thinking / 128K at max effort, tool_choice
+  mode samples at temperature 1.0, the default max_tokens is 8K / 64K thinking / 256K at max effort (1017: 128K), tool_choice
   none / required / a named function, response_format json_object / json_schema, tool schemas normalized to
   {name, description, parameters};
 - control tokens come only from the template: 1214 preserves assistant grounding tags and rejects text image placeholders; other added-token strings (content, reasoning,
@@ -529,9 +529,11 @@ class DsApp(o.App):
     def limits(self, body, n_prompt):
         mode = body.get("_ds41")     # chat requests (set by chat_prompt); /v1/completions has none
         if mode and body.get("max_completion_tokens") is None and body.get("max_tokens") is None:
-            # service defaults: 8K without thinking, 64K thinking, 128K at max effort (lowered to the room left)
-            body = dict(body, max_tokens=max(1, min(self.max_len - n_prompt,
-                        (128 << 10) if mode["effort"] == 100 else (64 << 10) if mode["thinking"] else (8 << 10))))
+            # 1214 model card recommends at least 256K for long reasoning.
+            default = (64 if mode["thinking"] else 8) << 10
+            if mode["effort"] == 100:
+                default = (256 if self.prompt_tokenizer is not None else 128) << 10
+            body = dict(body, max_tokens=max(1, min(self.max_len - n_prompt, default)))
         if mode and mode["thinking"] and self.thinking_temperature is not None:
             body = dict(body, temperature=self.thinking_temperature)
         mx, stops, stop_ids, samp = super().limits(body, n_prompt)
