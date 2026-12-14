@@ -25,34 +25,44 @@ RDMA all-reduce、FP8 KV、NVMe 前缀缓存、服务前端。只链接 PyTorch 
 
 ### 只更新脚本
 
-源码安装在 main 分支执行 `git pull --ff-only origin main`。使用 v0.3.28 压缩包的用户，在每台机器执行以下命令即可更新到 v0.3.29 的前端和相关脚本，无需重新下载完整 Release。请先保存自定义修改。脚本会校验文件并备份，保留 `spark.env` 和现有二进制。
+源码安装在 main 分支执行 `git pull --ff-only origin main`。使用 v0.3.28 或 v0.3.29 压缩包的用户，在每台机器执行以下命令即可更新到支持 256K 最高档输出预算的前端和相关脚本，无需重新下载完整 Release。请先保存自定义修改。脚本会校验文件并备份，保留 `spark.env` 和现有二进制。
 
 ```bash
 (
   set -e
   cd /opt/spark-engine
   updater=$(mktemp)
-  curl -fsSL https://raw.githubusercontent.com/fly9i/spark-engine/v0.3.29/scripts/update-ds41-1214.sh -o "$updater"
-  echo "e7ccf767353b688f80120bad5fcd7d2f3dbdf14f4d26cd1ed2edc2f672922ef3  $updater" | sha256sum -c -
+  curl -fsSL https://raw.githubusercontent.com/fly9i/spark-engine/1561eb91cee53f87afd6afa5b3edcbea8946adb5/scripts/update-ds41-1214.sh -o "$updater"
+  echo "9a578ef433b83e38c31a0de10f832836a206a5c0f8ed69fa13bc4de6aa37eb0b  $updater" | sha256sum -c -
   bash "$updater" .
 )
 ```
 
-更新脚本不会切换模型。用 `PATH="$PWD/.venv/bin:$PATH" bash scripts/download-models.sh ds41-1214 /models` 下载新权重，再按[分片、启动、验证与回退步骤](docs/ds41-1214.zh-CN.md)操作。`ds41` 下载项仍对应 1017。
+更新脚本不会切换模型。运行中的 1214 服务重启后，`max` 档默认输出预算从 v0.3.29 包中的 128K 增至 256K。已有 1214 分片可直接复用。
+
+首次升级到 1214 时，用 `PATH="$PWD/.venv/bin:$PATH" bash scripts/download-models.sh ds41-1214 /models` 下载新权重，再按[分片、启动、验证与回退步骤](docs/ds41-1214.zh-CN.md)操作。`ds41` 下载项仍对应 1017。
 
 ### 1214 解码速度
 
-2026-12-14，三台 DGX Spark 通过 200 Gb/s RoCE 直连。单位为 tok/s，多路列为总吞吐。
+2026-12-14，DGX Spark，200 Gb/s RoCE 直连。单位为 tok/s，多路列为总吞吐。TP2 为连续三轮中位数，TP3 为单轮实测。
 
 | 模式 | 任务 | 单路 | 2 路 | 4 路 |
 |---|---|---:|---:|---:|
+| TP2 | 自然语言 | 47.3 | 63.5 | 85.3 |
 | TP3 | 自然语言 | 82.5 | 109.9 | 138.2 |
+| TP2 | 结构化计数 | 96.4 | 140.7 | 182.8 |
 | TP3 | 结构化计数 | 154.0 | 206.3 | 281.1 |
+| TP2 | 代码 | 67.1 | 110.7 | 114.1 |
 | TP3 | 代码 | 122.7 | 159.5 | 201.1 |
 
-TP3 使用本地构建，单轮实测。按 `bench/ds41_decode_bench.py` 的计时方式，预热 32 token，每路上限 256 token，贪心解码，关闭思考和 `DS41_GLOBAL_LOOKUP`。这些数字不能直接与下文旧版本的 400-token 测试比较。
+两种拓扑使用同一个本地构建。按 `bench/ds41_decode_bench.py` 的计时方式，每轮预热 32 token，每路上限 256 token，贪心解码，关闭思考，`DS41_GLOBAL_LOOKUP=0`。TP2 使用 NVMe S2 专家缓存，未加载 1017 热专家列表。三轮单路自然语言分别为 39.5、50.2 和 47.3 tok/s。这些数据与旧版 400-token 测试的口径不同。
 
-两条 32,744-token 输入均无前缀缓存命中，首 token 延迟分别为 4.96 和 4.65 秒。重放第一条时命中 32,743 token，首 token 延迟为 233 毫秒。
+**长输入首 token 延迟**。两个不同的 32,744-token 请求均未命中前缀缓存。重放首条请求时，两种拓扑都命中 32,743 个 token。
+
+| 模式 | 首条 | 第二条 | 重放首条 |
+|---|---:|---:|---:|
+| TP2 | 8.33 s | 8.30 s | 978 ms |
+| TP3 | 4.96 s | 4.65 s | 233 ms |
 
 **DeepSeek-V4.1 服务更新**。TP3 默认开启批不变计算，TP2 调整专家缓存自动预算。详见[实测、配置与逐轮统计](docs/ds41.zh-CN.md)。
 

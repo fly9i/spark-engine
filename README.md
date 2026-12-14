@@ -29,34 +29,44 @@ Existing 1017 deployments can keep the engine executable. **Update the Python fr
 
 ### Update scripts only
 
-Source installations on main can run `git pull --ff-only origin main`. For a v0.3.28 tarball installation, run this on each host to update the front end and related scripts to v0.3.29 without downloading the full release. Save custom edits first. The updater verifies files, backs up the old scripts and keeps `spark.env` and the engine executable.
+Source installations on main can run `git pull --ff-only origin main`. For a v0.3.28 or v0.3.29 tarball installation, run this on each host to update the front end and related scripts for the 256K max-effort budget without downloading the full release. Save custom edits first. The updater verifies files, backs up the old scripts and keeps `spark.env` and the engine executable.
 
 ```bash
 (
   set -e
   cd /opt/spark-engine
   updater=$(mktemp)
-  curl -fsSL https://raw.githubusercontent.com/fly9i/spark-engine/v0.3.29/scripts/update-ds41-1214.sh -o "$updater"
-  echo "e7ccf767353b688f80120bad5fcd7d2f3dbdf14f4d26cd1ed2edc2f672922ef3  $updater" | sha256sum -c -
+  curl -fsSL https://raw.githubusercontent.com/fly9i/spark-engine/1561eb91cee53f87afd6afa5b3edcbea8946adb5/scripts/update-ds41-1214.sh -o "$updater"
+  echo "9a578ef433b83e38c31a0de10f832836a206a5c0f8ed69fa13bc4de6aa37eb0b  $updater" | sha256sum -c -
   bash "$updater" .
 )
 ```
 
-The script update leaves the active model unchanged. Run `PATH="$PWD/.venv/bin:$PATH" bash scripts/download-models.sh ds41-1214 /models` and follow the [sharding, startup, verification and rollback steps](docs/ds41-1214.md). The `ds41` download target still selects 1017.
+The script update leaves the active model unchanged. Restart an existing 1214 server to raise the default `max` output budget from 128K in the v0.3.29 archive to 256K. Existing 1214 shards can be reused.
+
+For a first upgrade to 1214, run `PATH="$PWD/.venv/bin:$PATH" bash scripts/download-models.sh ds41-1214 /models` and follow the [sharding, startup, verification and rollback steps](docs/ds41-1214.md). The `ds41` download target still selects 1017.
 
 ### 1214 decode throughput
 
-2026-12-14 on three DGX Sparks with direct 200 Gb/s RoCE links. Rates are in tokens/s. Multi-stream columns show aggregate throughput.
+2026-12-14 on DGX Sparks with direct 200 Gb/s RoCE links. Rates are in tokens/s. Multi-stream columns show aggregate throughput. TP2 reports the median of three consecutive runs. TP3 reports one run.
 
 | Mode | Workload | 1 stream | 2 streams | 4 streams |
 |---|---|---:|---:|---:|
+| TP2 | Prose | 47.3 | 63.5 | 85.3 |
 | TP3 | Prose | 82.5 | 109.9 | 138.2 |
+| TP2 | Structured counting | 96.4 | 140.7 | 182.8 |
 | TP3 | Structured counting | 154.0 | 206.3 | 281.1 |
+| TP2 | Code | 67.1 | 110.7 | 114.1 |
 | TP3 | Code | 122.7 | 159.5 | 201.1 |
 
-TP3 is one run on a local build using the `bench/ds41_decode_bench.py` timing method, a 32-token warmup, up to 256 tokens per stream, greedy decoding, thinking off and `DS41_GLOBAL_LOOKUP=0`. The older 400-token results below use a different protocol.
+Both topologies used the same local build and the `bench/ds41_decode_bench.py` timing method, a 32-token warmup per run, up to 256 tokens per stream, greedy decoding, thinking off and `DS41_GLOBAL_LOOKUP=0`. TP2 used the NVMe S2 expert cache without the 1017 hot-list seed. Single-stream TP2 prose measured 39.5, 50.2 and 47.3 tokens/s in sequence. The older 400-token results below use a different protocol.
 
-Time to first token for two uncached 32,744-token inputs was 4.96 s and 4.65 s. Replaying the first input hit 32,743 cached tokens and took 233 ms to the first token.
+**Time to first token.** Two different 32,744-token requests had zero prefix-cache hits. Replaying the first input hit 32,743 tokens on each topology.
+
+| Mode | First input | Second input | Replay of first input |
+|---|---:|---:|---:|
+| TP2 | 8.33 s | 8.30 s | 978 ms |
+| TP3 | 4.96 s | 4.65 s | 233 ms |
 
 **DeepSeek-V4.1 serving update**. TP3 enables batch invariance and TP2 reserves more memory during expert cache sizing. See [measurements, configuration and round statistics](docs/ds41.md).
 
