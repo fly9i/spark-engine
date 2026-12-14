@@ -9,7 +9,7 @@ models through one OpenAI-compatible API, with speculative decoding and 1M-token
 
 - **GLM-5.3-Flash** (EXL3 4-bit) across **two or three DGX Sparks** (tensor parallel over the ConnectX-7 RoCE links),
   with the DFlash2 drafter;
-- **DeepSeek-V4.1-Flash** (the official MXFP4/FP8 checkpoint, `-1017`) across **two or three DGX Sparks** (TP3 all-in-RAM,
+- **DeepSeek-V4.1-Flash** (the official MXFP4/FP8 checkpoints, `-1017` and `-1214`) across **two or three DGX Sparks** (TP3 all-in-RAM,
   or TP2 with lossless 2-bit `S2` cold-expert NVMe caching and 1M in-RAM KV), with DSpark speculative decoding, Engram
   tables streamed from NVMe and image input;
 - **Qwen3.8-Flash-Next** (EXL3 4-bit) on **one DGX Spark**, with native MTP drafting, image/video input and the full
@@ -20,6 +20,43 @@ Everything that matters for performance is the project's own code — the EXL3 G
 and sparse-attention kernels, the speculative-decoding state machine, the RDMA all-reduce, FP8 KV, the NVMe prefix cache
 and the serving front end. It links only PyTorch's libtorch (tensor plumbing, cuBLAS, NCCL) and the EXL3 dequant kernels.
 One binary runs every model; `start.sh glm|glm3|ds41|ds41-tp2|ds41-tp3|qwen|qwen4` picks one.
+
+## DeepSeek-V4.1-Flash-1214 upgrade and measurements
+
+[Upgrade guide](docs/ds41-1214.md) · [Official weights on Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
+
+Existing 1017 deployments can keep the engine executable. **Update the Python front end and launch scripts, then build fresh shards from 1214.** TP3 and TP2 can share the original checkpoint but need separate shards. TP2 also needs the MX expert store and uses S2 compression by default. Prepare only the topology you run.
+
+### Update scripts only
+
+Source installations on main can run `git pull --ff-only origin main`. For a v0.3.28 tarball installation, run this on each host to update the front end and related scripts to v0.3.29 without downloading the full release. Save custom edits first. The updater verifies files, backs up the old scripts and keeps `spark.env` and the engine executable.
+
+```bash
+(
+  set -e
+  cd /opt/spark-engine
+  updater=$(mktemp)
+  curl -fsSL https://raw.githubusercontent.com/fly9i/spark-engine/v0.3.29/scripts/update-ds41-1214.sh -o "$updater"
+  echo "e7ccf767353b688f80120bad5fcd7d2f3dbdf14f4d26cd1ed2edc2f672922ef3  $updater" | sha256sum -c -
+  bash "$updater" .
+)
+```
+
+The script update leaves the active model unchanged. Run `PATH="$PWD/.venv/bin:$PATH" bash scripts/download-models.sh ds41-1214 /models` and follow the [sharding, startup, verification and rollback steps](docs/ds41-1214.md). The `ds41` download target still selects 1017.
+
+### 1214 decode throughput
+
+2026-12-14 on three DGX Sparks with direct 200 Gb/s RoCE links. Rates are in tokens/s. Multi-stream columns show aggregate throughput.
+
+| Mode | Workload | 1 stream | 2 streams | 4 streams |
+|---|---|---:|---:|---:|
+| TP3 | Prose | 82.5 | 109.9 | 138.2 |
+| TP3 | Structured counting | 154.0 | 206.3 | 281.1 |
+| TP3 | Code | 122.7 | 159.5 | 201.1 |
+
+TP3 is one run on a local build using the `bench/ds41_decode_bench.py` timing method, a 32-token warmup, up to 256 tokens per stream, greedy decoding, thinking off and `DS41_GLOBAL_LOOKUP=0`. The older 400-token results below use a different protocol.
+
+Time to first token for two uncached 32,744-token inputs was 4.96 s and 4.65 s. Replaying the first input hit 32,743 cached tokens and took 233 ms to the first token.
 
 **DeepSeek-V4.1 serving update**. TP3 enables batch invariance and TP2 reserves more memory during expert cache sizing. See [measurements, configuration and round statistics](docs/ds41.md).
 

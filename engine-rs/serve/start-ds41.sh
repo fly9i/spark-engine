@@ -7,6 +7,11 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 world=${1:-${DS41_WORLD:-3}}   # an argument wins over spark.env
 [[ $world == 2 || $world == 3 ]] || { echo "DS41_WORLD must be 2 or 3 (got $world)" >&2; exit 1; }
+# Keep custom API aliases. Infer only the official directory names.
+ckpt=${DS41_CKPT:?}
+if [[ ${ckpt%/} == */DeepSeek-V4.1-Flash-1214 ]]; then
+  : "${DS41_MODEL_NAME:=DeepSeek-V4.1-Flash-1214}"
+fi
 socket=/tmp/spark-ds41.sock
 bash "$here/stop-ds41.sh" > /dev/null 2>&1 || true
 need_nodes "$world"

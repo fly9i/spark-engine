@@ -19,7 +19,11 @@ export GLM53_TP_RANK=$rank GLM53_TP_WORLD=$world GLM53_MASTER_ADDR=$master GLM53
 if [[ $world == 2 ]]; then
   shards=${DS41_SHARDS_TP2:-${DS41_SHARDS:?}}
   # First-deploy hot-list seeding: copy read-only 60 KiB seed if local hot_experts.bin is missing
-  seed_hot=${DS41_HOT_SEED:-$here/seed/hot_experts_1017.bin}
+  seed_hot=${DS41_HOT_SEED:-}
+  ckpt=${DS41_CKPT:-}
+  if [[ -z "$seed_hot" && ${ckpt%/} == */DeepSeek-V4.1-Flash-1017 ]]; then
+    seed_hot=$here/seed/hot_experts_1017.bin
+  fi
   if [[ -f "$seed_hot" && ! -f "$shards/rank$rank/hot_experts.bin" ]]; then
     cp "$seed_hot" "$shards/rank$rank/hot_experts.bin" 2>/dev/null || true
   fi

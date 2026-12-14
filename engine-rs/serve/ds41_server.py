@@ -12,7 +12,7 @@ Reuses openai_server.py (HTTP, SSE, metrics, stop strings, reasoning split) and 
   mode samples at temperature 1.0, the default max_tokens is 8K / 64K thinking / 128K at max effort, tool_choice
   none / required / a named function, response_format json_object / json_schema, tool schemas normalized to
   {name, description, parameters};
-- control tokens come only from the template: every added-token string inside request text (content, reasoning,
+- control tokens come only from the template: 1214 preserves assistant grounding tags and rejects text image placeholders; other added-token strings (content, reasoning,
   tool arguments and schemas) is encoded as ordinary text, so e.g. a file containing "</think>" or DSML read by an
   agent cannot open turns or tool blocks;
 - images (--vision on, the engine needs DS41_VISION=1): content image parts go to encode_messages as image blocks (one
@@ -20,10 +20,11 @@ Reuses openai_server.py (HTTP, SSE, metrics, stop strings, reasoning split) and 
   become salted spans the engine fills from the canvases. No video.
 
 Usage:
-  python3 ds41_server.py --socket /tmp/ds41-serve.sock --model-dir /models/DeepSeek-V4.1-Flash-1017 --port 8888
+  python3 ds41_server.py --socket /tmp/ds41-serve.sock --model-dir /models/DeepSeek-V4.1-Flash-1214 --port 8888
 """
 import json, os, re, sys, time, uuid
 
+from types import SimpleNamespace
 from tokenizers import Tokenizer
 
 import openai_server as o
@@ -189,12 +190,36 @@ class DsToolCalls(o.ToolCalls):
 
     OPEN, CLOSE = "<" + _S_DSML + " calls>", "</" + _S_DSML + " calls>"
 
-    def __init__(self, tools, in_call=False):
+    def __init__(self, tools, in_call=False, codec=None):
         super().__init__(tools)
+        self.codec = codec
         self.in_call = in_call    # tool_choice required: the prompt already opened the calls block
         self.done = False         # the official parser drops all output after the calls block
 
     def _parse_block(self, body):
+        if self.codec is not None:
+            # Only real DSML token IDs may introduce calls. Protect ordinary
+            # text spelling the same marker, including inside tool arguments.
+            enc = self.codec
+            literal = "__literal_" + uuid.uuid4().hex
+            raw = _literal(body.replace(_DSML, literal))
+            wire = ">\n" + raw.lstrip("\n") + _literal(self.CLOSE)
+            try:
+                end, stop, parsed = enc.parse_tool_calls(0, wire)
+                if end != len(wire) or not stop:
+                    return []
+                calls = enc.tool_calls_to_openai_format(parsed)
+                for call in calls:
+                    fn = call["function"]
+                    fn["arguments"] = fn["arguments"].replace(literal, _DSML)
+                    json.loads(fn["arguments"])
+                    call["id"] = "call_" + uuid.uuid4().hex[:24]
+            except (ValueError, AssertionError, TypeError):
+                # Never emit an unvalidated tool call. Avoid logging prompt data.
+                print("[ds41] invalid DSML tool block", file=sys.stderr, flush=True)
+                return []
+            self.calls.extend(calls)
+            return calls
         out = []
         for m in _INVOKE.finditer(body):
             name, inner = m.group(1), m.group(2)
@@ -246,7 +271,7 @@ class DsToolCalls(o.ToolCalls):
                 new.extend(self._parse_block(self.buf[:j]))
                 self.buf, self.in_call, self.done = "", False, True
                 continue
-            if final and self.buf.strip():
+            if final and self.buf.strip() and self.codec is None:
                 new.extend(self._parse_block(self.buf))
                 self.buf, self.in_call = "", False
             break
@@ -292,6 +317,10 @@ class DsApp(o.App):
                 return rec
             self.engine.generate = logged
         self.enc = encoding_module(args.model_dir)
+        # 1214 needs the intact _Prompt (including its special_spans) and
+        # only the HF fast tokenizer backend, which is already loaded.
+        self.prompt_tokenizer = (SimpleNamespace(backend_tokenizer=self.tok)
+                                 if hasattr(self.enc, "tokenize_prompt") else None)
         eos = self.tok.token_to_id(self.enc.eos_token)
         o.EOS[:] = [eos]
         o.THINK_OPEN, o.THINK_CLOSE = self.enc.thinking_start_token, self.enc.thinking_end_token
@@ -324,8 +353,19 @@ class DsApp(o.App):
         except (TypeError, ValueError):
             raise o.ApiError(400, f"invalid reasoning_effort {effort!r}", param="reasoning_effort")
 
-    @staticmethod
-    def _tools(body, thinking):
+    def _qualified(self, tool):
+        """Use the checkpoint's wire name for uniqueness and named tool_choice."""
+        f = tool.get("function")
+        if not isinstance(f, dict) or not isinstance(f.get("name"), str) or not f["name"]:
+            raise o.ApiError(400, "Invalid function name", param="tools")
+        if self.prompt_tokenizer is None:
+            return f["name"]
+        try:
+            return self.enc.tools_from_openai_format([tool])[0]["name"]
+        except (KeyError, TypeError, ValueError, AssertionError, AttributeError) as e:
+            raise o.ApiError(400, "Invalid tool namespace", param="tools") from e
+
+    def _tools(self, body, thinking):
         """-> (tools for the prompt, tool_choice required). Each tool normalized to {name, description, parameters} like
         the official API (deepseek-recipe v4/mod.rs tool_definition_json), defer_loading tools left out, a named
         tool_choice keeps only that tool; required / named choices are refused in thinking mode (as officially)."""
@@ -338,9 +378,10 @@ class DsApp(o.App):
             f = t.get("function") if isinstance(t, dict) else None
             if not isinstance(f, dict) or not isinstance(f.get("name"), str) or not f["name"]:
                 raise o.ApiError(400, f"tools[{k}] must be a function tool with a name", param="tools")
-            if f["name"] in names:
+            wire = self._qualified(t)
+            if wire in names:
                 raise o.ApiError(400, "tool names must be unique", param="tools")
-            names.add(f["name"])
+            names.add(wire)
             if t.get("defer_loading") or f.get("defer_loading"):
                 continue
             params = f.get("parameters")
@@ -351,15 +392,16 @@ class DsApp(o.App):
                                  "'type: \"object\"'", param="tools")
             tool = {"type": "function", "function": {"name": f["name"], "description": f.get("description") or "",
                                                      "parameters": params}}
-            if t.get("namespace") is not None:
-                tool["namespace"] = t["namespace"]
+            ns = t.get("namespace", f.get("namespace"))
+            if ns is not None:
+                tool["namespace"] = ns
             out.append(tool)
         required = False
         if isinstance(choice, dict):
-            name = (choice.get("function") or {}).get("name")
+            name = self._qualified(choice)
             if name not in names:
                 raise o.ApiError(400, f"tool_choice names an undeclared tool {name!r}", param="tool_choice")
-            out, required = [t for t in out if t["function"]["name"] == name], True
+            out, required = [t for t in out if self._qualified(t) == name], True
         elif choice == "required":
             required = True
         elif choice != "auto":
@@ -421,8 +463,10 @@ class DsApp(o.App):
                             has_img = True
                         new_blocks.append(p)
                     msg["content"] = new_blocks if has_img else self._text(new_blocks)
-        # every string from the request is escaped: added-token strings in it stay ordinary text (SafeEncoder)
-        messages = self.safe.escape(messages)
+        # Legacy checkpoints need explicit escaping. On 1214 the official
+        # encoder owns the provenance of template and visual control tokens.
+        escape = self.safe.escape if self.prompt_tokenizer is None else lambda x: x
+        messages = escape(messages)
         if messages[-1]["role"] == "assistant" and msgs[-1].get("prefix"):
             messages[-1]["wo_eos"] = True          # continue the given assistant prefix (official "prefix": true)
         rf = body.get("response_format") or {}
@@ -436,14 +480,14 @@ class DsApp(o.App):
             fmt = (rf.get("json_schema") or {}).get("schema")
             if not isinstance(fmt, dict):
                 raise o.ApiError(400, "response_format.json_schema.schema must be an object", param="response_format")
-            fmt = self.safe.escape(fmt)
+            fmt = escape(fmt)
         elif rf.get("type") not in (None, "text"):
             raise o.ApiError(400, f"response_format type {rf.get('type')!r} is not supported", param="response_format")
         if tools or fmt:
             if messages[0].get("role") != "system":
                 messages.insert(0, {"role": "system", "content": ""})
             if tools:
-                messages[0]["tools"] = self.safe.escape(tools)
+                messages[0]["tools"] = escape(tools)
             if fmt:
                 messages[0]["response_format"] = fmt
         mode = "thinking" if thinking else "chat"
@@ -452,9 +496,13 @@ class DsApp(o.App):
         except (AssertionError, ValueError, KeyError, TypeError, NotImplementedError) as e:
             raise o.ApiError(400, f"prompt encoding error: {e}")
         if required:     # tool_choice required / named: the official prompt opens the calls block (dsv41.rs)
-            text += "\n\n<" + _DSML + " calls>\n"
+            marker = self.enc._special(_DSML) if self.prompt_tokenizer is not None else _DSML
+            text += "\n\n<" + marker + " calls>\n"
         reasoning = text.endswith(o.THINK_OPEN)
-        ids = self.safe.encode(text)
+        if self.prompt_tokenizer is not None:
+            ids = self.enc.tokenize_prompt(text, self.prompt_tokenizer)
+        else:
+            ids = self.safe.encode(text)
         body["_ds41"] = {"thinking": thinking, "effort": effort, "in_call": required}
         self._log_prompt(body, text, ids)
         if not good_items:
@@ -472,7 +520,8 @@ class DsApp(o.App):
         return ids, reasoning, specs, plain
 
     def tool_parser(self, tools, body):
-        return DsToolCalls(tools, in_call=(body.get("_ds41") or {}).get("in_call", False))
+        return DsToolCalls(tools, in_call=(body.get("_ds41") or {}).get("in_call", False),
+                           codec=self.enc if self.prompt_tokenizer is not None else None)
 
     def text_stream(self, reasoning, stops, stop_ids, tools_parsed=False):
         return DsTextStream(self.tok, reasoning, stops, stop_ids, self.ctrl, tools_parsed)
@@ -480,7 +529,7 @@ class DsApp(o.App):
     def limits(self, body, n_prompt):
         mode = body.get("_ds41")     # chat requests (set by chat_prompt); /v1/completions has none
         if mode and body.get("max_completion_tokens") is None and body.get("max_tokens") is None:
-            # the official defaults: 8K without thinking, 64K thinking, 128K at max effort (lowered to the room left)
+            # service defaults: 8K without thinking, 64K thinking, 128K at max effort (lowered to the room left)
             body = dict(body, max_tokens=max(1, min(self.max_len - n_prompt,
                         (128 << 10) if mode["effort"] == 100 else (64 << 10) if mode["thinking"] else (8 << 10))))
         if mode and mode["thinking"] and self.thinking_temperature is not None:

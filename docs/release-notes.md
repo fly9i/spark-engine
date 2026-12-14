@@ -1,3 +1,15 @@
+spark-engine v0.3.29 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
+
+### DeepSeek-V4.1-Flash-1214
+
+- Use the checkpoint's official prompt tokenizer and tool-call parser on 1214. Keep the 1017 encoding path available for rollback.
+- Download the [official weights](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) with `scripts/download-models.sh ds41-1214 /models`. The `ds41` target retains 1017.
+- Build fresh TP2 or TP3 shards. TP2 packs the shards before building its expert store and skips the 1017 hot-list seed on 1214.
+- Existing v0.3.28 installations can update the scripts alone. This release changes no Rust or CUDA code. The full archive includes the updated Python front end, scripts and offline tests.
+- [Upgrade instructions](https://github.com/fly9i/spark-engine/blob/v0.3.29/docs/ds41-1214.md) · [中文升级指南](https://github.com/fly9i/spark-engine/blob/v0.3.29/docs/ds41-1214.zh-CN.md) · [Measurements](https://github.com/fly9i/spark-engine#deepseek-v41-flash-1214-upgrade-and-measurements)
+
+---
+
 spark-engine v0.3.28 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
 
 ### DeepSeek-V4.1-Flash serving updates since v0.3.27

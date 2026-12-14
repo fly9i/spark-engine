@@ -8,7 +8,7 @@
 MoE 模型，带投机解码、支持 1M token 上下文：
 
 - **GLM-5.3-Flash**（EXL3 4-bit）：**两台或三台 DGX Spark**（经 ConnectX-7 RoCE 链路做张量并行），配 DFlash2 草稿器；
-- **DeepSeek-V4.1-Flash**（官方 MXFP4/FP8 检查点，`-1017`）：**两台或三台 DGX Spark**（TP3 全内存常驻，或 TP2 无损
+- **DeepSeek-V4.1-Flash**（官方 MXFP4/FP8 检查点，`-1017` 和 `-1214`）：**两台或三台 DGX Spark**（TP3 全内存常驻，或 TP2 无损
   2-bit `S2` 冷专家 NVMe 缓存 + 1M 内存 KV），DSpark 投机解码、Engram 表从 NVMe 流式读取、图片输入；
 - **Qwen3.8-Flash-Next**（EXL3 4-bit）：**单台 DGX Spark**，原生 MTP 草稿、图片/视频输入、完整混合架构；
 - **Qwen4-35B-A3B**（**推荐权重：`E6AH-X6` 6-bit 主干 / 6-bit 路由专家版本**，直接从原始 FP16/BF16 量化而来，损失较官方 FP8 更小、速度更快、显存更省；同时支持官方 FP8 与 `E4AH-X6`）：**单台 DGX Spark**，原生 MTP 草稿、支持 **NVMe Engram/PLE 流式读取（`QWEN4_PLE_NVME=1`）** 与 **NVMe 前缀缓存（`QWEN_PCACHE=1`）**、图片/视频输入与官方提示编码（[docs/qwen4.zh-CN.md](docs/qwen4.zh-CN.md)）。
@@ -16,6 +16,43 @@ MoE 模型，带投机解码、支持 1M token 上下文：
 所有影响性能的部分都是本项目自研代码——EXL3 的 GEMM/MoE 内核、GDN/KDA 线性注意力与稀疏注意力内核、投机解码状态机、
 RDMA all-reduce、FP8 KV、NVMe 前缀缓存、服务前端。只链接 PyTorch 的 libtorch（张量胶水、cuBLAS、NCCL）和 EXL3 反量化
 内核。一个二进制跑所有模型，`start.sh glm|glm3|ds41|ds41-tp2|ds41-tp3|qwen|qwen4` 选一个。
+
+## DeepSeek-V4.1-Flash-1214 升级与实测
+
+[完整升级步骤](docs/ds41-1214.zh-CN.md) · [Hugging Face 官方权重](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
+
+已经跑通 1017 的用户可以沿用引擎二进制。**先更新 Python 前端和启动脚本，再用 1214 权重重新切分。** TP3 与 TP2 共用原始权重，分片目录各自独立。双机还要生成 MX 和 S2 专家库。只准备实际使用的拓扑即可。
+
+### 只更新脚本
+
+源码安装在 main 分支执行 `git pull --ff-only origin main`。使用 v0.3.28 压缩包的用户，在每台机器执行以下命令即可更新到 v0.3.29 的前端和相关脚本，无需重新下载完整 Release。请先保存自定义修改。脚本会校验文件并备份，保留 `spark.env` 和现有二进制。
+
+```bash
+(
+  set -e
+  cd /opt/spark-engine
+  updater=$(mktemp)
+  curl -fsSL https://raw.githubusercontent.com/fly9i/spark-engine/v0.3.29/scripts/update-ds41-1214.sh -o "$updater"
+  echo "e7ccf767353b688f80120bad5fcd7d2f3dbdf14f4d26cd1ed2edc2f672922ef3  $updater" | sha256sum -c -
+  bash "$updater" .
+)
+```
+
+更新脚本不会切换模型。用 `PATH="$PWD/.venv/bin:$PATH" bash scripts/download-models.sh ds41-1214 /models` 下载新权重，再按[分片、启动、验证与回退步骤](docs/ds41-1214.zh-CN.md)操作。`ds41` 下载项仍对应 1017。
+
+### 1214 解码速度
+
+2026-12-14，三台 DGX Spark 通过 200 Gb/s RoCE 直连。单位为 tok/s，多路列为总吞吐。
+
+| 模式 | 任务 | 单路 | 2 路 | 4 路 |
+|---|---|---:|---:|---:|
+| TP3 | 自然语言 | 82.5 | 109.9 | 138.2 |
+| TP3 | 结构化计数 | 154.0 | 206.3 | 281.1 |
+| TP3 | 代码 | 122.7 | 159.5 | 201.1 |
+
+TP3 使用本地构建，单轮实测。按 `bench/ds41_decode_bench.py` 的计时方式，预热 32 token，每路上限 256 token，贪心解码，关闭思考和 `DS41_GLOBAL_LOOKUP`。这些数字不能直接与下文旧版本的 400-token 测试比较。
+
+两条 32,744-token 输入均无前缀缓存命中，首 token 延迟分别为 4.96 和 4.65 秒。重放第一条时命中 32,743 token，首 token 延迟为 233 毫秒。
 
 **DeepSeek-V4.1 服务更新**。TP3 默认开启批不变计算，TP2 调整专家缓存自动预算。详见[实测、配置与逐轮统计](docs/ds41.zh-CN.md)。
 
