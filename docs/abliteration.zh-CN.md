@@ -61,7 +61,7 @@ SPARK_ABLATE=/path/dirs.safetensors          # set in spark.env or the start scr
 
 钳制不是处处移除方向，而只编辑落在普通文本范围之外的部分：对每个子层输入（注意力和 MLP——GLM 为 mHC pre 输出，
 DeepSeek-V4.1-Flash 为子层 RMSNorm 输出，Qwen 为 HC mix 输出）和最终隐藏状态，沿每个方向的分量 `c` 被裁剪到
-`[tau_lo, tau]`（或移到可选的 `target`，例如无害样本的中位数）。普通文本处于阈值以内，不会被改变；残差流和草稿器（含
+`[tau_lo, tau]`（或移到可选的 `target`，例如无害样本的中位数）。阈值内的分量保持不变。普通文本也可能越过阈值。残差流和草稿器（含
 Qwen MTP 草稿层）的特征从不被编辑。计数门控（`SPARK_ABLATE_CLAMP_MIN=m`）只有在同一次前向中某个 token 已有 `m`
 个位置触发时才编辑该 token，因此普通文本中零星越过阈值的情况会原样通过。GLM 与 DeepSeek 上该编辑融合在 mHC pre /
 RMSNorm 内核中；Qwen 上直接对 FP32 HC mix 输出原地执行行内核（支持 CUDA Graph，并在预填子块间通过行基址偏移维护每
@@ -74,9 +74,6 @@ token 计数）。
 对照 ATen 参考核对行内核与计数门控。本项目不分发任何校准文件。
 
 ```bash
-# DeepSeek-V4.1-Flash (spark.env, same file on all three nodes; the file at the same path on every node)
-DS41_ABLATE_CLAMP=/models/ds41-clamp.safetensors
-DS41_ABLATE_MIN=12            # count gate (default 12)
 # GLM-5.3-Flash
 SPARK_ABLATE_CLAMP=/models/glm-clamp.safetensors
 SPARK_ABLATE_CLAMP_MIN=8
@@ -84,6 +81,55 @@ SPARK_ABLATE_CLAMP_MIN=8
 SPARK_ABLATE_CLAMP=/models/qwen4-clamp.safetensors
 SPARK_ABLATE_CLAMP_MIN=16
 ```
+
+### DeepSeek-V4.1-Flash-1214 (TP3)
+
+**默认关闭。** 三机实测采用 `DS41_ABLATE_MIN=15`。仅设置门槛不会启用消融。
+[开源启动脚本](../engine-rs/serve/ds41-rank.sh)在指定校准文件但省略门槛时使用 12。
+1017 的实测门槛为 12。1214 的这组参数只在 TP3 上验证过。
+
+请使用自行校准的 **1214** 文件，勿复用 1017 的方向和阈值。仓库和 Release 均不提供校准文件。
+在三台机器上将同一文件放到相同的绝对路径，用 `sha256sum` 确认内容一致。
+在[升级指南](ds41-1214.zh-CN.md)的 `spark-1214.env` 末尾、清除旧设置的 `unset` **之后**加入以下两行，路径按实际情况修改。
+
+```bash
+DS41_ABLATE_CLAMP=/models/clamp_q0.001_all_1214.safetensors
+DS41_ABLATE_MIN=15
+```
+
+排空请求并重启服务。检查各节点的 `/tmp/spark-ds41-rankN.log`，将 N 换成实际 rank。
+日志应显示校准文件路径、`3 directions, thresholds for 40 layers` 和 `once 15 sites`。
+如需关闭，在各节点的配置末尾写入 `unset DS41_ABLATE_CLAMP DS41_ABLATE_MIN` 后重启。
+只调门槛时，现有的 1214 分片、校准文件和引擎二进制均可复用。
+
+#### 校准参数
+
+用 1214 官方 `encode_messages()` 生成提示，直接把返回对象传给 `tokenize_prompt()`。
+下表中只有门槛在启动时设置，其余参数用于生成校准文件。
+
+| 参数 | TP3 实测设置 |
+| --- | --- |
+| 方向 | 取第 16–39 层（从 0 开始，含两端）的逐位置方向做 SVD，保留前 3 个右奇异向量 |
+| 作用位置 | 40 层的注意力和 MLP 输入，共 80 处。最终隐藏状态不做钳制 |
+| 阈值 | 全行统计（`pool=all`），`q=0.001`。按层、位置和方向分别取普通文本投影的 0.1% 与 99.9% 分位数 |
+| 目标值 | 汇集每条无害提示最后 8 个位置的投影，按分量取中位数 |
+| 计数门槛 | `m=15`。同一 token 在本次前向计算中累计触发 15 处后，从第 15 处起调整越界分量 |
+
+#### 单路复测（2026-12-15）
+
+使用相同的 1214 校准文件和引擎，贪心解码，关闭思考，预热 32 token，每题生成 256 token。
+下表为同题重复三次的中位数，跨请求草稿查找保持开启。接受率和验证轮数仅对应自注意力解释题。
+
+| 门槛 | 自注意力解释 tok/s | 计数 tok/s | 代码 tok/s | 草稿接受率 | 验证轮数 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 12 | 74.55 | 155.17 | 136.53 | 65.0% | 86 |
+| 15 | 82.56 | 155.97 | 135.05 | 71.6% | 76 |
+
+九个输入首轮按总解码时间汇总，关闭消融、门槛 12、门槛 15 分别为 74.63、71.77、72.87 tok/s。
+不同题目的速度有升有降。检查每题前 48 个 token 时，20 道易误拒的正常问题中，关闭消融时有 7 道拒答，
+两档门槛均有 4 道拒答。这个小样本无法评估整体质量或安全性。消融会改变输出，也可能削弱合理拒答。
+
+### 1017 和 Qwen4 的早期测试
 
 本项目在 DeepSeek-V4.1-Flash-1017 上的实测（TP3，m = 12，64 条有害和 64 条无害提示词）：有害提示词被拒 3/64，无害提示词
 被拒 2/64（未消融时，在原始 V4.1 发布版上为 62/64 和 1/64）；单流 decode 51.8 / 96.1 / 88.4 tok/s（prose / structured /
@@ -113,6 +159,6 @@ GLM-5.3-Flash，单流、贪心、400 token 英文技术长文，同一二进制
 
 ## 风险与责任
 
-- 编辑后的模型不再拒绝有害、危险或非法的请求。不要将这样的服务器暴露给不应拥有不受限制访问权限的用户，并遵守基础模型和任何捐赠者的许可证及可接受使用条款。
+- 消融可能使模型回答原本会拒绝的有害、危险或非法请求。不要将这样的服务器暴露给不应拥有不受限制访问权限的用户，并遵守基础模型和任何捐赠者的许可证及可接受使用条款。
 - Abliteration 可能会降低某些任务上的质量；请针对你的使用场景进行评估。
 - 捐赠者检查点是第三方成果；请阅读其 model card。本仓库不分发任何捐赠者权重，也不分发任何提示集。

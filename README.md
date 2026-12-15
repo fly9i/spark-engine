@@ -23,7 +23,7 @@ One binary runs every model; `start.sh glm|glm3|ds41|ds41-tp2|ds41-tp3|qwen|qwen
 
 ## DeepSeek-V4.1-Flash-1214 upgrade and measurements
 
-[Upgrade guide](docs/ds41-1214.md) · [Official weights on Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
+[Upgrade guide](docs/ds41-1214.md) · [Official weights on Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [Optional TP3 clamp settings](docs/abliteration.md#deepseek-v41-flash-1214-tp3)
 
 Existing 1017 deployments can keep the engine executable. **Update the Python front end and launch scripts, then build fresh shards from 1214.** TP3 and TP2 can share the original checkpoint but need separate shards. TP2 also needs the MX expert store and uses S2 compression by default. Prepare only the topology you run.
 

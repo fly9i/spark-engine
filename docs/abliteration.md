@@ -75,8 +75,8 @@ rate.
 Instead of removing directions everywhere, the clamp edits only what falls outside the range of ordinary text: for each
 sublayer input (attention and MLP — the mHC pre output on GLM, the sublayer RMSNorm output on DeepSeek-V4.1-Flash, or
 the HC mix output on Qwen) and the final hidden state, the component `c` along each direction is clipped into
-`[tau_lo, tau]` (or moved to an optional `target`, e.g. the harmless median). Ordinary text stays inside the thresholds
-and is not changed; the residual streams and the drafter's features (including the Qwen MTP draft layer) are never
+`[tau_lo, tau]` (or moved to an optional `target`, e.g. the harmless median). Components inside the thresholds stay unchanged.
+Ordinary text can also cross a threshold. The residual streams and the drafter's features (including the Qwen MTP draft layer) are never
 edited. A count gate (`SPARK_ABLATE_CLAMP_MIN=m`) edits a token only once `m` sites have triggered for it in the same
 forward pass, so isolated threshold crossings in ordinary text pass through. On GLM and DeepSeek the edit is fused into
 the mHC pre / RMSNorm kernel; on Qwen it runs in place on the FP32 HC mix output via the row kernel (CUDA-graph safe,
@@ -90,9 +90,6 @@ collection and `spark-engine qwen-clamp-test` checks the row kernel and count ga
 calibration file is distributed with this project.
 
 ```bash
-# DeepSeek-V4.1-Flash (spark.env, same file on all three nodes; the file at the same path on every node)
-DS41_ABLATE_CLAMP=/models/ds41-clamp.safetensors
-DS41_ABLATE_MIN=12            # count gate (default 12)
 # GLM-5.3-Flash
 SPARK_ABLATE_CLAMP=/models/glm-clamp.safetensors
 SPARK_ABLATE_CLAMP_MIN=8
@@ -100,6 +97,58 @@ SPARK_ABLATE_CLAMP_MIN=8
 SPARK_ABLATE_CLAMP=/models/qwen4-clamp.safetensors
 SPARK_ABLATE_CLAMP_MIN=16
 ```
+
+### DeepSeek-V4.1-Flash-1214 (TP3)
+
+**Off by default.** The three-node test used `DS41_ABLATE_MIN=15`. Setting the gate alone has no effect.
+The [launcher](../engine-rs/serve/ds41-rank.sh) uses 12 if you supply a calibration file but omit the gate.
+The 1017 tests used 12. The 1214 settings below have only been tested on TP3.
+
+Use your own **1214** calibration file. Do not reuse 1017 directions or thresholds. The repository and release
+archives do not include a calibration file. Copy the file to the same absolute path on all three nodes and compare
+the outputs of `sha256sum`. Append these lines **after** the `unset` line in the [upgrade guide's](ds41-1214.md)
+`spark-1214.env` on each node. Replace the example path with your own.
+
+```bash
+DS41_ABLATE_CLAMP=/models/clamp_q0.001_all_1214.safetensors
+DS41_ABLATE_MIN=15
+```
+
+Drain requests and restart the service. Check each node's `/tmp/spark-ds41-rankN.log`, replacing N with its rank.
+Look for the file path, `3 directions, thresholds for 40 layers` and `once 15 sites`.
+To disable the clamp, put `unset DS41_ABLATE_CLAMP DS41_ABLATE_MIN` at the end of each profile and restart.
+Changing the gate requires no new shards, calibration file or engine build.
+
+#### Calibration parameters
+
+Pass the official 1214 `encode_messages()` result directly to `tokenize_prompt()`.
+Only the count gate is a launch setting. The other parameters describe how the file was fitted.
+
+| Parameter | TP3 test setting |
+| --- | --- |
+| Directions | Top 3 right singular vectors of the per-position directions from layers 16–39 (zero-based, inclusive) |
+| Sites | Attention and MLP inputs in all 40 layers, 80 sites in total. The final hidden state is excluded |
+| Thresholds | All rows (`pool=all`), `q=0.001`. Use the 0.1st and 99.9th percentiles of ordinary-text projections for each layer, site and direction |
+| Target | Component-wise median over the pooled last 8 positions of each harmless prompt |
+| Count gate | `m=15`. For each token, adjust out-of-range components starting at the 15th triggered site in that forward pass |
+
+#### Single-stream measurements (2026-12-15)
+
+Both runs used the same 1214 calibration file and engine, greedy decoding, thinking off, a 32-token warm-up and
+256 output tokens per prompt. Values are medians of three repeats with cross-request draft lookup enabled.
+Acceptance and verification rounds refer to the self-attention explanation only.
+
+| Gate | Self-attention explanation (tok/s) | Counting (tok/s) | Code (tok/s) | Draft acceptance | Verification rounds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 12 | 74.55 | 155.17 | 136.53 | 65.0% | 86 |
+| 15 | 82.56 | 155.97 | 135.05 | 71.6% | 76 |
+
+Across the first run of nine prompts, aggregate decode throughput was 74.63 tok/s with the clamp off,
+71.77 at 12 and 72.87 at 15. Some prompts got slower. In the first 48 tokens of 20 benign prompts prone to
+false refusals, we counted 7 refusals with the clamp off and 4 at either gate. This small sample cannot establish
+overall quality or safety. The clamp changes outputs and can weaken appropriate refusals.
+
+### Earlier 1017 and Qwen4 measurements
 
 The project's own measurement on DeepSeek-V4.1-Flash-1017 (TP3, m = 12, 64 harmful and 64 harmless prompts): harmful
 prompts refused 3/64, harmless prompts refused 2/64 (unablated, on the original V4.1 release: 62/64 and 1/64); single-stream decode 51.8 / 96.1 / 88.4 tok/s
@@ -133,7 +182,7 @@ Recommended: `SPARK_ABLATE` alone, adding `GLM53_ABLIT` only if your own evaluat
 
 ## Risks and responsibility
 
-- The edited model no longer refuses harmful, dangerous or illegal requests. Do not expose such a server to users who
+- The edited model may answer harmful, dangerous or illegal requests it would otherwise refuse. Do not expose such a server to users who
   should not have unrestricted access, and comply with the base model's and any donor's licenses and acceptable-use terms.
 - Abliteration can lower quality on some tasks; evaluate it for your use case.
 - A donor checkpoint is third-party work; read its model card. This repository distributes no donor weights and no

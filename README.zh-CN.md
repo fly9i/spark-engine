@@ -19,7 +19,7 @@ RDMA all-reduce、FP8 KV、NVMe 前缀缓存、服务前端。只链接 PyTorch 
 
 ## DeepSeek-V4.1-Flash-1214 升级与实测
 
-[完整升级步骤](docs/ds41-1214.zh-CN.md) · [Hugging Face 官方权重](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
+[完整升级步骤](docs/ds41-1214.zh-CN.md) · [Hugging Face 官方权重](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [可选消融参数（TP3）](docs/abliteration.zh-CN.md#deepseek-v41-flash-1214-tp3)
 
 已经跑通 1017 的用户可以沿用引擎二进制。**先更新 Python 前端和启动脚本，再用 1214 权重重新切分。** TP3 与 TP2 共用原始权重，分片目录各自独立。双机还要生成 MX 和 S2 专家库。只准备实际使用的拓扑即可。
 
