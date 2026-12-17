@@ -109,13 +109,13 @@ because of speculation.
 - **TP2 Hybrid `io_uring + pread-pool` (`DS41_EXPERT_IO_URING=1`, TP2 default ON)**: combines `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN` + registered fixed staging buffers (`IORING_OP_READ_FIXED`, 80×8.59 MiB) for low-latency small decode/verify misses (`< 12`) with the 16-thread `pread-pool` for high-throughput bulk prefill.
 - **Promoted positive-ROI defaults & trimmed example configs**: promotes `DS41_KV_PACKED=1`, `DS41_VISION_RANK` (auto), `DS41_EXPERT_IO_URING=1` (Hybrid), `DS41_EXPERT_ORDERED=1`, `DS41_EXPERT_SCAN_PF=1`, `DS41_EXPERT_PRIOR=0.6`, `DS41_MOE_OUT_MB=2048`, and `DS41_BATCH_INVARIANT=1` across both modes while preserving strict TP2 vs TP3 separation (`DS41_MEM_KEEP_PREFILL=1` & `DS41_KV_TOKENS=3000000` on TP3 only; `DS41_EXPERT_CACHE=1` & `DS41_KV_TOKENS=1100000` on TP2 only). Example profiles (`engine-rs/serve/ds41-tp2.env.example` and `ds41-tp3.env.example`) now contain only model paths and optional overrides.
 
-| DeepSeek-V4.1-Flash (**v0.3.30**, greedy, thinking off, `SD_FRESH=1`) | TP3 (`1214`, 3.0M KV) | TP2 (`1017`, 67.6% hot cache + 1.1M KV) |
+| DeepSeek-V4.1-Flash-1214 (**v0.3.30**, greedy, thinking off, `SD_FRESH=1`) | TP3 (`1214`, 3.0M KV) | TP2 (`1214`, 67.6% hot cache + 1.1M KV) |
 | --- | ---: | ---: |
-| Served HTTP decode `prose c1 / c2 / c4` | **82.2 / 110.9 / 138.2 tok/s** | **59.1 / 71.5 tok/s** (`c1 +11.9%`, `c2 +9.7%`) |
-| Served HTTP decode `structured c1 / c2 / c4` | **152.1 / 259.3 / 280.0 tok/s** | **96.0 / 172.1 tok/s** (`c1 +10.9%`, `c2 +8.6%`) |
-| Served HTTP decode `code c1 / c2 / c4` | **121.8 / 174.2 / 197.9 tok/s** | **73.6 / 110.9 tok/s** (`c1 +10.8%`, `c2 +13.4%`) |
-| Cold prefill (`8K / 32K / 64K / 128K`; TP2 `8K / 16K / 32K / 64K`) | **6,277 / 6,977 / 7,040 / 6,838 tok/s** | **3,198 / 3,972 / 4,382 / 4,447 tok/s** |
-| Long-context decode (`64K` TP3 / `32K` TP2) | **59.5 tok/s** | **35.0 tok/s** (pcache restore `593 ms`) |
+| Served HTTP decode `prose c1 / c2 / c4` | **82.2 / 110.9 / 138.2 tok/s** | **50.9 / 64.2 / 88.7 tok/s** (`c1 +7.6%` vs `v0.3.29`) |
+| Served HTTP decode `code c1 / c2 / c4` | **121.8 / 174.2 / 197.9 tok/s** | **78.1 / 113.2 / 129.5 tok/s** (`c1 +16.4%`, `c4 +13.5%`) |
+| Served HTTP decode `structured c1 / c2 / c4` | **152.1 / 259.3 / 280.0 tok/s** | **101.7 / 184.4 / 198.2 tok/s** (`c2 +31.1%`, `c4 +8.4%`) |
+| Cold prefill (`8K / 32K / 64K / 128K`; TP2 `8K / 16K / 32K / 64K`) | **6,277 / 6,977 / 7,040 / 6,838 tok/s** | **3,252 / 4,089 / 4,384 / 4,442 tok/s** |
+| 32K TTFT (cold → pcache replay) / 64K decode | 32K **4.78 s** · 64K decode **59.5 tok/s** | 32K **7.58 s → 456 ms** (`v0.3.29`: `8.30 s → 978 ms`) |
 
 ### DeepSeek-V4.1-Flash Lossless TP2 & TP3 Optimization on v0.3.26 (2026-12-11)
 

@@ -99,13 +99,13 @@ DeepSeek 预填 2026-10-30，Qwen 预填 2026-10-29，启动 2026-10-28。更多
 - **TP2 混合 `io_uring + pread-pool`（`DS41_EXPERT_IO_URING=1`，TP2 默认开启）**：小批量解码/验证 miss（`< 12`）走 `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN` + 预注册固定缓冲（`IORING_OP_READ_FIXED`，80×8.59 MiB）压低单次延迟，大批量预填自动切回 16 线程 `pread-pool` 吃满顺序吞吐。
 - **明确正收益配置并入默认并精简示例配置**：将 `DS41_KV_PACKED=1`、`DS41_VISION_RANK`（自动）、`DS41_EXPERT_IO_URING=1`（混合）、`DS41_EXPERT_ORDERED=1`、`DS41_EXPERT_SCAN_PF=1`、`DS41_EXPERT_PRIOR=0.6`、`DS41_MOE_OUT_MB=2048`、`DS41_BATCH_INVARIANT=1` 并入默认，同时严格隔离 TP2 与 TP3 互斥参数（TP3 独享 `DS41_MEM_KEEP_PREFILL=1` 与 `DS41_KV_TOKENS=3000000`；TP2 独享 `DS41_EXPERT_CACHE=1` 与 `DS41_KV_TOKENS=1100000`）。示例文件 `engine-rs/serve/ds41-tp2.env.example` 与 `ds41-tp3.env.example` 已删除所有已默认的正收益项，仅保留路径与可选覆盖注释。
 
-| DeepSeek-V4.1-Flash（**v0.3.30**，贪心、关思考，`SD_FRESH=1`） | TP3（`1214`，3.0M KV） | TP2（`1017`，67.6% 热缓存 + 1.1M KV） |
+| DeepSeek-V4.1-Flash-1214（**v0.3.30**，贪心、关思考，`SD_FRESH=1`） | TP3（`1214`，3.0M KV） | TP2（`1214`，67.6% 热缓存 + 1.1M KV） |
 | --- | ---: | ---: |
-| 线上 HTTP 解码 `prose c1 / c2 / c4` | **82.2 / 110.9 / 138.2 tok/s** | **59.1 / 71.5 tok/s**（`c1 +11.9%`, `c2 +9.7%`） |
-| 线上 HTTP 解码 `structured c1 / c2 / c4` | **152.1 / 259.3 / 280.0 tok/s** | **96.0 / 172.1 tok/s**（`c1 +10.9%`, `c2 +8.6%`） |
-| 线上 HTTP 解码 `code c1 / c2 / c4` | **121.8 / 174.2 / 197.9 tok/s** | **73.6 / 110.9 tok/s**（`c1 +10.8%`, `c2 +13.4%`） |
-| 冷预填（`8K / 32K / 64K / 128K`；TP2 `8K / 16K / 32K / 64K`） | **6,277 / 6,977 / 7,040 / 6,838 tok/s** | **3,198 / 3,972 / 4,382 / 4,447 tok/s** |
-| 长上下文解码（TP3 `64K` / TP2 `32K`） | **59.5 tok/s** | **35.0 tok/s**（前缀缓存恢复 `593 ms`） |
+| 线上 HTTP 解码 `prose c1 / c2 / c4` | **82.2 / 110.9 / 138.2 tok/s** | **50.9 / 64.2 / 88.7 tok/s**（较 `v0.3.29` `c1 +7.6%`） |
+| 线上 HTTP 解码 `code c1 / c2 / c4` | **121.8 / 174.2 / 197.9 tok/s** | **78.1 / 113.2 / 129.5 tok/s**（`c1 +16.4%`, `c4 +13.5%`） |
+| 线上 HTTP 解码 `structured c1 / c2 / c4` | **152.1 / 259.3 / 280.0 tok/s** | **101.7 / 184.4 / 198.2 tok/s**（`c2 +31.1%`, `c4 +8.4%`） |
+| 冷预填（`8K / 32K / 64K / 128K`；TP2 `8K / 16K / 32K / 64K`） | **6,277 / 6,977 / 7,040 / 6,838 tok/s** | **3,252 / 4,089 / 4,384 / 4,442 tok/s** |
+| 32K TTFT（冷→重放） / 64K 解码 | 32K **4.78 s** · 64K 解码 **59.5 tok/s** | 32K **7.58 s → 456 ms**（`v0.3.29`: `8.30 s → 978 ms`） |
 
 ### DeepSeek-V4.1-Flash TP2/TP3 无损深度优化：v0.3.26（2026-12-11）
 
