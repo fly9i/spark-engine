@@ -45,11 +45,26 @@ fn prior_scale() -> f32 {
         .unwrap_or(0.6))
 }
 
-// The 1017 seed has a mean of 2937 hits/key. Keep its calibration while
-// growing the denominator on longer runs and across saved hot-list restarts.
+// The 1017 seed has a mean of 2937 hits/key; 1214 starts lower (~627). Keep 1017's calibration
+// while allowing fresher hot-lists to scale properly across [0..2.0].
 fn prior_denominator(hits: &[u32]) -> f32 {
     let sum = hits.iter().map(|&v| u64::from(v)).sum::<u64>();
-    (sum as f64 / (2.0 * hits.len().max(1) as f64)).max(1500.0) as f32
+    (sum as f64 / (2.0 * hits.len().max(1) as f64)).max(200.0) as f32
+}
+
+/// Zero-extra-RAM 80-slot host staging L2 cache inside `stage_bufs` (`DS41_EXPERT_STAGED_L2`, default 1):
+/// preserves key tags on unused prefetches and released demand buffers in FIFO/LRU order so repeat misses
+/// recover from pinned host RAM in ~0.05 ms instead of re-reading NVMe.
+fn staged_l2_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_STAGED_L2").map_or(true, |v| v != "0"))
+}
+
+/// Early L+1 prefetch launch inside `begin_verify_split` when current layer has <= 3 cold misses
+/// (`DS41_EXPERT_EARLY_PF`, default 1), eliminating the NVMe idle gap while GPU runs hot MoE.
+fn early_pf_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| prefetch_s1_on() && std::env::var("DS41_EXPERT_EARLY_PF").map_or(true, |v| v != "0"))
 }
 
 // Limit speculative scan reads to the next layer's likely compute window. At 8 GiB/s
@@ -113,9 +128,10 @@ mod prefetch_tests {
 
     #[test]
     fn prior_tracks_persisted_counts() {
-        assert_eq!(prior_denominator(&[]), 1500.0);
-        assert_eq!(prior_denominator(&[0; 384]), 1500.0);
-        assert_eq!(prior_denominator(&[2937; 384]), 1500.0);
+        assert_eq!(prior_denominator(&[]), 200.0);
+        assert_eq!(prior_denominator(&[0; 384]), 200.0);
+        assert_eq!(prior_denominator(&[300; 384]), 200.0);
+        assert_eq!(prior_denominator(&[600; 384]), 300.0);
         assert_eq!(prior_denominator(&[3000; 384]), 1500.0);
         assert_eq!(prior_denominator(&[1000, 9000]), 2500.0);
         assert_eq!(prior_denominator(&[100_000, 900_000]), 250_000.0);
@@ -531,6 +547,105 @@ struct UringState {
     completed: HashMap<usize, usize>,
 }
 
+struct StagingPool {
+    free_bufs: VecDeque<(usize, Option<super::kern::Event>)>,
+    /// Zero-extra-RAM host staging L2 cache: maps idle `free_bufs` entries that still hold intact expert bytes.
+    buf_tag: Vec<Option<usize>>,
+    staged_l2: HashMap<usize, usize>,
+    staged_l2_hits: u64,
+}
+
+impl StagingPool {
+    fn new(n_stage: usize) -> Self {
+        let mut free_bufs = VecDeque::with_capacity(n_stage);
+        for id in 0..n_stage {
+            free_bufs.push_back((id, None));
+        }
+        Self {
+            free_bufs,
+            buf_tag: vec![None; n_stage],
+            staged_l2: HashMap::with_capacity(n_stage),
+            staged_l2_hits: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.free_bufs.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.free_bufs.is_empty()
+    }
+
+    #[inline]
+    fn has_l2(&self, key: usize) -> bool {
+        self.staged_l2.contains_key(&key)
+    }
+
+    #[inline]
+    fn push_free(&mut self, buf_id: usize, key: Option<usize>, ev: Option<super::kern::Event>) {
+        if let Some(old_k) = self.buf_tag[buf_id].take() {
+            if self.staged_l2.get(&old_k) == Some(&buf_id) {
+                self.staged_l2.remove(&old_k);
+            }
+        }
+        if staged_l2_on() {
+            if let Some(k) = key {
+                if let Some(prev_id) = self.staged_l2.insert(k, buf_id) {
+                    if prev_id != buf_id && self.buf_tag[prev_id] == Some(k) {
+                        self.buf_tag[prev_id] = None;
+                    }
+                }
+                self.buf_tag[buf_id] = Some(k);
+            }
+        }
+        self.free_bufs.push_back((buf_id, ev));
+    }
+
+    #[inline]
+    fn push_front_untagged(&mut self, buf_id: usize) {
+        if let Some(old_k) = self.buf_tag[buf_id].take() {
+            if self.staged_l2.get(&old_k) == Some(&buf_id) {
+                self.staged_l2.remove(&old_k);
+            }
+        }
+        self.free_bufs.push_front((buf_id, None));
+    }
+
+    #[inline]
+    fn pop_free_raw(&mut self) -> Option<(usize, Option<super::kern::Event>)> {
+        let (id, ev) = self.free_bufs.pop_front()?;
+        if let Some(old_k) = self.buf_tag[id].take() {
+            if self.staged_l2.get(&old_k) == Some(&id) {
+                self.staged_l2.remove(&old_k);
+            }
+        }
+        Some((id, ev))
+    }
+
+    #[inline]
+    fn take_staged_l2(&mut self, key: usize) -> Option<usize> {
+        if !staged_l2_on() {
+            return None;
+        }
+        let buf_id = self.staged_l2.remove(&key)?;
+        self.buf_tag[buf_id] = None;
+        if let Some(pos) = self.free_bufs.iter().position(|&(id, _)| id == buf_id) {
+            let (_, ev) = self.free_bufs.remove(pos).unwrap();
+            // If this buffer carried the batch's H2D fence event, wait so no sibling buffer loses its fence.
+            if let Some(e) = ev {
+                e.sync();
+            }
+            self.staged_l2_hits += 1;
+            Some(buf_id)
+        } else {
+            None
+        }
+    }
+}
+
 struct IoCoordinator {
     file: Arc<File>,
     stride_bytes: usize,
@@ -540,7 +655,7 @@ struct IoCoordinator {
     workers: Vec<std::thread::JoinHandle<()>>,
     stage_bufs: Vec<PageBuf>,
     stage_ptrs: Vec<usize>,
-    free_bufs: VecDeque<(usize, Option<super::kern::Event>)>,
+    pool: StagingPool,
 }
 
 impl IoCoordinator {
@@ -590,8 +705,7 @@ impl IoCoordinator {
         ));
         let mut stage_bufs = Vec::with_capacity(N_STAGE);
         let mut stage_ptrs = Vec::with_capacity(N_STAGE);
-        let mut free_bufs = VecDeque::with_capacity(N_STAGE);
-        for id in 0..N_STAGE {
+        for _id in 0..N_STAGE {
             let mut pb = PageBuf::new(stride_bytes);
             // Touch pages once on startup so THP faults do not happen on hot O_DIRECT path
             for off in (0..stride_bytes).step_by(2 << 20) {
@@ -600,7 +714,6 @@ impl IoCoordinator {
             let ptr = pb.as_mut().as_ptr() as usize;
             stage_bufs.push(pb);
             stage_ptrs.push(ptr);
-            free_bufs.push_back((id, None));
         }
         if let Some(ur) = uring.as_mut() {
             let raw_ptrs: Vec<*mut std::ffi::c_void> = stage_ptrs.iter().map(|&p| p as *mut std::ffi::c_void).collect();
@@ -619,7 +732,10 @@ impl IoCoordinator {
                     .expect("spawn expert I/O worker"),
             );
         }
-        Self { file, stride_bytes, n_pieces, uring, state, workers, stage_bufs, stage_ptrs, free_bufs }
+        Self {
+            file, stride_bytes, n_pieces, uring, state, workers, stage_bufs, stage_ptrs,
+            pool: StagingPool::new(N_STAGE),
+        }
     }
 
     fn backend_label(&self) -> &'static str {
@@ -636,12 +752,13 @@ impl IoCoordinator {
                 if let Some(k) = ur.buf_key[buf_id].take() {
                     if let Some(r) = ur.in_flight.remove(&k) {
                         if r.abandoned {
-                            self.free_bufs.push_back((buf_id, None));
+                            // io_uring CQE completed the full expert read cleanly -> preserve intact bytes in host staging L2!
+                            self.pool.push_free(buf_id, Some(k), None);
                         } else {
                             ur.completed.insert(k, buf_id);
                         }
                     } else {
-                        self.free_bufs.push_back((buf_id, None));
+                        self.pool.push_free(buf_id, None, None);
                     }
                 }
             }
@@ -762,13 +879,13 @@ impl IoCoordinator {
     fn reclaim_abandoned(&mut self) {
         let mut g = self.state.0.lock().unwrap();
         for id in g.freed_abandoned.drain(..) {
-            self.free_bufs.push_back((id, None));
+            self.pool.push_free(id, None, None);
         }
     }
 
     fn try_alloc_buf(&mut self) -> Option<usize> {
         self.reclaim_abandoned();
-        let (id, ev) = self.free_bufs.pop_front()?;
+        let (id, ev) = self.pool.pop_free_raw()?;
         if let Some(e) = ev {
             e.sync();
         }
@@ -799,7 +916,7 @@ impl IoCoordinator {
             self.poll_uring(0);
         }
         self.reclaim_abandoned();
-        self.free_bufs.len()
+        self.pool.len()
     }
 
     // One snapshot for the entire partition. A pread worker can move a key
@@ -845,6 +962,9 @@ impl IoCoordinator {
                 if cur_pf >= max_pf_inflight {
                     break;
                 }
+                if self.pool.has_l2(k) {
+                    continue;
+                }
                 {
                     let ur = self.uring.as_ref().unwrap();
                     if ur.in_flight.contains_key(&k) || ur.completed.contains_key(&k) {
@@ -855,10 +975,10 @@ impl IoCoordinator {
                         continue;
                     }
                 }
-                if self.free_bufs.len() <= 8 {
+                if self.pool.len() <= 8 {
                     break;
                 }
-                let (buf_id, ev) = self.free_bufs.pop_front().unwrap();
+                let (buf_id, ev) = self.pool.pop_free_raw().unwrap();
                 if let Some(e) = ev {
                     e.sync();
                 }
@@ -880,6 +1000,9 @@ impl IoCoordinator {
         let mut g = self.state.0.lock().unwrap();
         g.prefetch_full = full_throttle;
         for &k in keys {
+            if self.pool.has_l2(k) {
+                continue;
+            }
             if g.reqs.contains_key(&k) || g.completed.contains_key(&k) {
                 continue;
             }
@@ -887,16 +1010,16 @@ impl IoCoordinator {
                 continue;
             }
             // Leave at least 8 staging buffers reserved for demand reads so prefetches never starve demand
-            if self.free_bufs.len() <= 8 {
+            if self.pool.len() <= 8 {
                 break;
             }
-            let (buf_id, ev) = self.free_bufs.pop_front().unwrap();
+            let (buf_id, ev) = self.pool.pop_free_raw().unwrap();
             if let Some(e) = ev {
                 drop(g);
                 e.sync();
                 g = self.state.0.lock().unwrap();
                 if g.reqs.contains_key(&k) || g.completed.contains_key(&k) {
-                    self.free_bufs.push_front((buf_id, None));
+                    self.pool.push_front_untagged(buf_id);
                     continue;
                 }
             }
@@ -935,7 +1058,7 @@ impl IoCoordinator {
                     ready.push((k, buf_id));
                 } else if !keep_future(k) {
                     let buf_id = ur.completed.remove(&k).unwrap();
-                    self.free_bufs.push_back((buf_id, None));
+                    self.pool.push_free(buf_id, Some(k), None);
                     dropped += 1;
                 }
             }
@@ -955,7 +1078,7 @@ impl IoCoordinator {
         let mut g = self.state.0.lock().unwrap();
         g.prefetch_full = false;
         for id in g.freed_abandoned.drain(..) {
-            self.free_bufs.push_back((id, None));
+            self.pool.push_free(id, None, None);
         }
         // 1. Settle completed prefetches
         let comp_keys: Vec<usize> = g.completed.keys().copied().collect();
@@ -965,8 +1088,8 @@ impl IoCoordinator {
                 ready.push((k, buf_id));
             } else if !keep_future(k) {
                 let buf_id = g.completed.remove(&k).unwrap();
-                // Wrong prediction that landed: drop staging buffer immediately without polluting GPU cache!
-                self.free_bufs.push_back((buf_id, None));
+                // Wrong prediction that landed: keep bytes tagged in host staging L2 (0 extra RAM, no GPU pollution!)
+                self.pool.push_free(buf_id, Some(k), None);
                 dropped += 1;
             }
         }
@@ -995,7 +1118,7 @@ impl IoCoordinator {
         }
         for k in to_cancel {
             if let Some(r) = g.reqs.remove(&k) {
-                self.free_bufs.push_back((r.buf_id, None));
+                self.pool.push_free(r.buf_id, None, None);
             }
         }
         for &k in &to_promote {
@@ -1003,6 +1126,21 @@ impl IoCoordinator {
         }
         if !to_promote.is_empty() {
             self.state.1.notify_all();
+        }
+        drop(g);
+        // Check zero-extra-RAM host staging L2 for any remaining needed keys not already ready or in flight
+        if staged_l2_on() && !self.pool.staged_l2.is_empty() {
+            for &k in needed {
+                if ready.iter().any(|&(rk, _)| rk == k) {
+                    continue;
+                }
+                if self.uring.as_ref().is_some_and(|ur| ur.in_flight.contains_key(&k)) {
+                    continue;
+                }
+                if let Some(buf_id) = self.pool.take_staged_l2(k) {
+                    ready.push((k, buf_id));
+                }
+            }
         }
         (ready, promoted, canceled, abandoned, dropped)
     }
@@ -1019,7 +1157,7 @@ impl IoCoordinator {
         for k in comp_keys {
             if !wanted.contains(&k) {
                 if let Some(buf_id) = g.completed.remove(&k) {
-                    self.free_bufs.push_back((buf_id, None));
+                    self.pool.push_free(buf_id, Some(k), None);
                     dropped += 1;
                 }
             }
@@ -1038,23 +1176,26 @@ impl IoCoordinator {
         }
         for k in to_cancel {
             if let Some(r) = g.reqs.remove(&k) {
-                self.free_bufs.push_back((r.buf_id, None));
+                self.pool.push_free(r.buf_id, None, None);
             }
         }
         for &k in wanted {
+            if self.pool.has_l2(k) {
+                continue;
+            }
             if g.reqs.contains_key(&k) || g.completed.contains_key(&k) {
                 continue;
             }
-            if self.free_bufs.len() <= 8 {
+            if self.pool.len() <= 8 {
                 break;
             }
-            let (buf_id, ev) = self.free_bufs.pop_front().unwrap();
+            let (buf_id, ev) = self.pool.pop_free_raw().unwrap();
             if let Some(e) = ev {
                 drop(g);
                 e.sync();
                 g = self.state.0.lock().unwrap();
                 if g.reqs.contains_key(&k) || g.completed.contains_key(&k) {
-                    self.free_bufs.push_front((buf_id, None));
+                    self.pool.push_front_untagged(buf_id);
                     continue;
                 }
             }
@@ -1088,7 +1229,7 @@ impl IoCoordinator {
         {
             let mut g = self.state.0.lock().unwrap();
             for id in g.freed_abandoned.drain(..) {
-                self.free_bufs.push_back((id, None));
+                self.pool.push_free(id, None, None);
             }
             let mut woke_pread = false;
             for &k in keys {
@@ -1129,19 +1270,34 @@ impl IoCoordinator {
         if new_misses.is_empty() {
             return pending;
         }
+        // Check zero-extra-RAM host staging L2 before issuing NVMe reads
+        if staged_l2_on() && !self.pool.staged_l2.is_empty() {
+            let mut still = Vec::with_capacity(new_misses.len());
+            for k in new_misses {
+                if let Some(buf_id) = self.pool.take_staged_l2(k) {
+                    already_ready.push((k, buf_id));
+                } else {
+                    still.push(k);
+                }
+            }
+            new_misses = still;
+            if new_misses.is_empty() {
+                return pending;
+            }
+        }
         let use_uring = self.uring.is_some() && new_misses.len() < 12;
         if use_uring {
             let mut submitted = 0usize;
             for k in new_misses {
                 let buf_id = loop {
-                    if let Some((id, ev)) = self.free_bufs.pop_front() {
+                    if let Some((id, ev)) = self.pool.pop_free_raw() {
                         if let Some(e) = ev {
                             e.sync();
                         }
                         break id;
                     }
                     self.reclaim_abandoned();
-                    if !self.free_bufs.is_empty() {
+                    if !self.pool.is_empty() {
                         continue;
                     }
                     let uring_busy = !self.uring.as_ref().unwrap().in_flight.is_empty();
@@ -1152,9 +1308,9 @@ impl IoCoordinator {
                     } else {
                         let mut g = self.state.0.lock().unwrap();
                         for id in g.freed_abandoned.drain(..) {
-                            self.free_bufs.push_back((id, None));
+                            self.pool.push_free(id, None, None);
                         }
-                        if self.free_bufs.is_empty() {
+                        if self.pool.is_empty() {
                             self.state.1.notify_all();
                             assert!(!g.reqs.is_empty(), "hybrid staging pool exhausted with no in-flight I/O");
                             drop(self.state.2.wait(g).unwrap());
@@ -1178,7 +1334,7 @@ impl IoCoordinator {
         let mut g = self.state.0.lock().unwrap();
         for k in new_misses {
             let buf_id = loop {
-                if let Some((id, ev)) = self.free_bufs.pop_front() {
+                if let Some((id, ev)) = self.pool.pop_free_raw() {
                     if let Some(e) = ev {
                         drop(g);
                         e.sync();
@@ -1187,9 +1343,9 @@ impl IoCoordinator {
                     break id;
                 }
                 for id in g.freed_abandoned.drain(..) {
-                    self.free_bufs.push_back((id, None));
+                    self.pool.push_free(id, None, None);
                 }
-                if !self.free_bufs.is_empty() {
+                if !self.pool.is_empty() {
                     continue;
                 }
                 if self.uring.as_ref().is_some_and(|ur| !ur.in_flight.is_empty()) {
@@ -1260,13 +1416,17 @@ impl IoCoordinator {
     }
 
     fn release_bufs(&mut self, buf_ids: &[usize], ev: super::kern::Event) {
-        // Attach the single batch CUDA event to the last buffer (others only need sync if popped before it;
-        // attaching to all via Arc or syncing only when popped: since Event isn't Clone, wait on last or create lightweight check).
-        // Even simpler: attach `ev` to the FIRST buffer pushed? No, FIFO pops first! Attach `ev` to the FIRST buffer pushed,
-        // and once that first buffer is popped and synced, ALL buffers from this batch are already complete!
         let mut ev = Some(ev);
         for &id in buf_ids {
-            self.free_bufs.push_back((id, ev.take()));
+            self.pool.push_free(id, None, ev.take());
+        }
+    }
+
+    /// Release demand/decode staging buffers while preserving their key tags in the 80-slot host staging L2 cache.
+    fn release_bufs_tagged(&mut self, items: &[(usize, usize)], ev: super::kern::Event) {
+        let mut ev = Some(ev);
+        for &(k, id) in items {
+            self.pool.push_free(id, Some(k), ev.take());
         }
     }
 }
@@ -2141,7 +2301,7 @@ impl ExpertCache {
             return (slot, 1.0);
         }
         let layer = key / ne;
-        let ghost_hit = g.ghost_clock[key] > 0 && g.clock.saturating_sub(g.ghost_clock[key]) <= 2400;
+        let ghost_hit = g.ghost_clock[key] > 0 && g.clock.saturating_sub(g.ghost_clock[key]) <= 6000;
         let admit_main = !is_prefill && (ghost_hit || hit_cnt >= 2 || (layer_prot_on() && layer <= 2));
         if let Some(s) = g.free_slots.pop() {
             let su = s as usize;
@@ -2598,13 +2758,13 @@ impl ExpertCache {
                     g.pin_stamp[slot] = pin;
                     g.slot_shadow[layer][k - base] = slot as i32;
                     copies.push((buf_id, slot as i32));
-                    bufs.push(buf_id);
+                    bufs.push((k, buf_id));
                     *dirty = true;
                 }
                 self.scatter_batch_locked(g, &copies);
                 let ev = super::kern::Event::new();
                 ev.record();
-                g.io.release_bufs(&bufs, ev);
+                g.io.release_bufs_tagged(&bufs, ev);
             };
             // Collect keys still needing I/O BEFORE flushing `ready` (since `ready` already landed from prefetch).
             // Put promoted in-flight keys first so they finish soonest and release their staging buffers immediately!
@@ -2691,8 +2851,8 @@ impl ExpertCache {
             let s = &g.stats;
             let hr = 100.0 * s.cache_hits as f64 / s.total_lookups.max(1) as f64;
             eprintln!(
-                "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
-                s.calls, s.total_lookups, hr, s.demand_misses,
+                "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} l2={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
+                s.calls, s.total_lookups, hr, s.demand_misses, g.io.pool.staged_l2_hits,
                 s.prefetch_issued, s.prefetch_landed_hits, s.prefetch_promoted, s.prefetch_canceled, s.prefetch_abandoned, s.prefetch_dropped,
                 s.io_wait_us as f64 / 1e3
             );
@@ -2939,8 +3099,8 @@ impl ExpertCache {
             let s = &g.stats;
             let hr = 100.0 * s.cache_hits as f64 / s.total_lookups.max(1) as f64;
             eprintln!(
-                "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
-                s.calls, s.total_lookups, hr, s.demand_misses,
+                "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} l2={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
+                s.calls, s.total_lookups, hr, s.demand_misses, g.io.pool.staged_l2_hits,
                 s.prefetch_issued, s.prefetch_landed_hits, s.prefetch_promoted, s.prefetch_canceled, s.prefetch_abandoned, s.prefetch_dropped,
                 s.io_wait_us as f64 / 1e3
             );
@@ -3066,14 +3226,14 @@ impl ExpertCache {
                 g.pin_stamp[slot] = pin;
                 g.slot_shadow[layer][k - base] = slot as i32;
                 copies.push((buf_id, slot as i32));
-                bufs.push(buf_id);
+                bufs.push((k, buf_id));
                 hot_count += 1;
                 dirty = true;
             }
             self.scatter_batch_locked(&mut g, &copies);
             let ev = super::kern::Event::new();
             ev.record();
-            g.io.release_bufs(&bufs, ev);
+            g.io.release_bufs_tagged(&bufs, ev);
         }
 
         // Fast path: 0-1 cold misses -> finish synchronously so caller runs zero-overhead captured graph s3b!
@@ -3094,13 +3254,13 @@ impl ExpertCache {
                         g.pin_stamp[slot] = pin;
                         g.slot_shadow[layer][k - base] = slot as i32;
                         copies.push((buf_id, slot as i32));
-                        bufs.push(buf_id);
+                        bufs.push((k, buf_id));
                         dirty = true;
                     }
                     self.scatter_batch_locked(&mut g, &copies);
                     let ev = super::kern::Event::new();
                     ev.record();
-                    g.io.release_bufs(&bufs, ev);
+                    g.io.release_bufs_tagged(&bufs, ev);
                 }
             }
             if dirty {
@@ -3140,8 +3300,8 @@ impl ExpertCache {
                 let s = &g.stats;
                 let hr = 100.0 * s.cache_hits as f64 / s.total_lookups.max(1) as f64;
                 eprintln!(
-                    "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
-                    s.calls, s.total_lookups, hr, s.demand_misses,
+                    "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} l2={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
+                    s.calls, s.total_lookups, hr, s.demand_misses, g.io.pool.staged_l2_hits,
                     s.prefetch_issued, s.prefetch_landed_hits, s.prefetch_promoted, s.prefetch_canceled, s.prefetch_abandoned, s.prefetch_dropped,
                     s.io_wait_us as f64 / 1e3
                 );
@@ -3156,9 +3316,22 @@ impl ExpertCache {
         let take = remaining.len().min(BATCH);
         let batch: Vec<usize> = remaining.drain(..take).collect();
         let cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
+        let mut pf_issued = false;
+        if early_pf_on() && remaining.is_empty() && cur_pending.len() <= 3 {
+            if let Some((nl, pred, wts, rows)) = next_pred {
+                if nl < self.meta.n_layers && !pred.is_empty() {
+                    let pkeys = self.select_prefetch_keys_locked(&g, nl, pred, wts, rows, None, 0.0, Some((layer, &uniq)));
+                    if !pkeys.is_empty() {
+                        let n = g.io.enqueue_prefetch(&pkeys, false);
+                        g.stats.prefetch_issued += n as u64;
+                        pf_issued = true;
+                    }
+                }
+            }
+        }
         Some((
             &self.slot_devs_aux[0],
-            SplitVerify { layer, uniq, hit_cnt, remaining, cur_pending, ready, clock, pin, t0 },
+            SplitVerify { layer, uniq, hit_cnt, remaining, cur_pending, ready, clock, pin, t0, pf_issued },
         ))
     }
 
@@ -3191,12 +3364,12 @@ impl ExpertCache {
                 g.slot_shadow[layer][e] = slot as i32;
                 cold_slots[e] = slot as i32;
                 copies.push((buf_id, slot as i32));
-                bufs.push(buf_id);
+                bufs.push((k, buf_id));
             }
             self.scatter_batch_locked(g, &copies);
             let ev = super::kern::Event::new();
             ev.record();
-            g.io.release_bufs(&bufs, ev);
+            g.io.release_bufs_tagged(&bufs, ev);
         };
         const BATCH: usize = 20;
         let mut cur_pending = sv.cur_pending;
@@ -3228,22 +3401,24 @@ impl ExpertCache {
         self.upload_aux_slots_locked(&mut g, 1, &cold_slots);
         self.upload_layer_slots_locked(&mut g, layer);
         let mut pkeys = Vec::new();
-        if let Some((nl, pred, wts, rows)) = next_pred {
-            if prefetch_s1_on() && nl < self.meta.n_layers && !pred.is_empty() {
-                pkeys = self.select_prefetch_keys_locked(&g, nl, pred, wts, rows, None, 0.0, Some((layer, &sv.uniq)));
-            }
-            let lim = max_prefetch_experts(rows);
-            if prefetch_l2_on() && pkeys.len() < lim {
-                if let Some((nl2, pred2, wts2, rows2)) = next2_pred {
-                    if nl2 < self.meta.n_layers && !pred2.is_empty() {
-                        let spare = lim - pkeys.len();
-                        pkeys.extend(self.select_prefetch_keys_locked(&g, nl2, pred2, wts2, rows2, Some(spare), 0.12, None));
-                    }
+        if !sv.pf_issued {
+            if let Some((nl, pred, wts, rows)) = next_pred {
+                if prefetch_s1_on() && nl < self.meta.n_layers && !pred.is_empty() {
+                    pkeys = self.select_prefetch_keys_locked(&g, nl, pred, wts, rows, None, 0.0, Some((layer, &sv.uniq)));
                 }
-            } else if prefetch_l2_idle_on() && pkeys.is_empty() {
-                if let Some((nl2, pred2, wts2, rows2)) = next2_pred {
-                    if nl2 < self.meta.n_layers && !pred2.is_empty() {
-                        pkeys.extend(self.select_prefetch_keys_locked(&g, nl2, pred2, wts2, rows2, Some(2.min(lim)), 0.22, None));
+                let lim = max_prefetch_experts(rows);
+                if prefetch_l2_on() && pkeys.len() < lim {
+                    if let Some((nl2, pred2, wts2, rows2)) = next2_pred {
+                        if nl2 < self.meta.n_layers && !pred2.is_empty() {
+                            let spare = lim - pkeys.len();
+                            pkeys.extend(self.select_prefetch_keys_locked(&g, nl2, pred2, wts2, rows2, Some(spare), 0.12, None));
+                        }
+                    }
+                } else if prefetch_l2_idle_on() && pkeys.is_empty() {
+                    if let Some((nl2, pred2, wts2, rows2)) = next2_pred {
+                        if nl2 < self.meta.n_layers && !pred2.is_empty() {
+                            pkeys.extend(self.select_prefetch_keys_locked(&g, nl2, pred2, wts2, rows2, Some(2.min(lim)), 0.22, None));
+                        }
                     }
                 }
             }
@@ -3261,8 +3436,8 @@ impl ExpertCache {
             let s = &g.stats;
             let hr = 100.0 * s.cache_hits as f64 / s.total_lookups.max(1) as f64;
             eprintln!(
-                "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
-                s.calls, s.total_lookups, hr, s.demand_misses,
+                "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} l2={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
+                s.calls, s.total_lookups, hr, s.demand_misses, g.io.pool.staged_l2_hits,
                 s.prefetch_issued, s.prefetch_landed_hits, s.prefetch_promoted, s.prefetch_canceled, s.prefetch_abandoned, s.prefetch_dropped,
                 s.io_wait_us as f64 / 1e3
             );
@@ -3303,6 +3478,7 @@ pub struct SplitVerify {
     clock: u64,
     pin: u64,
     t0: Instant,
+    pf_issued: bool,
 }
 
 impl Drop for ExpertCache {
