@@ -14,6 +14,50 @@ use tch::{Device, Kind, Tensor};
 
 pub fn enabled() -> bool { std::env::var("DS41_VISION").as_deref() == Ok("1") }
 
+/// Which rank hosts the DeepSeek-ViT weights when `DS41_VISION=1`.
+/// In TP2 with cold-expert cache (`world == 2 && expert_cache`), rank 0 also hosts the front end and request buffers
+/// (~1.3-1.7 GiB tighter than rank 1), so offloading Vision (~1.2 GiB + warm-up working set) to rank 1 balances both
+/// ranks and frees +150-200 extra resident hot expert slots (`DS41_VISION_RANK=0` restores rank 0).
+pub fn target_rank(world: usize, expert_cache: bool) -> usize {
+    if world <= 1 { return 0; }
+    if let Ok(v) = std::env::var("DS41_VISION_RANK") {
+        if let Ok(r) = v.parse::<usize>() {
+            return r.min(world - 1);
+        }
+    }
+    if world == 2 && expert_cache { 1 } else { 0 }
+}
+
+/// Lightweight geometry metadata (0 GPU bytes) so rank 0 can validate image requests when another rank hosts `Vision`.
+#[derive(Clone, Copy)]
+pub struct VisionMeta {
+    pub patch: i64,
+    pub ratio: i64,
+    pub max_tokens: i64,
+}
+impl VisionMeta {
+    pub fn load(cfg_dir: &std::path::Path) -> Self {
+        let v: serde_json::Value = serde_json::from_reader(
+            std::fs::File::open(cfg_dir.join("inference/config.json")).expect("inference/config.json"),
+        ).unwrap();
+        let i = |k: &str| v[k].as_i64().unwrap_or_else(|| panic!("config {k}"));
+        Self { patch: i("vision_patch_size"), ratio: i("vision_downsample_ratio"), max_tokens: i("vision_max_n_token") }
+    }
+    pub fn grid(&self, h: i64, w: i64) -> (i64, i64) {
+        ((h / self.patch + self.ratio - 1) / self.ratio, (w / self.patch + self.ratio - 1) / self.ratio)
+    }
+    pub fn seg_len(&self, it: &MmItem) -> Result<usize, String> {
+        if it.frames != 1 { return Err("DeepSeek-V4.1 takes images only (no video)".into()); }
+        if it.height % self.patch != 0 || it.width % self.patch != 0 {
+            return Err(format!("image canvas {}x{} is not a multiple of {}", it.height, it.width, self.patch));
+        }
+        let (gh, gw) = self.grid(it.height, it.width);
+        let n = gh * (gw + 1) + 2;
+        if n > self.max_tokens { return Err(format!("image canvas {}x{} is {n} tokens, above {}", it.height, it.width, self.max_tokens)); }
+        Ok(n as usize)
+    }
+}
+
 struct Block { n1: Tensor, wqkv: Tensor, bqkv: Tensor, wo: Tensor, bo: Tensor, n2: Tensor, w1: Tensor, w2: Tensor }
 
 pub struct Vision {
@@ -141,6 +185,11 @@ impl Vision {
     /// mm_canvas::MmState's encoder: one span per segment (images: one segment, frame 0).
     pub fn encode_segments(&self, it: &MmItem, segs: &[usize]) -> Vec<Tensor> {
         segs.iter().map(|&si| self.span(&read_frames(it, &[it.segments[si].2], 1, self.dev))).collect()
+    }
+    /// Encode one canvas from raw RGB bytes [H * W * 3] (used when Vision is hosted on a non-zero rank).
+    pub fn span_from_bytes(&self, h: i64, w: i64, bytes: &[u8]) -> Tensor {
+        let canvas = Tensor::from_slice(bytes).view([1, h, w, 3]).to_device(self.dev);
+        self.span(&canvas)
     }
 }
 

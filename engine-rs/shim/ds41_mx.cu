@@ -100,6 +100,12 @@ __device__ __forceinline__ uint32_t s_word(const SSrc& c, int s) {
 
 struct Item { int e, off, n, pad; };
 
+// Append the cold half of a split expert lookup on the same stream.
+// G, items, prow, hq and hs can be reused. Hot pairs occupy the beginning
+// of out. Place each cold expert's rows at [P - off - c, P - off), where
+// off is its exclusive prefix of cold counts. These disjoint ranges cover
+// the tail exactly. Keep hot pairmap entries for the original combine.
+template<bool Append>
 __global__ __launch_bounds__(1024) void group_kernel(const int64_t* __restrict__ idx, int P, int GR, int E, int* __restrict__ G,
                                                     Item* __restrict__ items, int* __restrict__ pairmap, int* __restrict__ prow,
                                                     const int32_t* __restrict__ slot_of_e) {
@@ -119,6 +125,7 @@ __global__ __launch_bounds__(1024) void group_kernel(const int64_t* __restrict__
     const int c = e < E ? cnt[e] : 0, ni = (c + GR - 1) / GR;
     int off, gi, total;
     Scan(tmp).ExclusiveSum(c, off);
+    if constexpr (Append) off = P - off - c;
     __syncthreads();
     Scan(tmp).ExclusiveSum(ni, gi, total);
     if (e < E) {
@@ -132,8 +139,15 @@ __global__ __launch_bounds__(1024) void group_kernel(const int64_t* __restrict__
   for (int p = threadIdx.x; p < P; p += blockDim.x) {
     const int e = (int)idx[p];
     if (slot_of_e && slot_of_e[e] < 0) {
-      pairmap[p] = -1;
+      if constexpr (Append) {
+        if (pairmap[p] < 0) asm volatile("trap;");
+      } else {
+        pairmap[p] = -1;
+      }
     } else {
+      if constexpr (Append) {
+        if (pairmap[p] >= 0) asm volatile("trap;");
+      }
       const int pos = eoff[e] + atomicAdd(&fill[e], 1);
       pairmap[p] = pos;
       prow[pos] = p;
@@ -141,7 +155,7 @@ __global__ __launch_bounds__(1024) void group_kernel(const int64_t* __restrict__
   }
 }
 // Fast decode/verify group kernel for P <= 128 (R <= 21) and E <= NT (256 or 512): pure warp-shuffle scan, zero cub::BlockScan<1024>.
-template <int NT>
+template <int NT, bool Append>
 __global__ __launch_bounds__(NT) void group_small_kernel(const int64_t* __restrict__ idx, int P, int GR, int E, int* __restrict__ G,
                                                          Item* __restrict__ items, int* __restrict__ pairmap, int* __restrict__ prow,
                                                          const int32_t* __restrict__ slot_of_e) {
@@ -178,7 +192,8 @@ __global__ __launch_bounds__(NT) void group_small_kernel(const int64_t* __restri
     if (lane == NW - 1) *G = wsg;
   }
   __syncthreads();
-  const int off = (warp > 0 ? wc_sum[warp - 1] : 0) + sc - c;
+  int off = (warp > 0 ? wc_sum[warp - 1] : 0) + sc - c;
+  if constexpr (Append) off = P - off - c;
   const int gi  = (warp > 0 ? wg_sum[warp - 1] : 0) + sg - ni;
   if (tid < E) {
     eoff[tid] = off;
@@ -191,19 +206,27 @@ __global__ __launch_bounds__(NT) void group_small_kernel(const int64_t* __restri
   if (tid < P) {
     const int e = (int)idx[tid];
     if (slot_of_e && slot_of_e[e] < 0) {
-      pairmap[tid] = -1;
+      if constexpr (Append) {
+        if (pairmap[tid] < 0) asm volatile("trap;");
+      } else {
+        pairmap[tid] = -1;
+      }
     } else {
+      if constexpr (Append) {
+        if (pairmap[tid] >= 0) asm volatile("trap;");
+      }
       const int pos = eoff[e] + atomicAdd(&fill[e], 1);
       pairmap[tid] = pos;
       prow[pos] = tid;
     }
   }
 }
+template<bool Append>
 inline void launch_group_kernel(const int64_t* idx, int P, int GR, int E, int* G, Item* items, int* pairmap, int* prow, const int32_t* slot_of_e, cudaStream_t st) {
   static const bool sm = !(std::getenv("DS41_GROUP_SMALL") && std::getenv("DS41_GROUP_SMALL")[0] == '0');
-  if (sm && P <= 128 && E <= 256) pdl_launch(group_small_kernel<256>, dim3(1), dim3(256), 0, st, idx, P, GR, E, G, items, pairmap, prow, slot_of_e);
-  else if (sm && P <= 128 && E <= 512) pdl_launch(group_small_kernel<512>, dim3(1), dim3(512), 0, st, idx, P, GR, E, G, items, pairmap, prow, slot_of_e);
-  else pdl_launch(group_kernel, dim3(1), dim3(1024), 0, st, idx, P, GR, E, G, items, pairmap, prow, slot_of_e);
+  if (sm && P <= 128 && E <= 256) pdl_launch((group_small_kernel<256, Append>), dim3(1), dim3(256), 0, st, idx, P, GR, E, G, items, pairmap, prow, slot_of_e);
+  else if (sm && P <= 128 && E <= 512) pdl_launch((group_small_kernel<512, Append>), dim3(1), dim3(512), 0, st, idx, P, GR, E, G, items, pairmap, prow, slot_of_e);
+  else pdl_launch(group_kernel<Append>, dim3(1), dim3(1024), 0, st, idx, P, GR, E, G, items, pairmap, prow, slot_of_e);
 }
 
 // Batched scatter copy of staged experts (GB10 PageBuf contiguous [w1|s1|w3|s3|w2|s2]) into global GPU cache pool slots.
@@ -2777,7 +2800,9 @@ int ds41_moe_mx_slot_s2(const void* xq, const void* xs, int R, const int64_t* id
   uint8_t* hq = (uint8_t*)p; p += al((size_t)P * I);
   uint8_t* hs = (uint8_t*)p; p += al((size_t)P * I / 32);
   float* out = (float*)p;
-  launch_group_kernel(idx, P, GR, E, G, items, pairmap, prow, slot_of_e, st);
+  // mode 2 leaves combine to the caller and appends to an earlier mode 1 workspace.
+  if (skip_combine == 2) launch_group_kernel<true>(idx, P, GR, E, G, items, pairmap, prow, slot_of_e, st);
+  else launch_group_kernel<false>(idx, P, GR, E, G, items, pairmap, prow, slot_of_e, st);
   const uint8_t *X = (const uint8_t*)xq, *XS = (const uint8_t*)xs;
   const ScaleV S1{ (const uint8_t*)r1, (const uint8_t*)c1, (const uint4*)d1 };
   const ScaleV S3{ (const uint8_t*)r3, (const uint8_t*)c3, (const uint4*)d3 };
@@ -2811,7 +2836,9 @@ int ds41_moe_mx_slot(const void* xq, const void* xs, int R, const int64_t* idx, 
   uint8_t* hq = (uint8_t*)p; p += al((size_t)P * I);
   uint8_t* hs = (uint8_t*)p; p += al((size_t)P * I / 32);
   float* out = (float*)p;
-  launch_group_kernel(idx, P, GR, E, G, items, pairmap, prow, slot_of_e, st);
+  // mode 2 leaves combine to the caller and appends to an earlier mode 1 workspace.
+  if (skip_combine == 2) launch_group_kernel<true>(idx, P, GR, E, G, items, pairmap, prow, slot_of_e, st);
+  else launch_group_kernel<false>(idx, P, GR, E, G, items, pairmap, prow, slot_of_e, st);
   const uint8_t *X = (const uint8_t*)xq, *XS = (const uint8_t*)xs;
   const bool use_s2 = g_s2 && (slot_of_e == nullptr);
   const ScaleV S1 = scale_v(s1, use_s2, (long long)E * I / 8, H / 128), S3 = scale_v(s3, use_s2, (long long)E * I / 8, H / 128);

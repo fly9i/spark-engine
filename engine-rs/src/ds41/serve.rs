@@ -22,8 +22,8 @@ use super::pcache;
 use crate::pcache_core::{self, Snapshot};
 
 use serde_json::{json, Value};
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
@@ -74,6 +74,9 @@ struct Active {
     src: &'static str,
     /// image input (rank 0): canvases and their encoded spans waiting for the chunks that consume them
     mm: Option<crate::mm_canvas::MmState>,
+    /// remote vision offload (when DS41_VISION_RANK != 0): unique request tag + segments already shipped to vis_rank
+    mm_uid: u64,
+    mm_sent: HashSet<(usize, usize)>,
     /// the client connection the request came from (replies go there)
     conn: u64,
 }
@@ -512,8 +515,19 @@ impl Ctrl {
     fn send(&mut self, v: &Value) {
         if let Ctrl::Lead(ps) = self { let line = format!("{v}\n"); for p in ps.iter_mut() { p.write_all(line.as_bytes()).expect("ctrl send"); } }
     }
+    fn send_to(&mut self, rank: usize, v: &Value, raw: &[u8]) {
+        if let Ctrl::Lead(ps) = self {
+            let line = format!("{v}\n");
+            let p = &mut ps[rank - 1];
+            p.write_all(line.as_bytes()).expect("ctrl send_to hdr");
+            if !raw.is_empty() { p.write_all(raw).expect("ctrl send_to raw"); }
+        }
+    }
     fn recv(&mut self) -> Value {
         match self { Ctrl::Follow(r) => { let mut s = String::new(); r.read_line(&mut s).expect("ctrl recv"); serde_json::from_str(&s).expect("ctrl json") } _ => unreachable!() }
+    }
+    fn recv_raw(&mut self, n: usize) -> Vec<u8> {
+        match self { Ctrl::Follow(r) => { let mut b = vec![0u8; n]; r.read_exact(&mut b).expect("ctrl recv_raw"); b } _ => unreachable!() }
     }
 }
 
@@ -679,9 +693,15 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     crate::tp::set_tf32(false);
     let dev = Device::Cuda(0);
     let t0 = Instant::now();
-    // image input: the vision encoder on rank 0 (from the original checkpoint), before the memory budget is taken; it
-    // loads on the thread that opens that checkpoint, while the shards load
-    let want_vision = tp.rank == 0 && super::vision::enabled();
+    // image input: DeepSeek-ViT (~1.2 GiB + warm-up working set). Hosted on `vis_rank` (rank 1 by default in TP2
+    // expert-cache mode to balance memory with rank 0 and unlock +150-200 hot expert slots; rank 0 otherwise).
+    let vis_on = super::vision::enabled();
+    let vis_rank = super::vision::target_rank(tp.world, super::expert_cache::enabled());
+    let want_vision = vis_on && tp.rank == vis_rank;
+    let vis_meta = (vis_on && tp.rank == 0).then(|| super::vision::VisionMeta::load(&ckpt));
+    if vis_on && tp.rank == 0 && vis_rank != 0 {
+        eprintln!("[ds41-vision] offloading vision encoder to rank{vis_rank} (TP{} memory balance; override with DS41_VISION_RANK=0)", tp.world);
+    }
     let cfg_dir = ckpt.to_path_buf();
     let (m, vision) = Model::load_then(ckpt, tp.rank, tp.world, usize::MAX, Some(hash), dev,
                                        move |t| want_vision.then(|| super::vision::Vision::load(t, &cfg_dir)));
@@ -829,6 +849,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
         let mut pending: Option<SpecPending> = None;
         let mut round_ts: (Vec<f32>, Vec<u64>) = (Vec::new(), Vec::new());   // this round's temperatures / seeds (sdraft)
         let mut wstores: Vec<Store> = Vec::new();
+        let mut remote_vis: HashMap<(u64, usize, usize), Tensor> = HashMap::new();
         // DS41_CTRL_STATS=1: per op, host time blocked in ctrl.recv and spent handling it; printed every 300 speculative
         // rounds (only waits right after an sdraft/sverify/scommit count, i.e. inside a decode loop)
         let cstats = std::env::var("DS41_CTRL_STATS").is_ok_and(|v| v == "1");
@@ -843,15 +864,63 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 Some("warm") => {
                     let k = v["k"].as_u64().unwrap() as usize;
                     if wstores.is_empty() { wstores = warm_stores(&m, n_stores); }
-                    warm_run(&m, &mut wstores, &deferred[k], spec);
+                    super::mem::deferred_capture(tp.world, || { warm_run(&m, &mut wstores, &deferred[k], spec); });
                     if k + 1 == deferred.len() { wstores.clear(); }
+                }
+                Some("vis_seg") => {
+                    let uid = v["req"].as_u64().unwrap();
+                    let ii = v["ii"].as_u64().unwrap() as usize;
+                    let si = v["si"].as_u64().unwrap() as usize;
+                    let h = v["h"].as_i64().unwrap();
+                    let w = v["w"].as_i64().unwrap();
+                    let nbytes = v["bytes"].as_u64().unwrap() as usize;
+                    let buf = ctrl.recv_raw(nbytes);
+                    if let Some(vis_enc) = &vision {
+                        let span = vis_enc.span_from_bytes(h, w, &buf);
+                        remote_vis.insert((uid, ii, si), span);
+                    }
+                }
+                Some("vis_clear") => {
+                    let uid = v["req"].as_u64().unwrap();
+                    remote_vis.retain(|&(u, _, _), _| u != uid);
                 }
                 Some("fwd") => {
                     let ids: Vec<i64> = v["ids"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect();
                     let (st, reset) = (v["store"].as_u64().unwrap() as usize, v["reset"].as_bool().unwrap_or(false));
                     if reset { pc_fence(&mut pc, &mut stores, st); }
                     let ck: Vec<i64> = v["ck"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
-                    let _ = step(&m, &mut stores, st, &ids, reset, v["last"].as_bool().unwrap_or(true), &ck, None);
+                    let vis = if tp.rank == vis_rank && vis_rank != 0 {
+                        if let (Some(uid), Some(slices)) = (v["vis_req"].as_u64(), v["vis_slices"].as_array()) {
+                            let mut pieces: Vec<(usize, Tensor)> = Vec::with_capacity(slices.len());
+                            for sl in slices {
+                                let a = sl.as_array().unwrap();
+                                let (ii, si, slo, slen, off) = (a[0].as_u64().unwrap() as usize, a[1].as_u64().unwrap() as usize,
+                                    a[2].as_i64().unwrap(), a[3].as_i64().unwrap(), a[4].as_u64().unwrap() as usize);
+                                let span = remote_vis.get(&(uid, ii, si)).expect("remote_vis segment missing");
+                                pieces.push((off, span.narrow(0, slo, slen)));
+                            }
+                            if let Some(drops) = v["vis_drop"].as_array() {
+                                for dr in drops {
+                                    let a = dr.as_array().unwrap();
+                                    remote_vis.remove(&(uid, a[0].as_u64().unwrap() as usize, a[1].as_u64().unwrap() as usize));
+                                }
+                            }
+                            if pieces.is_empty() {
+                                None
+                            } else {
+                                pieces.sort_by_key(|p| p.0);
+                                let mut offs = Vec::new();
+                                let mut rows = Vec::new();
+                                for (off, r) in pieces {
+                                    let k = r.size()[0] as usize;
+                                    offs.extend((0..k).map(|j| (off + j) as i64));
+                                    rows.push(r);
+                                }
+                                Some((offs, Tensor::cat(&rows, 0).to_kind(Kind::Float)))
+                            }
+                        } else { None }
+                    } else { None };
+                    let _ = step(&m, &mut stores, st, &ids, reset, v["last"].as_bool().unwrap_or(true), &ck, vis);
                     pc_save_caps(&m, &mut pc, &mut stores, st);
                 }
                 Some("dec") => {
@@ -957,11 +1026,18 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     let mut queue: VecDeque<(Value, Vec<i64>, usize, Vec<i64>, f32, u64, Instant, Option<crate::mm_canvas::MmState>, u64)> = VecDeque::new();
     let mut active: Vec<Active> = Vec::new();
     let mut tick = 0u64;
+    let mut vis_uid = 0u64;
     let mut turn = 0usize;
     #[allow(clippy::too_many_arguments)]
     let run = |ctrl: &mut Ctrl, pc: &mut Option<pcache_core::Cache>, stores: &mut Vec<Store>, s: usize, ids: &[i64], reset: bool, last: bool, ck: &[i64],
-               vis: Option<(Vec<i64>, Tensor)>| -> Tensor {
-        ctrl.send(&json!({"op": "fwd", "store": s, "ids": ids, "reset": reset, "last": last, "ck": ck}));
+               vis: Option<(Vec<i64>, Tensor)>, remote_vis_meta: Option<(u64, Vec<[u64; 5]>, Vec<[u64; 2]>)>| -> Tensor {
+        let mut msg = json!({"op": "fwd", "store": s, "ids": ids, "reset": reset, "last": last, "ck": ck});
+        if let Some((uid, slices, drops)) = remote_vis_meta {
+            msg["vis_req"] = json!(uid);
+            msg["vis_slices"] = json!(slices);
+            msg["vis_drop"] = json!(drops);
+        }
+        ctrl.send(&msg);
         if reset { pc_fence(pc, stores, s); }
         let lg = step(&m, stores, s, ids, reset, last, ck, vis);
         pc_save_caps(&m, pc, stores, s);
@@ -988,7 +1064,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                         // (sent first: the followers run the same collectives)
                         ctrl.send(&json!({"op": "warm", "k": wk}));
                         if wk == 0 { wt = Some(Instant::now()); wstores = warm_stores(&m, n_stores); }
-                        warm_run(&m, &mut wstores, &deferred[wk], spec);
+                        super::mem::deferred_capture(tp.world, || { warm_run(&m, &mut wstores, &deferred[wk], spec); });
                         wk += 1;
                         if wk == deferred.len() {
                             wstores.clear();
@@ -1035,10 +1111,10 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 continue;
             }
             // image input: the canvases and their placeholder runs; every id a vocabulary id or one of those placeholders
-            let mm = match (v.get("mm").filter(|x| x.as_array().is_some_and(|a| !a.is_empty())), &vision) {
+            let mm = match (v.get("mm").filter(|x| x.as_array().is_some_and(|a| !a.is_empty())), &vis_meta) {
                 (None, _) => Ok(None),
                 (Some(_), None) => Err("image input is off on this engine (DS41_VISION=1)".to_string()),
-                (Some(x), Some(vis)) => crate::mm_canvas::parse_items(x, |it| vis.seg_len(it)).map(Some),
+                (Some(x), Some(vm)) => crate::mm_canvas::parse_items(x, |it| vm.seg_len(it)).map(Some),
             };
             let mm = mm.and_then(|items| crate::mm_canvas::validate(&ids, m.c.vocab, items.as_deref().unwrap_or(&[])).map(|_| items));
             let mm = match mm {
@@ -1097,12 +1173,14 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             let fork_at = if pc.is_some() && fork >= pc_min && fork > hit && fork + 1 < prompt.len() { fork } else { usize::MAX };
             let (id, prompt, max_new, stop_ids, temp, seed, tq, mm, conn) = queue.pop_front().unwrap();
             tick += 1;
+            vis_uid += 1;
+            let mm_uid = vis_uid;
             stores[best].busy = true;
             stores[best].used = tick;
             if hit == 0 { stores[best].history.clear(); }
             active.push(Active { id, store: best, done_prompt: hit, prompt, max_new, stop_ids, temp, seed, out: vec![], sent: 0, hit,
                                  queue_ms: tq.elapsed().as_secs_f64() * 1e3, t_queue: tq, prefill_ms: 0.0, t_first: None, cancelled: false,
-                                 rounds: 0, drafted: 0, accepted: 0, pf_started: false, fork_at, src, mm, conn });
+                                 rounds: 0, drafted: 0, accepted: 0, pf_started: false, fork_at, src, mm, mm_uid, mm_sent: HashSet::new(), conn });
         }
         if active.is_empty() { continue; }
         // ---- one prefill chunk (prefilling sequences in turn)
@@ -1152,8 +1230,48 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 m.engram_prefetch(&ids, nxt);
             }
             let (lo, hi) = (a.done_prompt, a.done_prompt + n);
-            let vis = match (a.mm.as_mut(), &vision) { (Some(st), Some(v)) => st.chunk_rows(lo, hi, |it, segs| v.encode_segments(it, segs)), _ => None };
-            let lg = run(&mut ctrl, &mut pc, &mut stores, a.store, &ids, reset, a.done_prompt + n == a.prompt.len(), &ck, vis);
+            let (vis, remote_vis_meta) = if vis_rank == 0 {
+                let vis = match (a.mm.as_mut(), &vision) { (Some(st), Some(v)) => st.chunk_rows(lo, hi, |it, segs| v.encode_segments(it, segs)), _ => None };
+                (vis, None)
+            } else if let Some(st) = a.mm.as_mut() {
+                let t_vis = Instant::now();
+                let mut slices: Vec<[u64; 5]> = Vec::new();
+                let mut drops: Vec<[u64; 2]> = Vec::new();
+                for (ii, it) in st.items.iter().enumerate() {
+                    let fb = (it.height * it.width * 3) as usize;
+                    for (si, &(p, l, frame)) in it.segments.iter().enumerate() {
+                        if !(p < hi && p + l > lo) { continue; }
+                        if a.mm_sent.insert((ii, si)) {
+                            use std::io::{Seek, SeekFrom};
+                            let mut f = std::fs::File::open(&it.path).unwrap_or_else(|e| panic!("mm canvas {}: {e}", it.path.display()));
+                            let mut buf = vec![0u8; fb];
+                            f.seek(SeekFrom::Start(frame as u64 * fb as u64)).unwrap();
+                            f.read_exact(&mut buf).unwrap_or_else(|e| panic!("mm canvas {}: {e}", it.path.display()));
+                            ctrl.send_to(vis_rank, &json!({
+                                "op": "vis_seg", "req": a.mm_uid, "ii": ii, "si": si,
+                                "h": it.height, "w": it.width, "bytes": buf.len()
+                            }), &buf);
+                            st.encoded_tokens += l;
+                        }
+                        let (slo, shi) = (p.max(lo), (p + l).min(hi));
+                        slices.push([ii as u64, si as u64, (slo - p) as u64, (shi - slo) as u64, (slo - lo) as u64]);
+                        if p + l <= hi {
+                            drops.push([ii as u64, si as u64]);
+                        }
+                    }
+                }
+                for &[ii, si] in &drops {
+                    a.mm_sent.remove(&(ii as usize, si as usize));
+                }
+                if !slices.is_empty() {
+                    st.encode_ms += t_vis.elapsed().as_secs_f64() * 1e3;
+                }
+                let meta = if slices.is_empty() && drops.is_empty() { None } else { Some((a.mm_uid, slices, drops)) };
+                (None, meta)
+            } else {
+                (None, None)
+            };
+            let lg = run(&mut ctrl, &mut pc, &mut stores, a.store, &ids, reset, a.done_prompt + n == a.prompt.len(), &ck, vis, remote_vis_meta);
             a.done_prompt += n;
             if a.done_prompt == save_at || a.done_prompt == a.fork_at {
                 ctrl.send(&json!({"op": "save", "store": a.store}));
@@ -1290,6 +1408,9 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             }
             if !finished { i += 1; continue; }
             let a = active.remove(i);
+            if vis_rank != 0 && !a.mm_sent.is_empty() {
+                ctrl.send_to(vis_rank, &json!({"op": "vis_clear", "req": a.mm_uid}), &[]);
+            }
             if super::model::profiling() {
                 let mut p = super::model::take_prof();
                 p.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap());

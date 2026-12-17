@@ -951,6 +951,86 @@ __global__ void fp4_quant_kernel(const __nv_bfloat16* __restrict__ x, __nv_bfloa
   y[i] = __float2bfloat16(copysignf(q, c) * s);
 }
 
+// Physically packed FP4 E2M1 KV rows (DS41_KV_PACKED=1): per row [D] BF16 -> [row_bytes] Uint8:
+//   [0 .. D/2): packed 4-bit E2M1 nibbles (low = col 2b, high = col 2b+1; bit 3 = signbit(c), bits 2..0 = magnitude idx)
+//   [D/2 .. D/2 + D/block): per-block scale byte (E4M3 __x when e4m3=1, UE8M0 biased exponent when e4m3=0)
+//   [D/2 + D/block .. row_bytes): zero padding (e.g. 4 bytes for ikv 68 -> 72 B 8-byte alignment).
+// Bitwise identical on unpack to fp4_quant_kernel for every BF16 input (including -0.0 and zero rows).
+__device__ __forceinline__ float fp4_e2m1_lut(unsigned nib) {
+  static constexpr float LUT[16] = {
+    0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
+    -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f
+  };
+  return LUT[nib & 15u];
+}
+__global__ void fp4_pack_kernel(const __nv_bfloat16* __restrict__ x, uint8_t* __restrict__ y, long long rows, int D, int block, int e4m3, int row_bytes) {
+  pdl_entry();
+  const long long n = rows * (long long)D;
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  const float v = i < n ? __bfloat162float(x[i]) : 0.f;
+  float a = fabsf(v);
+  for (int o = block >> 1; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+  unsigned nib = 0u;
+  uint8_t sbyte = 0u;
+  if (i < n) {
+    float s;
+    if (e4m3) {
+      const float t = fmaxf(a, 6.f * 0x1p-9f) * (1.0f / 6.0f);
+      const __nv_fp8_e4m3 f8(t);
+      s = float(f8);
+      sbyte = f8.__x;
+    } else {
+      const unsigned bits = __float_as_uint(fmaxf(a, 6.f * 0x1p-126f) * (1.0f / 6.0f));
+      const int e = (int)((bits >> 23) & 0xFF) - 127 + ((bits & 0x7FFFFF) != 0);
+      sbyte = (uint8_t)(e + 127);
+      s = __uint_as_float((unsigned)sbyte << 23);
+    }
+    const float c = fminf(fmaxf(v / s, -6.f), 6.f);
+    const float m = fabsf(c);
+    unsigned q = 0u;
+    if (m > 0.25f) q = 1u;
+    if (m >= 0.75f) q = 2u;
+    if (m > 1.25f) q = 3u;
+    if (m >= 1.75f) q = 4u;
+    if (m > 2.5f) q = 5u;
+    if (m >= 3.5f) q = 6u;
+    if (m > 5.f) q = 7u;
+    nib = q | (signbit(c) ? 8u : 0u);
+  }
+  const unsigned partner = __shfl_xor_sync(0xffffffffu, nib, 1);
+  if (i >= n) return;
+  const long long r = i / D;
+  const int col = (int)(i % D);
+  uint8_t* yrow = y + r * (long long)row_bytes;
+  if ((col & 1) == 0) yrow[col >> 1] = (uint8_t)(nib | (partner << 4));
+  if ((col & (block - 1)) == 0) yrow[(D >> 1) + (col / block)] = sbyte;
+  const int tail0 = (D >> 1) + (D / block);
+  if (col == 0 && row_bytes > tail0) {
+    for (int p = tail0; p < row_bytes; ++p) yrow[p] = 0u;
+  }
+}
+__global__ void fp4_unpack_kernel(const uint8_t* __restrict__ x, __nv_bfloat16* __restrict__ y, long long rows, int D, int block, int e4m3, int row_bytes) {
+  pdl_entry();
+  const long long n = rows * (long long)D;
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const long long r = i / D;
+  const int col = (int)(i % D);
+  const uint8_t* xrow = x + r * (long long)row_bytes;
+  const uint8_t byte = xrow[col >> 1];
+  const unsigned nib = (col & 1) ? (byte >> 4) : (byte & 0xFu);
+  const uint8_t sbyte = xrow[(D >> 1) + (col / block)];
+  float s;
+  if (e4m3) {
+    __nv_fp8_e4m3 f8;
+    f8.__x = sbyte;
+    s = float(f8);
+  } else {
+    s = __uint_as_float((unsigned)sbyte << 23);
+  }
+  y[i] = __float2bfloat16(fp4_e2m1_lut(nib) * s);
+}
+
 // Engram gate (model.rs Model::engram after the wkv projection): per (row t, stream c) of h [T, hc, D] BF16 with
 // key = kv[t, c D : (c + 1) D], value = kv[t, hc D :] (BF16): rstd = rsqrt(mean(h^2) + eps) rsqrt(mean(key^2) + eps),
 // dot = sum(h qk key) rstd / sqrt(D), gate = sigmoid(sign(dot) sqrt(max(|dot|, 1e-6))), out = bf16(h + gate value).
@@ -1158,6 +1238,20 @@ int ds41_fp4_quant(const void* x, void* y, long long n, int block, int e4m3, cud
   pdl_launch(fp4_quant_kernel, dim3((unsigned)((n + 255) / 256)), dim3(256), 0, st, (const __nv_bfloat16*)x, (__nv_bfloat16*)y, n, block, e4m3);
   return (int)cudaGetLastError();
 }
+int ds41_fp4_pack(const void* x, void* y, long long rows, int D, int block, int e4m3, int row_bytes, cudaStream_t st) {
+  if (rows < 1) return 0;
+  if ((block != 16 && block != 32) || D % block || row_bytes < (D >> 1) + (D / block)) return 1;
+  const long long n = rows * (long long)D;
+  pdl_launch(fp4_pack_kernel, dim3((unsigned)((n + 255) / 256)), dim3(256), 0, st, (const __nv_bfloat16*)x, (uint8_t*)y, rows, D, block, e4m3, row_bytes);
+  return (int)cudaGetLastError();
+}
+int ds41_fp4_unpack(const void* x, void* y, long long rows, int D, int block, int e4m3, int row_bytes, cudaStream_t st) {
+  if (rows < 1) return 0;
+  if ((block != 16 && block != 32) || D % block || row_bytes < (D >> 1) + (D / block)) return 1;
+  const long long n = rows * (long long)D;
+  pdl_launch(fp4_unpack_kernel, dim3((unsigned)((n + 255) / 256)), dim3(256), 0, st, (const uint8_t*)x, (__nv_bfloat16*)y, rows, D, block, e4m3, row_bytes);
+  return (int)cudaGetLastError();
+}
 int ds41_engram_gate(const void* h, const void* kv, const float* qk, int qk_stride, void* out, int T, int hc, int D, float eps, cudaStream_t st) {
   if (T < 1) return 0;
   pdl_launch(engram_gate_kernel, dim3(T * hc), dim3(256), 0, st, (const __nv_bfloat16*)h, (const __nv_bfloat16*)kv, qk, qk_stride,
@@ -1267,6 +1361,35 @@ int ds41_rope_act_quant(const void* x, const int64_t* pos, const float* freqs, v
   pdl_launch(rope_act_quant_kernel, dim3((unsigned)((blocks + 7) / 8)), dim3(256), 0, st, (const __nv_bfloat16*)x, pos, freqs, (__nv_bfloat16*)y, blocks, H, d, rd, inverse);
   return (int)cudaGetLastError();
 }
+__global__ void bias_silu_bf16_kernel(const float* __restrict__ x, const float* __restrict__ b, __nv_bfloat16* __restrict__ out, int rows, int cols) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int total = rows * cols;
+  if (idx >= total) return;
+  const float v = x[idx] + b[idx % cols];
+  out[idx] = __float2bfloat16(v / (1.0f + expf(-v)));
+}
+
+__global__ void axpy_bias_kernel(const float* __restrict__ base, const float* __restrict__ delta, const float* __restrict__ b, float* __restrict__ out, float alpha, int rows, int cols) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int total = rows * cols;
+  if (idx >= total) return;
+  out[idx] = base[idx] * alpha + delta[idx] + b[idx % cols];
+}
+
+int ds41_bias_silu_bf16(const float* x, const float* b, void* out, int rows, int cols, cudaStream_t st) {
+  const int n = rows * cols;
+  if (n <= 0) return 0;
+  pdl_launch(bias_silu_bf16_kernel, dim3((unsigned)((n + 255) / 256)), dim3(256), 0, st, x, b, (__nv_bfloat16*)out, rows, cols);
+  return (int)cudaGetLastError();
+}
+
+int ds41_axpy_bias(const float* base, const float* delta, const float* b, float* out, float alpha, int rows, int cols, cudaStream_t st) {
+  const int n = rows * cols;
+  if (n <= 0) return 0;
+  pdl_launch(axpy_bias_kernel, dim3((unsigned)((n + 255) / 256)), dim3(256), 0, st, base, delta, b, out, alpha, rows, cols);
+  return (int)cudaGetLastError();
+}
+
 int ds41_rope_act_quant_q8(const void* x, const int64_t* pos, const float* freqs, void* oq, void* os, int rows, int H, int d, int rd, int inverse, cudaStream_t st) {
   if (rows < 1) return 0;
   if (rd % 2 || rd > d || (d - rd) % 8 || d % 32) return 1;

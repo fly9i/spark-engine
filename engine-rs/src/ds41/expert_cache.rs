@@ -30,6 +30,114 @@ const EVICT_WINDOW: usize = 64;     // deterministic clock-hand scan window
 const DECAY_BASE: f32 = 0.9985;     // per-step exponential decay factor for LFU score
 const DECAY_LUT_LEN: usize = 2048;
 
+// TP2 scan-prefetch and warm-start retention prior (default ON: SCAN_PF=1, PRIOR=0.6; set 0 to disable).
+// Both use existing per-key hit counts (warm-start histogram plus subsequent requests).
+fn scan_pf() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_SCAN_PF").map_or(true, |v| v != "0"))
+}
+
+fn prior_scale() -> f32 {
+    static E: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_PRIOR").ok()
+        .and_then(|x| x.parse::<f32>().ok())
+        .filter(|x| *x >= 0.0 && *x < f32::MAX / 2.0)
+        .unwrap_or(0.6))
+}
+
+// The 1017 seed has a mean of 2937 hits/key. Keep its calibration while
+// growing the denominator on longer runs and across saved hot-list restarts.
+fn prior_denominator(hits: &[u32]) -> f32 {
+    let sum = hits.iter().map(|&v| u64::from(v)).sum::<u64>();
+    (sum as f64 / (2.0 * hits.len().max(1) as f64)).max(1500.0) as f32
+}
+
+// Limit speculative scan reads to the next layer's likely compute window. At 8 GiB/s
+// the 8.58 MiB S2 records take about 1 ms each. Never raise a configured limit.
+fn scan_budget(lookups: usize, limit: usize) -> usize {
+    static SHORT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let short = *SHORT.get_or_init(|| std::env::var("DS41_EXPERT_SCAN_SHORT").ok()
+        .and_then(|s| s.parse::<usize>().ok()).unwrap_or(3).min(10));
+    scan_budget_for(lookups, limit, short)
+}
+
+fn scan_budget_for(lookups: usize, limit: usize, short: usize) -> usize {
+    limit.min(match lookups {
+        0 => 0,
+        1..=768 => short,
+        769..=6144 => 10,
+        6145..=24576 => 28,
+        _ => N_STAGE - 8,
+    })
+}
+
+// One layer has at most 384 distinct misses. Stable in both groups, one
+// lookup per key. Keep staged requests first to release their buffers early.
+fn staged_first(keys: &mut [usize], mut staged: impl FnMut(usize) -> bool) {
+    let mut fresh = [0usize; 384];
+    let mut n = 0;
+    for i in 0..keys.len() {
+        let k = keys[i];
+        if staged(k) {
+            keys[i - n] = k;
+        } else {
+            fresh[n] = k;
+            n += 1;
+        }
+    }
+    let start = keys.len() - n;
+    keys[start..].copy_from_slice(&fresh[..n]);
+}
+
+#[cfg(test)]
+mod prefetch_tests {
+    use super::*;
+    #[test]
+    fn stages_once_in_stable_order() {
+        for n in [0, 1, 2, 80, 384] {
+            for mask in [0, 1, 3, 511] {
+                let mut keys: Vec<_> = (384..384+n).collect();
+                let mut want = keys.clone();
+                want.sort_by_key(|k| (k & mask) != 0);
+                let mut calls = 0;
+                staged_first(&mut keys, |k| {
+                    assert_eq!(k, 384 + calls);
+                    calls += 1;
+                    k & mask == 0
+                });
+                assert_eq!(calls, n);
+                assert_eq!(keys, want);
+            }
+        }
+    }
+
+    #[test]
+    fn prior_tracks_persisted_counts() {
+        assert_eq!(prior_denominator(&[]), 1500.0);
+        assert_eq!(prior_denominator(&[0; 384]), 1500.0);
+        assert_eq!(prior_denominator(&[2937; 384]), 1500.0);
+        assert_eq!(prior_denominator(&[3000; 384]), 1500.0);
+        assert_eq!(prior_denominator(&[1000, 9000]), 2500.0);
+        assert_eq!(prior_denominator(&[100_000, 900_000]), 250_000.0);
+        assert_eq!(prior_denominator(&[u32::MAX; 15360]), u32::MAX as f32 * 0.5);
+    }
+
+    #[test]
+    fn bounded_scan_budget() {
+        for (size, budget) in [(0, 0), (768, 3), (769, 10), (6144, 10), (6145, 28), (24576, 28), (24577, N_STAGE - 8)] {
+            assert_eq!(scan_budget_for(size, usize::MAX, 3), budget);
+        }
+        for limit in [0, 1, 3, 25, 80, usize::MAX] {
+            let mut prev = 0;
+            for rows in [0, 1, 32, 128, 129, 1024, 1025, 4096, 4097, 16384] {
+                let n = scan_budget_for(6 * rows, limit, 5);
+                assert!(n <= limit && n <= N_STAGE - 8 && n >= prev);
+                prev = n;
+            }
+        }
+    }
+}
+
 fn piece_bytes() -> usize {
     static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
@@ -81,6 +189,7 @@ extern "C" {
         st: *mut std::ffi::c_void,
     ) -> i32;
     fn ds41_uring_open(path: *const std::ffi::c_char, stride_bytes: usize, piece_bytes: usize, sq_entries: i32) -> *mut std::ffi::c_void;
+    fn ds41_uring_register_bufs(ctx: *mut std::ffi::c_void, ptrs: *const *mut std::ffi::c_void, n: i32, len: usize) -> i32;
     fn ds41_uring_submit_expert(ctx: *mut std::ffi::c_void, key: u64, buf: *mut std::ffi::c_void, tag: u32) -> i32;
     fn ds41_uring_flush(ctx: *mut std::ffi::c_void) -> i32;
     fn ds41_uring_poll(ctx: *mut std::ffi::c_void, out_tags: *mut u32, max_out: i32, wait_min_cqe: i32) -> i32;
@@ -137,10 +246,11 @@ pub fn cache_s2_on() -> bool {
     *E.get_or_init(|| std::env::var("DS41_EXPERT_CACHE_S2").map_or(true, |v| v != "0"))
 }
 
-/// Linux io_uring O_DIRECT backend (`DS41_EXPERT_IO_URING`, default 0; 1 enables io_uring for peak c1 decode).
+/// Hybrid Linux io_uring (fixed-buffer, decode/verify) + 16-thread pread-pool (prefill) backend
+/// (`DS41_EXPERT_IO_URING`, default 1; set 0 for pure pread-pool).
 pub fn io_uring_on() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("DS41_EXPERT_IO_URING").map_or(false, |v| v == "1"))
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_IO_URING").map_or(true, |v| v != "0"))
 }
 
 /// Online cross-layer co-activation transition prior `P(e_{L+1} | e_L)` fused with router prediction (`DS41_EXPERT_COACT`, default 0).
@@ -446,9 +556,9 @@ impl IoCoordinator {
         let pb = piece_bytes();
         let n_pieces = stride_bytes.div_ceil(pb);
         let max_prefetch_active = (n_workers / 2).max(1);
-        let uring = if io_uring_on() {
+        let mut uring = if io_uring_on() {
             let cpath = std::ffi::CString::new(path.to_str().expect("utf8 path")).unwrap();
-            let ctx = unsafe { ds41_uring_open(cpath.as_ptr(), stride_bytes, pb, 512) };
+            let ctx = unsafe { ds41_uring_open(cpath.as_ptr(), stride_bytes, pb, 1024) };
             if !ctx.is_null() {
                 Some(UringState {
                     ctx: UringCtx(ctx),
@@ -492,25 +602,28 @@ impl IoCoordinator {
             stage_ptrs.push(ptr);
             free_bufs.push_back((id, None));
         }
+        if let Some(ur) = uring.as_mut() {
+            let raw_ptrs: Vec<*mut std::ffi::c_void> = stage_ptrs.iter().map(|&p| p as *mut std::ffi::c_void).collect();
+            let reg = unsafe { ds41_uring_register_bufs(ur.ctx.0, raw_ptrs.as_ptr(), raw_ptrs.len() as i32, stride_bytes) };
+            eprintln!("[ds41-uring] registered {}x{:.2} MiB fixed buffers: {}", raw_ptrs.len(), stride_bytes as f64 / (1024.0 * 1024.0), if reg > 0 { "ok" } else { "fallback" });
+        }
         let mut workers = Vec::new();
-        if uring.is_none() {
-            workers.reserve(n_workers);
-            for wid in 0..n_workers {
-                let st = Arc::clone(&state);
-                let f = Arc::clone(&file);
-                workers.push(
-                    std::thread::Builder::new()
-                        .name(format!("ds41-exio-{wid}"))
-                        .spawn(move || Self::worker_loop(st, f, stride_bytes))
-                        .expect("spawn expert I/O worker"),
-                );
-            }
+        workers.reserve(n_workers);
+        for wid in 0..n_workers {
+            let st = Arc::clone(&state);
+            let f = Arc::clone(&file);
+            workers.push(
+                std::thread::Builder::new()
+                    .name(format!("ds41-exio-{wid}"))
+                    .spawn(move || Self::worker_loop(st, f, stride_bytes))
+                    .expect("spawn expert I/O worker"),
+            );
         }
         Self { file, stride_bytes, n_pieces, uring, state, workers, stage_bufs, stage_ptrs, free_bufs }
     }
 
     fn backend_label(&self) -> &'static str {
-        if self.uring.is_some() { "io_uring" } else { "pread-pool" }
+        if self.uring.is_some() { "hybrid(uring+pread)" } else { "pread-pool" }
     }
 
     fn poll_uring(&mut self, wait_min_cqe: i32) {
@@ -684,37 +797,48 @@ impl IoCoordinator {
     fn free_buf_count(&mut self) -> usize {
         if self.uring.is_some() {
             self.poll_uring(0);
-            return self.free_bufs.len();
         }
         self.reclaim_abandoned();
         self.free_bufs.len()
     }
 
-    fn is_in_flight(&self, key: usize) -> bool {
-        if let Some(ur) = &self.uring {
-            return ur.in_flight.contains_key(&key);
-        }
+    // One snapshot for the entire partition. A pread worker can move a key
+    // from reqs to completed between comparator calls, invalidating a sort.
+    fn prioritize_staged(&self, keys: &mut [usize]) {
+        if keys.len() < 2 { return; }
         let g = self.state.0.lock().unwrap();
-        g.reqs.contains_key(&key)
+        let has_pread = !g.reqs.is_empty() || !g.completed.is_empty();
+        let has_uring = self.uring.as_ref().is_some_and(|ur| !ur.in_flight.is_empty() || !ur.completed.is_empty());
+        if has_pread || has_uring {
+            staged_first(keys, |k| {
+                g.reqs.contains_key(&k)
+                    || g.completed.contains_key(&k)
+                    || self.uring.as_ref().is_some_and(|ur| ur.in_flight.contains_key(&k) || ur.completed.contains_key(&k))
+            });
+        }
     }
 
     fn demand_busy(&self) -> bool {
-        if let Some(ur) = &self.uring {
-            return ur.in_flight.values().any(|r| r.is_demand && !r.abandoned);
+        if self.uring.as_ref().is_some_and(|ur| ur.in_flight.values().any(|r| r.is_demand && !r.abandoned)) {
+            return true;
         }
         let g = self.state.0.lock().unwrap();
         !g.demand_q.is_empty() || g.reqs.values().any(|r| r.is_demand && !r.abandoned)
     }
 
     /// Submit predicted misses for a future layer (best-effort; skips if already in flight/completed or no free staging buffer).
+    /// Hybrid dispatch: decode/verify (`!full_throttle`) uses low-latency fixed-buf `io_uring`; prefill (`full_throttle`)
+    /// uses the 16-thread `pread-pool` to saturate all NVMe submission queues.
     fn enqueue_prefetch(&mut self, keys: &[usize], full_throttle: bool) -> usize {
         if keys.is_empty() {
             return 0;
         }
         if self.uring.is_some() {
             self.poll_uring(0);
-            // Cap in-flight io_uring prefetches so un-cancelable kernel SQEs never clog demand reads!
-            let max_pf_inflight = if full_throttle { 16 } else { 2 };
+        }
+        self.reclaim_abandoned();
+        if self.uring.is_some() && !full_throttle {
+            let max_pf_inflight = 4usize;
             let mut cur_pf = self.uring.as_ref().unwrap().in_flight.values().filter(|r| !r.is_demand).count();
             let mut submitted = 0usize;
             for &k in keys {
@@ -724,6 +848,10 @@ impl IoCoordinator {
                 {
                     let ur = self.uring.as_ref().unwrap();
                     if ur.in_flight.contains_key(&k) || ur.completed.contains_key(&k) {
+                        continue;
+                    }
+                    let g = self.state.0.lock().unwrap();
+                    if g.reqs.contains_key(&k) || g.completed.contains_key(&k) {
                         continue;
                     }
                 }
@@ -748,12 +876,14 @@ impl IoCoordinator {
             }
             return submitted;
         }
-        self.reclaim_abandoned();
         let mut submitted = 0usize;
         let mut g = self.state.0.lock().unwrap();
         g.prefetch_full = full_throttle;
         for &k in keys {
             if g.reqs.contains_key(&k) || g.completed.contains_key(&k) {
+                continue;
+            }
+            if self.uring.as_ref().is_some_and(|ur| ur.in_flight.contains_key(&k) || ur.completed.contains_key(&k)) {
                 continue;
             }
             // Leave at least 8 staging buffers reserved for demand reads so prefetches never starve demand
@@ -790,12 +920,13 @@ impl IoCoordinator {
         let keep_future = |k: usize| -> bool {
             keep_future_layer.map_or(false, |(tl, ne)| k / ne == tl)
         };
+        let mut ready = Vec::new();
+        let mut promoted = 0usize;
+        let mut canceled = 0usize;
+        let mut abandoned = 0usize;
+        let mut dropped = 0usize;
         if self.uring.is_some() {
             self.poll_uring(0);
-            let mut ready = Vec::new();
-            let mut promoted = 0usize;
-            let mut abandoned = 0usize;
-            let mut dropped = 0usize;
             let ur = self.uring.as_mut().unwrap();
             let comp_keys: Vec<usize> = ur.completed.keys().copied().collect();
             for k in comp_keys {
@@ -820,13 +951,7 @@ impl IoCoordinator {
                     abandoned += 1;
                 }
             }
-            return (ready, promoted, 0, abandoned, dropped);
         }
-        let mut ready = Vec::new();
-        let mut promoted = 0usize;
-        let mut canceled = 0usize;
-        let mut abandoned = 0usize;
-        let mut dropped = 0usize;
         let mut g = self.state.0.lock().unwrap();
         g.prefetch_full = false;
         for id in g.freed_abandoned.drain(..) {
@@ -949,7 +1074,8 @@ impl IoCoordinator {
     }
 
     /// Submit a batch of demanded keys asynchronously (returns the keys still in flight).
-    /// Always wakes workers before waiting for any in-flight/abandoned buffer so it can never deadlock.
+    /// Hybrid dispatch: small decode/verify batches (`new_misses < 12`) use fixed-buf `io_uring`;
+    /// large prefill batches (`new_misses >= 12`) use the 16-thread `pread-pool`.
     fn submit_demand_batch(&mut self, keys: &[usize], already_ready: &mut Vec<(usize, usize)>) -> Vec<usize> {
         let mut pending = Vec::new();
         if keys.is_empty() {
@@ -957,18 +1083,56 @@ impl IoCoordinator {
         }
         if self.uring.is_some() {
             self.poll_uring(0);
-            let mut submitted = 0usize;
+        }
+        let mut new_misses = Vec::new();
+        {
+            let mut g = self.state.0.lock().unwrap();
+            for id in g.freed_abandoned.drain(..) {
+                self.free_bufs.push_back((id, None));
+            }
+            let mut woke_pread = false;
             for &k in keys {
-                if let Some(buf_id) = self.uring.as_mut().unwrap().completed.remove(&k) {
+                if let Some(ur) = self.uring.as_mut() {
+                    if let Some(buf_id) = ur.completed.remove(&k) {
+                        already_ready.push((k, buf_id));
+                        continue;
+                    }
+                    if let Some(r) = ur.in_flight.get_mut(&k) {
+                        r.is_demand = true;
+                        r.abandoned = false;
+                        pending.push(k);
+                        continue;
+                    }
+                }
+                if let Some(buf_id) = g.completed.remove(&k) {
                     already_ready.push((k, buf_id));
                     continue;
                 }
-                if let Some(r) = self.uring.as_mut().unwrap().in_flight.get_mut(&k) {
-                    r.is_demand = true;
-                    r.abandoned = false;
+                if let Some(r) = g.reqs.get_mut(&k) {
+                    if !r.is_demand || r.abandoned {
+                        r.is_demand = true;
+                        r.abandoned = false;
+                        if r.next_piece < self.n_pieces {
+                            g.demand_q.push_back(k);
+                            woke_pread = true;
+                        }
+                    }
                     pending.push(k);
                     continue;
                 }
+                new_misses.push(k);
+            }
+            if woke_pread {
+                self.state.1.notify_all();
+            }
+        }
+        if new_misses.is_empty() {
+            return pending;
+        }
+        let use_uring = self.uring.is_some() && new_misses.len() < 12;
+        if use_uring {
+            let mut submitted = 0usize;
+            for k in new_misses {
                 let buf_id = loop {
                     if let Some((id, ev)) = self.free_bufs.pop_front() {
                         if let Some(e) = ev {
@@ -976,13 +1140,26 @@ impl IoCoordinator {
                         }
                         break id;
                     }
-                    // Flush any submitted SQEs and wait for at least 1 abandoned CQE to free a buffer
-                    {
+                    self.reclaim_abandoned();
+                    if !self.free_bufs.is_empty() {
+                        continue;
+                    }
+                    let uring_busy = !self.uring.as_ref().unwrap().in_flight.is_empty();
+                    if uring_busy {
                         let ur = self.uring.as_ref().unwrap();
                         unsafe { ds41_uring_flush(ur.ctx.0); }
+                        self.poll_uring(1);
+                    } else {
+                        let mut g = self.state.0.lock().unwrap();
+                        for id in g.freed_abandoned.drain(..) {
+                            self.free_bufs.push_back((id, None));
+                        }
+                        if self.free_bufs.is_empty() {
+                            self.state.1.notify_all();
+                            assert!(!g.reqs.is_empty(), "hybrid staging pool exhausted with no in-flight I/O");
+                            drop(self.state.2.wait(g).unwrap());
+                        }
                     }
-                    assert!(!self.uring.as_ref().unwrap().in_flight.is_empty(), "uring staging pool exhausted with no in-flight I/O");
-                    self.poll_uring(1);
                 };
                 let ptr = self.stage_ptrs[buf_id] as *mut std::ffi::c_void;
                 let ur = self.uring.as_mut().unwrap();
@@ -999,25 +1176,7 @@ impl IoCoordinator {
             return pending;
         }
         let mut g = self.state.0.lock().unwrap();
-        for id in g.freed_abandoned.drain(..) {
-            self.free_bufs.push_back((id, None));
-        }
-        for &k in keys {
-            if let Some(buf_id) = g.completed.remove(&k) {
-                already_ready.push((k, buf_id));
-                continue;
-            }
-            if let Some(r) = g.reqs.get_mut(&k) {
-                if !r.is_demand || r.abandoned {
-                    r.is_demand = true;
-                    r.abandoned = false;
-                    if r.next_piece < self.n_pieces {
-                        g.demand_q.push_back(k);
-                    }
-                }
-                pending.push(k);
-                continue;
-            }
+        for k in new_misses {
             let buf_id = loop {
                 if let Some((id, ev)) = self.free_bufs.pop_front() {
                     if let Some(e) = ev {
@@ -1033,14 +1192,22 @@ impl IoCoordinator {
                 if !self.free_bufs.is_empty() {
                     continue;
                 }
-                // Wake workers in case already-submitted keys haven't been notified yet!
+                if self.uring.as_ref().is_some_and(|ur| !ur.in_flight.is_empty()) {
+                    drop(g);
+                    {
+                        let ur = self.uring.as_ref().unwrap();
+                        unsafe { ds41_uring_flush(ur.ctx.0); }
+                    }
+                    self.poll_uring(1);
+                    g = self.state.0.lock().unwrap();
+                    continue;
+                }
                 self.state.1.notify_all();
                 assert!(!g.reqs.is_empty(), "expert_cache staging pool exhausted with no in-flight I/O");
                 g = self.state.2.wait(g).unwrap();
             };
             self.submit_locked(&mut g, k, buf_id, true);
             pending.push(k);
-            // Notify workers promptly so they start reading while we submit the rest
             self.state.1.notify_one();
         }
         if !pending.is_empty() {
@@ -1050,30 +1217,26 @@ impl IoCoordinator {
     }
 
     fn wait_demand_batch(&mut self, mut pending: Vec<usize>, already_ready: &mut Vec<(usize, usize)>) {
-        if pending.is_empty() {
-            return;
-        }
-        if self.uring.is_some() {
-            while !pending.is_empty() {
+        while !pending.is_empty() {
+            if self.uring.is_some() {
                 self.poll_uring(0);
+                let ur = self.uring.as_mut().unwrap();
                 let mut i = 0;
                 while i < pending.len() {
                     let k = pending[i];
-                    if let Some(buf_id) = self.uring.as_mut().unwrap().completed.remove(&k) {
+                    if let Some(buf_id) = ur.completed.remove(&k) {
                         already_ready.push((k, buf_id));
                         pending.swap_remove(i);
                     } else {
                         i += 1;
                     }
                 }
-                if !pending.is_empty() {
-                    self.poll_uring(1);
-                }
             }
-            return;
-        }
-        let mut g = self.state.0.lock().unwrap();
-        while !pending.is_empty() {
+            if pending.is_empty() {
+                break;
+            }
+            let wait_uring = self.uring.as_ref().is_some_and(|ur| pending.iter().any(|k| ur.in_flight.contains_key(k)));
+            let mut g = self.state.0.lock().unwrap();
             let mut i = 0;
             while i < pending.len() {
                 let k = pending[i];
@@ -1084,8 +1247,14 @@ impl IoCoordinator {
                     i += 1;
                 }
             }
-            if !pending.is_empty() {
-                g = self.state.2.wait(g).unwrap();
+            if pending.is_empty() {
+                break;
+            }
+            if wait_uring {
+                drop(g);
+                self.poll_uring(1);
+            } else {
+                drop(self.state.2.wait(g).unwrap());
             }
         }
     }
@@ -1301,8 +1470,22 @@ pub struct ExpertCacheStats {
     pub io_wait_us: u64,
 }
 
+impl CacheInner {
+    fn note_access(&mut self) {
+        self.stats.calls += 1;
+        if self.stats.calls % 4096 == 0 && prior_scale() > 0.0 {
+            self.prior_denom = prior_denominator(&self.key_hits);
+            if log_on() {
+                eprintln!("[ds41-excache] calls={} prior_denom={:.2}", self.stats.calls, self.prior_denom);
+            }
+        }
+    }
+}
+
 struct CacheInner {
     io: IoCoordinator,
+    scan_lookups: usize,
+    prior_denom: f32,
     slot_of_key: Vec<i32>,
     key_of_slot: Vec<i32>,
     slot_score: Vec<f32>,
@@ -1380,8 +1563,9 @@ impl ExpertCache {
         } else {
             let avail = mem_available();
             let kv_tokens: i64 = std::env::var("DS41_KV_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(1_100_000);
-            // DS4.1 compressed KV: 819200 B per 256 tokens ≈ 3.125 GiB per 1M tokens + 0.6 GiB VMM slack
-            let kv_bytes = ((kv_tokens + 255) / 256) * 819_200 + (640 << 20);
+            // DS4.1 compressed KV: 235520 B per 256 tokens (packed FP4 288+80B, ~0.94 GiB/1.1M) vs 819200 B (BF16, ~3.28 GiB/1.1M)
+            let per_256: i64 = if super::model::kv_packed_env() { 235_520 } else { 819_200 };
+            let kv_bytes = ((kv_tokens + 255) / 256) * per_256 + (640 << 20);
             let margin_gb: f64 = std::env::var("DS41_MEM_MARGIN_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(5.0);
             // Headroom for warm-up eager workspace + deferred graphs + host anon + staging pool + allocator margin
             let headroom_gb: f64 = std::env::var("DS41_EXPERT_CACHE_HEADROOM_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(9.0);
@@ -1519,6 +1703,8 @@ impl ExpertCache {
             slot_hosts,
             slot_hosts_aux,
             slot_shadow,
+            scan_lookups: 0,
+            prior_denom: 1500.0,
             key_hits: vec![0u32; total_experts],
             coact,
             stats: ExpertCacheStats {
@@ -1648,6 +1834,7 @@ impl ExpertCache {
         let mut g = self.inner.lock().unwrap();
         if let Some(ref hits) = init_scores {
             g.key_hits.copy_from_slice(hits);
+            g.prior_denom = prior_denominator(hits);
         }
         // Double-buffered pipelined pre-warm (20 experts per batch x 2 in flight = 40 of 48 staging buffers)
         const BATCH: usize = 20;
@@ -1885,6 +2072,7 @@ impl ExpertCache {
         let clock = g.clock;
         let pin = g.pin_gen;
         let lprot = layer_prot_on();
+        let prior = if target_tier == 0 { 0.0 } else { prior_scale() };
         let win = if target_tier == 0 { 24usize } else { EVICT_WINDOW };
         let mut idx = if target_tier == 0 { g.prob_cursor % slots } else { g.evict_cursor % slots };
         let mut best_slot = usize::MAX;
@@ -1896,7 +2084,11 @@ impl ExpertCache {
                 let age = clock.saturating_sub(g.slot_stamp[idx]).min((DECAY_LUT_LEN - 1) as u64) as usize;
                 let ok = g.key_of_slot[idx];
                 let lm = if lprot && ok >= 0 { g.layer_prot[(ok as usize) / ne] } else { 1.0 };
-                let eff = g.slot_score[idx] * g.decay_lut[age] * lm;
+                let mut eff = g.slot_score[idx] * g.decay_lut[age] * lm;
+                if ok >= 0 && prior > 0.0 {
+                    // Preserve a bounded popularity prior across a long cold scan.
+                    eff += prior * (g.key_hits[ok as usize] as f32 / g.prior_denom).min(2.0);
+                }
                 if eff < best_score || (eff == best_score && g.slot_stamp[idx] < best_stamp) {
                     best_score = eff;
                     best_stamp = g.slot_stamp[idx];
@@ -2158,15 +2350,22 @@ impl ExpertCache {
         }
         let base = next_layer * self.meta.n_experts;
         let mut g = self.inner.lock().unwrap();
-        let mut keys = Vec::with_capacity(max_k);
+        let ranked = scan_pf() && split_prefill_on();
+        let budget = if ranked { scan_budget(g.scan_lookups, max_k) } else { max_k };
+        if budget == 0 { return; }
+        let mut keys = Vec::with_capacity(max_k.min(self.meta.n_experts));
         for e in 0..self.meta.n_experts {
             let k = base + e;
             if g.slot_of_key[k] < 0 {
                 keys.push(k);
-                if keys.len() >= max_k {
-                    break;
-                }
+                if !ranked && keys.len() >= budget { break; }
             }
+        }
+        if ranked {
+            // A disk-order scan is nearly blind on the decoder replay and on short
+            // prompts. The warm-start histogram predicts which cold experts are used.
+            keys.sort_unstable_by_key(|&k| (std::cmp::Reverse(g.key_hits[k]), k));
+            keys.truncate(budget);
         }
         if !keys.is_empty() {
             let n = g.io.enqueue_prefetch(&keys, true);
@@ -2330,7 +2529,7 @@ impl ExpertCache {
         g.pin_gen += 1;
         let clock = g.clock;
         let pin = g.pin_gen;
-        g.stats.calls += 1;
+        g.note_access();
         g.stats.total_lookups += uniq.len() as u64;
 
         let mut misses = Vec::new();
@@ -2410,7 +2609,7 @@ impl ExpertCache {
             // Collect keys still needing I/O BEFORE flushing `ready` (since `ready` already landed from prefetch).
             // Put promoted in-flight keys first so they finish soonest and release their staging buffers immediately!
             let mut remaining: Vec<usize> = misses.iter().copied().filter(|k| !ready.iter().any(|(rk, _)| rk == k)).collect();
-            remaining.sort_by_key(|&k| if g.io.is_in_flight(k) { 0u8 } else { 1u8 });
+            g.io.prioritize_staged(&mut remaining);
             // Flush prefetch hits immediately so their staging buffers return to `free_bufs` before demand submission!
             flush_ready(&mut g, &mut ready, &mut dirty);
             // Double-buffered pipelined batches (<= 20 each): submit NEXT batch only up to currently free buffers
@@ -2525,13 +2724,14 @@ impl ExpertCache {
 
         let scan_resist = scan_resist_on();
         let mut g = self.inner.lock().unwrap();
+        g.scan_lookups = active_experts.len();
         if !scan_resist {
             g.clock += 1;
         }
         g.pin_gen += 1;
         let clock = g.clock;
         let pin = g.pin_gen;
-        g.stats.calls += 1;
+        g.note_access();
         g.stats.total_lookups += uniq.len() as u64;
 
         let mut hot_count = 0usize;
@@ -2564,7 +2764,7 @@ impl ExpertCache {
         g.stats.demand_misses += misses.len() as u64;
 
         let mut remaining: Vec<usize> = misses.iter().copied().filter(|k| !ready.iter().any(|(rk, _)| rk == k)).collect();
-        remaining.sort_by_key(|&k| if g.io.is_in_flight(k) { 0u8 } else { 1u8 });
+        g.io.prioritize_staged(&mut remaining);
 
         let mut dirty = false;
         if !ready.is_empty() {
@@ -2799,7 +2999,7 @@ impl ExpertCache {
         g.pin_gen += 1;
         let clock = g.clock;
         let pin = g.pin_gen;
-        g.stats.calls += 1;
+        g.note_access();
         g.stats.total_lookups += uniq.len() as u64;
 
         let mut hot_count = 0usize;
@@ -2849,7 +3049,7 @@ impl ExpertCache {
         Self::update_layer_stats_locked(&mut g, layer, uniq.len(), misses.len(), ready.len() + promoted, abandoned + dropped);
 
         let mut remaining: Vec<usize> = misses.iter().copied().filter(|k| !ready.iter().any(|(rk, _)| rk == k)).collect();
-        remaining.sort_by_key(|&k| if g.io.is_in_flight(k) { 0u8 } else { 1u8 });
+        g.io.prioritize_staged(&mut remaining);
 
         let mut dirty = false;
         if !ready.is_empty() {

@@ -100,6 +100,23 @@ clock sampled every second, no throttling recorded); GLM's column is older (DGX 
 "Prose" = a long explanation (lower draft acceptance); "structured" = counting 1–200 (high acceptance). Decode speed depends on the text
 because of speculation.
 
+### DeepSeek-V4.1-Flash Packed FP4 KV (3M TP3), TP2 Vision Offload & Hybrid NVMe I/O on v0.3.30 (2026-12-17)
+
+`v0.3.30` ships **mathematically lossless** memory and NVMe I/O optimizations for **DeepSeek-V4.1-Flash** across **TP2 (2× DGX Spark)** and **TP3 (3× DGX Spark)** (64/64 unit tests including strict bitwise `packed_kv_bitwise_exact`, `ds41-golden` `decode top1 = 100%` & `0.000e0` single/batched parity, `serve_test` 9/9, multi-chunk `vision_e2e` on rank 1):
+
+- **Official physically packed FP4 KV (`DS41_KV_PACKED=1`, L0 bit-exact, default ON for TP2 & TP3)**: stores the model's native E2M1 FP4 KV values physically packed (4-bit nibbles + per-32 E8M0 scale, 16B-aligned `288 B / 80 B` per row) with zero extra shared memory and 100% asynchronous `cp.async` double-buffering inside `sparse_attn_online_kernel` and `index_score_tiled_kernel<true>`. Cuts KV pool RAM by **−70.4%** (`1.1M` KV: `3.34 GiB → 0.99 GiB/rank`), allowing **TP3 to default to a 3.0M-token KV pool (`DS41_KV_TOKENS=3000000`, `2.62 GiB/rank`, ~10–13 GiB free per node)** and giving TP2 ~2.35 GiB extra RAM for resident experts.
+- **TP2 Vision encoder offload (`DS41_VISION_RANK=1`, auto on TP2; `0` on TP3)**: offloads the ~1.0 GiB vision encoder from rank 0 to rank 1 over the existing control channel (with cross-4096-chunk slicing), reclaiming ~1 GiB on rank 0 so TP2 automatic sizing reaches **10,387 / 15,360 resident routed experts (67.6%)**.
+- **TP2 Hybrid `io_uring + pread-pool` (`DS41_EXPERT_IO_URING=1`, TP2 default ON)**: combines `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN` + registered fixed staging buffers (`IORING_OP_READ_FIXED`, 80×8.59 MiB) for low-latency small decode/verify misses (`< 12`) with the 16-thread `pread-pool` for high-throughput bulk prefill.
+- **Promoted positive-ROI defaults & trimmed example configs**: promotes `DS41_KV_PACKED=1`, `DS41_VISION_RANK` (auto), `DS41_EXPERT_IO_URING=1` (Hybrid), `DS41_EXPERT_ORDERED=1`, `DS41_EXPERT_SCAN_PF=1`, `DS41_EXPERT_PRIOR=0.6`, `DS41_MOE_OUT_MB=2048`, and `DS41_BATCH_INVARIANT=1` across both modes while preserving strict TP2 vs TP3 separation (`DS41_MEM_KEEP_PREFILL=1` & `DS41_KV_TOKENS=3000000` on TP3 only; `DS41_EXPERT_CACHE=1` & `DS41_KV_TOKENS=1100000` on TP2 only). Example profiles (`engine-rs/serve/ds41-tp2.env.example` and `ds41-tp3.env.example`) now contain only model paths and optional overrides.
+
+| DeepSeek-V4.1-Flash (**v0.3.30**, greedy, thinking off, `SD_FRESH=1`) | TP3 (`1214`, 3.0M KV) | TP2 (`1017`, 67.6% hot cache + 1.1M KV) |
+| --- | ---: | ---: |
+| Served HTTP decode `prose c1 / c2 / c4` | **82.2 / 110.9 / 138.2 tok/s** | **59.1 / 71.5 tok/s** (`c1 +11.9%`, `c2 +9.7%`) |
+| Served HTTP decode `structured c1 / c2 / c4` | **152.1 / 259.3 / 280.0 tok/s** | **96.0 / 172.1 tok/s** (`c1 +10.9%`, `c2 +8.6%`) |
+| Served HTTP decode `code c1 / c2 / c4` | **121.8 / 174.2 / 197.9 tok/s** | **73.6 / 110.9 tok/s** (`c1 +10.8%`, `c2 +13.4%`) |
+| Cold prefill (`8K / 32K / 64K / 128K`; TP2 `8K / 16K / 32K / 64K`) | **6,277 / 6,977 / 7,040 / 6,838 tok/s** | **3,198 / 3,972 / 4,382 / 4,447 tok/s** |
+| Long-context decode (`64K` TP3 / `32K` TP2) | **59.5 tok/s** | **35.0 tok/s** (pcache restore `593 ms`) |
+
 ### DeepSeek-V4.1-Flash Lossless TP2 & TP3 Optimization on v0.3.26 (2026-12-11)
 
 `v0.3.26` delivers **mathematically lossless** decode and cache/prefetch optimizations for **DeepSeek-V4.1-Flash** across both **TP2 (2× DGX Spark)** and **TP3 (3× DGX Spark)** (58/58 unit tests, TP3 & TP2 `ds41-golden` `decode top1 = 100%` and `0.000e0` single/batched parity, `DS41_VERIFY_HEAD_CHECK=1` 0 mismatches):
@@ -505,6 +522,71 @@ about 3.5% more prefill. The update itself mattered more: at 2,200 MHz, single-s
 105.2 tok/s on the old system (measured without the clamp, which changes decode speed by less than 1%) to
 70.7 / 129.1 / 112.4. If the nodes run hot under sustained load, a cap such as
 `nvidia-smi -lgc 300,2400` trades a little speed for temperature; `nvidia-smi -rgc` restores the default.
+
+### Recommended DGX Spark NVMe & PCIe low-latency tuning
+
+Stock DGX OS ships with `nvidia-nvme-interrupt-coalescing.service` enabled (NVMe feature `0x08 = 0x107`, batching up to 8 completions / ~100 µs) and aggressive NVMe APST (`0x0c`: entering PS3 after just **100 ms** idle and PS4 after **2,000 ms**). Workloads that issue low-queue-depth `O_DIRECT` reads — **DeepSeek-V4.1-Flash TP2 cold-expert streaming**, **Engram n-gram prefill**, **Qwen4 `QWEN4_PLE_NVME=1`**, and **NVMe prefix cache** — pay unnecessary tail latency on every burst and after short idle gaps.
+
+**1. Check current NVMe & PCIe settings (run on every node):**
+
+```bash
+sudo nvme get-feature /dev/nvme0 -f 0x08          # stock: 0x00000107 -> recommended: 0x00000000
+sudo nvme get-feature /dev/nvme0 -f 0x0c -H       # stock: 100ms->PS3 / 2000ms->PS4 -> recommended: 2000ms / 60000ms
+cat /sys/module/pcie_aspm/parameters/policy       # recommended: [performance]
+cat /sys/block/nvme0n1/queue/iostats              # recommended: 0
+```
+
+**2. Apply persistently via `systemd` (run on every node):**
+
+```bash
+sudo tee /usr/local/sbin/spark-nvme-tuning.sh > /dev/null <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+# Disable PCIe ASPM power-saving & runtime PM on NVMe controller
+echo performance > /sys/module/pcie_aspm/parameters/policy 2>/dev/null || true
+for p in /sys/class/nvme/nvme*/device/power/control; do
+  [ -w "$p" ] && echo on > "$p" || true
+done
+for q in /sys/block/nvme*/queue/iostats; do
+  [ -w "$q" ] && echo 0 > "$q" || true
+done
+# Disable NVMe Interrupt Coalescing (feature 0x08 = 0x0)
+nvme set-feature /dev/nvme0 -f 0x08 -v 0x0
+# Relax NVMe APST: 2000 ms -> PS3 (ITPS=3), 60000 ms -> PS4 (ITPS=4)
+python3 -c '
+import struct, subprocess
+buf = bytearray(256)
+struct.pack_into("<Q", buf, 0,  (2000  << 8) | (3 << 3))
+struct.pack_into("<Q", buf, 8,  (2000  << 8) | (3 << 3))
+struct.pack_into("<Q", buf, 16, (2000  << 8) | (3 << 3))
+struct.pack_into("<Q", buf, 24, (60000 << 8) | (4 << 3))
+subprocess.run(["nvme", "set-feature", "/dev/nvme0", "-f", "0x0c", "-v", "0x1", "-l", "256"], input=bytes(buf), check=True)
+'
+EOF
+sudo chmod +x /usr/local/sbin/spark-nvme-tuning.sh
+
+sudo tee /etc/systemd/system/spark-nvme-tuning.service > /dev/null <<'EOF'
+[Unit]
+Description=Low-latency NVMe & PCIe tuning for spark-engine
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/spark-nvme-tuning.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Disable stock NVIDIA interrupt-coalescing unit so it does not overwrite 0x08 on reboot
+sudo systemctl disable --now nvidia-nvme-interrupt-coalescing.service 2>/dev/null || true
+sudo systemctl mask nvidia-nvme-interrupt-coalescing.service 2>/dev/null || true
+sudo systemctl daemon-reload
+sudo systemctl enable --now spark-nvme-tuning.service
+```
+
+> **Measured impact**: On 2× DGX Spark TP2 (`DeepSeek-V4.1-Flash-1017`), applying this tuning alone improved 8K cold prefill by `+5.0%` (`2,992 → 3,142 tok/s`), 32K prefill by `+3.0%` (`4,207 → 4,332 tok/s`), `structured c1` decode by `+4.2%`, and `prose c2` decode by `+5.8%`, while also cutting TP3 `code c1` TTFT (`271 → 216 ms`) and eliminating 100 ms APST wake-up jitter between consecutive requests.
 
 ## Measured by other users
 

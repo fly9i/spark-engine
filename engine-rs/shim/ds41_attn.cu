@@ -66,6 +66,50 @@ __device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_all;
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 __device__ __forceinline__ void cp_wait1() { asm volatile("cp.async.wait_group 1;\n" ::: "memory"); }
 
+constexpr int CKV_PACKED_BYTES = 288; // 512/2 nibbles + 512/16 E4M3 scales (16-byte aligned)
+constexpr int IKV_PACKED_BYTES = 80;  // 128/2 nibbles + 128/32 UE8M0 scales + 12 pad (16-byte aligned for cp.async)
+__device__ __forceinline__ float fp4_e2m1(unsigned nib) {
+  static constexpr float LUT[16] = {
+    0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
+    -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f
+  };
+  return LUT[nib & 15u];
+}
+__device__ __forceinline__ uint4 unpack_ckv8(const uint8_t* row_bytes, int c) {
+  const uint32_t nibs = *reinterpret_cast<const uint32_t*>(row_bytes + (c >> 1));
+  __nv_fp8_e4m3 f8;
+  f8.__x = row_bytes[256 + (c >> 4)];
+  const float s = float(f8);
+  const __nv_bfloat162 v0 = __floats2bfloat162_rn(fp4_e2m1(nibs) * s, fp4_e2m1(nibs >> 4) * s);
+  const __nv_bfloat162 v1 = __floats2bfloat162_rn(fp4_e2m1(nibs >> 8) * s, fp4_e2m1(nibs >> 12) * s);
+  const __nv_bfloat162 v2 = __floats2bfloat162_rn(fp4_e2m1(nibs >> 16) * s, fp4_e2m1(nibs >> 20) * s);
+  const __nv_bfloat162 v3 = __floats2bfloat162_rn(fp4_e2m1(nibs >> 24) * s, fp4_e2m1(nibs >> 28) * s);
+  uint4 out;
+  out.x = *reinterpret_cast<const uint32_t*>(&v0);
+  out.y = *reinterpret_cast<const uint32_t*>(&v1);
+  out.z = *reinterpret_cast<const uint32_t*>(&v2);
+  out.w = *reinterpret_cast<const uint32_t*>(&v3);
+  return out;
+}
+__device__ __forceinline__ uint4 unpack_ikv8(const uint8_t* row_bytes, int c) {
+  const uint32_t nibs = *reinterpret_cast<const uint32_t*>(row_bytes + (c >> 1));
+  const float s = __uint_as_float((unsigned)row_bytes[64 + (c >> 5)] << 23);
+  const __nv_bfloat162 v0 = __floats2bfloat162_rn(fp4_e2m1(nibs) * s, fp4_e2m1(nibs >> 4) * s);
+  const __nv_bfloat162 v1 = __floats2bfloat162_rn(fp4_e2m1(nibs >> 8) * s, fp4_e2m1(nibs >> 12) * s);
+  const __nv_bfloat162 v2 = __floats2bfloat162_rn(fp4_e2m1(nibs >> 16) * s, fp4_e2m1(nibs >> 20) * s);
+  const __nv_bfloat162 v3 = __floats2bfloat162_rn(fp4_e2m1(nibs >> 24) * s, fp4_e2m1(nibs >> 28) * s);
+  uint4 out;
+  out.x = *reinterpret_cast<const uint32_t*>(&v0);
+  out.y = *reinterpret_cast<const uint32_t*>(&v1);
+  out.z = *reinterpret_cast<const uint32_t*>(&v2);
+  out.w = *reinterpret_cast<const uint32_t*>(&v3);
+  return out;
+}
+__device__ __forceinline__ uint32_t unpack_ikv2_sc(uint8_t byte, float s) {
+  const __nv_bfloat162 v = __floats2bfloat162_rn(fp4_e2m1(byte) * s, fp4_e2m1(byte >> 4) * s);
+  return *reinterpret_cast<const uint32_t*>(&v);
+}
+
 // The attention pool as up to three row ranges read in place: [0, na) a, [na, na + nb) b, the rest c. W > 0: the
 // first W indices of every query are its sliding window (keys pos - W + 1 .. pos; a = the ring of the W latest committed
 // keys by slot pos % W, b = the chunk's keys from position `start`), computed here; idx then holds only the remaining
@@ -73,7 +117,7 @@ __device__ __forceinline__ void cp_wait1() { asm volatile("cp.async.wait_group 1
 // lo: window keys before position lo are not attended (SWA bounded replay truncates the window to the replayed
 // segment; 0 = no truncation).
 struct Pools { const __nv_bfloat16 *a, *b, *c; int na, nb; int W; long long start; const int64_t* pos; long long lo;
-               int pipe = 0; };
+               int pipe = 0; int c_packed = 0; };
 
 // CACHE (MODE 0, at most MAXT tiles): pass 1 keeps the warp's scores of every tile in registers, pass 2 uses them
 // instead of recomputing q . k (the same values: computed once), so pass 2 only loads the tiles for P V.
@@ -167,9 +211,14 @@ __global__ __launch_bounds__(WARPS * 32, 1) void sparse_attn_kernel(const __nv_b
     for (int i = threadIdx.x; i < TILE * D / 8; i += blockDim.x) {
       const int r = i / (D / 8), c = (i % (D / 8)) * 8;
       const int src = rows[r];
-      const __nv_bfloat16* row = src < 0 ? pl.a : src < pl.na ? pl.a + (long long)src * D : src < pl.na + pl.nb ? pl.b + (long long)(src - pl.na) * D
-                                                                                                         : pl.c + (long long)(src - pl.na - pl.nb) * D;
-      cp16(kvs + r * DP + c, row + c, src >= 0);
+      if (src >= pl.na + pl.nb && pl.c_packed) {
+        const uint8_t* prow = reinterpret_cast<const uint8_t*>(pl.c) + (long long)(src - pl.na - pl.nb) * CKV_PACKED_BYTES;
+        *reinterpret_cast<uint4*>(kvs + r * DP + c) = unpack_ckv8(prow, c);
+      } else {
+        const __nv_bfloat16* row = src < 0 ? pl.a : src < pl.na ? pl.a + (long long)src * D : src < pl.na + pl.nb ? pl.b + (long long)(src - pl.na) * D
+                                                                                                           : pl.c + (long long)(src - pl.na - pl.nb) * D;
+        cp16(kvs + r * DP + c, row + c, src >= 0);
+      }
     }
     cp_wait_all();     // (also the query rows on the first call)
     __syncthreads();
@@ -215,11 +264,18 @@ __global__ __launch_bounds__(WARPS * 32, 1) void sparse_attn_kernel(const __nv_b
       for (int q = 0; q < (cols ? 2 : 1); ++q) {
         const int r = cols ? q * (TILE / 2) + (threadIdx.x >> 3) : h * (TILE / 2) + (threadIdx.x >> 3);
         const int src = rows_all[i * TILE + r];
-        const __nv_bfloat16* row = src < 0 ? pl.a : src < pl.na ? pl.a + (long long)src * D : src < pl.na + pl.nb ? pl.b + (long long)(src - pl.na) * D
-                                                                                                           : pl.c + (long long)(src - pl.na - pl.nb) * D;
         const int c0 = (cols ? h * (D / 2) : 0) + (threadIdx.x & 7) * 8;
+        if (src >= pl.na + pl.nb && pl.c_packed) {
+          const uint8_t* prow = reinterpret_cast<const uint8_t*>(pl.c) + (long long)(src - pl.na - pl.nb) * CKV_PACKED_BYTES;
 #pragma unroll
-        for (int e = 0; e < (cols ? 4 : 8); ++e) cp16(kvs + r * DP + c0 + e * 64, row + c0 + e * 64, src >= 0);
+          for (int e = 0; e < (cols ? 4 : 8); ++e)
+            *reinterpret_cast<uint4*>(kvs + r * DP + c0 + e * 64) = unpack_ckv8(prow, c0 + e * 64);
+        } else {
+          const __nv_bfloat16* row = src < 0 ? pl.a : src < pl.na ? pl.a + (long long)src * D : src < pl.na + pl.nb ? pl.b + (long long)(src - pl.na) * D
+                                                                                                             : pl.c + (long long)(src - pl.na - pl.nb) * D;
+#pragma unroll
+          for (int e = 0; e < (cols ? 4 : 8); ++e) cp16(kvs + r * DP + c0 + e * 64, row + c0 + e * 64, src >= 0);
+        }
       }
     }
     cp_commit();   // (empty past the last tile: the waits stay "all but the newest group")
@@ -598,7 +654,7 @@ __global__ void attn_fin_kernel(const float* __restrict__ pmx, const float* __re
 // grid (ceil(Tc / 64), T), 4 warps of 16 compressed rows; q of the token in shared memory.
 // KT > 1 (index_score_kt): a CTA takes KT groups of 64 keys (group j at blockIdx.x * 64 KT + 64 j), q staged once for all
 // of them and the key loads of the groups independent: the same per-key MMA sequence and epilogue (bitwise KT = 1)
-template <int KT>
+template <int KT, bool KPACK = false>
 __global__ __launch_bounds__(128) void index_score_kt(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
     const __nv_bfloat16* __restrict__ w, const int64_t* __restrict__ pos, int ratio, __nv_bfloat16* __restrict__ out, int Tc,
     const bool* __restrict__ cand) {
@@ -627,11 +683,28 @@ __global__ __launch_bounds__(128) void index_score_kt(const __nv_bfloat16* __res
       continue;
     }
     const int r0 = min(c0 + g, Tc - 1), r1 = min(c0 + g + 8, Tc - 1);
-    const __nv_bfloat16* k0 = k + (long long)r0 * ID + 2 * qd;
-    const __nv_bfloat16* k1 = k + (long long)r1 * ID + 2 * qd;
     uint32_t a[ID / 16][4];
+    if constexpr (KPACK) {
+      const uint8_t* kp0 = reinterpret_cast<const uint8_t*>(k) + (long long)r0 * IKV_PACKED_BYTES;
+      const uint8_t* kp1 = reinterpret_cast<const uint8_t*>(k) + (long long)r1 * IKV_PACKED_BYTES;
+      const uint32_t s0w = *reinterpret_cast<const uint32_t*>(kp0 + 64);
+      const uint32_t s1w = *reinterpret_cast<const uint32_t*>(kp1 + 64);
 #pragma unroll
-    for (int kk = 0; kk < ID; kk += 16) { a[kk / 16][0] = ld32(k0 + kk); a[kk / 16][1] = ld32(k1 + kk); a[kk / 16][2] = ld32(k0 + kk + 8); a[kk / 16][3] = ld32(k1 + kk + 8); }
+      for (int kk = 0; kk < ID; kk += 16) {
+        const float sc0 = __uint_as_float(((s0w >> ((kk >> 5) * 8)) & 0xFFu) << 23);
+        const float sc1 = __uint_as_float(((s1w >> ((kk >> 5) * 8)) & 0xFFu) << 23);
+        const int b0 = (kk >> 1) + qd;
+        a[kk / 16][0] = unpack_ikv2_sc(kp0[b0], sc0);
+        a[kk / 16][1] = unpack_ikv2_sc(kp1[b0], sc1);
+        a[kk / 16][2] = unpack_ikv2_sc(kp0[b0 + 4], sc0);
+        a[kk / 16][3] = unpack_ikv2_sc(kp1[b0 + 4], sc1);
+      }
+    } else {
+      const __nv_bfloat16* k0 = k + (long long)r0 * ID + 2 * qd;
+      const __nv_bfloat16* k1 = k + (long long)r1 * ID + 2 * qd;
+#pragma unroll
+      for (int kk = 0; kk < ID; kk += 16) { a[kk / 16][0] = ld32(k0 + kk); a[kk / 16][1] = ld32(k1 + kk); a[kk / 16][2] = ld32(k0 + kk + 8); a[kk / 16][3] = ld32(k1 + kk + 8); }
+    }
     float acc[4][4];
     for (int n = 0; n < 4; ++n) for (int c = 0; c < 4; ++c) acc[n][c] = 0.f;
 #pragma unroll
@@ -660,6 +733,7 @@ __global__ __launch_bounds__(128) void index_score_kt(const __nv_bfloat16* __res
     }
   }
 }
+template <bool KPACK = false>
 __global__ __launch_bounds__(128) void index_score_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
     const __nv_bfloat16* __restrict__ w, const int64_t* __restrict__ pos, int ratio, __nv_bfloat16* __restrict__ out, int Tc) {
   constexpr int NH = 32, ID = 128, QP = ID + 8;
@@ -674,11 +748,26 @@ __global__ __launch_bounds__(128) void index_score_kernel(const __nv_bfloat16* _
   const int r0 = min(c0 + g, Tc - 1), r1 = min(c0 + g + 8, Tc - 1);
   const __nv_bfloat16* k0 = k + (long long)r0 * ID + 2 * qd;
   const __nv_bfloat16* k1 = k + (long long)r1 * ID + 2 * qd;
+  const uint8_t* kp0 = reinterpret_cast<const uint8_t*>(k) + (long long)r0 * IKV_PACKED_BYTES;
+  const uint8_t* kp1 = reinterpret_cast<const uint8_t*>(k) + (long long)r1 * IKV_PACKED_BYTES;
+  const uint32_t s0w = KPACK ? *reinterpret_cast<const uint32_t*>(kp0 + 64) : 0u;
+  const uint32_t s1w = KPACK ? *reinterpret_cast<const uint32_t*>(kp1 + 64) : 0u;
   float acc[4][4];
   for (int n = 0; n < 4; ++n) for (int c = 0; c < 4; ++c) acc[n][c] = 0.f;
 #pragma unroll
   for (int kk = 0; kk < ID; kk += 16) {
-    const uint32_t a0 = ld32(k0 + kk), a1 = ld32(k1 + kk), a2 = ld32(k0 + kk + 8), a3 = ld32(k1 + kk + 8);
+    uint32_t a0, a1, a2, a3;
+    if constexpr (KPACK) {
+      const float sc0 = __uint_as_float(((s0w >> ((kk >> 5) * 8)) & 0xFFu) << 23);
+      const float sc1 = __uint_as_float(((s1w >> ((kk >> 5) * 8)) & 0xFFu) << 23);
+      const int b0 = (kk >> 1) + qd;
+      a0 = unpack_ikv2_sc(kp0[b0], sc0);
+      a1 = unpack_ikv2_sc(kp1[b0], sc1);
+      a2 = unpack_ikv2_sc(kp0[b0 + 4], sc0);
+      a3 = unpack_ikv2_sc(kp1[b0 + 4], sc1);
+    } else {
+      a0 = ld32(k0 + kk); a1 = ld32(k1 + kk); a2 = ld32(k0 + kk + 8); a3 = ld32(k1 + kk + 8);
+    }
 #pragma unroll
     for (int n = 0; n < 4; ++n) {
       const __nv_bfloat16* qr = qs + (n * 8 + g) * QP + kk + 2 * qd;
@@ -712,6 +801,7 @@ __global__ __launch_bounds__(128) void index_score_kernel(const __nv_bfloat16* _
 // groups) work on the same key range, so the keys come from DRAM about once instead of once per query row (prefill at
 // 640k context: ~335 GB of key reads per index layer and chunk with one CTA column per row).
 constexpr int IS_TILE = 64, IS_KS = 2048, IS_KP = 128 + 8;
+template <bool KPACK = false>
 __global__ __launch_bounds__(256) void index_score_tiled_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
     const __nv_bfloat16* __restrict__ w, const int64_t* __restrict__ pos, int ratio, __nv_bfloat16* __restrict__ out, int T, int Tc) {
   constexpr int NH = 32, ID = 128;
@@ -736,11 +826,22 @@ __global__ __launch_bounds__(256) void index_score_tiled_kernel(const __nv_bfloa
   const int kb = blockIdx.y * IS_KS, ke = min(Tc, kb + IS_KS);
   const int ntiles = (ke - kb + IS_TILE - 1) / IS_TILE;
   auto load = [&](int tl, int buf) {
-    // 64 keys x 256 bytes: 1024 16-byte pieces, 4 per thread; rows past Tc read row Tc - 1 (as the per-row kernel)
-    for (int i = threadIdx.x; i < IS_TILE * ID / 8; i += blockDim.x) {
-      const int r = i / (ID / 8), c = (i % (ID / 8)) * 8;
-      const int kr = min(kb + tl * IS_TILE + r, Tc - 1);
-      cp16(ks[buf] + r * IS_KP + c, k + (long long)kr * ID + c, true);
+    if constexpr (KPACK) {
+      // 64 keys x 80 B = 320 16-byte cp.async pieces (3.2x less DRAM than BF16, 100% async into ks[1]!)
+      uint8_t* kp_dst = reinterpret_cast<uint8_t*>(ks[1]) + buf * (IS_TILE * IKV_PACKED_BYTES);
+      constexpr int N16 = IKV_PACKED_BYTES / 16; // 5
+      for (int i = threadIdx.x; i < IS_TILE * N16; i += blockDim.x) {
+        const int r = i / N16, c16 = (i % N16) * 16;
+        const int kr = min(kb + tl * IS_TILE + r, Tc - 1);
+        cp16(kp_dst + r * IKV_PACKED_BYTES + c16, reinterpret_cast<const uint8_t*>(k) + (long long)kr * IKV_PACKED_BYTES + c16, true);
+      }
+    } else {
+      // 64 keys x 256 bytes: 1024 16-byte pieces, 4 per thread; rows past Tc read row Tc - 1 (as the per-row kernel)
+      for (int i = threadIdx.x; i < IS_TILE * ID / 8; i += blockDim.x) {
+        const int r = i / (ID / 8), c = (i % (ID / 8)) * 8;
+        const int kr = min(kb + tl * IS_TILE + r, Tc - 1);
+        cp16(ks[buf] + r * IS_KP + c, k + (long long)kr * ID + c, true);
+      }
     }
     asm volatile("cp.async.commit_group;\n" ::: "memory");
   };
@@ -750,9 +851,18 @@ __global__ __launch_bounds__(256) void index_score_tiled_kernel(const __nv_bfloa
     if (tl + 1 < ntiles) { load(tl + 1, buf ^ 1); asm volatile("cp.async.wait_group 1;\n" ::: "memory"); }
     else asm volatile("cp.async.wait_group 0;\n" ::: "memory");
     __syncthreads();
+    if constexpr (KPACK) {
+      const uint8_t* kp_src = reinterpret_cast<const uint8_t*>(ks[1]) + buf * (IS_TILE * IKV_PACKED_BYTES);
+      for (int i = threadIdx.x; i < IS_TILE * ID / 8; i += blockDim.x) {
+        const int r = i / (ID / 8), c = (i % (ID / 8)) * 8;
+        *reinterpret_cast<uint4*>(ks[0] + r * IS_KP + c) = unpack_ikv8(kp_src + r * IKV_PACKED_BYTES, c);
+      }
+      __syncthreads();
+    }
+    const __nv_bfloat16* k_tile = ks[KPACK ? 0 : buf];
 #pragma unroll 1
     for (int m = 0; m < IS_TILE / 16; ++m) {
-      const __nv_bfloat16* k0 = ks[buf] + (m * 16 + g) * IS_KP + 2 * qd;
+      const __nv_bfloat16* k0 = k_tile + (m * 16 + g) * IS_KP + 2 * qd;
       const __nv_bfloat16* k1 = k0 + 8 * IS_KP;
       float acc[4][4];
       for (int n = 0; n < 4; ++n) for (int c = 0; c < 4; ++c) acc[n][c] = 0.f;
@@ -882,30 +992,69 @@ __global__ __launch_bounds__(MT * 128, 1) void sparse_attn_online_kernel(
   };
   auto issue_tile = [&](int buf) {
     __nv_bfloat16* kb = kvs0 + buf * OTILE * DP;
+    const int lane_r = threadIdx.x & 7;
     if constexpr (NTH == 256) {
       const int r = threadIdx.x >> 3;         // 0..31 (8 threads per row)
-      const int c0 = (threadIdx.x & 7) * 8;
+      const int c0 = lane_r * 8;
       const int src = rows2[buf][r];
-      const __nv_bfloat16* row = src < 0 ? pl.a : src < pl.na ? pl.a + (long long)src * D
-                               : src < pl.na + pl.nb ? pl.b + (long long)(src - pl.na) * D
-                               : pl.c + (long long)(src - pl.na - pl.nb) * D;
-#pragma unroll
-      for (int e = 0; e < 8; ++e) cp16(kb + r * DP + c0 + e * 64, row + c0 + e * 64, src >= 0);
-    } else {
-      // 128 threads: 4 threads per row, 2 rows per pass -> 16 cp16/thread
-#pragma unroll
-      for (int rp = 0; rp < 2; ++rp) {
-        const int r = rp * 16 + (threadIdx.x >> 3);
-        const int c0 = (threadIdx.x & 7) * 8;
-        const int src = rows2[buf][r];
+      if (src >= pl.na + pl.nb && pl.c_packed) {
+        // 100% async cp16 of 288 B packed ckv into row tail [752..1040) (18 x 16B = 2-3 cp16/thread vs 8 for BF16!)
+        const uint8_t* prow = reinterpret_cast<const uint8_t*>(pl.c) + (long long)(src - pl.na - pl.nb) * CKV_PACKED_BYTES;
+        uint8_t* tail = reinterpret_cast<uint8_t*>(kb + r * DP) + 752;
+        cp16(tail + lane_r * 16, prow + lane_r * 16, true);
+        cp16(tail + (lane_r + 8) * 16, prow + (lane_r + 8) * 16, true);
+        if (lane_r < 2) cp16(tail + (lane_r + 16) * 16, prow + (lane_r + 16) * 16, true);
+      } else {
         const __nv_bfloat16* row = src < 0 ? pl.a : src < pl.na ? pl.a + (long long)src * D
                                  : src < pl.na + pl.nb ? pl.b + (long long)(src - pl.na) * D
                                  : pl.c + (long long)(src - pl.na - pl.nb) * D;
 #pragma unroll
         for (int e = 0; e < 8; ++e) cp16(kb + r * DP + c0 + e * 64, row + c0 + e * 64, src >= 0);
       }
+    } else {
+      // 128 threads: 8 threads per row, 2 rows per pass
+#pragma unroll
+      for (int rp = 0; rp < 2; ++rp) {
+        const int r = rp * 16 + (threadIdx.x >> 3);
+        const int c0 = lane_r * 8;
+        const int src = rows2[buf][r];
+        if (src >= pl.na + pl.nb && pl.c_packed) {
+          const uint8_t* prow = reinterpret_cast<const uint8_t*>(pl.c) + (long long)(src - pl.na - pl.nb) * CKV_PACKED_BYTES;
+          uint8_t* tail = reinterpret_cast<uint8_t*>(kb + r * DP) + 752;
+          cp16(tail + lane_r * 16, prow + lane_r * 16, true);
+          cp16(tail + (lane_r + 8) * 16, prow + (lane_r + 8) * 16, true);
+          if (lane_r < 2) cp16(tail + (lane_r + 16) * 16, prow + (lane_r + 16) * 16, true);
+        } else {
+          const __nv_bfloat16* row = src < 0 ? pl.a : src < pl.na ? pl.a + (long long)src * D
+                                   : src < pl.na + pl.nb ? pl.b + (long long)(src - pl.na) * D
+                                   : pl.c + (long long)(src - pl.na - pl.nb) * D;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) cp16(kb + r * DP + c0 + e * 64, row + c0 + e * 64, src >= 0);
+        }
+      }
     }
     cp_commit();
+  };
+  auto unpack_tile = [&](int buf) {
+    __nv_bfloat16* kb = kvs0 + buf * OTILE * DP;
+    const int c0 = (threadIdx.x & 7) * 8;
+    constexpr int RPASS = (NTH == 256) ? 1 : 2;
+#pragma unroll
+    for (int rp = 0; rp < RPASS; ++rp) {
+      const int r = rp * 16 + (threadIdx.x >> 3);
+      const bool need = rows2[buf][r] >= pl.na + pl.nb;
+      uint4 vals[8];
+      if (need) {
+        const uint8_t* tail = reinterpret_cast<const uint8_t*>(kb + r * DP) + 752;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) vals[e] = unpack_ckv8(tail, c0 + e * 64);
+      }
+      __syncwarp();
+      if (need) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) *reinterpret_cast<uint4*>(kb + r * DP + c0 + e * 64) = vals[e];
+      }
+    }
   };
 
   if (ntiles > 0) {
@@ -934,6 +1083,7 @@ __global__ __launch_bounds__(MT * 128, 1) void sparse_attn_online_kernel(
     if (tl + 1 < ntiles) resolve_rows(tl + 1, nxt);
     __syncthreads();
     if (tl + 1 < ntiles) issue_tile(nxt);
+    if (pl.c_packed) { unpack_tile(cur); __syncthreads(); }
 
     __nv_bfloat16* kb = kvs0 + cur * OTILE * DP;
 
@@ -1108,13 +1258,13 @@ extern "C" size_t ds41_sparse_attn_ws_bytes(int T, int H) { return T <= 16 ? (si
 // ds41-attn-bench: a kernel variant forced (0: the default)
 static int g_attn_version = 0;
 extern "C" int ds41_attn_version(int v) { g_attn_version = v; return 0; }
-static int sparse_attn_impl(const void* q, const void* a, int na, const void* b, int nb, const void* c, int W, long long start,
+static int sparse_attn_impl(const void* q, const void* a, int na, const void* b, int nb, const void* c, int c_packed, int W, long long start,
                             long long lo, const int64_t* pos, const int64_t* idx, const float* sink, void* out, int T, int H, int K,
                             float scale, void* ws, const float* freqs, cudaStream_t st, void* oq = nullptr, void* os = nullptr) {
   if (!b) nb = 0;
   if (!c && !b) na = 0x7fffffff;
   if (freqs && !pos) return 1;
-  Pools pl{(const __nv_bfloat16*)a, (const __nv_bfloat16*)b, (const __nv_bfloat16*)c, na, nb, W, start, pos, lo};
+  Pools pl{(const __nv_bfloat16*)a, (const __nv_bfloat16*)b, (const __nv_bfloat16*)c, na, nb, W, start, pos, lo, 0, c_packed};
   // the pipelined MODE 0 tile loads (DS41_ATTN_PIPE=0 the one-tile-at-a-time loop; the same bits)
   static const bool pipe_on = !(std::getenv("DS41_ATTN_PIPE") && std::getenv("DS41_ATTN_PIPE")[0] == '0');
   pl.pipe = pipe_on;
@@ -1183,20 +1333,20 @@ static int sparse_attn_impl(const void* q, const void* a, int na, const void* b,
 #undef DS41_ATTN_LAUNCH
   return (int)cudaGetLastError();
 }
-extern "C" int ds41_sparse_attn(const void* q, const void* a, int na, const void* b, int nb, const void* c, int W, long long start,
+extern "C" int ds41_sparse_attn(const void* q, const void* a, int na, const void* b, int nb, const void* c, int c_packed, int W, long long start,
                                 long long lo, const int64_t* pos, const int64_t* idx, const float* sink, void* out, int T, int H, int K,
                                 float scale, void* ws, cudaStream_t st) {
-  return sparse_attn_impl(q, a, na, b, nb, c, W, start, lo, pos, idx, sink, out, T, H, K, scale, ws, nullptr, st);
+  return sparse_attn_impl(q, a, na, b, nb, c, c_packed, W, start, lo, pos, idx, sink, out, T, H, K, scale, ws, nullptr, st);
 }
-extern "C" int ds41_sparse_attn_raq(const void* q, const void* a, int na, const void* b, int nb, const void* c, int W, long long start,
+extern "C" int ds41_sparse_attn_raq(const void* q, const void* a, int na, const void* b, int nb, const void* c, int c_packed, int W, long long start,
                                     long long lo, const int64_t* pos, const int64_t* idx, const float* sink, const float* freqs, void* out,
                                     int T, int H, int K, float scale, void* ws, cudaStream_t st) {
-  return sparse_attn_impl(q, a, na, b, nb, c, W, start, lo, pos, idx, sink, out, T, H, K, scale, ws, freqs, st);
+  return sparse_attn_impl(q, a, na, b, nb, c, c_packed, W, start, lo, pos, idx, sink, out, T, H, K, scale, ws, freqs, st);
 }
-extern "C" int ds41_sparse_attn_raq_q8(const void* q, const void* a, int na, const void* b, int nb, const void* c, int W, long long start,
+extern "C" int ds41_sparse_attn_raq_q8(const void* q, const void* a, int na, const void* b, int nb, const void* c, int c_packed, int W, long long start,
                                        long long lo, const int64_t* pos, const int64_t* idx, const float* sink, const float* freqs, void* oq, void* os,
                                        int T, int H, int K, float scale, void* ws, cudaStream_t st) {
-  return sparse_attn_impl(q, a, na, b, nb, c, W, start, lo, pos, idx, sink, nullptr, T, H, K, scale, ws, freqs, st, oq, os);
+  return sparse_attn_impl(q, a, na, b, nb, c, c_packed, W, start, lo, pos, idx, sink, nullptr, T, H, K, scale, ws, freqs, st, oq, os);
 }
 
 // Several sequences' rows in one launch (decode / verify batches): q / out [T, H, 512] of all rows (sequence s owns rows
@@ -1204,7 +1354,7 @@ extern "C" int ds41_sparse_attn_raq_q8(const void* q, const void* a, int na, con
 // (n rows), compressed pool c (or null), start, lo and indices idx [n, K - W]. Every token gets the split count its
 // sequence would get alone (the same bits); <= 16 rows, each sequence's keys over >= 2 tiles, else 2 (the caller runs
 // the sequences one by one). DS41_ATTN_MULTI=2 always takes the three-launch path (tests).
-struct Ds41AttnSeq { const void* a; const void* b; const void* c; const int64_t* idx; long long start, lo; int na, n, K, pad; const uint8_t* anc; };
+struct Ds41AttnSeq { const void* a; const void* b; const void* c; const int64_t* idx; long long start, lo; int na, n, K, c_packed; const uint8_t* anc; };
 // md_dev: launch the DEVM kernels reading pools / indices from that device Multi (graph capture); host_out: only write
 // this call's Multi into host_out (the bytes to upload to md_dev before a replay) and launch nothing
 static int sparse_attn_multi_impl(const void* q, const Ds41AttnSeq* seqs, int nseq, int W, const int64_t* pos, const float* sink, void* out,
@@ -1219,7 +1369,7 @@ static int sparse_attn_multi_impl(const void* q, const Ds41AttnSeq* seqs, int ns
     const Ds41AttnSeq& d = seqs[i];
     const int tiles = (d.K + TILE - 1) / TILE, S = tiles < 16 ? tiles : 16;
     if (d.n < 1 || d.K < 1 || T + d.n > MAXTOK || S < 2) return 2;
-    Pools pl{(const __nv_bfloat16*)d.a, (const __nv_bfloat16*)d.b, (const __nv_bfloat16*)d.c, d.na, d.b ? d.n : 0, W, d.start, pos, d.lo};
+    Pools pl{(const __nv_bfloat16*)d.a, (const __nv_bfloat16*)d.b, (const __nv_bfloat16*)d.c, d.na, d.b ? d.n : 0, W, d.start, pos, d.lo, 0, d.c_packed};
     if (!d.c && !d.b) pl.na = 0x7fffffff;
     for (int r = 0; r < d.n; ++r, ++T) {
       mt.pl[T] = pl; mt.idx[T] = d.idx + (long long)r * (d.K - W); mt.K[T] = d.K; mt.S[T] = S;
@@ -1565,11 +1715,11 @@ static int g_index_kt_force = 0;   // (ds41-kernel-test)
 extern "C" void ds41_index_score_kt_force(int kt) { g_index_kt_force = kt; }
 static int g_index_tiled_min_force = 0;   // (ds41-kernel-test)
 extern "C" void ds41_index_tiled_min_force(int v) { g_index_tiled_min_force = v; }
-extern "C" int ds41_index_score_cand(const void* q, const void* k, const void* w, const int64_t* pos, int ratio, const bool* cand, void* out, int T, int Tc, cudaStream_t st);
-extern "C" int ds41_index_score(const void* q, const void* k, const void* w, const int64_t* pos, int ratio, void* out, int T, int Tc, cudaStream_t st) {
-  return ds41_index_score_cand(q, k, w, pos, ratio, nullptr, out, T, Tc, st);
+extern "C" int ds41_index_score_cand(const void* q, const void* k, int k_packed, const void* w, const int64_t* pos, int ratio, const bool* cand, void* out, int T, int Tc, cudaStream_t st);
+extern "C" int ds41_index_score(const void* q, const void* k, int k_packed, const void* w, const int64_t* pos, int ratio, void* out, int T, int Tc, cudaStream_t st) {
+  return ds41_index_score_cand(q, k, k_packed, w, pos, ratio, nullptr, out, T, Tc, st);
 }
-extern "C" int ds41_index_score_cand(const void* q, const void* k, const void* w, const int64_t* pos, int ratio, const bool* cand, void* out, int T, int Tc, cudaStream_t st) {
+extern "C" int ds41_index_score_cand(const void* q, const void* k, int k_packed, const void* w, const int64_t* pos, int ratio, const bool* cand, void* out, int T, int Tc, cudaStream_t st) {
   if (T < 1 || Tc < 1) return 0;
   // many rows (prefill, verify): shared key tiles (DS41_INDEX_TILED=0 the per-row kernel); the same values either way.
   // DS41_INDEX_TILED_LONG (default on): also few rows against many keys (decode / verify at long contexts, where the
@@ -1579,22 +1729,34 @@ extern "C" int ds41_index_score_cand(const void* q, const void* k, const void* w
   static const bool tiled_long = !(std::getenv("DS41_INDEX_TILED_LONG") && std::getenv("DS41_INDEX_TILED_LONG")[0] == '0');
   const int tl_force = g_index_tiled_min_force;   // (ds41-kernel-test: 99 never, 1 always for few rows)
   const bool long_rows = tl_force ? T >= tl_force : (tiled_long && !cand && (Tc >= 131072 || (Tc >= 65536 && T >= 5)));
+  const auto qq = (const __nv_bfloat16*)q; const auto kq = (const __nv_bfloat16*)k; const auto wq = (const __nv_bfloat16*)w; const auto oq = (__nv_bfloat16*)out;
   if (tiled && (T >= 8 || long_rows)) {
     if (cand) return 2;
-    index_score_tiled_kernel<<<dim3((T + 7) / 8, (Tc + IS_KS - 1) / IS_KS), 256, 0, st>>>((const __nv_bfloat16*)q, (const __nv_bfloat16*)k,
-        (const __nv_bfloat16*)w, pos, ratio, (__nv_bfloat16*)out, T, Tc);
+    if (k_packed) {
+      index_score_tiled_kernel<true><<<dim3((T + 7) / 8, (Tc + IS_KS - 1) / IS_KS), 256, 0, st>>>(qq, kq, wq, pos, ratio, oq, T, Tc);
+    } else {
+      index_score_tiled_kernel<false><<<dim3((T + 7) / 8, (Tc + IS_KS - 1) / IS_KS), 256, 0, st>>>(qq, kq, wq, pos, ratio, oq, T, Tc);
+    }
     return (int)cudaGetLastError();
   }
   // DS41_INDEX_KT (1; 2 / 4 / 8: index_score_kt, bitwise, measured within noise: the kernel is at ~150 GB/s at 131k keys)
   static const int kt_env = std::getenv("DS41_INDEX_KT") ? std::atoi(std::getenv("DS41_INDEX_KT")) : 1;
   const int kt0 = g_index_kt_force ? g_index_kt_force : kt_env;
   const int kt = cand && kt0 < 2 ? 4 : kt0;
-  const auto qq = (const __nv_bfloat16*)q; const auto kq = (const __nv_bfloat16*)k; const auto wq = (const __nv_bfloat16*)w; const auto oq = (__nv_bfloat16*)out;
-  switch (kt) {
-    case 2: index_score_kt<2><<<dim3((Tc + 127) / 128, T), 128, 0, st>>>(qq, kq, wq, pos, ratio, oq, Tc, cand); break;
-    case 4: index_score_kt<4><<<dim3((Tc + 255) / 256, T), 128, 0, st>>>(qq, kq, wq, pos, ratio, oq, Tc, cand); break;
-    case 8: index_score_kt<8><<<dim3((Tc + 511) / 512, T), 128, 0, st>>>(qq, kq, wq, pos, ratio, oq, Tc, cand); break;
-    default: index_score_kernel<<<dim3((Tc + 63) / 64, T), 128, 0, st>>>(qq, kq, wq, pos, ratio, oq, Tc);
+  if (k_packed) {
+    switch (kt) {
+      case 2: index_score_kt<2, true><<<dim3((Tc + 127) / 128, T), 128, 0, st>>>(qq, kq, wq, pos, ratio, oq, Tc, cand); break;
+      case 4: index_score_kt<4, true><<<dim3((Tc + 255) / 256, T), 128, 0, st>>>(qq, kq, wq, pos, ratio, oq, Tc, cand); break;
+      case 8: index_score_kt<8, true><<<dim3((Tc + 511) / 512, T), 128, 0, st>>>(qq, kq, wq, pos, ratio, oq, Tc, cand); break;
+      default: index_score_kernel<true><<<dim3((Tc + 63) / 64, T), 128, 0, st>>>(qq, kq, wq, pos, ratio, oq, Tc);
+    }
+  } else {
+    switch (kt) {
+      case 2: index_score_kt<2, false><<<dim3((Tc + 127) / 128, T), 128, 0, st>>>(qq, kq, wq, pos, ratio, oq, Tc, cand); break;
+      case 4: index_score_kt<4, false><<<dim3((Tc + 255) / 256, T), 128, 0, st>>>(qq, kq, wq, pos, ratio, oq, Tc, cand); break;
+      case 8: index_score_kt<8, false><<<dim3((Tc + 511) / 512, T), 128, 0, st>>>(qq, kq, wq, pos, ratio, oq, Tc, cand); break;
+      default: index_score_kernel<false><<<dim3((Tc + 63) / 64, T), 128, 0, st>>>(qq, kq, wq, pos, ratio, oq, Tc);
+    }
   }
   return (int)cudaGetLastError();
 }

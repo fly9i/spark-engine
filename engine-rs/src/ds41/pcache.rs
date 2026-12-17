@@ -25,7 +25,22 @@ pub fn min_tokens() -> usize { env_u64("DS41_PCACHE_MIN", 1024) as usize }
 /// Regions restored into CPU tensors.
 pub const HOST: [&str; 1] = ["hist"];
 
-fn identity(binary: &str, ckpt: &Path, hash: &Path, world: usize, seg: i64) -> String {
+// Expert residency and prefetch change FP32 grouping on the legacy split
+// path. Keep experimental policies and the ordered path in their own cache
+// namespaces, even when they are selected on the same engine binary.
+fn identity_env(k: &str, v: &str) -> bool {
+    // The launcher exports both split switches as 1 on TP2. Keep the
+    // historical identity for their defaults and for an unconfigured TP3.
+    let split_default = match k {
+        "DS41_EXPERT_SPLIT_PREFILL" | "DS41_EXPERT_SPLIT_VERIFY" |
+        "DS41_EXPERT_SPLIT_MIN_ROWS" | "DS41_EXPERT_SPLIT_MIN_MISS" => Some("1"),
+        "DS41_EXPERT_SPLIT_MIN_HOT" => Some("4"),
+        _ => None,
+    };
+    if let Some(default) = split_default { return v != default; }
+    if matches!(k, "DS41_EXPERT_ORDERED" | "DS41_EXPERT_SCAN_PF" | "DS41_EXPERT_SCAN_SHORT" | "DS41_EXPERT_PRIOR" | "DS41_KV_PACKED") {
+        return true;
+    }
     // scheduling, memory, logging and transport settings do not change the saved values
     let skip = ["DS41_SERVE_", "DS41_PCACHE", "DS41_PREFILL_STATS", "DS41_STEP_STATS", "DS41_WARM_GRAPHS", "DS41_EOS", "DS41_MEM_", "DS41_KV_",
         "DS41_SPEC", "DS41_GRAPH_MAX", "DS41_ENGRAM_STATS", "DS41_ENGRAM_THREADS", "DS41_ENGRAM_IO", "DS41_DEBUG", "DS41_PROFILE", "DS41_HTTP", "DS41_MASTER",
@@ -33,9 +48,29 @@ fn identity(binary: &str, ckpt: &Path, hash: &Path, world: usize, seg: i64) -> S
         // start-ds41.sh's own inputs: only rank 0 inherits them from the caller's shell (the others are started over ssh),
         // and what they select is in the identity already (shard root, engram hash) or passed on as SPARK_ABLATE_*
         "DS41_WEIGHTS", "DS41_CKPT", "DS41_SHARDS", "DS41_ENGRAM_HASH", "DS41_ABLATE_", "DS41_EXPERT_", "DS41_TP", "DS41_WORLD"];
-    // the clamp ablation changes the saved values: SPARK_ABLATE_* is part of the identity
-    let mut env: Vec<(String, String)> = std::env::vars()
-        .filter(|(k, _)| (k.starts_with("DS41_") && !skip.iter().any(|s| k.starts_with(s))) || k.starts_with("SPARK_ABLATE_")).collect();
+    (k.starts_with("DS41_") && !skip.iter().any(|s| k.starts_with(s))) || k.starts_with("SPARK_ABLATE_")
+}
+
+#[test]
+fn expert_identity_isolates_numerical_changes() {
+    for key in ["DS41_EXPERT_ORDERED", "DS41_EXPERT_SCAN_PF", "DS41_EXPERT_SCAN_SHORT", "DS41_EXPERT_PRIOR",
+                "DS41_KV_PACKED", "DS41_BATCH_INVARIANT", "SPARK_ABLATE_CLAMP"] {
+        assert!(identity_env(key, "1"), "{key}");
+    }
+    for (key, default) in [("DS41_EXPERT_SPLIT_PREFILL", "1"), ("DS41_EXPERT_SPLIT_VERIFY", "1"),
+                           ("DS41_EXPERT_SPLIT_MIN_HOT", "4"), ("DS41_EXPERT_SPLIT_MIN_MISS", "1"),
+                           ("DS41_EXPERT_SPLIT_MIN_ROWS", "1")] {
+        assert!(!identity_env(key, default), "{key}");
+        assert!(identity_env(key, "0"), "{key}");
+        assert!(identity_env(key, "2"), "{key}");
+    }
+    for key in ["DS41_EXPERT_CACHE_LOG", "DS41_EXPERT_HOT_SAVE", "DS41_PCACHE_DIR", "DS41_SERVE_EXTRA_ENV", "PATH"] {
+        assert!(!identity_env(key, "1"), "{key}");
+    }
+}
+
+fn identity(binary: &str, ckpt: &Path, hash: &Path, world: usize, seg: i64) -> String {
+    let mut env: Vec<(String, String)> = std::env::vars().filter(|(k, v)| identity_env(k, v)).collect();
     env.sort();
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string();
     // a rank's shard directory (<root>/rank<r>): the root, the same on every rank

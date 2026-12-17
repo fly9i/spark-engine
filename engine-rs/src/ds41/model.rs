@@ -63,6 +63,48 @@ fn moe_ar_b16_on() -> bool {
     static B16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *B16.get_or_init(|| std::env::var("DS41_MOE_AR_B16").map_or(true, |v| v != "0"))
 }
+// The two passes share a single packed output buffer. Multi-pass column
+// tiling cannot retain the initial output, so those calls use the full map.
+// Default ON (DS41_EXPERT_ORDERED=0 to fall back): exact ordered reduction on TP2 split hot+cold MoE.
+fn ordered_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS41_EXPERT_ORDERED").map_or(true, |v| v != "0"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ordered_rows<'a>(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, pool: super::kern::CachePoolPtrs,
+                    slot_hot: &Tensor, il: i64, ne: i64, want_y: bool,
+                    finish: impl FnOnce() -> &'a Tensor) -> Option<super::kern::MoeRows> {
+    let rows = prof("moe.ordered_hot", || super::kern::moe_mx_q_rows_slot(xq, xs, idx, rw, pool, slot_hot, il, ne, want_y));
+    let cold = prof("moe.excache", finish);
+    let mut rows = rows?;
+    prof("moe.ordered_cold", || rows.append_cold(xq, xs, idx, rw, pool, cold));
+    Some(rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ordered_moe<'a>(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, pool: super::kern::CachePoolPtrs,
+                   slot_hot: &Tensor, full: &Tensor, il: i64, ne: i64, shared: &Tensor,
+                   world: Option<usize>, finish: impl FnOnce() -> &'a Tensor) -> Tensor {
+    let r = xq.size()[0];
+    let Some(rows) = ordered_rows(xq, xs, idx, rw, pool, slot_hot, il, ne, false, finish) else {
+        return if let Some(w) = world {
+            moe_slot_ar(&w, xq, xs, idx, rw, pool, full, il, ne, Some(shared))
+        } else {
+            super::kern::moe_mx_q_slot(xq, xs, idx, rw, pool, full, il, ne, Some(shared))
+        };
+    };
+    let b16 = world.is_some() && moe_ar_b16_on() && !DEFER_AR.with(|d| d.get()) && r <= 64;
+    let y = rows.combine_all(shared, b16);
+    let Some(w) = world else { return y };
+    if b16 {
+        if w <= 1 { return y; }
+        if let Some(out) = ar_b16_wire(&y) { return out; }
+        return ar_bf16(y.to_kind(Kind::Float).contiguous());
+    }
+    ar_bf16(y)
+}
+
 fn moe_slot_ar(&self_world: &usize, xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, pool: super::kern::CachePoolPtrs, slot_of_e: &Tensor, il: i64, ne: i64, add: Option<&Tensor>) -> Tensor {
     let r = xq.size()[0];
     if moe_ar_b16_on() && !DEFER_AR.with(|d| d.get()) && r <= 64 {
@@ -281,6 +323,18 @@ impl FfnQ8 {
                 });
             }
             match split_res {
+                (Some((slot_hot, sp_state)), _) if ordered_split() => {
+                    let rows = ordered_rows(&q, &s, &top, &wts, cache.pool_ptrs(), slot_hot, il, m.c.n_experts, on && !moe_rs_comb(),
+                                            || cache.finish_layer_split(sp_state, next_layer, pf_next));
+                    match rows {
+                        Some(r) if on => (Some(r), None, ys),
+                        Some(r) => (None, Some(r.combine_all(&ys, false)), ys),
+                        None => {
+                            let y = super::kern::moe_mx_q_slot(&q, &s, &top, &wts, cache.pool_ptrs(), cache.slot_dev(lid), il, m.c.n_experts, Some(&ys));
+                            (None, Some(y), ys)
+                        }
+                    }
+                }
                 (Some((slot_hot, sp_state)), _) => {
                     // Pass 1 (HOT): run cached experts + ys immediately on GPU while NVMe workers finish cold experts!
                     let y_hot = prof("moe.experts", || super::kern::moe_mx_q_slot(&q, &s, &top, &wts, cache.pool_ptrs(), slot_hot, il, m.c.n_experts, Some(&ys)));
@@ -443,6 +497,13 @@ pub(super) fn rot(x: &Tensor, r: &Rope, pos: &Tensor, rd: i64, inverse: bool) ->
 fn hc_fused() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_HC").map_or(true, |v| v != "0")) }
 /// DS41_ATTN=0: the v0 libtorch sparse attention instead of shim/ds41_attn.cu.
 pub(super) fn attn_fused() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_ATTN").map_or(true, |v| v != "0")) }
+/// DS41_KV_PACKED (L0, default on; 0 off): store compressed KV (`ckv`: 288 B/row, block=16 E4M3) and index keys
+/// (`ikv`: 72 B/row, block=32 UE8M0) in physically packed FP4 Uint8 format (3.56x smaller KV pool & DRAM bandwidth,
+/// bitwise identical on dequantize to BF16 FP4-rounded rows).
+pub(super) fn kv_packed_env() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| ops_fused() && attn_fused() && std::env::var("DS41_KV_PACKED").map_or(true, |v| v != "0"))
+}
 /// DS41_ATTN_RAQ (L0, default on; 0 off): fuse inverse RoPE (rd=64) + act_quant32 into sparse_attn epilogue.
 fn attn_raq_flag() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_ATTN_RAQ").map_or(true, |v| v != "0")) }
 fn gemv_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_GEMV").map_or(true, |v| v != "0")) }
@@ -1259,13 +1320,23 @@ impl Model {
         v.sort();
         v
     }
+    /// Whether this model stores compressed KV (`ckv`) and index keys (`ikv`) in packed FP4 Uint8 format.
+    #[inline]
+    pub fn kv_packed(&self) -> bool { kv_packed_env() && self.c.head_dim == 512 && self.c.index_dim == 128 }
     /// The context-proportional state as KV pool arrays (crate::kv_pool): per KV source (ascending) its compressed KV
     /// rows and index keys, one row per `ratio` tokens.
     pub fn kv_arrays(&self) -> Vec<crate::kv_pool::Arr> {
         let c = &self.c;
+        let packed = self.kv_packed();
         self.kv_srcs().iter().flat_map(|&s| {
             let r = c.compress[s];
-            [crate::kv_pool::Arr { div: r, width: c.head_dim, kind: Kind::BFloat16 }, crate::kv_pool::Arr { div: r, width: c.index_dim, kind: Kind::BFloat16 }]
+            if packed {
+                [crate::kv_pool::Arr { div: r, width: super::kern::CKV_PACKED_BYTES, kind: Kind::Uint8 },
+                 crate::kv_pool::Arr { div: r, width: super::kern::IKV_PACKED_BYTES, kind: Kind::Uint8 }]
+            } else {
+                [crate::kv_pool::Arr { div: r, width: c.head_dim, kind: Kind::BFloat16 },
+                 crate::kv_pool::Arr { div: r, width: c.index_dim, kind: Kind::BFloat16 }]
+            }
         }).collect()
     }
     /// A fresh sequence's fixed-size state (window rings, compressor groups, DSpark windows) without its compressed
@@ -2051,9 +2122,14 @@ impl Model {
                     if let Some((slot_hot, sv)) = prof("moe.excache", || cache.begin_verify_split(layer.id, idx_slice, Some(wts_slice), cg.total_rows, next_pred, next2_pred)) {
                         let vt = &cg.vsplit_t[i];
                         let il = self.sp.i1 - self.sp.i0;
-                        let y_hot = prof("moe.verify_hot", || super::kern::moe_mx_q_slot(&vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_hot, il, c.n_experts, Some(&vt[4])));
-                        let slot_cold = prof("moe.excache", || cache.finish_verify_split(sv, next_pred, next2_pred));
-                        let m_all = prof("moe.verify_cold", || moe_slot_ar(&self.sp.world, &vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_cold, il, c.n_experts, Some(&y_hot)));
+                        let m_all = if ordered_split() {
+                            ordered_moe(&vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_hot, cache.slot_dev(layer.id), il, c.n_experts, &vt[4],
+                                        Some(self.sp.world), || cache.finish_verify_split(sv, next_pred, next2_pred))
+                        } else {
+                            let y_hot = prof("moe.verify_hot", || super::kern::moe_mx_q_slot(&vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_hot, il, c.n_experts, Some(&vt[4])));
+                            let slot_cold = prof("moe.excache", || cache.finish_verify_split(sv, next_pred, next2_pred));
+                            prof("moe.verify_cold", || moe_slot_ar(&self.sp.world, &vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_cold, il, c.n_experts, Some(&y_hot)))
+                        };
                         if let Some((fp, hp_buf)) = &cg.vsplit_pre[i] {
                             let (h3_new, h3_pre_new) = Self::hc_post_pre(&m_all, &vt[5], &vt[6], &vt[7], fp);
                             let _ = vt[8].shallow_clone().copy_(&h3_new);
@@ -2864,9 +2940,14 @@ impl Model {
                         if let Some((slot_hot, sv)) = prof("moe.excache", || cache.begin_verify_split(layer.id, idx_slice, Some(wts_slice), cg.total_rows, next_pred, next2_pred)) {
                             let vt = &cg.vsplit_t[i];
                             let il = self.sp.i1 - self.sp.i0;
-                            let y_hot = prof("moe.verify_hot", || super::kern::moe_mx_q_slot(&vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_hot, il, c.n_experts, Some(&vt[4])));
-                            let slot_cold = prof("moe.excache", || cache.finish_verify_split(sv, next_pred, next2_pred));
-                            let m_all = prof("moe.verify_cold", || moe_slot_ar(&self.sp.world, &vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_cold, il, c.n_experts, Some(&y_hot)));
+                            let m_all = if ordered_split() {
+                                ordered_moe(&vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_hot, cache.slot_dev(layer.id), il, c.n_experts, &vt[4],
+                                            Some(self.sp.world), || cache.finish_verify_split(sv, next_pred, next2_pred))
+                            } else {
+                                let y_hot = prof("moe.verify_hot", || super::kern::moe_mx_q_slot(&vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_hot, il, c.n_experts, Some(&vt[4])));
+                                let slot_cold = prof("moe.excache", || cache.finish_verify_split(sv, next_pred, next2_pred));
+                                prof("moe.verify_cold", || moe_slot_ar(&self.sp.world, &vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_cold, il, c.n_experts, Some(&y_hot)))
+                            };
                             let h3_new = Self::hc_post(&m_all, &vt[5], &vt[6], &vt[7]);
                             let _ = vt[8].shallow_clone().copy_(&h3_new);
                         } else {
@@ -3035,7 +3116,7 @@ impl Model {
                     super::kern::sparse_attn_into_raq(q, [Some(&ring), Some(kv), ckv.as_ref()], None, sh.win_lo, &full_idx, &layer.attn.sink, scale, into, raq.then(|| (pos, layer.attn.rope.freqs())))
                         .unwrap_or_else(|| {
                             let mut full = vec![ring.shallow_clone(), kv.shallow_clone()];
-                            if let Some(k) = &ckv { full.push(k.shallow_clone()); }
+                            if let Some(k) = &ckv { full.push(if k.kind() == Kind::Uint8 { super::kern::fp4_unpack(k, c.head_dim, 16, true) } else { k.shallow_clone() }); }
                             let o = ops::sparse_attn(q, &Tensor::cat(&full, 0), &full_idx, &layer.attn.sink, scale, 256);
                             if raq && o.kind() == Kind::BFloat16 { super::kern::rope_act_quant(&o, pos, layer.attn.rope.freqs(), c.rope_dim, true) } else { o }
                         })
@@ -3056,7 +3137,7 @@ impl Model {
                 attn_fused().then(|| super::kern::sparse_attn_into_raq(q, [Some(&ring), Some(kv), ckv.as_ref()], None, sh.win_lo, &full_idx, &layer.attn.sink, scale, into, raq.then(|| (pos, layer.attn.rope.freqs())))).flatten()
                     .unwrap_or_else(|| {
                         let mut full = vec![ring.shallow_clone(), kv.shallow_clone()];
-                        if let Some(k) = &ckv { full.push(k.shallow_clone()); }
+                        if let Some(k) = &ckv { full.push(if k.kind() == Kind::Uint8 { super::kern::fp4_unpack(k, c.head_dim, 16, true) } else { k.shallow_clone() }); }
                         let o = ops::sparse_attn(q, &Tensor::cat(&full, 0), &full_idx, &layer.attn.sink, scale, 256);
                         if raq && o.kind() == Kind::BFloat16 { super::kern::rope_act_quant(&o, pos, layer.attn.rope.freqs(), c.rope_dim, true) } else { o }
                     })
@@ -3080,15 +3161,18 @@ impl Model {
         let ratio = c.compress[l];
         let n = ts.tree.len();
         let proj = self.comp_proj(layer, x);
+        let packed = self.kv_packed();
         if ratio == 1 {
             let latent = rmsn(&proj, &cm.norm, c.norm_eps);
             let k_nodes = if let Some(ix) = &a.idx {
                 if let (Some(wk), Some(kn)) = (&ix.wk, &ix.k_norm) {
                     let k = rmsn(&latent.matmul(&wk.tr()), kn, c.norm_eps);
-                    Some(fp4q(&rot_mut(k, &a.rope, pos, c.rope_dim, false), 32, false))
+                    let kr = rot_mut(k, &a.rope, pos, c.rope_dim, false);
+                    Some(if packed { super::kern::fp4_pack(&kr, 32, false, super::kern::IKV_PACKED_BYTES) } else { fp4q(&kr, 32, false) })
                 } else { None }
             } else { None };
-            let lat_nodes = fp4q(&rot_mut(latent, &a.rope, pos, c.rope_dim, false), 16, true);
+            let lr = rot_mut(latent, &a.rope, pos, c.rope_dim, false);
+            let lat_nodes = if packed { super::kern::fp4_pack(&lr, 16, true, super::kern::CKV_PACKED_BYTES) } else { fp4q(&lr, 16, true) };
             if let Some(kn) = &k_nodes {
                 let _ = seq.ikv.get_mut(&l).unwrap().narrow(0, start, n as i64).copy_(kn);
             }
@@ -3134,14 +3218,20 @@ impl Model {
             let kg = if let Some(ix) = &a.idx {
                 if let (Some(wk), Some(kn)) = (&ix.wk, &ix.k_norm) {
                     let k = rmsn(&latent.matmul(&wk.tr()), kn, c.norm_eps);
-                    let k = fp4q(&rot_mut(k, &a.rope, &gpos, c.rope_dim, false), 32, false);
+                    let kr = rot_mut(k, &a.rope, &gpos, c.rope_dim, false);
+                    let k = if packed { super::kern::fp4_pack(&kr, 32, false, super::kern::IKV_PACKED_BYTES) } else { fp4q(&kr, 32, false) };
                     let _ = seq.ikv.get_mut(&l).unwrap().narrow(0, base, m as i64).copy_(&k);
                     k
-                } else { Tensor::empty([0, c.index_dim], (Kind::BFloat16, self.dev)) }
-            } else { Tensor::empty([0, c.index_dim], (Kind::BFloat16, self.dev)) };
-            let lg = fp4q(&rot_mut(latent, &a.rope, &gpos, c.rope_dim, false), 16, true);
+                } else if packed { Tensor::empty([0, super::kern::IKV_PACKED_BYTES], (Kind::Uint8, self.dev)) }
+                else { Tensor::empty([0, c.index_dim], (Kind::BFloat16, self.dev)) }
+            } else if packed { Tensor::empty([0, super::kern::IKV_PACKED_BYTES], (Kind::Uint8, self.dev)) }
+            else { Tensor::empty([0, c.index_dim], (Kind::BFloat16, self.dev)) };
+            let lr = rot_mut(latent, &a.rope, &gpos, c.rope_dim, false);
+            let lg = if packed { super::kern::fp4_pack(&lr, 16, true, super::kern::CKV_PACKED_BYTES) } else { fp4q(&lr, 16, true) };
             let _ = seq.ckv.get_mut(&l).unwrap().narrow(0, base, m as i64).copy_(&lg);
             (kg, lg)
+        } else if packed {
+            (Tensor::empty([0, super::kern::IKV_PACKED_BYTES], (Kind::Uint8, self.dev)), Tensor::empty([0, super::kern::CKV_PACKED_BYTES], (Kind::Uint8, self.dev)))
         } else {
             (Tensor::empty([0, c.index_dim], (Kind::BFloat16, self.dev)), Tensor::empty([0, hd], (Kind::BFloat16, self.dev)))
         };
@@ -3250,7 +3340,8 @@ impl Model {
         let mut score_tmp = if let Some(s) = pre { s } else if fused {
             prof("idx.score", || super::kern::index_score(&q, &k_pool, &wts, &pos_all, ratio))
         } else {
-            let s = q.matmul(&k_pool.tr().unsqueeze(0)).relu();
+            let ku = if k_pool.kind() == Kind::Uint8 { super::kern::fp4_unpack(&k_pool, id, 32, false) } else { k_pool.shallow_clone() };
+            let s = q.matmul(&ku.tr().unsqueeze(0)).relu();
             (s * wts.unsqueeze(-1)).sum_dim_intlist([1].as_slice(), false, Kind::BFloat16)
         };
         if let (Some(cd), false) = (&cand_tmp, masked) {
@@ -4566,7 +4657,7 @@ impl Model {
                     let kpos = pos.unsqueeze(-1) - (w - 1) + off.unsqueeze(0);                    // [T, w] key positions
                     let widx = (&kpos - start + w).where_self(&kpos.ge(start), &kpos.remainder(w)).masked_fill(&kpos.lt(win_lo.max(0)), -1);
                     let mut full = vec![ring.shallow_clone(), kv.shallow_clone()];
-                    if let Some(k) = ckv { full.push(k.shallow_clone()); }
+                    if let Some(k) = ckv { full.push(if k.kind() == Kind::Uint8 { super::kern::fp4_unpack(k, c.head_dim, 16, true) } else { k.shallow_clone() }); }
                     let o = ops::sparse_attn(q, &Tensor::cat(&full, 0), &Tensor::cat(&[widx, ci.shallow_clone()], 1), &a.sink, scale, 256);
                     if raq && o.kind() == Kind::BFloat16 { super::kern::rope_act_quant(&o, pos, a.rope.freqs(), c.rope_dim, true) } else { o }
                 })
@@ -4767,11 +4858,13 @@ impl Model {
                          else if let Some(y) = super::kern::bf16_gemm_f32(&latent, wk) { bf16(y) }
                          else { latent.matmul(&wk.tr()) };
                 let k = rmsn(&lk, kn, c.norm_eps);
-                let k = fp4q(&rot_mut(k, &a.rope, &gpos, c.rope_dim, false), 32, false);
+                let kr = rot_mut(k, &a.rope, &gpos, c.rope_dim, false);
+                let k = if self.kv_packed() { super::kern::fp4_pack(&kr, 32, false, super::kern::IKV_PACKED_BYTES) } else { fp4q(&kr, 32, false) };
                 let _ = seq.ikv.get_mut(&l).unwrap().narrow(0, g0, ng).copy_(&k);
             }
         }
-        let lat = fp4q(&rot_mut(latent, &a.rope, &gpos, c.rope_dim, false), 16, true);
+        let lr = rot_mut(latent, &a.rope, &gpos, c.rope_dim, false);
+        let lat = if self.kv_packed() { super::kern::fp4_pack(&lr, 16, true, super::kern::CKV_PACKED_BYTES) } else { fp4q(&lr, 16, true) };
         let _ = seq.ckv.get_mut(&l).unwrap().narrow(0, g0, ng).copy_(&lat);
         seq.hw = seq.hw.max((g0 + ng) * ratio);
     }
@@ -4990,7 +5083,8 @@ impl Model {
         let pre = match (cand, fused && cand_k && !is_cand) { (Some(cd), true) => prof("idx.score_cand", || super::kern::index_score_cand(q, k, wts, pos, ratio, cd)), _ => None };
         let masked = pre.is_some();
         let mut score = if let Some(s) = pre { s } else if fused { prof("idx.score", || super::kern::index_score(q, k, wts, pos, ratio)) } else {
-            let s = q.matmul(&k.tr().unsqueeze(0)).relu();                                                      // [T, nh, Tc]
+            let ku = if k.kind() == Kind::Uint8 { super::kern::fp4_unpack(k, id, 32, false) } else { k.shallow_clone() };
+            let s = q.matmul(&ku.tr().unsqueeze(0)).relu();                                                      // [T, nh, Tc]
             let score = (s * wts.unsqueeze(-1)).sum_dim_intlist([1].as_slice(), false, Kind::BFloat16);         // [T, Tc]
             let cpos = Tensor::arange(clen.max(1), (Kind::Int64, self.dev));
             score.masked_fill(&cpos.unsqueeze(0).ge_tensor(&lens.unsqueeze(-1)), f64::NEG_INFINITY)
@@ -5014,9 +5108,18 @@ impl Model {
     /// `logits_hat = alpha * next_gate(x2) + W2(SiLU(W1(x2) + b1)) + b2`, then exact `kern::route`!
     fn pred_mlp_route(&self, mlp: &PredMlp, x2: &Tensor, next_moe: &Moe) -> (Tensor, Tensor) {
         let base_logits = super::kern::bf16_gemv(x2, &next_moe.gate);
-        let h = (super::kern::bf16_gemv(x2, &mlp.w1) + &mlp.b1).silu().to_kind(Kind::BFloat16);
-        let delta = super::kern::bf16_gemv(&h, &mlp.w2) + &mlp.b2;
-        let logits = base_logits * mlp.alpha + delta;
+        let h_raw = super::kern::bf16_gemv(x2, &mlp.w1);
+        let (h, logits) = if ops_fused() {
+            let h = super::kern::bias_silu_bf16(&h_raw, &mlp.b1);
+            let delta = super::kern::bf16_gemv(&h, &mlp.w2);
+            let logits = super::kern::axpy_bias(&base_logits, &delta, &mlp.b2, mlp.alpha as f32);
+            (h, logits)
+        } else {
+            let h = (h_raw + &mlp.b1).silu().to_kind(Kind::BFloat16);
+            let delta = super::kern::bf16_gemv(&h, &mlp.w2) + &mlp.b2;
+            (h, base_logits * mlp.alpha + delta)
+        };
+        let _ = h;
         if ops_fused() {
             super::kern::route(&logits, &next_moe.bias, next_moe.topk, self.c.route_scale)
         } else {
@@ -5109,6 +5212,10 @@ impl Model {
                      else { Tensor::cat(&groups.iter().map(|&(a, n)| prof("moe.shared", || self.moe_shared(m, &x.narrow(0, a, n)))).collect::<Vec<_>>(), 0) };
             let (xq, xs) = super::kern::act_quant_fp8(x);
             match split_res {
+                (Some((slot_hot, sp_state)), _) if ordered_split() => {
+                    ordered_moe(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_hot, cache.slot_dev(lid), il, self.c.n_experts, &ys,
+                                None, || cache.finish_layer_split(sp_state, next_layer, pf_next))
+                }
                 (Some((slot_hot, sp_state)), _) => {
                     let y_hot = prof("moe.experts", || super::kern::moe_mx_q_slot(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_hot, il, self.c.n_experts, Some(&ys)));
                     let slot_cold = prof("moe.excache", || cache.finish_layer_split(sp_state, next_layer, pf_next));
@@ -5185,6 +5292,10 @@ impl Model {
                 let ys = prof("moe.shared", || self.moe_shared(m, x));
                 let (xq, xs) = super::kern::act_quant_fp8(x);
                 match split_res {
+                    (Some((slot_hot, sp_state)), _) if ordered_split() => {
+                        ordered_moe(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_hot, cache.slot_dev(lid), il, c.n_experts, &ys,
+                                    None, || cache.finish_layer_split(sp_state, lid + 1, pf_next))
+                    }
                     (Some((slot_hot, sp_state)), _) => {
                         let y_hot = prof("moe.experts", || super::kern::moe_mx_q_slot(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_hot, il, c.n_experts, Some(&ys)));
                         let slot_cold = prof("moe.excache", || cache.finish_layer_split(sp_state, lid + 1, pf_next));

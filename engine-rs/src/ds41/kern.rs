@@ -15,6 +15,8 @@ extern "C" {
                         t: i32, hc: i32, d: i32, eps: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_win_commit(ring: *mut std::ffi::c_void, kv: *const std::ffi::c_void, pos: *const i64, t: i32, w: i32, d: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_fp4_quant(x: *const std::ffi::c_void, y: *mut std::ffi::c_void, n: i64, block: i32, e4m3: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_fp4_pack(x: *const std::ffi::c_void, y: *mut std::ffi::c_void, rows: i64, d: i32, block: i32, e4m3: i32, row_bytes: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_fp4_unpack(x: *const std::ffi::c_void, y: *mut std::ffi::c_void, rows: i64, d: i32, block: i32, e4m3: i32, row_bytes: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_swiglu_quant(gu: *const f32, out: *mut std::ffi::c_void, t: i32, i: i32, lim: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_swiglu_quant_fp8(gu: *const f32, q: *mut std::ffi::c_void, s_out: *mut std::ffi::c_void, t: i32, i: i32, lim: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_embed_slice_f32(emb: *const std::ffi::c_void, ids: *const i64, out: *mut f32, t: i32, d: i32, v0: i64, vlen: i64, st: *mut std::ffi::c_void) -> i32;
@@ -85,13 +87,13 @@ extern "C" {
     fn ds41_hc_post(x: *const std::ffi::c_void, res: *const std::ffi::c_void, post: *const f32, comb: *const f32, y: *mut std::ffi::c_void, t: i32, d: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_hc_post_pre(x: *const std::ffi::c_void, res: *const std::ffi::c_void, post: *const f32, comb: *const f32, pre: *const f32, y: *mut std::ffi::c_void, pre_out: *mut std::ffi::c_void, t: i32, d: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_hc_post_pre_sum(x0: *const std::ffi::c_void, x1: *const std::ffi::c_void, x2: *const std::ffi::c_void, res: *const std::ffi::c_void, post: *const f32, comb: *const f32, pre: *const f32, y: *mut std::ffi::c_void, pre_out: *mut std::ffi::c_void, t: i32, d: i32, st: *mut std::ffi::c_void) -> i32;
-    fn ds41_index_score_cand(q: *const std::ffi::c_void, k: *const std::ffi::c_void, w: *const std::ffi::c_void, pos: *const i64, ratio: i32, cand: *const bool, out: *mut std::ffi::c_void, t: i32, tc: i32, st: *mut std::ffi::c_void) -> i32;
-    fn ds41_index_score(q: *const std::ffi::c_void, k: *const std::ffi::c_void, w: *const std::ffi::c_void, pos: *const i64, ratio: i32, out: *mut std::ffi::c_void,
+    fn ds41_index_score_cand(q: *const std::ffi::c_void, k: *const std::ffi::c_void, k_packed: i32, w: *const std::ffi::c_void, pos: *const i64, ratio: i32, cand: *const bool, out: *mut std::ffi::c_void, t: i32, tc: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_index_score(q: *const std::ffi::c_void, k: *const std::ffi::c_void, k_packed: i32, w: *const std::ffi::c_void, pos: *const i64, ratio: i32, out: *mut std::ffi::c_void,
                         t: i32, tc: i32, st: *mut std::ffi::c_void) -> i32;
-    fn ds41_sparse_attn(q: *const std::ffi::c_void, a: *const std::ffi::c_void, na: i32, b: *const std::ffi::c_void, nb: i32, c: *const std::ffi::c_void,
+    fn ds41_sparse_attn(q: *const std::ffi::c_void, a: *const std::ffi::c_void, na: i32, b: *const std::ffi::c_void, nb: i32, c: *const std::ffi::c_void, c_packed: i32,
                         w: i32, start: i64, lo: i64, pos: *const i64, idx: *const i64, sink: *const f32, out: *mut std::ffi::c_void,
                         t: i32, h: i32, k: i32, scale: f32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
-    fn ds41_sparse_attn_raq(q: *const std::ffi::c_void, a: *const std::ffi::c_void, na: i32, b: *const std::ffi::c_void, nb: i32, c: *const std::ffi::c_void,
+    fn ds41_sparse_attn_raq(q: *const std::ffi::c_void, a: *const std::ffi::c_void, na: i32, b: *const std::ffi::c_void, nb: i32, c: *const std::ffi::c_void, c_packed: i32,
                             w: i32, start: i64, lo: i64, pos: *const i64, idx: *const i64, sink: *const f32, freqs: *const f32, out: *mut std::ffi::c_void,
                             t: i32, h: i32, k: i32, scale: f32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
     fn ds41_sparse_attn_ws_bytes(t: i32, h: i32) -> usize;
@@ -99,7 +101,7 @@ extern "C" {
     fn ds41_sparse_attn_multi(q: *const std::ffi::c_void, seqs: *const AttnSeq, nseq: i32, w: i32, pos: *const i64, sink: *const f32, out: *mut std::ffi::c_void,
                               h: i32, scale: f32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
     fn ds41_sparse_attn_raq_q8(q: *const std::ffi::c_void, a: *const std::ffi::c_void, na: i32, b: *const std::ffi::c_void, nb: i32,
-                               c: *const std::ffi::c_void, w: i32, start: i64, lo: i64, pos: *const i64, idx: *const i64, sink: *const f32, freqs: *const f32,
+                               c: *const std::ffi::c_void, c_packed: i32, w: i32, start: i64, lo: i64, pos: *const i64, idx: *const i64, sink: *const f32, freqs: *const f32,
                                oq: *mut std::ffi::c_void, os: *mut std::ffi::c_void, t: i32, h: i32, k: i32, scale: f32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
     fn ds41_sparse_attn_multi_raq(q: *const std::ffi::c_void, seqs: *const AttnSeq, nseq: i32, w: i32, pos: *const i64, sink: *const f32, freqs: *const f32, out: *mut std::ffi::c_void,
                                   h: i32, scale: f32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
@@ -115,6 +117,8 @@ extern "C" {
     fn ds41_rope(x: *const std::ffi::c_void, pos: *const i64, freqs: *const f32, y: *mut std::ffi::c_void, rows: i32, h: i32, d: i32, rd: i32, inverse: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_rope_act_quant(x: *const std::ffi::c_void, pos: *const i64, freqs: *const f32, y: *mut std::ffi::c_void, rows: i32, h: i32, d: i32, rd: i32, inverse: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_rope_act_quant_q8(x: *const std::ffi::c_void, pos: *const i64, freqs: *const f32, oq: *mut std::ffi::c_void, os: *mut std::ffi::c_void, rows: i32, h: i32, d: i32, rd: i32, inverse: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_bias_silu_bf16(x: *const f32, b: *const f32, out: *mut std::ffi::c_void, rows: i32, cols: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_axpy_bias(base: *const f32, delta: *const f32, b: *const f32, out: *mut f32, alpha: f32, rows: i32, cols: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_moe_ws_bytes(r: i32, i: i32, topk: i32, e: i32) -> usize;
     #[allow(clippy::too_many_arguments)]
     fn ds41_moe(xq: *const std::ffi::c_void, r: i32, idx: *const i64, rw: *const f32, w1: *const std::ffi::c_void, s1: *const std::ffi::c_void,
@@ -702,11 +706,35 @@ pub fn win_commit(ring: &Tensor, kv: &Tensor, pos: &Tensor) {
     assert!(ring.is_contiguous() && ring.kind() == Kind::BFloat16 && kv.size()[1] == d);
     assert_eq!(unsafe { ds41_win_commit(ring.data_ptr(), kv.data_ptr(), pos.data_ptr() as *const i64, t as i32, w as i32, d as i32, rs_current_stream()) }, 0, "ds41_win_commit");
 }
+/// Physically packed FP4 KV row sizes: ckv = 512/2 nibbles + 512/16 E4M3 scales = 288 B (16B aligned);
+/// ikv = 128/2 nibbles + 128/32 UE8M0 scales + 12 B pad = 80 B (16B aligned for cp.async).
+pub const CKV_PACKED_BYTES: i64 = 288;
+pub const IKV_PACKED_BYTES: i64 = 80;
+
 /// FP4 E2M1 fake quantization of BF16 x per `block` (ops::fp4_quant) in one kernel.
 pub fn fp4_quant(x: &Tensor, block: i64, e4m3_scale: bool) -> Tensor {
     let x = x.to_kind(Kind::BFloat16).contiguous();
     let y = Tensor::empty_like(&x);
     assert_eq!(unsafe { ds41_fp4_quant(x.data_ptr(), y.data_ptr(), x.numel() as i64, block as i32, e4m3_scale as i32, rs_current_stream()) }, 0, "ds41_fp4_quant");
+    y
+}
+/// Physically pack BF16 rows `[rows, d]` into FP4 E2M1 + scale Uint8 `[rows, row_bytes]` (exact inverse of `fp4_unpack`).
+pub fn fp4_pack(x: &Tensor, block: i64, e4m3_scale: bool, row_bytes: i64) -> Tensor {
+    let x = x.to_kind(Kind::BFloat16).contiguous();
+    let sz = x.size();
+    assert_eq!(sz.len(), 2, "fp4_pack: expected 2D tensor");
+    let (rows, d) = (sz[0], sz[1]);
+    let y = Tensor::empty([rows, row_bytes], (Kind::Uint8, x.device()));
+    assert_eq!(unsafe { ds41_fp4_pack(x.data_ptr(), y.data_ptr(), rows, d as i32, block as i32, e4m3_scale as i32, row_bytes as i32, rs_current_stream()) }, 0, "ds41_fp4_pack");
+    y
+}
+/// Unpack packed FP4 KV rows `[rows, row_bytes]` Uint8 back to `[rows, d]` BF16 (bitwise identical to `fp4_quant`).
+pub fn fp4_unpack(x: &Tensor, d: i64, block: i64, e4m3_scale: bool) -> Tensor {
+    let x = x.contiguous();
+    assert_eq!(x.kind(), Kind::Uint8, "fp4_unpack: expected Uint8");
+    let (rows, row_bytes) = (x.size()[0], x.size()[1]);
+    let y = Tensor::empty([rows, d], (Kind::BFloat16, x.device()));
+    assert_eq!(unsafe { ds41_fp4_unpack(x.data_ptr(), y.data_ptr(), rows, d as i32, block as i32, e4m3_scale as i32, row_bytes as i32, rs_current_stream()) }, 0, "ds41_fp4_unpack");
     y
 }
 pub fn swiglu_quant(gu: &Tensor, lim: f64) -> Tensor {
@@ -913,7 +941,15 @@ pub fn sparse_attn_into_raq(q: &Tensor, pools: [Option<&Tensor>; 3], window: Opt
     let k = w + idx.size()[1];
     if h > 32 || d != 512 || k == 0 { return None; }
     let q = q.to_kind(Kind::BFloat16).contiguous();
-    let p: Vec<Option<Tensor>> = pools.iter().map(|p| p.map(|x| x.to_kind(Kind::BFloat16).contiguous())).collect();
+    let c_packed = pools[2].is_some_and(|x| x.kind() == Kind::Uint8);
+    let p: Vec<Option<Tensor>> = pools.iter().enumerate().map(|(i, p)| p.map(|x| {
+        if i == 2 && x.kind() == Kind::Uint8 {
+            assert_eq!(x.size()[1], CKV_PACKED_BYTES, "sparse_attn: packed ckv width");
+            x.contiguous()
+        } else {
+            x.to_kind(Kind::BFloat16).contiguous()
+        }
+    })).collect();
     let rows = |i: usize| p[i].as_ref().map_or(0, |x| x.size()[0] as i32);
     let ptr = |i: usize| p[i].as_ref().map_or(std::ptr::null(), |x| x.data_ptr() as *const std::ffi::c_void);
     let idx = idx.to_kind(Kind::Int64).contiguous();
@@ -927,12 +963,12 @@ pub fn sparse_attn_into_raq(q: &Tensor, pools: [Option<&Tensor>; 3], window: Opt
     let wsb = unsafe { ds41_sparse_attn_ws_bytes(t as i32, h as i32) } as i64;
     let ws = (wsb > 0).then(|| Tensor::empty([wsb], (Kind::Uint8, q.device())));
     let rc = if let Some(fr) = freqs.as_ref() {
-        unsafe { ds41_sparse_attn_raq(q.data_ptr(), ptr(0), rows(0), ptr(1), rows(1), ptr(2), w as i32, window.map_or(0, |x| x.1), lo,
+        unsafe { ds41_sparse_attn_raq(q.data_ptr(), ptr(0), rows(0), ptr(1), rows(1), ptr(2), i32::from(c_packed), w as i32, window.map_or(0, |x| x.1), lo,
             pos.as_ref().map_or(std::ptr::null(), |x| x.data_ptr() as *const i64), idx.data_ptr() as *const i64, sink.data_ptr() as *const f32,
             fr.data_ptr() as *const f32, out.data_ptr(), t as i32, h as i32, k as i32, scale as f32,
             ws.as_ref().map_or(std::ptr::null_mut(), |w| w.data_ptr()), rs_current_stream()) }
     } else {
-        unsafe { ds41_sparse_attn(q.data_ptr(), ptr(0), rows(0), ptr(1), rows(1), ptr(2), w as i32, window.map_or(0, |x| x.1), lo,
+        unsafe { ds41_sparse_attn(q.data_ptr(), ptr(0), rows(0), ptr(1), rows(1), ptr(2), i32::from(c_packed), w as i32, window.map_or(0, |x| x.1), lo,
             pos.as_ref().map_or(std::ptr::null(), |x| x.data_ptr() as *const i64), idx.data_ptr() as *const i64, sink.data_ptr() as *const f32, out.data_ptr(),
             t as i32, h as i32, k as i32, scale as f32, ws.as_ref().map_or(std::ptr::null_mut(), |w| w.data_ptr()), rs_current_stream()) }
     };
@@ -950,7 +986,15 @@ pub fn sparse_attn_into_raq_q8(q: &Tensor, pools: [Option<&Tensor>; 3], window: 
         return false;
     }
     let q = q.to_kind(Kind::BFloat16).contiguous();
-    let p: Vec<Option<Tensor>> = pools.iter().map(|p| p.map(|x| x.to_kind(Kind::BFloat16).contiguous())).collect();
+    let c_packed = pools[2].is_some_and(|x| x.kind() == Kind::Uint8);
+    let p: Vec<Option<Tensor>> = pools.iter().enumerate().map(|(i, p)| p.map(|x| {
+        if i == 2 && x.kind() == Kind::Uint8 {
+            assert_eq!(x.size()[1], CKV_PACKED_BYTES, "sparse_attn_q8: packed ckv width");
+            x.contiguous()
+        } else {
+            x.to_kind(Kind::BFloat16).contiguous()
+        }
+    })).collect();
     let rows = |i: usize| p[i].as_ref().map_or(0, |x| x.size()[0] as i32);
     let ptr = |i: usize| p[i].as_ref().map_or(std::ptr::null(), |x| x.data_ptr() as *const std::ffi::c_void);
     let idx = idx.to_kind(Kind::Int64).contiguous();
@@ -961,7 +1005,7 @@ pub fn sparse_attn_into_raq_q8(q: &Tensor, pools: [Option<&Tensor>; 3], window: 
     let ws = (wsb > 0).then(|| Tensor::empty([wsb], (Kind::Uint8, q.device())));
     let wp = ws.as_ref().map_or(std::ptr::null_mut(), |x| x.data_ptr());
     let rc = unsafe {
-        ds41_sparse_attn_raq_q8(q.data_ptr(), ptr(0), rows(0), ptr(1), rows(1), ptr(2), w as i32, window.map_or(0, |x| x.1), lo,
+        ds41_sparse_attn_raq_q8(q.data_ptr(), ptr(0), rows(0), ptr(1), rows(1), ptr(2), i32::from(c_packed), w as i32, window.map_or(0, |x| x.1), lo,
             pos.data_ptr() as *const i64, idx.data_ptr() as *const i64, sink.data_ptr() as *const f32, freqs.data_ptr() as *const f32,
             oq.data_ptr(), os.data_ptr(), t as i32, h as i32, k as i32, scale as f32, wp, rs_current_stream())
     };
@@ -969,7 +1013,7 @@ pub fn sparse_attn_into_raq_q8(q: &Tensor, pools: [Option<&Tensor>; 3], window: 
 }
 /// One sequence of sparse_attn_multi (shim Ds41AttnSeq).
 #[repr(C)]
-pub struct AttnSeq { a: *const std::ffi::c_void, b: *const std::ffi::c_void, c: *const std::ffi::c_void, idx: *const i64, start: i64, lo: i64, na: i32, n: i32, k: i32, pad: i32, anc: *const u8 }
+pub struct AttnSeq { a: *const std::ffi::c_void, b: *const std::ffi::c_void, c: *const std::ffi::c_void, idx: *const i64, start: i64, lo: i64, na: i32, n: i32, k: i32, c_packed: i32, anc: *const u8 }
 
 /// The sparse attention of several sequences' rows in one launch (decode / verify batches; same bits as one call per
 /// sequence): q [T, H, 512] and out [T, H, 512] BF16 of all rows, pos [T]; per sequence, in row order, (ring, chunk keys
@@ -983,8 +1027,9 @@ pub fn sparse_attn_multi(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&Tensor>,
 pub fn sparse_attn_multi_raq(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&Tensor>, &Tensor, i64, i64)], w: i64, pos: &Tensor, sink: &Tensor, scale: f64, out: &Tensor, freqs: Option<&Tensor>) -> bool {
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
     let bf = |x: &Tensor| x.kind() == Kind::BFloat16 && x.is_contiguous();
+    let c_ok = |x: &Tensor| x.is_contiguous() && (x.kind() == Kind::BFloat16 || (x.kind() == Kind::Uint8 && x.size()[1] == CKV_PACKED_BYTES));
     if d != 512 || h > 32 || t > 16 || !bf(q) || !bf(out) || out.size() != q.size() || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
-    if seqs.iter().any(|(a, b, c, i, _, _)| !bf(a) || !bf(b) || c.is_some_and(|c| !bf(c)) || i.kind() != Kind::Int64 || !i.is_contiguous()) { return false; }
+    if seqs.iter().any(|(a, b, c, i, _, _)| !bf(a) || !bf(b) || c.is_some_and(|c| !c_ok(c)) || i.kind() != Kind::Int64 || !i.is_contiguous()) { return false; }
     if seqs.iter().map(|s| s.1.size()[0]).sum::<i64>() != t { return false; }
     let desc = attn_descs(seqs, w);
     let sink = sink.to_kind(Kind::Float).contiguous();
@@ -1006,7 +1051,8 @@ pub fn sparse_attn_multi_raq(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&Tens
 fn attn_descs(seqs: &[(&Tensor, &Tensor, Option<&Tensor>, &Tensor, i64, i64)], w: i64) -> Vec<AttnSeq> {
     seqs.iter().map(|(a, b, c, i, start, lo)| AttnSeq {
         a: a.data_ptr(), b: b.data_ptr(), c: c.map_or(std::ptr::null(), |c| c.data_ptr() as *const std::ffi::c_void), idx: i.data_ptr() as *const i64,
-        start: *start, lo: *lo, na: a.size()[0] as i32, n: b.size()[0] as i32, k: (w + i.size()[1]) as i32, pad: 0, anc: std::ptr::null() }).collect()
+        start: *start, lo: *lo, na: a.size()[0] as i32, n: b.size()[0] as i32, k: (w + i.size()[1]) as i32,
+        c_packed: i32::from(c.is_some_and(|x| x.kind() == Kind::Uint8)), anc: std::ptr::null() }).collect()
 }
 /// Tree-aware `sparse_attn_multi`: single-launch window+compressed sparse attention for 1..=16 rows using per-row
 /// ancestor tables `[n][16]` (no host widx/arange/cat/where).
@@ -1018,8 +1064,9 @@ pub fn sparse_attn_multi_tree(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&Ten
 pub fn sparse_attn_multi_tree_raq(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&Tensor>, &Tensor, i64, i64, Option<&[[u8; 16]]>)], w: i64, pos: &Tensor, sink: &Tensor, scale: f64, out: &Tensor, freqs: Option<&Tensor>) -> bool {
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
     let bf = |x: &Tensor| x.kind() == Kind::BFloat16 && x.is_contiguous();
+    let c_ok = |x: &Tensor| x.is_contiguous() && (x.kind() == Kind::BFloat16 || (x.kind() == Kind::Uint8 && x.size()[1] == CKV_PACKED_BYTES));
     if d != 512 || h > 32 || t > 16 || !bf(q) || !bf(out) || out.size() != q.size() || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
-    if seqs.iter().any(|(a, b, c, i, _, _, _)| !bf(a) || !bf(b) || c.is_some_and(|c| !bf(c)) || i.kind() != Kind::Int64 || !i.is_contiguous()) { return false; }
+    if seqs.iter().any(|(a, b, c, i, _, _, _)| !bf(a) || !bf(b) || c.is_some_and(|c| !c_ok(c)) || i.kind() != Kind::Int64 || !i.is_contiguous()) { return false; }
     if seqs.iter().map(|s| s.1.size()[0]).sum::<i64>() != t { return false; }
     let desc = attn_descs_tree(seqs, w);
     let sink = sink.to_kind(Kind::Float).contiguous();
@@ -1042,7 +1089,8 @@ pub fn sparse_attn_multi_tree_raq(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<
 fn attn_descs_tree(seqs: &[(&Tensor, &Tensor, Option<&Tensor>, &Tensor, i64, i64, Option<&[[u8; 16]]>)], w: i64) -> Vec<AttnSeq> {
     seqs.iter().map(|(a, b, c, i, start, lo, anc)| AttnSeq {
         a: a.data_ptr(), b: b.data_ptr(), c: c.map_or(std::ptr::null(), |c| c.data_ptr() as *const std::ffi::c_void), idx: i.data_ptr() as *const i64,
-        start: *start, lo: *lo, na: a.size()[0] as i32, n: b.size()[0] as i32, k: (w + i.size()[1]) as i32, pad: 0,
+        start: *start, lo: *lo, na: a.size()[0] as i32, n: b.size()[0] as i32, k: (w + i.size()[1]) as i32,
+        c_packed: i32::from(c.is_some_and(|x| x.kind() == Kind::Uint8)),
         anc: anc.map_or(std::ptr::null(), |t| t.as_ptr().cast()) }).collect()
 }
 extern "C" {
@@ -1156,8 +1204,9 @@ pub fn sparse_attn_multi_dev_raq(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&
 pub fn sparse_attn_multi_raq_q8(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&Tensor>, &Tensor, i64, i64)], w: i64, pos: &Tensor, sink: &Tensor, scale: f64, oq: &Tensor, os: &Tensor, freqs: &Tensor) -> bool {
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
     let bf = |x: &Tensor| x.kind() == Kind::BFloat16 && x.is_contiguous();
+    let c_ok = |x: &Tensor| x.is_contiguous() && (x.kind() == Kind::BFloat16 || (x.kind() == Kind::Uint8 && x.size()[1] == CKV_PACKED_BYTES));
     if d != 512 || h > 32 || t > 16 || !bf(q) || !oq.is_contiguous() || !os.is_contiguous() || oq.kind() != Kind::Uint8 || os.kind() != Kind::Uint8 || oq.size() != [t, h * d] || os.size() != [t, h * d / 32] || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
-    if seqs.iter().any(|(a, b, c, i, _, _)| !bf(a) || !bf(b) || c.is_some_and(|c| !bf(c)) || i.kind() != Kind::Int64 || !i.is_contiguous()) { return false; }
+    if seqs.iter().any(|(a, b, c, i, _, _)| !bf(a) || !bf(b) || c.is_some_and(|c| !c_ok(c)) || i.kind() != Kind::Int64 || !i.is_contiguous()) { return false; }
     if seqs.iter().map(|s| s.1.size()[0]).sum::<i64>() != t { return false; }
     let desc = attn_descs(seqs, w);
     let sink = sink.to_kind(Kind::Float).contiguous();
@@ -1341,16 +1390,17 @@ pub fn topk_idx(score: &Tensor, pos: &Tensor, ratio: i64, k: i64, offset: i64) -
     out
 }
 
-/// Indexer scores [T, Tc] BF16 (q [T, 32, 128], k [Tc, 128], w [T, 32] BF16; -inf past (pos + 1) / ratio).
+/// Indexer scores [T, Tc] BF16 (q [T, 32, 128] BF16, k [Tc, 128] BF16 or [Tc, 72] packed FP4 Uint8, w [T, 32] BF16).
 pub fn index_score(q: &Tensor, k: &Tensor, w: &Tensor, pos: &Tensor, ratio: i64) -> Tensor {
     let (t, tc) = (q.size()[0], k.size()[0]);
-    assert_eq!((q.size()[1], q.size()[2], k.size()[1]), (32, 128, 128), "index_score: shapes");
+    let k_packed = k.kind() == Kind::Uint8;
+    assert_eq!((q.size()[1], q.size()[2], k.size()[1]), (32, 128, if k_packed { IKV_PACKED_BYTES } else { 128 }), "index_score: shapes");
     let q = q.to_kind(Kind::BFloat16).contiguous();
-    let k = k.to_kind(Kind::BFloat16).contiguous();
+    let k = if k_packed { k.contiguous() } else { k.to_kind(Kind::BFloat16).contiguous() };
     let w = w.to_kind(Kind::BFloat16).contiguous();
     let pos = pos.to_kind(Kind::Int64).contiguous();
     let out = Tensor::empty([t, tc], (Kind::BFloat16, q.device()));
-    assert_eq!(unsafe { ds41_index_score(q.data_ptr(), k.data_ptr(), w.data_ptr(), pos.data_ptr() as *const i64, ratio as i32, out.data_ptr(), t as i32, tc as i32, rs_current_stream()) }, 0, "ds41_index_score");
+    assert_eq!(unsafe { ds41_index_score(q.data_ptr(), k.data_ptr(), i32::from(k_packed), w.data_ptr(), pos.data_ptr() as *const i64, ratio as i32, out.data_ptr(), t as i32, tc as i32, rs_current_stream()) }, 0, "ds41_index_score");
     out
 }
 
@@ -1387,15 +1437,16 @@ pub fn ks_final(sel: &Tensor, idx: &Tensor, offset: i64) -> Tensor {
 /// with no candidate are not scored). None: the kernel takes no candidates for these rows (the caller masks).
 pub fn index_score_cand(q: &Tensor, k: &Tensor, w: &Tensor, pos: &Tensor, ratio: i64, cand: &Tensor) -> Option<Tensor> {
     let (t, tc) = (q.size()[0], k.size()[0]);
-    assert_eq!((q.size()[1], q.size()[2], k.size()[1]), (32, 128, 128), "index_score: shapes");
+    let k_packed = k.kind() == Kind::Uint8;
+    assert_eq!((q.size()[1], q.size()[2], k.size()[1]), (32, 128, if k_packed { IKV_PACKED_BYTES } else { 128 }), "index_score: shapes");
     let q = q.to_kind(Kind::BFloat16).contiguous();
-    let k = k.to_kind(Kind::BFloat16).contiguous();
+    let k = if k_packed { k.contiguous() } else { k.to_kind(Kind::BFloat16).contiguous() };
     let w = w.to_kind(Kind::BFloat16).contiguous();
     let pos = pos.to_kind(Kind::Int64).contiguous();
     let cand = cand.to_kind(Kind::Bool).contiguous();
     assert_eq!(cand.size(), [t, tc], "index_score_cand: cand");
     let out = Tensor::empty([t, tc], (Kind::BFloat16, q.device()));
-    match unsafe { ds41_index_score_cand(q.data_ptr(), k.data_ptr(), w.data_ptr(), pos.data_ptr() as *const i64, ratio as i32, cand.data_ptr() as *const bool, out.data_ptr(), t as i32, tc as i32, rs_current_stream()) } {
+    match unsafe { ds41_index_score_cand(q.data_ptr(), k.data_ptr(), i32::from(k_packed), w.data_ptr(), pos.data_ptr() as *const i64, ratio as i32, cand.data_ptr() as *const bool, out.data_ptr(), t as i32, tc as i32, rs_current_stream()) } {
         0 => Some(out), 2 => None, rc => panic!("ds41_index_score_cand {rc}"),
     }
 }
@@ -1516,6 +1567,19 @@ pub fn rope_act_quant_q8(x: &Tensor, pos: &Tensor, freqs: &Tensor, rd: i64, inve
     assert_eq!(unsafe { ds41_rope_act_quant_q8(x.data_ptr(), pos.data_ptr() as *const i64, freqs.data_ptr() as *const f32, oq.data_ptr(), os.data_ptr(), n as i32, h as i32, d as i32, rd as i32, inverse as i32, rs_current_stream()) }, 0, "ds41_rope_act_quant_q8");
     (oq, os)
 }
+pub fn bias_silu_bf16(x: &Tensor, b: &Tensor) -> Tensor {
+    let (rows, cols) = (x.size()[0], x.size()[1]);
+    let out = Tensor::empty([rows, cols], (Kind::BFloat16, x.device()));
+    assert_eq!(unsafe { ds41_bias_silu_bf16(x.data_ptr() as *const f32, b.data_ptr() as *const f32, out.data_ptr(), rows as i32, cols as i32, rs_current_stream()) }, 0, "ds41_bias_silu_bf16");
+    out
+}
+pub fn axpy_bias(base: &Tensor, delta: &Tensor, b: &Tensor, alpha: f32) -> Tensor {
+    let (rows, cols) = (base.size()[0], base.size()[1]);
+    let out = Tensor::empty([rows, cols], (Kind::Float, base.device()));
+    assert_eq!(unsafe { ds41_axpy_bias(base.data_ptr() as *const f32, delta.data_ptr() as *const f32, b.data_ptr() as *const f32, out.data_ptr() as *mut f32, alpha, rows as i32, cols as i32, rs_current_stream()) }, 0, "ds41_axpy_bias");
+    out
+}
+
 pub fn rope_inplace(x: &Tensor, pos: &Tensor, freqs: &Tensor, rd: i64, inverse: bool) {
     let sz = x.size();
     let (n, d) = (sz[0], *sz.last().unwrap());
@@ -2023,22 +2087,29 @@ pub fn moe_mx_q_rows_slot(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, p
     let rw = rw.to_kind(Kind::Float).contiguous();
     let y = Tensor::empty([if want_y { r } else { 0 }, 5120], (Kind::Float, xq.device()));
     let ws = Tensor::empty([unsafe { ds41_moe_mx_ws_bytes(r as i32, i as i32, topk as i32, e as i32) } as i64], (Kind::Uint8, xq.device()));
+    slot_rows_pass(&xq, &xs, &idx, &rw, pool, slot_of_e, i, e, &ws, false);
+    Some(MoeRows { ws, y, r, i, topk, e })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slot_rows_pass(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, pool: CachePoolPtrs, slot_of_e: &Tensor, i: i64, e: i64, ws: &Tensor, append: bool) {
+    let (r, topk) = (xq.size()[0], idx.size()[1]);
+    let mode = if append { 2 } else { 1 };
     let rc = unsafe {
         match pool {
             CachePoolPtrs::Raw(p) => ds41_moe_mx_slot(
                 xq.data_ptr(), xs.data_ptr(), r as i32, idx.data_ptr() as *const i64, rw.data_ptr() as *const f32,
                 p[0], p[1], p[2], p[3], p[4], p[5], slot_of_e.data_ptr() as *const i32, i as i32,
-                std::ptr::null(), y.data_ptr() as *mut f32, ws.data_ptr(), topk as i32, e as i32, 1, rs_current_stream(),
+                std::ptr::null(), std::ptr::null_mut(), ws.data_ptr(), topk as i32, e as i32, mode, rs_current_stream(),
             ),
             CachePoolPtrs::S2 { w1, d1, c1, r1, w3, d3, c3, r3, w2, d2, c2, r2 } => ds41_moe_mx_slot_s2(
                 xq.data_ptr(), xs.data_ptr(), r as i32, idx.data_ptr() as *const i64, rw.data_ptr() as *const f32,
                 w1, d1, c1, r1, w3, d3, c3, r3, w2, d2, c2, r2, slot_of_e.data_ptr() as *const i32, i as i32,
-                std::ptr::null(), y.data_ptr() as *mut f32, ws.data_ptr(), topk as i32, e as i32, 1, rs_current_stream(),
+                std::ptr::null(), std::ptr::null_mut(), ws.data_ptr(), topk as i32, e as i32, mode, rs_current_stream(),
             ),
         }
     };
     assert_eq!(rc, 0, "ds41_moe_mx_slot (rows)");
-    Some(MoeRows { ws, y, r, i, topk, e })
 }
 
 /// `moe_mx_slot` variant for captured CUDA graph `s3b`: takes pre-quantized `(xq, xs)`, pre-routed `(idx, rw)`,
@@ -2106,6 +2177,33 @@ pub fn moe_mx_q_rows(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, w: [&T
     Some(MoeRows { ws, y, r, i, topk, e })
 }
 impl MoeRows {
+    // The slot tables must partition the same idx tensor. Reuse the original
+    // workspace and complete pairmap on the initial producer stream.
+    pub(super) fn append_cold(&mut self, xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, pool: CachePoolPtrs, cold: &Tensor) {
+        assert_eq!(idx.size(), [self.r, self.topk]);
+        assert_eq!(xq.size()[0], self.r);
+        let (q, s) = (xq.contiguous(), xs.contiguous());
+        let idx = idx.to_kind(Kind::Int64).contiguous();
+        let rw = rw.to_kind(Kind::Float).contiguous();
+        slot_rows_pass(&q, &s, &idx, &rw, pool, cold, self.i, self.e, &self.ws, true);
+    }
+
+    pub(super) fn combine_all(self, shared: &Tensor, b16: bool) -> Tensor {
+        let shared = shared.to_kind(Kind::Float).contiguous();
+        assert_eq!(shared.size(), [self.r, 5120]);
+        let y = Tensor::empty([self.r, 5120], (if b16 { Kind::BFloat16 } else { Kind::Float }, shared.device()));
+        let (r, i, k, e) = (self.r as i32, self.i as i32, self.topk as i32, self.e as i32);
+        let rc = unsafe {
+            if b16 {
+                ds41_moe_mx_combine_b16(self.ws.data_ptr(), r, i, k, e, shared.data_ptr().cast(), y.data_ptr(), rs_current_stream())
+            } else {
+                ds41_moe_mx_combine(self.ws.data_ptr(), r, i, k, e, shared.data_ptr().cast(), y.data_ptr().cast(), rs_current_stream())
+            }
+        };
+        assert_eq!(rc, 0, "combine split slots");
+        y
+    }
+
     /// (out [P, 5120] of the down passes, FP32 or BF16 (the last field: DS41_MOE_PAIR_BF16), pairmap [P], topk) inside the workspace
     pub fn ptrs(&self) -> (*const std::ffi::c_void, *const i32, i64, bool) {
         let (mut o, mut p) = (std::ptr::null_mut(), std::ptr::null_mut());
@@ -3634,5 +3732,78 @@ pub fn test(ckpt: &std::path::Path) {
         let experts = r.min(384) as f64 * 6.0;
         let bytes = experts.min(384.0) * 3.0 * (il * 5120 / 2) as f64;
         eprintln!("[ds41-kernel-test] moe R={r}: {us:.1} us (distinct-expert weight bytes {:.0} MB, {:.0} GB/s)", bytes / 1e6, bytes / us / 1e3);
+    }
+}
+
+#[cfg(test)]
+mod packed_kv_tests {
+    use super::*;
+    use tch::Device;
+
+    #[test]
+    fn packed_kv_bitwise_exact() {
+        if !tch::Cuda::is_available() { return; }
+        let _g = tch::no_grad_guard();
+        let dev = Device::Cuda(0);
+        tch::manual_seed(42);
+        // 1. fp4_unpack(fp4_pack(x)) == fp4_quant(x) bitwise (including exact -0.0 and zero rows!)
+        for (rows, d, blk, e4, rb) in [(17i64, 512i64, 16i64, true, CKV_PACKED_BYTES), (33, 128, 32, false, IKV_PACKED_BYTES)] {
+            let mut x = (Tensor::randn([rows, d], (Kind::Float, dev)) * 3.0).to_kind(Kind::BFloat16);
+            let _ = x.get(0).zero_(); // all-zero row
+            let qref = fp4_quant(&x, blk, e4);
+            let packed = fp4_pack(&x, blk, e4, rb);
+            let unp = fp4_unpack(&packed, d, blk, e4);
+            assert!(qref.equal(&unp), "fp4 pack/unpack mismatch for d={d} blk={blk} e4={e4}");
+            // Also check all-zero packed bytes (freshly zero-initialized KV pool) unpack to exact 0.0
+            let zpacked = Tensor::zeros([4, rb], (Kind::Uint8, dev));
+            let zunp = fp4_unpack(&zpacked, d, blk, e4);
+            assert!(zunp.equal(&Tensor::zeros([4, d], (Kind::BFloat16, dev))), "zero packed row mismatch");
+        }
+        // 2. index_score (per-row kt=1, kt=4, tiled, and cand) packed ikv vs BF16 ikv: bitwise equal!
+        let tc = 256i64;
+        let k_raw = (Tensor::randn([tc, 128], (Kind::Float, dev)) * 2.0).to_kind(Kind::BFloat16);
+        let k_bf16 = fp4_quant(&k_raw, 32, false);
+        let k_pack = fp4_pack(&k_raw, 32, false, IKV_PACKED_BYTES);
+        for t in [1i64, 4, 16] {
+            let q = fp4_quant(&(Tensor::randn([t, 32, 128], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16), 32, false);
+            let w = Tensor::rand([t, 32], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+            let pos = Tensor::full([t], tc * 2 - 1, (Kind::Int64, dev));
+            let s_ref = index_score(&q, &k_bf16, &w, &pos, 2);
+            let s_pak = index_score(&q, &k_pack, &w, &pos, 2);
+            assert!(s_ref.equal(&s_pak), "index_score packed != bf16 for T={t}");
+            if t <= 4 {
+                let cand = Tensor::rand([t, tc], (Kind::Float, dev)).gt(0.5);
+                let c_ref = index_score_cand(&q, &k_bf16, &w, &pos, 2, &cand);
+                let c_pak = index_score_cand(&q, &k_pack, &w, &pos, 2, &cand);
+                assert_eq!(c_ref.is_some(), c_pak.is_some());
+                if let (Some(a), Some(b)) = (c_ref, c_pak) {
+                    assert!(a.equal(&b), "index_score_cand packed != bf16 for T={t}");
+                }
+            }
+        }
+        // 3. sparse_attn (decode MODE 3, prefill online/MODE 0, multi) packed ckv vs BF16 ckv: bitwise equal!
+        let (w_win, clen, k_idx, h) = (64i64, 160i64, 128i64, 16i64);
+        let ring = Tensor::randn([w_win, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let ckv_raw = Tensor::randn([clen, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let ckv_bf16 = fp4_quant(&ckv_raw, 16, true);
+        let ckv_pack = fp4_pack(&ckv_raw, 16, true, CKV_PACKED_BYTES);
+        let sink = Tensor::randn([h], (Kind::Float, dev));
+        let scale = (512.0f64).powf(-0.5);
+        for t in [1i64, 4, 32] {
+            let q = Tensor::randn([t, h, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+            let kv = Tensor::randn([t, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+            let pos = Tensor::arange_start(300, 300 + t, (Kind::Int64, dev));
+            let idx = Tensor::randint(clen, [t, k_idx], (Kind::Int64, dev)) + (w_win + t);
+            let o_ref = sparse_attn_into(&q, [Some(&ring), Some(&kv), Some(&ckv_bf16)], Some((w_win, 300, &pos)), 0, &idx, &sink, scale, None).unwrap();
+            let o_pak = sparse_attn_into(&q, [Some(&ring), Some(&kv), Some(&ckv_pack)], Some((w_win, 300, &pos)), 0, &idx, &sink, scale, None).unwrap();
+            assert!(o_ref.equal(&o_pak), "sparse_attn packed != bf16 for T={t}");
+            if t <= 4 {
+                let om_ref = Tensor::empty([t, h, 512], (Kind::BFloat16, dev));
+                let om_pak = Tensor::empty([t, h, 512], (Kind::BFloat16, dev));
+                assert!(sparse_attn_multi(&q, &[(&ring, &kv, Some(&ckv_bf16), &idx, 300, 0)], w_win, &pos, &sink, scale, &om_ref));
+                assert!(sparse_attn_multi(&q, &[(&ring, &kv, Some(&ckv_pack), &idx, 300, 0)], w_win, &pos, &sink, scale, &om_pak));
+                assert!(om_ref.equal(&om_pak), "sparse_attn_multi packed != bf16 for T={t}");
+            }
+        }
     }
 }

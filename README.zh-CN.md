@@ -90,6 +90,23 @@ DeepSeek 预填 2026-10-30，Qwen 预填 2026-10-29，启动 2026-10-28。更多
 
 "prose" = 长篇解释（草稿接受率低）；"structured" = 从 1 数到 200（接受率高）。因为有投机，解码速度和文本相关。
 
+### DeepSeek-V4.1-Flash 打包 FP4 KV（TP3 默认 3M）、TP2 视觉卸载与混合 NVMe I/O：v0.3.30（2026-12-17）
+
+`v0.3.30` 为 **DeepSeek-V4.1-Flash** 的 **TP2（双机）与 TP3（三机）** 带来新一轮**数学无损**显存与 NVMe I/O 优化（64/64 单元测试含严格逐比特 `packed_kv_bitwise_exact`、`ds41-golden` `decode top1 = 100%` 且单/批一致性 `0.000e0`、`serve_test` 9/9、rank 1 跨块 `vision_e2e` 全通过）：
+
+- **官方物理打包 FP4 KV（`DS41_KV_PACKED=1`，L0 逐位无损，TP2/TP3 默认开启）**：按模型原生 E2M1 FP4 格式物理打包存储 KV（4-bit nibble + 每 32 元素 E8M0 scale，16B 对齐 `288 B / 80 B`），在 `sparse_attn_online_kernel` 与 `index_score_tiled_kernel<true>` 中实现零额外 SMEM、100% 异步 `cp.async` 双缓冲解码。KV 池显存直降 **−70.4%**（`1.1M` KV：`3.34 GiB → 0.99 GiB/卡`），使 **TP3 默认升级至 3.0M token KV 池（`DS41_KV_TOKENS=3000000`，仅占 `2.62 GiB/卡`，每卡仍余 `10–13 GiB`）**，同时为 TP2 腾出 ~2.35 GiB 给常驻专家。
+- **TP2 视觉编码器卸载至 rank 1（`DS41_VISION_RANK=1`，TP2 自动开启，TP3 保持 `0`）**：通过现有控制信道将 ~1.0 GiB 视觉编码器卸载至 rank 1（支持跨 4096-chunk 切片与自动释放），拉平 rank 0 内存瓶颈，TP2 自动槽位预算提升至 **10,387 / 15,360 个常驻路由专家（67.6%）**。
+- **TP2 混合 `io_uring + pread-pool`（`DS41_EXPERT_IO_URING=1`，TP2 默认开启）**：小批量解码/验证 miss（`< 12`）走 `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN` + 预注册固定缓冲（`IORING_OP_READ_FIXED`，80×8.59 MiB）压低单次延迟，大批量预填自动切回 16 线程 `pread-pool` 吃满顺序吞吐。
+- **明确正收益配置并入默认并精简示例配置**：将 `DS41_KV_PACKED=1`、`DS41_VISION_RANK`（自动）、`DS41_EXPERT_IO_URING=1`（混合）、`DS41_EXPERT_ORDERED=1`、`DS41_EXPERT_SCAN_PF=1`、`DS41_EXPERT_PRIOR=0.6`、`DS41_MOE_OUT_MB=2048`、`DS41_BATCH_INVARIANT=1` 并入默认，同时严格隔离 TP2 与 TP3 互斥参数（TP3 独享 `DS41_MEM_KEEP_PREFILL=1` 与 `DS41_KV_TOKENS=3000000`；TP2 独享 `DS41_EXPERT_CACHE=1` 与 `DS41_KV_TOKENS=1100000`）。示例文件 `engine-rs/serve/ds41-tp2.env.example` 与 `ds41-tp3.env.example` 已删除所有已默认的正收益项，仅保留路径与可选覆盖注释。
+
+| DeepSeek-V4.1-Flash（**v0.3.30**，贪心、关思考，`SD_FRESH=1`） | TP3（`1214`，3.0M KV） | TP2（`1017`，67.6% 热缓存 + 1.1M KV） |
+| --- | ---: | ---: |
+| 线上 HTTP 解码 `prose c1 / c2 / c4` | **82.2 / 110.9 / 138.2 tok/s** | **59.1 / 71.5 tok/s**（`c1 +11.9%`, `c2 +9.7%`） |
+| 线上 HTTP 解码 `structured c1 / c2 / c4` | **152.1 / 259.3 / 280.0 tok/s** | **96.0 / 172.1 tok/s**（`c1 +10.9%`, `c2 +8.6%`） |
+| 线上 HTTP 解码 `code c1 / c2 / c4` | **121.8 / 174.2 / 197.9 tok/s** | **73.6 / 110.9 tok/s**（`c1 +10.8%`, `c2 +13.4%`） |
+| 冷预填（`8K / 32K / 64K / 128K`；TP2 `8K / 16K / 32K / 64K`） | **6,277 / 6,977 / 7,040 / 6,838 tok/s** | **3,198 / 3,972 / 4,382 / 4,447 tok/s** |
+| 长上下文解码（TP3 `64K` / TP2 `32K`） | **59.5 tok/s** | **35.0 tok/s**（前缀缓存恢复 `593 ms`） |
+
 ### DeepSeek-V4.1-Flash TP2/TP3 无损深度优化：v0.3.26（2026-12-11）
 
 `v0.3.26` 为 **DeepSeek-V4.1-Flash** 的 **TP2（双机）与 TP3（三机）** 带来新一轮**数学无损**解码与专家缓存/预取优化（58/58 单元测试、TP3/TP2 `ds41-golden` `decode top1 = 100%` 且单/批一致性 `0.000e0`、`DS41_VERIFY_HEAD_CHECK=1` 零差异）：
@@ -453,6 +470,71 @@ GPU 时钟锁在 2,200 MHz；本仓库此前的数据都是在这种状态下测
 高约 12%，decode 只快 2–4%（decode 受内存带宽限制），prefill 快约 3.5%。系统更新本身的影响更大：同样锁 2,200 MHz，单路
 decode 从旧系统的 66.4 / 119.3 / 105.2 tok/s（旧系统那组未开钳制，钳制对 decode 速度的影响小于 1%）提高到 70.7 / 129.1 / 112.4。若长时间满载温度过高，可用
 `nvidia-smi -lgc 300,2400` 之类的上限以少量速度换温度；`nvidia-smi -rgc` 恢复默认。
+
+### 推荐的 DGX Spark NVMe / PCIe 低延迟系统调优
+
+DGX OS 出厂默认启用了 `nvidia-nvme-interrupt-coalescing.service`（NVMe 特性 `0x08 = 0x107`，累积 8 次中断 / ~100 µs 才上报）和偏激进的 NVMe APST 省电策略（`0x0c`：仅空闲 **100 ms** 即掉入 PS3、**2,000 ms** 掉入 PS4）。对于依赖低队列深度 `O_DIRECT` 随机读的场景——**DeepSeek-V4.1-Flash TP2 冷专家流式加载**、**Engram n-gram 预填**、**Qwen4 `QWEN4_PLE_NVME=1`** 及 **NVMe 前缀缓存**——这会带来明显的尾延迟与短空闲后唤醒抖动。
+
+**1. 检查当前 NVMe / PCIe 状态（每台节点执行）：**
+
+```bash
+sudo nvme get-feature /dev/nvme0 -f 0x08          # 默认: 0x00000107 -> 推荐: 0x00000000
+sudo nvme get-feature /dev/nvme0 -f 0x0c -H       # 默认: 100ms->PS3 / 2000ms->PS4 -> 推荐: 2000ms / 60000ms
+cat /sys/module/pcie_aspm/parameters/policy       # 推荐: [performance]
+cat /sys/block/nvme0n1/queue/iostats              # 推荐: 0
+```
+
+**2. 通过 `systemd` 持久化低延迟调优（每台节点执行）：**
+
+```bash
+sudo tee /usr/local/sbin/spark-nvme-tuning.sh > /dev/null <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+# 关闭 PCIe ASPM 省电与 NVMe 控制器 runtime PM，关闭块设备 iostats
+echo performance > /sys/module/pcie_aspm/parameters/policy 2>/dev/null || true
+for p in /sys/class/nvme/nvme*/device/power/control; do
+  [ -w "$p" ] && echo on > "$p" || true
+done
+for q in /sys/block/nvme*/queue/iostats; do
+  [ -w "$q" ] && echo 0 > "$q" || true
+done
+# 关闭 NVMe 中断合并（feature 0x08 = 0x0）
+nvme set-feature /dev/nvme0 -f 0x08 -v 0x0
+# 放宽 NVMe APST：空闲 2000 ms 进 PS3，60000 ms 进 PS4
+python3 -c '
+import struct, subprocess
+buf = bytearray(256)
+struct.pack_into("<Q", buf, 0,  (2000  << 8) | (3 << 3))
+struct.pack_into("<Q", buf, 8,  (2000  << 8) | (3 << 3))
+struct.pack_into("<Q", buf, 16, (2000  << 8) | (3 << 3))
+struct.pack_into("<Q", buf, 24, (60000 << 8) | (4 << 3))
+subprocess.run(["nvme", "set-feature", "/dev/nvme0", "-f", "0x0c", "-v", "0x1", "-l", "256"], input=bytes(buf), check=True)
+'
+EOF
+sudo chmod +x /usr/local/sbin/spark-nvme-tuning.sh
+
+sudo tee /etc/systemd/system/spark-nvme-tuning.service > /dev/null <<'EOF'
+[Unit]
+Description=Low-latency NVMe & PCIe tuning for spark-engine
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/spark-nvme-tuning.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# 停用并屏蔽出厂的中断合并服务，防止重启后覆盖 0x08
+sudo systemctl disable --now nvidia-nvme-interrupt-coalescing.service 2>/dev/null || true
+sudo systemctl mask nvidia-nvme-interrupt-coalescing.service 2>/dev/null || true
+sudo systemctl daemon-reload
+sudo systemctl enable --now spark-nvme-tuning.service
+```
+
+> **实测收益**：在双机 DGX Spark TP2（`DeepSeek-V4.1-Flash-1017`）上仅做上述系统调优，8K 冷预填提升 `+5.0%`（`2,992 → 3,142 tok/s`）、32K 预填提升 `+3.0%`（`4,207 → 4,332 tok/s`）、`structured c1` 解码 `+4.2%`、`prose c2` `+5.8%`；在 TP3 上亦降低了 `code c1` TTFT（`271 → 216 ms`）并消除了连续请求间因 100 ms APST 休眠引发的唤醒抖动。
 
 ## 其他用户实测
 

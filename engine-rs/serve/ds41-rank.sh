@@ -28,10 +28,11 @@ if [[ $world == 2 ]]; then
     cp "$seed_hot" "$shards/rank$rank/hot_experts.bin" 2>/dev/null || true
   fi
   # TP2 optimal defaults (see engine-rs/serve/ds41-tp2.env.example):
-  # lossless S2 expert cache + S3-FIFO/AdapMoE/ExpertFlow/Early-L0/Split-Verify + BF16 AR + direct MXFP8 wo_a
+  # lossless S2 expert cache + packed FP4 KV + rank1 vision offload + hybrid io_uring+pread
+  # + S3-FIFO/AdapMoE/ExpertFlow/Early-L0/Ordered/Scan-PF/Split-Verify + BF16 AR + direct MXFP8 wo_a
   export DS41_EXPERT_CACHE=${DS41_EXPERT_CACHE:-1} \
     DS41_EXPERT_CACHE_S2=${DS41_EXPERT_CACHE_S2:-1} \
-    DS41_EXPERT_IO_URING=${DS41_EXPERT_IO_URING:-0} \
+    DS41_EXPERT_IO_URING=${DS41_EXPERT_IO_URING:-1} \
     DS41_EXPERT_COACT=${DS41_EXPERT_COACT:-0} \
     DS41_EXPERT_PREFETCH=${DS41_EXPERT_PREFETCH:-1} \
     DS41_EXPERT_PREFETCH_K1=${DS41_EXPERT_PREFETCH_K1:-3} \
@@ -59,8 +60,11 @@ if [[ $world == 2 ]]; then
 else
   shards=${DS41_SHARDS:?}
   # TP3 optimal defaults (see engine-rs/serve/ds41-tp3.env.example):
-  # 100% RAM-resident routed experts + 43/43 direct MXFP8 wo_a + calibrated TP3 spec cost
-  export DS41_SPEC_COST=${DS41_SPEC_COST:-25.0,0.5,3.5} \
+  # 100% RAM-resident routed experts + packed FP4 KV (3.0M pool, ~2.62 GiB/rank)
+  # + guarded prefill workspace retention + 43/43 direct MXFP8 wo_a + calibrated TP3 spec cost
+  export DS41_KV_TOKENS=${DS41_KV_TOKENS:-3000000} \
+    DS41_MEM_KEEP_PREFILL=${DS41_MEM_KEEP_PREFILL:-1} \
+    DS41_SPEC_COST=${DS41_SPEC_COST:-25.0,0.5,3.5} \
     DS41_CHAIN2_MIN_P=${DS41_CHAIN2_MIN_P:-0.88} \
     DS41_CHAIN2_MAX_D=${DS41_CHAIN2_MAX_D:-8} \
     DS41_CHAIN2_CONF_BIAS=${DS41_CHAIN2_CONF_BIAS:-1.0,1.0,0.0} \
@@ -71,17 +75,15 @@ fi
 export GLM53_TP_NCCL=${GLM53_TP_NCCL:-0} NCCL_IB_DISABLE=1 GLM53_RDMA_ARN_INIT=1 GLM53_RDMA_AR=1
 if [[ -n ${SPARK_TP3_IFNAME:-} ]]; then export NCCL_SOCKET_IFNAME=$SPARK_TP3_IFNAME; fi
 # prefill: RDMA row reduce-scatter / all-gather depth 12 in flight, the communication stream at the highest priority,
-# MoE down-projection output buffer up to 2048 MiB on TP3 (16384-row chunks in one pass) / 1024 MiB on TP2, combine fused into scatter
-export GLM53_RDMA_ARN_ROWS_PIPE=${GLM53_RDMA_ARN_ROWS_PIPE:-12} GLM53_COMM_STREAM_PRIO=${GLM53_COMM_STREAM_PRIO:-1} DS41_MOE_OUT_MB=${DS41_MOE_OUT_MB:-$([[ "$world" == "3" ]] && echo 2048 || echo 1024)}
+# MoE down-projection output buffer up to 2048 MiB on both TP2 and TP3 (16384-row chunks in one pass), combine fused into scatter
+export GLM53_RDMA_ARN_ROWS_PIPE=${GLM53_RDMA_ARN_ROWS_PIPE:-12} GLM53_COMM_STREAM_PRIO=${GLM53_COMM_STREAM_PRIO:-1} DS41_MOE_OUT_MB=${DS41_MOE_OUT_MB:-2048}
 # serving: 4 sequences, DSpark speculative decoding (the draft stages take ~2.7 GiB per rank), NVMe prefix cache, image input
-# (rank 0 loads the vision encoder, ~1 GiB). Small per-capture cuBLAS workspaces shared by the graphs.
-# Select batch-independent math on TP3. TP2 uses a separate expert-cache path.
-batch_inv=0
-if [[ $world == 3 ]]; then batch_inv=1; fi
+# (TP3 loads the vision encoder on rank 0; TP2 offloads it automatically to rank 1 to balance rank 0 memory).
+# Small per-capture cuBLAS workspaces shared by the graphs. Batch-independent math enabled on both TP2 and TP3.
 # DS41_SPEC_TREE=0 (default here since v0.3.23): single-chain speculative verify gives higher single-stream throughput;
 # set DS41_SPEC_TREE=1 in spark.env to re-enable top-2 tree branching.
 export DS41_SERVE_STORES=${DS41_SERVE_STORES:-4} DS41_MTP=${DS41_MTP:-1} DS41_SPEC=${DS41_SPEC:-1} \
-  DS41_BATCH_INVARIANT=${DS41_BATCH_INVARIANT:-$batch_inv} DS41_SPEC_TREE=${DS41_SPEC_TREE:-0} \
+  DS41_BATCH_INVARIANT=${DS41_BATCH_INVARIANT:-1} DS41_SPEC_TREE=${DS41_SPEC_TREE:-0} \
   DS41_PCACHE=${DS41_PCACHE:-1} \
   DS41_VISION=${DS41_VISION:-1} DS41_PCACHE_DIR=${DS41_PCACHE_DIR:-$SPARK_HOME/var/ds41-prefix-cache}
 export CUBLAS_WORKSPACE_CONFIG=:16:8 GLM53_GRAPH_SHARED_WS=1

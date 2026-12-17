@@ -13,8 +13,19 @@
 #include <linux/io_uring.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <vector>
+
+#ifndef IORING_SETUP_SINGLE_ISSUER
+#define IORING_SETUP_SINGLE_ISSUER (1U << 12)
+#endif
+#ifndef IORING_SETUP_DEFER_TASKRUN
+#define IORING_SETUP_DEFER_TASKRUN (1U << 13)
+#endif
+#ifndef IORING_SETUP_COOP_TASKRUN
+#define IORING_SETUP_COOP_TASKRUN (1U << 8)
+#endif
 
 namespace {
 
@@ -42,6 +53,9 @@ struct Ds41Uring {
     int fd = -1;
     int rfd = -1;
     bool fixed_file = false;
+    bool fixed_bufs = false;
+    bool defer_taskrun = false;
+    int fixed_buf_count = 0;
     size_t stride = 0;
     size_t piece = 0;
     int n_pieces = 0;
@@ -134,7 +148,12 @@ struct Ds41Uring {
             uint32_t idx = tail & *sq_mask;
             struct io_uring_sqe* sqe = &sqes[idx];
             memset(sqe, 0, sizeof(*sqe));
-            sqe->opcode = IORING_OP_READ;
+            if (fixed_bufs && (int)tag < fixed_buf_count) {
+                sqe->opcode = IORING_OP_READ_FIXED;
+                sqe->buf_index = (uint16_t)tag;
+            } else {
+                sqe->opcode = IORING_OP_READ;
+            }
             sqe->fd = fixed_file ? 0 : fd;
             sqe->flags = fixed_file ? IOSQE_FIXED_FILE : 0;
             sqe->off = key * (uint64_t)stride + (uint64_t)off;
@@ -159,9 +178,21 @@ void* ds41_uring_open(const char* path, size_t stride_bytes, size_t piece_bytes,
     if (fd < 0) return nullptr;
     struct io_uring_params p;
     memset(&p, 0, sizeof(p));
-    p.flags = IORING_SETUP_CQSIZE;
+    p.flags = IORING_SETUP_CQSIZE | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
     p.cq_entries = (uint32_t)(sq_entries * 2);
     int rfd = sys_io_uring_setup((unsigned)sq_entries, &p);
+    if (rfd < 0) {
+        memset(&p, 0, sizeof(p));
+        p.flags = IORING_SETUP_CQSIZE | IORING_SETUP_COOP_TASKRUN;
+        p.cq_entries = (uint32_t)(sq_entries * 2);
+        rfd = sys_io_uring_setup((unsigned)sq_entries, &p);
+    }
+    if (rfd < 0) {
+        memset(&p, 0, sizeof(p));
+        p.flags = IORING_SETUP_CQSIZE;
+        p.cq_entries = (uint32_t)(sq_entries * 2);
+        rfd = sys_io_uring_setup((unsigned)sq_entries, &p);
+    }
     if (rfd < 0) {
         memset(&p, 0, sizeof(p));
         rfd = sys_io_uring_setup((unsigned)sq_entries, &p);
@@ -191,6 +222,7 @@ void* ds41_uring_open(const char* path, size_t stride_bytes, size_t piece_bytes,
     u->fd = fd;
     u->rfd = rfd;
     u->fixed_file = fixed;
+    u->defer_taskrun = (p.flags & IORING_SETUP_DEFER_TASKRUN) != 0;
     u->stride = stride_bytes;
     u->piece = piece_bytes;
     u->n_pieces = (int)((stride_bytes + piece_bytes - 1) / piece_bytes);
@@ -213,6 +245,24 @@ void* ds41_uring_open(const char* path, size_t stride_bytes, size_t piece_bytes,
     return (void*)u;
 }
 
+int ds41_uring_register_bufs(void* ctx, void* const* ptrs, int n, size_t len) {
+    if (!ctx || !ptrs || n <= 0 || len == 0) return -1;
+    auto* u = static_cast<Ds41Uring*>(ctx);
+    if (std::getenv("DS41_EXPERT_URING_FIXED") && std::getenv("DS41_EXPERT_URING_FIXED")[0] == '0') return 0;
+    std::vector<struct iovec> iovs((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        iovs[(size_t)i].iov_base = ptrs[i];
+        iovs[(size_t)i].iov_len = len;
+    }
+    int r = sys_io_uring_register(u->rfd, IORING_REGISTER_BUFFERS, iovs.data(), (unsigned)n);
+    if (r == 0) {
+        u->fixed_bufs = true;
+        u->fixed_buf_count = n;
+        return 1;
+    }
+    return 0;
+}
+
 int ds41_uring_submit_expert(void* ctx, uint64_t key, void* buf, uint32_t tag) {
     return static_cast<Ds41Uring*>(ctx)->submit_expert(key, buf, tag);
 }
@@ -223,6 +273,13 @@ int ds41_uring_flush(void* ctx) {
 
 int ds41_uring_poll(void* ctx, uint32_t* out_tags, int max_out, int wait_min_cqe) {
     auto* u = static_cast<Ds41Uring*>(ctx);
+    if (u->defer_taskrun && wait_min_cqe <= 0 && (u->in_flight_sqes > 0 || u->pending_sq > 0)) {
+        uint32_t to_sub = u->pending_sq;
+        int r = sys_io_uring_enter(u->rfd, to_sub, 0, IORING_ENTER_GETEVENTS);
+        if (r > 0 && to_sub > 0) {
+            u->pending_sq = (uint32_t)r >= u->pending_sq ? 0 : (u->pending_sq - (uint32_t)r);
+        }
+    }
     int n = u->drain_cq(out_tags, max_out);
     if (n > 0 || wait_min_cqe <= 0 || u->in_flight_sqes <= 0) {
         if (u->pending_sq > 0) u->flush_sq();

@@ -1,3 +1,19 @@
+spark-engine v0.3.30 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
+
+### DeepSeek-V4.1-Flash Lossless Packed FP4 KV (3M TP3 Default), TP2 Vision Offload & Hybrid NVMe I/O
+
+- **Official physically packed FP4 KV (`DS41_KV_PACKED=1`, L0 bitwise-exact, default ON for TP2 & TP3)**: stores native E2M1 FP4 KV values packed (`288 B / 80 B` 16B-aligned rows) with zero extra shared memory and 100% async `cp.async` double-buffering in `sparse_attn_online_kernel` and `index_score_tiled_kernel<true>`. Cuts KV pool RAM by **−70.4%** (`1.1M` KV: `3.34 → 0.99 GiB/rank`), enabling **TP3 to default to a 3.0M-token KV pool (`DS41_KV_TOKENS=3000000`, `2.62 GiB/rank`, ~10–13 GiB free/node)** and giving TP2 ~2.35 GiB more headroom for resident experts.
+- **TP2 Vision encoder offload (`DS41_VISION_RANK=1`, auto on TP2; `0` on TP3)**: offloads the ~1.0 GiB vision encoder from rank 0 to rank 1 over the existing control channel (with cross-4096-chunk slicing), raising TP2 automatic hot-expert residency to **10,387 / 15,360 slots (67.6%)**.
+- **TP2 Hybrid `io_uring + pread-pool` (`DS41_EXPERT_IO_URING=1`, TP2 default ON)**: uses `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN` + registered fixed buffers (`80 × 8.59 MiB`, `IORING_OP_READ_FIXED`) for low-latency decode/verify misses (`< 12`) and the 16-thread `pread-pool` for bulk prefill.
+- **Promoted positive-ROI defaults & trimmed example configs**: promotes `DS41_KV_PACKED=1`, `DS41_VISION_RANK` (auto), `DS41_EXPERT_IO_URING=1` (Hybrid), `DS41_EXPERT_ORDERED=1`, `DS41_EXPERT_SCAN_PF=1`, `DS41_EXPERT_PRIOR=0.6`, `DS41_MOE_OUT_MB=2048`, and `DS41_BATCH_INVARIANT=1` across both modes while keeping TP2 vs TP3 mutually exclusive settings strictly separated (`DS41_MEM_KEEP_PREFILL=1` & `DS41_KV_TOKENS=3000000` on TP3 only; `DS41_EXPERT_CACHE=1` & `DS41_KV_TOKENS=1100000` on TP2 only). Example files (`ds41-tp2.env.example`, `ds41-tp3.env.example`) now list only required paths and commented overrides.
+- **DGX Spark NVMe / PCIe low-latency tuning guide**: added persistent `systemd` setup in `README.md` / `README.zh-CN.md` (disabling stock `nvidia-nvme-interrupt-coalescing.service`, setting NVMe `0x08=0x0`, relaxing APST `0x0c` to `2000ms/60000ms`, `pcie_aspm=performance`, `iostats=0`).
+- **Measured (greedy, thinking off, `SD_FRESH=1`)**:
+  - **TP2 (`1017`, `10,387` hot slots, `1.1M` KV)**: `prose c1/c2` **`59.1 / 71.5`** (`+11.9% / +9.7%`), `structured c1/c2` **`96.0 / 172.1`** (`+10.9% / +8.6%`), `code c1/c2` **`73.6 / 110.9 tok/s`** (`+10.8% / +13.4%`); cold prefill `8K/16K/32K/64K` **`3,198 / 3,972 / 4,382 / 4,447 tok/s`**; 32K long-ctx decode **`35.0 tok/s`**.
+  - **TP3 (`1214`, `3.0M` KV)**: `prose c1/c2/c4` **`82.2 / 110.9 / 138.2`**, `structured c1/c2/c4` **`152.1 / 259.3 / 280.0`**, `code c1/c2/c4` **`121.8 / 174.2 / 197.9 tok/s`**; cold prefill `8K/32K/64K/128K` **`6,277 / 6,977 / 7,040 / 6,838 tok/s`**; 64K long-ctx decode **`59.5 tok/s`**.
+  - **Verification**: `64/64` unit tests (`packed_kv_bitwise_exact` 0-bit diff), `ds41-golden` (`decode top1 = 1.0`, `0.000e0`), `serve_test` 9/9, rank-1 multi-chunk `vision_e2e` passed.
+
+---
+
 spark-engine v0.3.29 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
 
 ### DeepSeek-V4.1-Flash-1214

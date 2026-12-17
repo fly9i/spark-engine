@@ -10,7 +10,7 @@
 //!   eager steps, the rest is taken. The ballast is never handed to other allocations, so it cannot be split up and
 //!   pinned by them (an occupation freed into the cache was, and then blocked graph captures: 9 GiB cached but unusable);
 //!   Later occupations keep the warm-up's eager working set free too (the capture below empties the cache);
-//! - before a new graph capture (graphs allocate from private pools) the ballast is dropped and the cache emptied,
+//! - before a new graph capture the ballast is dropped and the cache normally emptied (see deferred_capture),
 //!   and retaken after.
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -114,11 +114,53 @@ pub fn occupy() {
     });
 }
 
+// Each deferred capture already has a separate budget. Keep the last
+// 16K prefill's reusable blocks on TP3 while recording those graphs, but
+// never extend the exception to ordinary requests or initial captures.
+thread_local! { static DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+pub(super) fn deferred_capture(world: usize, run: impl FnOnce()) {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if world != 3 || !*KEEP.get_or_init(|| std::env::var("DS41_MEM_KEEP_PREFILL").as_deref() == Ok("1")) {
+        return run();
+    }
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) { DEFERRED.with(|v| v.set(self.0)); }
+    }
+    let _reset = Reset(DEFERRED.with(|v| v.replace(true)));
+    run();
+}
+
+fn room_for_capture(cap: i64, reserved: i64, available: i64, margin: i64) -> bool {
+    const GUARD: i64 = 1 << 30;
+    cap.saturating_sub(reserved) >= GUARD && available.saturating_sub(margin) >= GUARD
+}
+
+#[test]
+fn capture_budget_respects_both_limits() {
+    let g = 1i64 << 30;
+    assert!(room_for_capture(102*g, 101*g, 6*g, 5*g));
+    assert!(!room_for_capture(102*g, 101*g+1, 8*g, 5*g));
+    assert!(!room_for_capture(102*g, 99*g, 6*g-1, 5*g));
+    assert!(!room_for_capture(102*g, 99*g, 0, 5*g));
+    assert!(!room_for_capture(102*g, 99*g, 8*g, 8*g));
+}
+
 /// Returns the occupied (cached, unused) memory before a graph capture.
 pub fn release() {
     RSS_AT_RELEASE.store(rss_anon(), Ordering::SeqCst);
     if CAP.load(Ordering::SeqCst) == 0 { return; }
     BALLAST.with(|b| { b.borrow_mut().take(); });
+    if DEFERRED.with(|v| v.get()) && NO_BALLAST.load(Ordering::SeqCst) {
+        let (_, reserved) = crate::tp::graph::memory();
+        let margin = std::env::var("DS41_MEM_MARGIN_GB").ok()
+            .and_then(|v| v.parse::<f64>().ok()).unwrap_or(5.0);
+        if room_for_capture(CAP.load(Ordering::SeqCst), reserved, mem_available(), (margin * 1073741824.) as i64) {
+            return;
+        }
+        eprintln!("[ds41-mem] low capture headroom, releasing prefill cache");
+    }
     unsafe { rs_empty_cache() }
 }
 
