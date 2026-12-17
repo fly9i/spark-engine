@@ -21,7 +21,9 @@ if [[ $world == 2 ]]; then
   # First-deploy hot-list seeding: copy read-only 60 KiB seed if local hot_experts.bin is missing
   seed_hot=${DS41_HOT_SEED:-}
   ckpt=${DS41_CKPT:-}
-  if [[ -z "$seed_hot" && ${ckpt%/} == */DeepSeek-V4.1-Flash-1017 ]]; then
+  if [[ -z "$seed_hot" && ${ckpt%/} == */DeepSeek-V4.1-Flash-1214 ]]; then
+    seed_hot=$here/seed/hot_experts_1214.bin
+  elif [[ -z "$seed_hot" && ${ckpt%/} == */DeepSeek-V4.1-Flash-1017 ]]; then
     seed_hot=$here/seed/hot_experts_1017.bin
   fi
   if [[ -f "$seed_hot" && ! -f "$shards/rank$rank/hot_experts.bin" ]]; then
@@ -30,6 +32,8 @@ if [[ $world == 2 ]]; then
   # TP2 optimal defaults (see engine-rs/serve/ds41-tp2.env.example):
   # lossless S2 expert cache + packed FP4 KV + rank1 vision offload + hybrid io_uring+pread
   # + S3-FIFO/AdapMoE/ExpertFlow/Early-L0/Ordered/Scan-PF/Split-Verify + BF16 AR + direct MXFP8 wo_a
+  spec_calib_def='1.04,0.11;1.10,0.11'
+  if [[ ${ckpt%/} == */DeepSeek-V4.1-Flash-1017 ]]; then spec_calib_def='1.165,0.085;0.90,0.05'; fi
   export DS41_EXPERT_CACHE=${DS41_EXPERT_CACHE:-1} \
     DS41_EXPERT_CACHE_S2=${DS41_EXPERT_CACHE_S2:-1} \
     DS41_EXPERT_IO_URING=${DS41_EXPERT_IO_URING:-1} \
@@ -51,7 +55,8 @@ if [[ $world == 2 ]]; then
     DS41_CACHE_MID_GRAPH=${DS41_CACHE_MID_GRAPH:-0} \
     DS41_EXPERT_IO_THREADS=${DS41_EXPERT_IO_THREADS:-16} \
     DS41_EXPERT_CACHE_HEADROOM_GB=${DS41_EXPERT_CACHE_HEADROOM_GB:-10.5} \
-    DS41_SPEC_COST=${DS41_SPEC_COST:-38.0,0.5,6.6} \
+    DS41_SPEC_COST=${DS41_SPEC_COST:-43.0,2.0,4.5} \
+    DS41_SPEC_CALIB=${DS41_SPEC_CALIB:-$spec_calib_def} \
     DS41_CHAIN2_MIN_P=${DS41_CHAIN2_MIN_P:-0.88} \
     DS41_CHAIN2_MAX_D=${DS41_CHAIN2_MAX_D:-8} \
     DS41_CHAIN2_CONF_BIAS=${DS41_CHAIN2_CONF_BIAS:-1.0,1.0,0.0} \
@@ -59,12 +64,16 @@ if [[ $world == 2 ]]; then
     DS41_KV_TOKENS=${DS41_KV_TOKENS:-1100000}
 else
   shards=${DS41_SHARDS:?}
+  ckpt=${DS41_CKPT:-}
+  spec_calib_def='1.04,0.11;1.10,0.11'
+  if [[ ${ckpt%/} == */DeepSeek-V4.1-Flash-1017 ]]; then spec_calib_def='1.165,0.085;0.90,0.05'; fi
   # TP3 optimal defaults (see engine-rs/serve/ds41-tp3.env.example):
   # 100% RAM-resident routed experts + packed FP4 KV (3.0M pool, ~2.62 GiB/rank)
-  # + guarded prefill workspace retention + 43/43 direct MXFP8 wo_a + calibrated TP3 spec cost
+  # + guarded prefill workspace retention + 43/43 direct MXFP8 wo_a + calibrated 1214 TP3 spec cost
   export DS41_KV_TOKENS=${DS41_KV_TOKENS:-3000000} \
     DS41_MEM_KEEP_PREFILL=${DS41_MEM_KEEP_PREFILL:-1} \
-    DS41_SPEC_COST=${DS41_SPEC_COST:-25.0,0.5,3.5} \
+    DS41_SPEC_COST=${DS41_SPEC_COST:-28.0,1.0,2.8} \
+    DS41_SPEC_CALIB=${DS41_SPEC_CALIB:-$spec_calib_def} \
     DS41_CHAIN2_MIN_P=${DS41_CHAIN2_MIN_P:-0.88} \
     DS41_CHAIN2_MAX_D=${DS41_CHAIN2_MAX_D:-8} \
     DS41_CHAIN2_CONF_BIAS=${DS41_CHAIN2_CONF_BIAS:-1.0,1.0,0.0} \
