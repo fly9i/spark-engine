@@ -322,6 +322,7 @@ fn vprobe(m: &Model, plan: &Path, out: &Path, rank: usize) {
         w.write_all(&b).unwrap();
     };
     // x = (H^T H)^-1 H^T l over rank 0's head rows (FP64), rounded to BF16; exact rows: the head gives l back bit for bit
+    assert!(!w0 || m.head.size()[0] > 0, "ds41-vprobe requires DS41_KEEP_BF16_HEAD=1");
     let h64 = w0.then(|| m.head.to_kind(Kind::Double));
     let chol = h64.as_ref().map(|h| h.tr().matmul(h).linalg_cholesky(false));
     let recover = |loc: &Tensor| -> (Tensor, i64) {
@@ -406,7 +407,7 @@ fn vprobe(m: &Model, plan: &Path, out: &Path, rank: usize) {
     }
     if let Some(f) = f.as_mut() { for w in f.iter_mut() { w.flush().unwrap(); } }
     if w0 {
-        let j = json!({"vocab": m.c.vocab, "v0": m.sp.v0, "v1": m.sp.v1, "dim": m.head.size()[1], "nowide": nowide, "rounds": meta});
+        let j = json!({"vocab": m.c.vocab, "v0": m.sp.v0, "v1": m.sp.v1, "dim": m.c.dim, "nowide": nowide, "rounds": meta});
         std::fs::write(out.join("meta.json"), serde_json::to_string(&j).unwrap()).unwrap();
         eprintln!("[ds41-vprobe] done: {} rounds in {:.0} s", j["rounds"].as_array().unwrap().len(), t0.elapsed().as_secs_f64());
     }

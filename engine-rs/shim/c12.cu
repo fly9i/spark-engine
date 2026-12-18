@@ -986,6 +986,44 @@ extern "C" int glm53_markov_fp4_top2_cuda(
   return int(cudaGetLastError());
 }
 
+__global__ void __launch_bounds__(256) markov_fp4_gemv_kernel(
+    const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ wq, const uint8_t* __restrict__ ws,
+    float* __restrict__ out, int m, int n) {
+  constexpr int WARPS = 8;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, c = lane * 8, sg = lane >> 2;
+  const int row = blockIdx.x * WARPS + warp;
+  const int r = blockIdx.y;
+  __shared__ __nv_bfloat16 sx[256];
+  if (tid < 32) {
+    *reinterpret_cast<uint4*>(&sx[tid * 8]) = *reinterpret_cast<const uint4*>(x + (long long)r * 256 + tid * 8);
+  }
+  __syncthreads();
+  if (row >= n) return;
+  const uint32_t q = __ldg(reinterpret_cast<const uint32_t*>(wq + (size_t)row * 128 + lane * 4));
+  const uint8_t s = __ldg(ws + (size_t)row * 8 + sg);
+  const float sc = s ? __uint_as_float((uint32_t)s << 23) : 0.f;
+  const uint4 xp = *reinterpret_cast<const uint4*>(&sx[c]);
+  const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xp);
+  float acc = 0.f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float2 f = __bfloat1622float2(xb[j]);
+    acc = __fmaf_rn(f.x, mfp4_e2m1_dec((q >> ((2 * j) * 4)) & 0xfu), acc);
+    acc = __fmaf_rn(f.y, mfp4_e2m1_dec((q >> ((2 * j + 1) * 4)) & 0xfu), acc);
+  }
+  acc *= sc;
+#pragma unroll
+  for (int o = 16; o; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+  if (lane == 0) out[(long long)r * n + row] = acc;
+}
+extern "C" int glm53_markov_fp4_gemv_cuda(
+    const void* x, const void* wq, const void* ws, float* out, int m, int n, cudaStream_t st) {
+  if (m < 1 || n < 1 || n % 16 != 0) return int(cudaErrorInvalidValue);
+  markov_fp4_gemv_kernel<<<dim3((unsigned)((n + 7) / 8), (unsigned)m), 256, 0, st>>>(
+      (const __nv_bfloat16*)x, (const uint8_t*)wq, (const uint8_t*)ws, out, m, n);
+  return int(cudaGetLastError());
+}
+
 // ---- DS41 L0 Certified Coarse-to-Fine Verify lm_head (Per-64 INT6 coarse + exact C12 rescore argmax) ----
 // Guarantees 100% bitwise identical (best_val, best_id) to full c12_gemv_f32 + rs_gumbel_noise + max_dim
 // for both T == 0 and T > 0 (Gumbel-max key coupling).

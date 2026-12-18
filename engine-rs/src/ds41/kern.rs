@@ -174,6 +174,46 @@ pub fn bf16_gemv(x: &Tensor, w: &Tensor) -> Tensor {
 /// draft's Markov head) read a C12 coding of the weight; the BF16 source stays for the prefill-sized FP32 matmuls.
 pub fn c12_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_C12").map_or(true, |v| v != "0")) }
 type C12Parts = [Tensor; 6];
+/// Standalone C12 weight coding (allows dropping the original BF16 source tensor, e.g. `Model::head`, to reclaim 441-662 MB/rank).
+pub struct C12Weight {
+    parts: C12Parts,
+    pub n: i64,
+    pub k: i64,
+}
+impl C12Weight {
+    fn shallow_parts(&self) -> C12Parts {
+        [self.parts[0].shallow_clone(), self.parts[1].shallow_clone(), self.parts[2].shallow_clone(),
+         self.parts[3].shallow_clone(), self.parts[4].shallow_clone(), self.parts[5].shallow_clone()]
+    }
+}
+pub fn c12_encode_owned(w: &Tensor) -> Option<(C12Weight, i64)> {
+    if !c12_on() || w.kind() != Kind::BFloat16 || w.dim() != 2 || !w.is_contiguous() || !w.device().is_cuda() { return None; }
+    let (n, k) = (w.size()[0], w.size()[1]);
+    if n % 16 != 0 || k % 256 != 0 { return None; }
+    let p = crate::c12::encode_parts(w);
+    extern "C" { fn glm53_c12_verify_exact_cuda(src: *const std::ffi::c_void, m8: *const std::ffi::c_void, e4: *const std::ffi::c_void, eb: *const std::ffi::c_void,
+        ptr: *const i32, col: *const i32, val: *const std::ffi::c_void, n: i32, k: i32, bad: *mut u64, st: *mut std::ffi::c_void) -> i32; }
+    let bad = Tensor::zeros([1], (Kind::Int64, w.device()));
+    assert_eq!(unsafe { glm53_c12_verify_exact_cuda(w.data_ptr(), p[0].data_ptr(), p[1].data_ptr(), p[2].data_ptr(), p[3].data_ptr().cast(), p[4].data_ptr().cast(),
+        p[5].data_ptr(), n as i32, k as i32, bad.data_ptr().cast(), rs_current_stream()) }, 0, "c12_verify_exact");
+    let b = bad.int64_value(&[0]);
+    assert_eq!(b, 0, "DS41 C12: {b} decoded weights of [{n}, {k}] differ from the BF16 source");
+    let bytes: i64 = p.iter().map(|t| t.numel() as i64 * t.kind().elt_size_in_bytes() as i64).sum();
+    Some((C12Weight { parts: p, n, k }, bytes))
+}
+pub fn bf16_gemv_c12(x: &Tensor, w: &C12Weight) -> Tensor {
+    let (m, k) = (x.size()[0], x.size()[1]);
+    assert_eq!(k, w.k, "bf16_gemv_c12 k mismatch");
+    let x = x.to_kind(Kind::BFloat16).contiguous();
+    let y = Tensor::empty([m, w.n], (Kind::Float, x.device()));
+    extern "C" { fn glm53_c12_gemv_f32_cuda(x: *const std::ffi::c_void, m8: *const std::ffi::c_void, e4: *const std::ffi::c_void, eb: *const std::ffi::c_void,
+        ptr: *const i32, col: *const i32, val: *const std::ffi::c_void, y: *mut f32, m: i32, n: i32, k: i32, pdl: i32, st: *mut std::ffi::c_void) -> i32;
+        fn ds41_pdl_enabled() -> i32; }
+    let c = &w.parts;
+    assert_eq!(unsafe { glm53_c12_gemv_f32_cuda(x.data_ptr(), c[0].data_ptr(), c[1].data_ptr(), c[2].data_ptr(), c[3].data_ptr().cast(), c[4].data_ptr().cast(),
+        c[5].data_ptr(), y.data_ptr() as *mut f32, m as i32, w.n as i32, k as i32, ds41_pdl_enabled(), rs_current_stream()) }, 0, "c12_gemv_f32");
+    y
+}
 /// Codings keyed by (data pointer, rows, cols) of the BF16 source; process lifetime (the sources live as long).
 fn c12_map() -> &'static std::sync::Mutex<std::collections::HashMap<(usize, i64, i64), C12Parts>> {
     static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(usize, i64, i64), C12Parts>>> = std::sync::OnceLock::new();
@@ -288,6 +328,39 @@ pub fn markov_fp4_quant(w: &Tensor) -> (Tensor, Tensor) {
     extern "C" { fn glm53_markov_fp4_quant_cuda(w: *const std::ffi::c_void, wq: *mut std::ffi::c_void, ws: *mut std::ffi::c_void, n: i32, st: *mut std::ffi::c_void) -> i32; }
     assert_eq!(unsafe { glm53_markov_fp4_quant_cuda(w.data_ptr(), wq.data_ptr(), ws.data_ptr(), n as i32, rs_current_stream()) }, 0, "markov_fp4_quant");
     (wq, ws)
+}
+
+/// Exact row-major MXFP4 GEMV fallback for `markov_fp4_quant` weights (`wq [N, 128]`, `ws [N, 8]`, `K = 256`).
+/// Native CUDA kernel matching `markov_fp4_argmax_part` FMA + UE8M0 scale + warp reduction bit-for-bit:
+/// zero host LUT uploads, zero intermediate tensors, and 100% CUDA Graph capture-safe.
+pub fn markov_fp4_gemv(emb: &Tensor, wq: &Tensor, ws: &Tensor) -> Tensor {
+    let x = emb.to_kind(Kind::BFloat16).contiguous();
+    assert_eq!(x.dim(), 2, "markov_fp4_gemv emb rank");
+    let (m, k) = (x.size()[0], x.size()[1]);
+    assert!(m >= 1 && k == 256, "markov_fp4_gemv emb [{m} x {k}]");
+    assert_eq!(wq.dim(), 2, "markov_fp4_gemv wq rank");
+    assert_eq!(ws.dim(), 2, "markov_fp4_gemv ws rank");
+    let n = wq.size()[0];
+    assert!(
+        n > 0 && n % 16 == 0 && wq.size() == [n, 128] && ws.size() == [n, 8]
+            && wq.kind() == Kind::Uint8 && ws.kind() == Kind::Uint8
+            && wq.is_contiguous() && ws.is_contiguous()
+            && wq.device() == x.device() && ws.device() == x.device() && x.device().is_cuda()
+            && (x.data_ptr() as usize) % 16 == 0 && (wq.data_ptr() as usize) % 4 == 0,
+        "markov_fp4_gemv invalid weights/alignment: wq={:?}/{:?} ws={:?}/{:?} dev={:?} x_ptr={:p} wq_ptr={:p}",
+        wq.size(), wq.kind(), ws.size(), ws.kind(), x.device(), x.data_ptr(), wq.data_ptr()
+    );
+    let out = Tensor::empty([m, n], (Kind::Float, x.device()));
+    extern "C" {
+        fn glm53_markov_fp4_gemv_cuda(
+            x: *const std::ffi::c_void, wq: *const std::ffi::c_void, ws: *const std::ffi::c_void,
+            out: *mut f32, m: i32, n: i32, st: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    assert_eq!(unsafe {
+        glm53_markov_fp4_gemv_cuda(x.data_ptr(), wq.data_ptr(), ws.data_ptr(), out.data_ptr().cast(), m as i32, n as i32, rs_current_stream())
+    }, 0, "markov_fp4_gemv");
+    out
 }
 
 /// Fused Markov head MXFP4 GEMV (K = 256) + logits add + Gumbel argmax (L2: drafter only).
@@ -417,11 +490,25 @@ pub fn head_c6_encode(w: &Tensor) -> Option<HeadC6> {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+pub fn c12_head_coarse_argmax_c12(
+    x: &Tensor, cw: &C12Weight, c6: &HeadC6, ws: &HeadCoarseWs,
+    col_offset: i64, temps: &[f32], keys: &[u64], world: i64, rank: i64,
+) -> Option<Tensor> {
+    c12_head_coarse_argmax_parts(x, cw.shallow_parts(), c6, ws, col_offset, temps, keys, world, rank)
+}
 pub fn c12_head_coarse_argmax(
     x: &Tensor, w: &Tensor, c6: &HeadC6, ws: &HeadCoarseWs,
     col_offset: i64, temps: &[f32], keys: &[u64], world: i64, rank: i64,
 ) -> Option<Tensor> {
     let c = c12_lookup(w)?;
+    c12_head_coarse_argmax_parts(x, c, c6, ws, col_offset, temps, keys, world, rank)
+}
+#[allow(clippy::too_many_arguments)]
+fn c12_head_coarse_argmax_parts(
+    x: &Tensor, c: C12Parts, c6: &HeadC6, ws: &HeadCoarseWs,
+    col_offset: i64, temps: &[f32], keys: &[u64], world: i64, rank: i64,
+) -> Option<Tensor> {
     let x = x.to_kind(Kind::BFloat16).contiguous();
     let (m, k) = (x.size()[0], x.size()[1]);
     if !(1..=32).contains(&m) || k != c6.k { return None; }
@@ -548,18 +635,24 @@ pub fn woa_direct_q8_on() -> bool { static E: std::sync::OnceLock<bool> = std::s
 pub fn fp8_gemv_mx_grouped_from_q8(aq: &Tensor, as_: &Tensor, w: &Tensor, ws: &Tensor, rpg: i64) -> Option<(Tensor, Tensor)> {
     let (m, xs) = (aq.size()[0], aq.size()[1]);
     let (n, k) = (w.size()[0], w.size()[1]);
-    if m < 1 || m > 32 || (k & 63) != 0 || (n & 7) != 0 || rpg <= 0 || (rpg & 7) != 0 || (xs & 31) != 0 || xs != (n / rpg) * k {
+    if m < 1 || m > 64 || (k & 63) != 0 || (n & 7) != 0 || rpg <= 0 || (rpg & 7) != 0 || (xs & 31) != 0 || xs != (n / rpg) * k {
         return None;
     }
     let y = Tensor::empty([m, n], (Kind::Float, aq.device()));
-    let rc = unsafe {
-        ds41_fp8_gemv_mx_grouped_f32(
-            aq.data_ptr(), as_.data_ptr(), w.data_ptr(), ws.data_ptr(),
-            y.data_ptr() as *mut f32,
-            m as i32, n as i32, k as i32, xs as i32, rpg as i32, rs_current_stream(),
-        )
-    };
-    if rc != 0 { return None; }
+    let mut r = 0;
+    while r < m {
+        let c = 32.min(m - r);
+        let (aqr, asr, yr) = (aq.narrow(0, r, c), as_.narrow(0, r, c), y.narrow(0, r, c));
+        let rc = unsafe {
+            ds41_fp8_gemv_mx_grouped_f32(
+                aqr.data_ptr(), asr.data_ptr(), w.data_ptr(), ws.data_ptr(),
+                yr.data_ptr() as *mut f32,
+                c as i32, n as i32, k as i32, xs as i32, rpg as i32, rs_current_stream(),
+            )
+        };
+        if rc != 0 { return None; }
+        r += c;
+    }
     f32_to_act_quant_fp8(&y)
 }
 
@@ -896,6 +989,22 @@ pub fn hc_post_pre(x: &Tensor, res: &Tensor, post: &Tensor, comb: &Tensor, pre: 
         pre.contiguous().data_ptr() as *const f32, y.data_ptr(), pre_out.data_ptr(), t as i32, d as i32, rs_current_stream()) }, 0, "ds41_hc_post_pre");
     (y, pre_out)
 }
+/// In-place `hc_post` writing directly into pre-allocated `y_dst` [T, 4, D] BF16 (L0 bit-identical).
+pub fn hc_post_into(x: &Tensor, res: &Tensor, post: &Tensor, comb: &Tensor, y_dst: &Tensor) {
+    let (t, d) = (x.size()[0], x.size()[1]);
+    let x = x.to_kind(Kind::BFloat16).contiguous();
+    let res = res.to_kind(Kind::BFloat16).contiguous();
+    assert_eq!(unsafe { ds41_hc_post(x.data_ptr(), res.data_ptr(), post.contiguous().data_ptr() as *const f32, comb.contiguous().data_ptr() as *const f32,
+        y_dst.data_ptr(), t as i32, d as i32, rs_current_stream()) }, 0, "ds41_hc_post");
+}
+/// In-place fused `hc_post` + `hc_pre` writing directly into `y_dst` [T, 4, D] and `pre_dst` [T, D] (L0 bit-identical).
+pub fn hc_post_pre_into(x: &Tensor, res: &Tensor, post: &Tensor, comb: &Tensor, pre: &Tensor, y_dst: &Tensor, pre_dst: &Tensor) {
+    let (t, d) = (x.size()[0], x.size()[1]);
+    let x = x.to_kind(Kind::BFloat16).contiguous();
+    let res = res.to_kind(Kind::BFloat16).contiguous();
+    assert_eq!(unsafe { ds41_hc_post_pre(x.data_ptr(), res.data_ptr(), post.contiguous().data_ptr() as *const f32, comb.contiguous().data_ptr() as *const f32,
+        pre.contiguous().data_ptr() as *const f32, y_dst.data_ptr(), pre_dst.data_ptr(), t as i32, d as i32, rs_current_stream()) }, 0, "ds41_hc_post_pre");
+}
 /// Fused rank-order BF16 sum (x0 + x1 + x2 -> BF16) + `hc_post` + `hc_pre` (L0 bit-identical to arn_rows_finish_bf16r + hc_post_pre).
 #[allow(clippy::too_many_arguments)]
 pub fn hc_post_pre_sum(xs: &[&Tensor], res: &Tensor, post: &Tensor, comb: &Tensor, pre: &Tensor) -> (Tensor, Tensor) {
@@ -1209,6 +1318,25 @@ pub fn sparse_attn_multi_raq_q8(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&T
     if seqs.iter().any(|(a, b, c, i, _, _)| !bf(a) || !bf(b) || c.is_some_and(|c| !c_ok(c)) || i.kind() != Kind::Int64 || !i.is_contiguous()) { return false; }
     if seqs.iter().map(|s| s.1.size()[0]).sum::<i64>() != t { return false; }
     let desc = attn_descs(seqs, w);
+    let sink = sink.to_kind(Kind::Float).contiguous();
+    let freqs = freqs.to_kind(Kind::Float).contiguous();
+    let wsb = unsafe { ds41_sparse_attn_ws_bytes(t as i32, h as i32) } as i64;
+    let ws = Tensor::empty([wsb], (Kind::Uint8, q.device()));
+    let rc = unsafe {
+        ds41_sparse_attn_multi_raq_q8(q.data_ptr(), desc.as_ptr(), desc.len() as i32, w as i32, pos.data_ptr() as *const i64, sink.data_ptr() as *const f32,
+            freqs.data_ptr() as *const f32, oq.data_ptr(), os.data_ptr(), h as i32, scale as f32, ws.data_ptr(), rs_current_stream())
+    };
+    rc == 0
+}
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+pub fn sparse_attn_multi_tree_raq_q8(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&Tensor>, &Tensor, i64, i64, Option<&[[u8; 16]]>)], w: i64, pos: &Tensor, sink: &Tensor, scale: f64, oq: &Tensor, os: &Tensor, freqs: &Tensor) -> bool {
+    let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
+    let bf = |x: &Tensor| x.kind() == Kind::BFloat16 && x.is_contiguous();
+    let c_ok = |x: &Tensor| x.is_contiguous() && (x.kind() == Kind::BFloat16 || (x.kind() == Kind::Uint8 && x.size()[1] == CKV_PACKED_BYTES));
+    if d != 512 || h > 32 || t > 16 || !bf(q) || !oq.is_contiguous() || !os.is_contiguous() || oq.kind() != Kind::Uint8 || os.kind() != Kind::Uint8 || oq.size() != [t, h * d] || os.size() != [t, h * d / 32] || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
+    if seqs.iter().any(|(a, b, c, i, _, _, _)| !bf(a) || !bf(b) || c.is_some_and(|c| !c_ok(c)) || i.kind() != Kind::Int64 || !i.is_contiguous()) { return false; }
+    if seqs.iter().map(|s| s.1.size()[0]).sum::<i64>() != t { return false; }
+    let desc = attn_descs_tree(seqs, w);
     let sink = sink.to_kind(Kind::Float).contiguous();
     let freqs = freqs.to_kind(Kind::Float).contiguous();
     let wsb = unsafe { ds41_sparse_attn_ws_bytes(t as i32, h as i32) } as i64;
@@ -1723,6 +1851,21 @@ pub fn quant_mxfp4_dense_fp8(w: &Tensor, s: &Tensor) -> (Tensor, Tensor) {
 }
 pub fn mxfp4_gemv_mx(x: &Tensor, w: &Tensor, ws: &Tensor, n: i64, k: i64) -> Tensor { gemv_mx4(x, w, ws, n, k, false) }
 pub fn mxfp4_gemv_mx_bf16(x: &Tensor, w: &Tensor, ws: &Tensor, n: i64, k: i64) -> Tensor { gemv_mx4(x, w, ws, n, k, true) }
+/// MXFP4 GEMV taking pre-quantized MXFP8 activations `(xq, xs)` directly (e.g. `wo_b.mm_bf16_q` under `DS41_WOA_DIRECT_Q8=1`).
+pub fn mxfp4_gemv_mx_q(xq: &Tensor, xs: &Tensor, w: &Tensor, ws: &Tensor, n: i64, k: i64, ob16: bool) -> Tensor {
+    let xq = xq.contiguous();
+    let xs = xs.contiguous();
+    let m = xq.size()[0];
+    assert_eq!(xq.size()[1], k, "mxfp4_gemv_mx_q k mismatch");
+    let y = Tensor::empty([m, n], (if ob16 { Kind::BFloat16 } else { Kind::Float }, xq.device()));
+    let job = GEMV_JOBS.with(|q| q.borrow_mut().pop_front());
+    match &job {
+        Some((j, _)) => assert_eq!(unsafe { ds41_mxfp4_gemv_mx_job(std::ptr::null(), xq.data_ptr(), xs.data_ptr(), w.data_ptr(), ws.data_ptr(), y.data_ptr(), m as i32, n as i32, k as i32, ob16 as i32, j, rs_current_stream()) }, 0, "ds41_mxfp4_gemv_mx_q_job"),
+        None => assert_eq!(unsafe { ds41_mxfp4_gemv_mx_q(std::ptr::null(), xq.data_ptr(), xs.data_ptr(), w.data_ptr(), ws.data_ptr(), y.data_ptr(), m as i32, n as i32, k as i32, ob16 as i32, rs_current_stream()) }, 0, "ds41_mxfp4_gemv_mx_q"),
+    }
+    if let Some((_, ts)) = job { SIDE_HOLD.with(|h| if let Some(v) = h.borrow_mut().as_mut() { v.extend(ts) }); }
+    y
+}
 fn gemv_mx4(x: &Tensor, w: &Tensor, ws: &Tensor, n: i64, k: i64, ob16: bool) -> Tensor {
     let x = x.to_kind(Kind::BFloat16).contiguous();
     let m = x.size()[0];
@@ -3804,6 +3947,58 @@ mod packed_kv_tests {
                 assert!(sparse_attn_multi(&q, &[(&ring, &kv, Some(&ckv_pack), &idx, 300, 0)], w_win, &pos, &sink, scale, &om_pak));
                 assert!(om_ref.equal(&om_pak), "sparse_attn_multi packed != bf16 for T={t}");
             }
+        }
+    }
+
+    #[test]
+    fn markov_fp4_fallback_matches_fused_and_bf16() {
+        if !tch::Cuda::is_available() { return; }
+        let dev = Device::Cuda(0);
+        let _g = tch::no_grad_guard();
+        tch::manual_seed(42);
+        let (n, k, m) = (1024i64, 256i64, 3i64);
+        let w = (Tensor::randn([n, k], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+        // Include all-zero rows (UE8M0 scale == 0) and extreme-magnitude rows
+        let _ = w.narrow(0, 0, 16).zero_();
+        let big = &w.narrow(0, 16, 16) * 100.0;
+        let _ = w.narrow(0, 16, 16).copy_(&big);
+        let emb = Tensor::randn([m, k], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let (wq, ws) = markov_fp4_quant(&w);
+        let y_fp4 = markov_fp4_gemv(&emb, &wq, &ws);
+        let y_ref = emb.to_kind(Kind::Float).matmul(&w.to_kind(Kind::Float).tr());
+        assert_eq!(f64::try_from(y_fp4.narrow(1, 0, 16).abs().max()).unwrap(), 0.0, "all-zero rows must produce exact 0");
+        let cos = f64::try_from((&y_fp4 * &y_ref).sum(Kind::Double) / (y_fp4.norm() * y_ref.norm()).to_kind(Kind::Double)).unwrap();
+        assert!(cos > 0.985, "markov_fp4_gemv cosine vs bf16 too low: {cos}");
+        // Verify fused kernel `markov_fp4_argmax` picks the exact same argmax as native CUDA `markov_fp4_gemv`
+        let logits = Tensor::randn([m, n], (Kind::Float, dev)) * 0.1;
+        let temps = Tensor::zeros([m], (Kind::Float, dev));
+        let keys = Tensor::zeros([64], (Kind::Int64, dev));
+        let packet = Tensor::empty([1, m, 2], (Kind::Float, dev));
+        assert!(markov_fp4_argmax(&emb, &wq, &ws, &logits, 1, 0, 0, &temps, &keys, &packet, 1, 0));
+        let fused_ids: Vec<i64> = Vec::try_from(packet.select(2, 1).get(0).to_kind(Kind::Int64).to_device(Device::Cpu)).unwrap();
+        let fb_ids: Vec<i64> = Vec::try_from((&logits + &y_fp4).argmax(-1, false).to_device(Device::Cpu)).unwrap();
+        assert_eq!(fused_ids, fb_ids, "markov_fp4_argmax != markov_fp4_gemv argmax");
+        // Verify CUDA Graph capture & multi-input replay safety (zero host upload inside capture)
+        let mut emb_g = emb.copy();
+        let mut out_g = Tensor::empty([m, n], (Kind::Float, dev));
+        tch::Cuda::synchronize(0);
+        crate::tp::graph::begin().unwrap();
+        let y_cap = markov_fp4_gemv(&emb_g, &wq, &ws);
+        let _ = out_g.copy_(&y_cap);
+        crate::tp::graph::end().unwrap();
+        let g = crate::tp::graph::Owned::take();
+        for step in 0..3 {
+            let new_x = if step == 0 {
+                emb.copy()
+            } else {
+                (Tensor::randn([m, k], (Kind::Float, dev)) * (step as f64 * 2.5 - 1.5)).to_kind(Kind::BFloat16)
+            };
+            let _ = emb_g.copy_(&new_x);
+            let _ = out_g.zero_();
+            g.replay();
+            tch::Cuda::synchronize(0);
+            let eager = markov_fp4_gemv(&new_x, &wq, &ws);
+            assert!(out_g.equal(&eager), "CUDA graph replay step {step} of markov_fp4_gemv must match eager bit-for-bit");
         }
     }
 }

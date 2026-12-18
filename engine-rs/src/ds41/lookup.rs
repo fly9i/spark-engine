@@ -35,17 +35,17 @@ pub fn record_global_tokens(tokens: &[i64]) {
     }
 }
 
-fn lookup_max() -> usize {
+pub fn lookup_max() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("DS41_LOOKUP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(12))
 }
 
-fn lookup_window() -> usize {
+pub fn lookup_window() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("DS41_LOOKUP_WINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(16384))
 }
 
-fn override_p() -> f32 {
+pub fn override_p() -> f32 {
     static P: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *P.get_or_init(|| std::env::var("DS41_LOOKUP_OVERRIDE_P").ok().and_then(|v| v.parse().ok()).unwrap_or(0.35))
 }
@@ -197,6 +197,29 @@ pub fn apply_lookup_capped(
             confs.push(logit((base_p * 0.97f32.powi(i as i32)).clamp(0.45, 0.92)));
         }
     }
+}
+
+/// DS41_LOOKUP_FASTPATH (L2, default on; 0 off): when per-request `history` has an exact >= 6-gram match
+/// yielding >= 5 continuation tokens (greedy decoding), skip the 3-layer MTP draft step completely (~5-8 ms saved/round).
+pub fn fastpath_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_LOOKUP_FASTPATH").map_or(true, |v| v != "0"))
+}
+
+pub fn fastpath_draft(history: &[i64], tok: i64, max_ext: usize, temp: f32) -> Option<(Vec<i64>, Vec<f32>)> {
+    if !prompt_lookup_on() || !fastpath_on() || temp > 0.0 || max_ext < 5 || history.len() < 6 {
+        return None;
+    }
+    let q = build_query(history, tok, &[], 12);
+    let (n, cont) = find_ngram_continuation(history, &q, 6, 12, max_ext, lookup_window())?;
+    if cont.len() < 5 {
+        return None;
+    }
+    let base_p = if n >= 8 { 0.94f32 } else { 0.90f32 };
+    let confs: Vec<f32> = (0..cont.len())
+        .map(|i| logit((base_p * 0.97f32.powi(i as i32)).clamp(0.55, 0.95)))
+        .collect();
+    Some((cont, confs))
 }
 
 /// Optional tree branch from n-gram lookup (when DSpark is moderately uncertain at step 0, `0.35 <= p0 < 0.85`,

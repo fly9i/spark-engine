@@ -25,7 +25,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 use tch::{Device, Kind, Tensor};
 
-const N_STAGE: usize = 80;          // 80 x 9.4 MiB ≈ 716 MiB reusable PageBuf staging pool
+/// Default staging slots: 80 x 9.4 MiB ≈ 716 MiB reusable PageBuf staging pool (DS41_EXPERT_STAGE_SLOTS overrides;
+/// compile-time maximum is no longer fixed so the pool size and in-flight capacity can be tuned without a rebuild).
 const EVICT_WINDOW: usize = 64;     // deterministic clock-hand scan window
 const DECAY_BASE: f32 = 0.9985;     // per-step exponential decay factor for LFU score
 const DECAY_LUT_LEN: usize = 2048;
@@ -76,14 +77,19 @@ fn scan_budget(lookups: usize, limit: usize) -> usize {
     scan_budget_for(lookups, limit, short)
 }
 
-fn scan_budget_for(lookups: usize, limit: usize, short: usize) -> usize {
-    limit.min(match lookups {
+fn scan_budget_capped(lookups: usize, limit: usize, short: usize, stage_max: usize) -> usize {
+    let cap = limit.min(stage_max);
+    cap.min(match lookups {
         0 => 0,
         1..=768 => short,
         769..=6144 => 10,
         6145..=24576 => 28,
-        _ => N_STAGE - 8,
+        _ => cap,
     })
+}
+
+fn scan_budget_for(lookups: usize, limit: usize, short: usize) -> usize {
+    scan_budget_capped(lookups, limit, short, stage_slots().saturating_sub(8))
 }
 
 // One layer has at most 384 distinct misses. Stable in both groups, one
@@ -140,14 +146,24 @@ mod prefetch_tests {
 
     #[test]
     fn bounded_scan_budget() {
-        for (size, budget) in [(0, 0), (768, 3), (769, 10), (6144, 10), (6145, 28), (24576, 28), (24577, N_STAGE - 8)] {
+        let stage_max = stage_slots() - 8;
+        for (size, budget) in [(0, 0), (768, 3), (769, 10), (6144, 10), (6145, 28), (24576, 28), (24577, stage_max)] {
             assert_eq!(scan_budget_for(size, usize::MAX, 3), budget);
         }
         for limit in [0, 1, 3, 25, 80, usize::MAX] {
             let mut prev = 0;
             for rows in [0, 1, 32, 128, 129, 1024, 1025, 4096, 4097, 16384] {
                 let n = scan_budget_for(6 * rows, limit, 5);
-                assert!(n <= limit && n <= N_STAGE - 8 && n >= prev);
+                assert!(n <= limit && n <= stage_max && n >= prev);
+                prev = n;
+            }
+        }
+        // Small stage_slots (e.g. DS41_EXPERT_STAGE_SLOTS=16 -> stage_max=8) must remain bounded & monotonic.
+        for sm in [8usize, 16, 28, 72, 184] {
+            let mut prev = 0;
+            for rows in [0, 1, 32, 128, 129, 1024, 1025, 4096, 4097, 16384] {
+                let n = scan_budget_capped(6 * rows, usize::MAX, 5, sm);
+                assert!(n <= sm && n >= prev, "stage_max={sm} rows={rows} n={n} prev={prev}");
                 prev = n;
             }
         }
@@ -406,6 +422,25 @@ fn io_threads() -> usize {
     std::env::var("DS41_EXPERT_IO_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(12).clamp(1, 32)
 }
 
+/// Staging slots (host pinned pool: io_uring fixed buffers / pread staging / staged L2 capacity). Default 80.
+fn stage_slots() -> usize {
+    static S: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("DS41_EXPERT_STAGE_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(80usize).clamp(16, 192))
+}
+
+/// io_uring decode/verify prefetch in-flight expert cap (DS41_EXPERT_PREFETCH_MAX_INFLIGHT, default 4, 1..=32).
+fn prefetch_max_inflight() -> usize {
+    static S: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("DS41_EXPERT_PREFETCH_MAX_INFLIGHT").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize).clamp(1, 32))
+}
+
+/// Early L+1 prefetch in begin_verify_split when the current layer's pending cold misses are at most this many
+/// (DS41_EXPERT_EARLY_PF_MAX, default 3, 0..=384).
+fn early_pf_max() -> usize {
+    static S: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("DS41_EXPERT_EARLY_PF_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(3usize).clamp(0, 384))
+}
+
 fn max_prefetch_experts(verify_rows: i64) -> usize {
     if verify_rows <= 1 {
         std::env::var("DS41_EXPERT_PREFETCH_K1").ok().and_then(|v| v.parse().ok()).unwrap_or(3)
@@ -549,6 +584,8 @@ struct UringState {
 
 struct StagingPool {
     free_bufs: VecDeque<(usize, Option<super::kern::Event>)>,
+    /// Reusable CUDA events so scatter-fence recording never calls cudaEventCreate/Destroy on the decode hot path.
+    free_evs: Vec<super::kern::Event>,
     /// Zero-extra-RAM host staging L2 cache: maps idle `free_bufs` entries that still hold intact expert bytes.
     buf_tag: Vec<Option<usize>>,
     staged_l2: HashMap<usize, usize>,
@@ -563,9 +600,22 @@ impl StagingPool {
         }
         Self {
             free_bufs,
+            free_evs: Vec::with_capacity(n_stage),
             buf_tag: vec![None; n_stage],
             staged_l2: HashMap::with_capacity(n_stage),
             staged_l2_hits: 0,
+        }
+    }
+
+    #[inline]
+    fn take_event(&mut self) -> super::kern::Event {
+        self.free_evs.pop().unwrap_or_else(super::kern::Event::new)
+    }
+
+    #[inline]
+    fn recycle_event(&mut self, ev: super::kern::Event) {
+        if self.free_evs.len() < self.buf_tag.len() * 2 {
+            self.free_evs.push(ev);
         }
     }
 
@@ -637,6 +687,7 @@ impl StagingPool {
             // If this buffer carried the batch's H2D fence event, wait so no sibling buffer loses its fence.
             if let Some(e) = ev {
                 e.sync();
+                self.recycle_event(e);
             }
             self.staged_l2_hits += 1;
             Some(buf_id)
@@ -670,6 +721,7 @@ impl IoCoordinator {
         );
         let pb = piece_bytes();
         let n_pieces = stride_bytes.div_ceil(pb);
+        let n_stage = stage_slots();
         let max_prefetch_active = (n_workers / 2).max(1);
         let mut uring = if io_uring_on() {
             let cpath = std::ffi::CString::new(path.to_str().expect("utf8 path")).unwrap();
@@ -678,7 +730,7 @@ impl IoCoordinator {
                 Some(UringState {
                     ctx: UringCtx(ctx),
                     in_flight: HashMap::new(),
-                    buf_key: vec![None; N_STAGE],
+                    buf_key: vec![None; n_stage],
                     completed: HashMap::new(),
                 })
             } else {
@@ -703,9 +755,9 @@ impl IoCoordinator {
             Condvar::new(),
             Condvar::new(),
         ));
-        let mut stage_bufs = Vec::with_capacity(N_STAGE);
-        let mut stage_ptrs = Vec::with_capacity(N_STAGE);
-        for _id in 0..N_STAGE {
+        let mut stage_bufs = Vec::with_capacity(n_stage);
+        let mut stage_ptrs = Vec::with_capacity(n_stage);
+        for _id in 0..n_stage {
             let mut pb = PageBuf::new(stride_bytes);
             // Touch pages once on startup so THP faults do not happen on hot O_DIRECT path
             for off in (0..stride_bytes).step_by(2 << 20) {
@@ -734,7 +786,7 @@ impl IoCoordinator {
         }
         Self {
             file, stride_bytes, n_pieces, uring, state, workers, stage_bufs, stage_ptrs,
-            pool: StagingPool::new(N_STAGE),
+            pool: StagingPool::new(n_stage),
         }
     }
 
@@ -888,6 +940,7 @@ impl IoCoordinator {
         let (id, ev) = self.pool.pop_free_raw()?;
         if let Some(e) = ev {
             e.sync();
+            self.pool.recycle_event(e);
         }
         Some(id)
     }
@@ -955,7 +1008,7 @@ impl IoCoordinator {
         }
         self.reclaim_abandoned();
         if self.uring.is_some() && !full_throttle {
-            let max_pf_inflight = 4usize;
+            let max_pf_inflight = prefetch_max_inflight();
             let mut cur_pf = self.uring.as_ref().unwrap().in_flight.values().filter(|r| !r.is_demand).count();
             let mut submitted = 0usize;
             for &k in keys {
@@ -981,6 +1034,7 @@ impl IoCoordinator {
                 let (buf_id, ev) = self.pool.pop_free_raw().unwrap();
                 if let Some(e) = ev {
                     e.sync();
+                    self.pool.recycle_event(e);
                 }
                 let ptr = self.stage_ptrs[buf_id] as *mut std::ffi::c_void;
                 let ur = self.uring.as_mut().unwrap();
@@ -1017,6 +1071,7 @@ impl IoCoordinator {
             if let Some(e) = ev {
                 drop(g);
                 e.sync();
+                self.pool.recycle_event(e);
                 g = self.state.0.lock().unwrap();
                 if g.reqs.contains_key(&k) || g.completed.contains_key(&k) {
                     self.pool.push_front_untagged(buf_id);
@@ -1193,6 +1248,7 @@ impl IoCoordinator {
             if let Some(e) = ev {
                 drop(g);
                 e.sync();
+                self.pool.recycle_event(e);
                 g = self.state.0.lock().unwrap();
                 if g.reqs.contains_key(&k) || g.completed.contains_key(&k) {
                     self.pool.push_front_untagged(buf_id);
@@ -1293,6 +1349,7 @@ impl IoCoordinator {
                     if let Some((id, ev)) = self.pool.pop_free_raw() {
                         if let Some(e) = ev {
                             e.sync();
+                            self.pool.recycle_event(e);
                         }
                         break id;
                     }
@@ -1338,6 +1395,7 @@ impl IoCoordinator {
                     if let Some(e) = ev {
                         drop(g);
                         e.sync();
+                        self.pool.recycle_event(e);
                         g = self.state.0.lock().unwrap();
                     }
                     break id;
@@ -1415,10 +1473,23 @@ impl IoCoordinator {
         }
     }
 
+    fn record_event(&mut self) -> super::kern::Event {
+        let ev = self.pool.take_event();
+        ev.record();
+        ev
+    }
+
+    fn recycle_event(&mut self, ev: super::kern::Event) {
+        self.pool.recycle_event(ev);
+    }
+
     fn release_bufs(&mut self, buf_ids: &[usize], ev: super::kern::Event) {
         let mut ev = Some(ev);
         for &id in buf_ids {
             self.pool.push_free(id, None, ev.take());
+        }
+        if let Some(e) = ev {
+            self.pool.recycle_event(e);
         }
     }
 
@@ -1427,6 +1498,9 @@ impl IoCoordinator {
         let mut ev = Some(ev);
         for &(k, id) in items {
             self.pool.push_free(id, Some(k), ev.take());
+        }
+        if let Some(e) = ev {
+            self.pool.recycle_event(e);
         }
     }
 }
@@ -1735,22 +1809,24 @@ impl ExpertCache {
             (budget as usize / meta.expert_bytes).min(total_experts)
         };
 
+        let avail_gib = mem_available() as f64 / (1u64 << 30) as f64;
         // Synchronize exact slot count S across TP ranks so lockstep eviction is 100% identical
-        let slots = if world > 1 {
+        let (slots, rank_slots) = if world > 1 {
             let t = Tensor::zeros([world as i64], (Kind::Float, dev));
             let _ = t.get(rank as i64).fill_(my_slots as f64);
             crate::tp::allreduce(&t);
             let v: Vec<f32> = Vec::<f32>::try_from(t.to_device(Device::Cpu)).unwrap();
-            v.iter().fold(f32::MAX, |a, &b| a.min(b)) as usize
+            let s = v.iter().fold(f32::MAX, |a, &b| a.min(b)) as usize;
+            (s, v.into_iter().map(|x| x as usize).collect::<Vec<_>>())
         } else {
-            my_slots
+            (my_slots, vec![my_slots])
         };
         assert!(slots >= meta.n_experts, "expert cache slots {slots} < one layer ({})", meta.n_experts);
 
         let io = IoCoordinator::new(&bin_path, meta.stride_bytes, io_threads());
         let pool_gib = (slots * meta.expert_bytes) as f64 / (1u64 << 30) as f64;
         eprintln!(
-            "[ds41-excache] rank{rank}/{world}: allocating {slots}/{total_experts} slots ({:.1}% of routed experts, {:.2} GiB, {:.2} MiB/expert, fmt={}, io={}, prefetch={}, coact={}, l2={}, l0={}, scan_resist={})",
+            "[ds41-excache] rank{rank}/{world}: allocating {slots}/{total_experts} slots ({:.1}% of routed experts, {:.2} GiB, {:.2} MiB/expert, avail={avail_gib:.2} GiB, ranks={rank_slots:?}, fmt={}, io={}, prefetch={}, coact={}, l2={}, l0={}, scan_resist={})",
             100.0 * slots as f64 / total_experts as f64,
             pool_gib,
             meta.expert_bytes as f64 / (1u64 << 20) as f64,
@@ -2029,8 +2105,7 @@ impl ExpertCache {
                 bufs.push(buf_id);
             }
             self.scatter_batch_locked(&mut g, &copies);
-            let ev = super::kern::Event::new();
-            ev.record();
+            let ev = g.io.record_event();
             g.io.release_bufs(&bufs, ev);
         }
         // Tag the lowest-scoring `prob_cap` pre-warmed slots as S3-FIFO probation (`tier = 0`)
@@ -2076,6 +2151,7 @@ impl ExpertCache {
         g.desc_cur = (g.desc_cur + 1) % g.desc_ring.len();
         if let Some(ev) = g.desc_events[di].take() {
             ev.sync();
+            g.io.recycle_event(ev);
         }
         let desc_buf = g.desc_ring[di].as_mut();
         let descs = unsafe { std::slice::from_raw_parts_mut(desc_buf.as_mut_ptr() as *mut ExpertCopyDesc, copies.len()) };
@@ -2101,8 +2177,7 @@ impl ExpertCache {
             }
         };
         assert_eq!(rc, 0, "ds41_scatter_expert_slots");
-        let ev = super::kern::Event::new();
-        ev.record();
+        let ev = g.io.record_event();
         g.desc_events[di] = Some(ev);
     }
 
@@ -2762,8 +2837,7 @@ impl ExpertCache {
                     *dirty = true;
                 }
                 self.scatter_batch_locked(g, &copies);
-                let ev = super::kern::Event::new();
-                ev.record();
+                let ev = g.io.record_event();
                 g.io.release_bufs_tagged(&bufs, ev);
             };
             // Collect keys still needing I/O BEFORE flushing `ready` (since `ready` already landed from prefetch).
@@ -2898,7 +2972,9 @@ impl ExpertCache {
         let mut misses = Vec::new();
         for &e in &uniq {
             let k = base + e;
-            g.key_hits[k] = g.key_hits[k].saturating_add(1);
+            if !scan_resist {
+                g.key_hits[k] = g.key_hits[k].saturating_add(1);
+            }
             let s = g.slot_of_key[k];
             if s >= 0 {
                 let su = s as usize;
@@ -2945,8 +3021,7 @@ impl ExpertCache {
                 dirty = true;
             }
             self.scatter_batch_locked(&mut g, &copies);
-            let ev = super::kern::Event::new();
-            ev.record();
+            let ev = g.io.record_event();
             g.io.release_bufs(&bufs, ev);
         }
 
@@ -2988,8 +3063,7 @@ impl ExpertCache {
                             dirty = true;
                         }
                         self.scatter_batch_locked(&mut g, &copies);
-                        let ev = super::kern::Event::new();
-                        ev.record();
+                        let ev = g.io.record_event();
                         g.io.release_bufs(&bufs, ev);
                     }
                     if !next_pending.is_empty() {
@@ -3057,8 +3131,7 @@ impl ExpertCache {
                 bufs.push(buf_id);
             }
             self.scatter_batch_locked(g, &copies);
-            let ev = super::kern::Event::new();
-            ev.record();
+            let ev = g.io.record_event();
             g.io.release_bufs(&bufs, ev);
         };
         const BATCH: usize = 20;
@@ -3231,8 +3304,7 @@ impl ExpertCache {
                 dirty = true;
             }
             self.scatter_batch_locked(&mut g, &copies);
-            let ev = super::kern::Event::new();
-            ev.record();
+            let ev = g.io.record_event();
             g.io.release_bufs_tagged(&bufs, ev);
         }
 
@@ -3258,8 +3330,7 @@ impl ExpertCache {
                         dirty = true;
                     }
                     self.scatter_batch_locked(&mut g, &copies);
-                    let ev = super::kern::Event::new();
-                    ev.record();
+                    let ev = g.io.record_event();
                     g.io.release_bufs_tagged(&bufs, ev);
                 }
             }
@@ -3317,7 +3388,7 @@ impl ExpertCache {
         let batch: Vec<usize> = remaining.drain(..take).collect();
         let cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
         let mut pf_issued = false;
-        if early_pf_on() && remaining.is_empty() && cur_pending.len() <= 3 {
+        if early_pf_on() && remaining.is_empty() && cur_pending.len() <= early_pf_max() {
             if let Some((nl, pred, wts, rows)) = next_pred {
                 if nl < self.meta.n_layers && !pred.is_empty() {
                     let pkeys = self.select_prefetch_keys_locked(&g, nl, pred, wts, rows, None, 0.0, Some((layer, &uniq)));
@@ -3367,8 +3438,7 @@ impl ExpertCache {
                 bufs.push((k, buf_id));
             }
             self.scatter_batch_locked(g, &copies);
-            let ev = super::kern::Event::new();
-            ev.record();
+            let ev = g.io.record_event();
             g.io.release_bufs_tagged(&bufs, ev);
         };
         const BATCH: usize = 20;

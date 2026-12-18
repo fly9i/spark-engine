@@ -30,8 +30,9 @@ if [[ $world == 2 ]]; then
     cp "$seed_hot" "$shards/rank$rank/hot_experts.bin" 2>/dev/null || true
   fi
   # TP2 optimal defaults (see engine-rs/serve/ds41-tp2.env.example):
-  # lossless S2 expert cache + packed FP4 KV + rank1 vision offload + hybrid io_uring+pread
-  # + S3-FIFO/AdapMoE/ExpertFlow/Early-L0/Ordered/Scan-PF/Split-Verify + BF16 AR + direct MXFP8 wo_a
+  # lossless S2 expert cache (~69.3% resident, ~10,647 hot slots) + packed FP4 KV + rank1 vision offload
+  # + hybrid io_uring+pread + S3-FIFO/AdapMoE/ExpertFlow/Early-L0/Ordered/Scan-PF/Split-Verify
+  # + BF16 AR + direct MXFP8 wo_a + MXFP4 drafter (Markov + MTP main_proj) + guarded prefill workspace retention
   spec_calib_def='1.04,0.11;1.10,0.11'
   if [[ ${ckpt%/} == */DeepSeek-V4.1-Flash-1017 ]]; then spec_calib_def='1.165,0.085;0.90,0.05'; fi
   export DS41_EXPERT_CACHE=${DS41_EXPERT_CACHE:-1} \
@@ -54,13 +55,17 @@ if [[ $world == 2 ]]; then
     DS41_EXPERT_SPLIT_VERIFY=${DS41_EXPERT_SPLIT_VERIFY:-1} \
     DS41_CACHE_MID_GRAPH=${DS41_CACHE_MID_GRAPH:-0} \
     DS41_EXPERT_IO_THREADS=${DS41_EXPERT_IO_THREADS:-16} \
-    DS41_EXPERT_CACHE_HEADROOM_GB=${DS41_EXPERT_CACHE_HEADROOM_GB:-10.0} \
-    DS41_SPEC_COST=${DS41_SPEC_COST:-43.0,2.0,4.5} \
+    DS41_EXPERT_CACHE_HEADROOM_GB=${DS41_EXPERT_CACHE_HEADROOM_GB:-9.0} \
+    DS41_SPEC_COST=${DS41_SPEC_COST:-41.5,2.0,5.3} \
     DS41_SPEC_CALIB=${DS41_SPEC_CALIB:-$spec_calib_def} \
-    DS41_CHAIN2_MIN_P=${DS41_CHAIN2_MIN_P:-0.88} \
+    DS41_CHAIN2_MIN_P=${DS41_CHAIN2_MIN_P:-0.78} \
     DS41_CHAIN2_MAX_D=${DS41_CHAIN2_MAX_D:-8} \
+    DS41_CHAIN2_MAX_BATCH=${DS41_CHAIN2_MAX_BATCH:-2} \
     DS41_CHAIN2_CONF_BIAS=${DS41_CHAIN2_CONF_BIAS:-1.0,1.0,0.0} \
+    DS41_MARKOV_FP4=${DS41_MARKOV_FP4:-1} \
+    DS41_MTP_MAIN_PROJ_FP4=${DS41_MTP_MAIN_PROJ_FP4:-1} \
     DS41_WOA_DIRECT_Q8=${DS41_WOA_DIRECT_Q8:-1} \
+    DS41_SERVE_STORES=${DS41_SERVE_STORES:-4} \
     DS41_KV_TOKENS=${DS41_KV_TOKENS:-1100000}
 else
   shards=${DS41_SHARDS:?}
@@ -68,30 +73,38 @@ else
   spec_calib_def='1.04,0.11;1.10,0.11'
   if [[ ${ckpt%/} == */DeepSeek-V4.1-Flash-1017 ]]; then spec_calib_def='1.165,0.085;0.90,0.05'; fi
   # TP3 optimal defaults (see engine-rs/serve/ds41-tp3.env.example):
-  # 100% RAM-resident routed experts + packed FP4 KV (3.0M pool, ~2.62 GiB/rank)
-  # + guarded prefill workspace retention + 43/43 direct MXFP8 wo_a + calibrated 1214 TP3 spec cost
+  # 100% RAM-resident routed experts + packed FP4 KV (3.0M pool, ~2.69 GiB/rank)
+  # + 8-way concurrency with 64-row batch-invariant speculative verify
+  # + early Engram overlap + guarded prefill workspace retention + direct MXFP8 wo_a
   export DS41_KV_TOKENS=${DS41_KV_TOKENS:-3000000} \
-    DS41_MEM_KEEP_PREFILL=${DS41_MEM_KEEP_PREFILL:-1} \
+    DS41_SERVE_STORES=${DS41_SERVE_STORES:-8} \
+    DS41_SPEC_MAX_BATCH=${DS41_SPEC_MAX_BATCH:-8} \
+    DS41_INV_ROWS=${DS41_INV_ROWS:-64} \
+    DS41_SPEC_ROW_STEP_MS=${DS41_SPEC_ROW_STEP_MS:-12} \
     DS41_SPEC_COST=${DS41_SPEC_COST:-28.0,1.0,2.8} \
     DS41_SPEC_CALIB=${DS41_SPEC_CALIB:-$spec_calib_def} \
-    DS41_CHAIN2_MIN_P=${DS41_CHAIN2_MIN_P:-0.88} \
-    DS41_CHAIN2_MAX_D=${DS41_CHAIN2_MAX_D:-8} \
+    DS41_CHAIN2_MIN_P=${DS41_CHAIN2_MIN_P:-0.82} \
+    DS41_CHAIN2_MAX_D=${DS41_CHAIN2_MAX_D:-10} \
+    DS41_CHAIN2_MAX_BATCH=${DS41_CHAIN2_MAX_BATCH:-2} \
     DS41_CHAIN2_CONF_BIAS=${DS41_CHAIN2_CONF_BIAS:-1.0,1.0,0.0} \
+    DS41_ENGRAM_EARLY=${DS41_ENGRAM_EARLY:-1} \
     DS41_WOA_DIRECT_Q8=${DS41_WOA_DIRECT_Q8:-1}
 fi
 # transport: every collective goes over the engine's N-way RDMA (subnet-paired links); no NCCL group (GLM53_TP_NCCL=0:
 # the ranks meet at rank 0's TCP store over the direct links). GLM53_TP_NCCL=1 (debugging) needs SPARK_TP3_IFNAME.
 export GLM53_TP_NCCL=${GLM53_TP_NCCL:-0} NCCL_IB_DISABLE=1 GLM53_RDMA_ARN_INIT=1 GLM53_RDMA_AR=1
 if [[ -n ${SPARK_TP3_IFNAME:-} ]]; then export NCCL_SOCKET_IFNAME=$SPARK_TP3_IFNAME; fi
-# prefill: RDMA row reduce-scatter / all-gather depth 12 in flight, the communication stream at the highest priority,
-# MoE down-projection output buffer up to 2048 MiB on both TP2 and TP3 (16384-row chunks in one pass), combine fused into scatter
-export GLM53_RDMA_ARN_ROWS_PIPE=${GLM53_RDMA_ARN_ROWS_PIPE:-12} GLM53_COMM_STREAM_PRIO=${GLM53_COMM_STREAM_PRIO:-1} DS41_MOE_OUT_MB=${DS41_MOE_OUT_MB:-2048}
-# serving: 4 sequences, DSpark speculative decoding (the draft stages take ~2.7 GiB per rank), NVMe prefix cache, image input
-# (TP3 loads the vision encoder on rank 0; TP2 offloads it automatically to rank 1 to balance rank 0 memory).
-# Small per-capture cuBLAS workspaces shared by the graphs. Batch-independent math enabled on both TP2 and TP3.
-# DS41_SPEC_TREE=0 (default here since v0.3.23): single-chain speculative verify gives higher single-stream throughput;
-# set DS41_SPEC_TREE=1 in spark.env to re-enable top-2 tree branching.
-export DS41_SERVE_STORES=${DS41_SERVE_STORES:-4} DS41_MTP=${DS41_MTP:-1} DS41_SPEC=${DS41_SPEC:-1} \
+# prefill: RDMA row reduce-scatter / all-gather depth 12 in flight, highest-priority comm stream,
+# MoE down-projection output buffer up to 2048 MiB, BF16 MoE down-pair intermediate for prefill (R>64),
+# and guarded prefill workspace retention on both TP2 and TP3.
+export GLM53_RDMA_ARN_ROWS_PIPE=${GLM53_RDMA_ARN_ROWS_PIPE:-12} GLM53_COMM_STREAM_PRIO=${GLM53_COMM_STREAM_PRIO:-1} \
+  DS41_MOE_OUT_MB=${DS41_MOE_OUT_MB:-2048} DS41_MOE_PAIR_BF16=${DS41_MOE_PAIR_BF16:-1} \
+  DS41_MEM_KEEP_PREFILL=${DS41_MEM_KEEP_PREFILL:-1}
+# serving: TP3 defaults to 8 concurrent sequences (TP2: 4), DSpark speculative decoding, NVMe prefix cache,
+# image input (TP3 on rank 0; TP2 offloads automatically to rank 1), batch-invariant math,
+# io_uring Engram gather, and O(1) lookup fastpath (both default on in binary).
+# DS41_SPEC_TREE=0 (default): single-chain speculative verify; set DS41_SPEC_TREE=1 to enable top-2 tree branching.
+export DS41_MTP=${DS41_MTP:-1} DS41_SPEC=${DS41_SPEC:-1} \
   DS41_BATCH_INVARIANT=${DS41_BATCH_INVARIANT:-1} DS41_SPEC_TREE=${DS41_SPEC_TREE:-0} \
   DS41_PCACHE=${DS41_PCACHE:-1} \
   DS41_VISION=${DS41_VISION:-1} DS41_PCACHE_DIR=${DS41_PCACHE_DIR:-$SPARK_HOME/var/ds41-prefix-cache}
@@ -102,7 +115,9 @@ export CUBLAS_WORKSPACE_CONFIG=:16:8 GLM53_GRAPH_SHARED_WS=1
 export GLM53_RELEASE_FILE_CACHE=${DS41_RELEASE_FILE_CACHE:-1} GLM53_HOST_TRIM=${DS41_HOST_TRIM:-1}
 [[ ${DS41_MALLOC_TUNE:-1} == 1 ]] && export GLIBC_TUNABLES=glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=33554432:glibc.malloc.arena_max=8
 # optional conditional-clamp ablation (off unless DS41_ABLATE_CLAMP names a calibration file; docs/abliteration.md)
-export SPARK_ABLATE_CLAMP=${DS41_ABLATE_CLAMP:-} SPARK_ABLATE_CLAMP_MIN=${DS41_ABLATE_MIN:-12}
+ablate_min_def=12
+if [[ ${ckpt%/} == */DeepSeek-V4.1-Flash-1214 ]]; then ablate_min_def=15; fi
+export SPARK_ABLATE_CLAMP=${DS41_ABLATE_CLAMP:-} SPARK_ABLATE_CLAMP_MIN=${DS41_ABLATE_MIN:-$ablate_min_def}
 export CUDA_VISIBLE_DEVICES=0
 for kv in ${DS41_EXTRA_ENV:-}; do export "$kv"; done   # diagnostics / overrides, e.g. DS41_EXTRA_ENV="DS41_STEP_STATS=1"
 [[ $DS41_PCACHE == 0 ]] || mkdir -p "$DS41_PCACHE_DIR"

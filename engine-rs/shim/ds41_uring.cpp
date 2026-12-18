@@ -4,16 +4,20 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <linux/io_uring.h>
+#include <mutex>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -33,10 +37,11 @@ static inline int sys_io_uring_setup(unsigned entries, struct io_uring_params* p
     return (int)syscall(__NR_io_uring_setup, entries, p);
 }
 static inline int sys_io_uring_enter(int fd, unsigned to_submit, unsigned min_complete, unsigned flags) {
-    int r;
-    do {
+    int r = -1;
+    for (int tries = 0; tries < 128; ++tries) {
         r = (int)syscall(__NR_io_uring_enter, fd, to_submit, min_complete, flags, nullptr, 0);
-    } while (r < 0 && errno == EINTR);
+        if (r >= 0 || errno != EINTR) break;
+    }
     return r;
 }
 static inline int sys_io_uring_register(int fd, unsigned opcode, void* arg, unsigned nr_args) {
@@ -312,6 +317,456 @@ void ds41_uring_close(void* ctx) {
     if (u->rfd >= 0) close(u->rfd);
     if (u->fd >= 0) close(u->fd);
     delete u;
+}
+
+// ============================================================================
+// Persistent multi-worker io_uring O_DIRECT batch gather for Engram tables.
+// Replaces spawning 256 OS threads + 64 MiB aligned alloc/free per prefill layer
+// with 4 persistent workers (total ~9 MiB fixed buffers, QD=512, zero spawns).
+// ============================================================================
+struct EngramItemC {
+    uint64_t addr;
+    uint64_t dst;
+    uint32_t len;
+    uint32_t scale;
+};
+
+struct EngramRunC {
+    uint64_t p0;
+    uint32_t np;
+    uint32_t lo;
+    uint32_t hi;
+};
+
+namespace {
+
+constexpr size_t ENG_PAGE = 4096;
+constexpr size_t ENG_SLOT_PAGES = 4;                  // 16 KiB covers >99.5% of random n-gram runs
+constexpr size_t ENG_SLOT_BYTES = ENG_SLOT_PAGES * ENG_PAGE;
+constexpr size_t ENG_FALLBACK_BYTES = 64 * ENG_PAGE;  // 256 KiB fallback for rare long merged runs
+
+struct EngramJob {
+    int fd = -1;
+    const EngramRunC* runs = nullptr;
+    size_t n_runs = 0;
+    const EngramItemC* items = nullptr;
+    uint8_t* wbuf = nullptr;
+    uint8_t* sbuf = nullptr;
+    std::atomic<size_t> next_run{0};
+    std::atomic<int> err{0};
+};
+
+struct EngramWorker {
+    int qd = 128;
+    int rfd = -1;
+    bool fixed_bufs = false;
+    bool defer_taskrun = false;
+    bool broken = false;
+    void* sq_ptr = nullptr; size_t sq_sz = 0;
+    void* cq_ptr = nullptr; size_t cq_sz = 0;
+    struct io_uring_sqe* sqes = nullptr; size_t sqes_sz = 0;
+    uint32_t* sq_head = nullptr; uint32_t* sq_tail = nullptr; uint32_t* sq_mask = nullptr; uint32_t* sq_arr = nullptr;
+    uint32_t sq_entries = 0;
+    uint32_t* cq_head = nullptr; uint32_t* cq_tail = nullptr; uint32_t* cq_mask = nullptr;
+    struct io_uring_cqe* cqes = nullptr;
+    uint8_t* slab = nullptr;
+    uint8_t* big_buf = nullptr;
+    std::vector<uint32_t> free_slots;
+    std::vector<size_t> slot_run;
+
+    void cleanup() {
+        if (sq_ptr && sq_ptr != MAP_FAILED) { munmap(sq_ptr, sq_sz); sq_ptr = nullptr; }
+        if (cq_ptr && cq_ptr != MAP_FAILED) { munmap(cq_ptr, cq_sz); cq_ptr = nullptr; }
+        if (sqes && sqes != MAP_FAILED) { munmap(sqes, sqes_sz); sqes = nullptr; }
+        if (rfd >= 0) { close(rfd); rfd = -1; }
+        if (slab) { free(slab); slab = nullptr; }
+        if (big_buf) { free(big_buf); big_buf = nullptr; }
+        fixed_bufs = false;
+    }
+
+    ~EngramWorker() {
+        // Never unmap/free user buffers if the ring broke with unconfirmed in-flight kernel DMA.
+        if (!broken) cleanup();
+    }
+
+    bool init_on_thread(int qd_req) {
+        qd = qd_req < 16 ? 16 : (qd_req > 256 ? 256 : qd_req);
+        // Round up to power of 2
+        int sqe_n = 16;
+        while (sqe_n < qd) sqe_n <<= 1;
+        qd = sqe_n;
+        struct io_uring_params p;
+        memset(&p, 0, sizeof(p));
+        p.flags = IORING_SETUP_CQSIZE | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+        p.cq_entries = (uint32_t)(sqe_n * 2);
+        rfd = sys_io_uring_setup((unsigned)sqe_n, &p);
+        if (rfd < 0) {
+            memset(&p, 0, sizeof(p));
+            p.flags = IORING_SETUP_CQSIZE | IORING_SETUP_COOP_TASKRUN;
+            p.cq_entries = (uint32_t)(sqe_n * 2);
+            rfd = sys_io_uring_setup((unsigned)sqe_n, &p);
+        }
+        if (rfd < 0) {
+            memset(&p, 0, sizeof(p));
+            rfd = sys_io_uring_setup((unsigned)sqe_n, &p);
+        }
+        if (rfd < 0) return false;
+        defer_taskrun = (p.flags & IORING_SETUP_DEFER_TASKRUN) != 0;
+        sq_sz = p.sq_off.array + p.sq_entries * sizeof(uint32_t);
+        cq_sz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+        sqes_sz = p.sq_entries * sizeof(struct io_uring_sqe);
+        sq_ptr = mmap(nullptr, sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, rfd, IORING_OFF_SQ_RING);
+        cq_ptr = mmap(nullptr, cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, rfd, IORING_OFF_CQ_RING);
+        sqes = (struct io_uring_sqe*)mmap(nullptr, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, rfd, IORING_OFF_SQES);
+        if (sq_ptr == MAP_FAILED || cq_ptr == MAP_FAILED || sqes == MAP_FAILED) return false;
+        sq_head = (uint32_t*)((char*)sq_ptr + p.sq_off.head);
+        sq_tail = (uint32_t*)((char*)sq_ptr + p.sq_off.tail);
+        sq_mask = (uint32_t*)((char*)sq_ptr + p.sq_off.ring_mask);
+        sq_arr = (uint32_t*)((char*)sq_ptr + p.sq_off.array);
+        sq_entries = p.sq_entries;
+        cq_head = (uint32_t*)((char*)cq_ptr + p.cq_off.head);
+        cq_tail = (uint32_t*)((char*)cq_ptr + p.cq_off.tail);
+        cq_mask = (uint32_t*)((char*)cq_ptr + p.cq_off.ring_mask);
+        cqes = (struct io_uring_cqe*)((char*)cq_ptr + p.cq_off.cqes);
+
+        if (posix_memalign((void**)&slab, ENG_PAGE, (size_t)qd * ENG_SLOT_BYTES) != 0) return false;
+        if (posix_memalign((void**)&big_buf, ENG_PAGE, ENG_FALLBACK_BYTES) != 0) return false;
+        memset(slab, 0, (size_t)qd * ENG_SLOT_BYTES);
+        std::vector<struct iovec> iovs((size_t)qd);
+        for (int i = 0; i < qd; ++i) {
+            iovs[(size_t)i].iov_base = slab + (size_t)i * ENG_SLOT_BYTES;
+            iovs[(size_t)i].iov_len = ENG_SLOT_BYTES;
+        }
+        fixed_bufs = (sys_io_uring_register(rfd, IORING_REGISTER_BUFFERS, iovs.data(), (unsigned)qd) == 0);
+        free_slots.resize((size_t)qd);
+        slot_run.assign((size_t)qd, 0);
+        for (int i = 0; i < qd; ++i) free_slots[(size_t)i] = (uint32_t)(qd - 1 - i);
+        return true;
+    }
+
+    static inline bool run_items_covered(const EngramJob& job, const EngramRunC& run, size_t got) {
+        const uint64_t base = run.p0 * ENG_PAGE;
+        for (uint32_t j = run.lo; j < run.hi; ++j) {
+            const EngramItemC& it = job.items[j];
+            if (it.addr < base) return false;
+            const uint64_t end = (it.addr - base) + (uint64_t)it.len;
+            if (end > (uint64_t)got) return false;
+        }
+        return true;
+    }
+
+    static inline void copy_run_items(const EngramJob& job, const EngramRunC& run, const uint8_t* src) {
+        const uint64_t base = run.p0 * ENG_PAGE;
+        for (uint32_t j = run.lo; j < run.hi; ++j) {
+            const EngramItemC& it = job.items[j];
+            const size_t a = (size_t)(it.addr - base);
+            uint8_t* dst = (it.scale ? job.sbuf : job.wbuf) + it.dst;
+            memcpy(dst, src + a, (size_t)it.len);
+        }
+    }
+
+    static inline ssize_t pread_full(int fd, uint8_t* dst, size_t expect, uint64_t foff) {
+        size_t got = 0;
+        int eintr_tries = 0;
+        while (got < expect) {
+            ssize_t m = pread(fd, dst + got, expect - got, (off_t)(foff + got));
+            if (m < 0 && errno == EINTR) {
+                if (++eintr_tries > 128) return -1;
+                continue;
+            }
+            if (m < 0) return -1;
+            if (m == 0) break;  // genuine EOF on partial tail page
+            got += (size_t)m;
+            // Under O_DIRECT, a short read that isn't 4K-aligned can only happen at EOF; do not issue an unaligned retry.
+            if ((got & (ENG_PAGE - 1)) != 0) break;
+        }
+        return (ssize_t)got;
+    }
+
+    void run_job(EngramJob& job, std::atomic<bool>& pool_disabled) {
+        if (broken || pool_disabled.load(std::memory_order_acquire)) {
+            job.err.store(-EIO, std::memory_order_relaxed);
+            return;
+        }
+        uint32_t pending_sq = 0;
+        int in_flight = 0;
+        bool done_claiming = false;
+        int zero_prog = 0;
+
+        auto drain_cq = [&]() -> int {
+            uint32_t h = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
+            uint32_t t = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+            uint32_t mask = *cq_mask;
+            int reaped = 0;
+            while (h != t) {
+                struct io_uring_cqe* cqe = &cqes[h & mask];
+                uint32_t slot = (uint32_t)cqe->user_data;
+                int res = cqe->res;
+                h++;
+                in_flight--;
+                reaped++;
+                size_t k = slot_run[slot];
+                const EngramRunC& run = job.runs[k];
+                uint8_t* buf = slab + (size_t)slot * ENG_SLOT_BYTES;
+                size_t expect = (size_t)run.np * ENG_PAGE;
+                bool ok = true;
+                if (res != (int)expect) {
+                    // Valid non-4K-aligned EOF tail page: if CQE already covered every requested item, no retry needed.
+                    if (res > 0 && run_items_covered(job, run, (size_t)res)) {
+                        ok = true;
+                    } else {
+                        // Retry from 4K-aligned offset 0 so O_DIRECT alignment requirements always hold.
+                        ssize_t got = pread_full(job.fd, buf, expect, run.p0 * ENG_PAGE);
+                        if (got < 0 || !run_items_covered(job, run, (size_t)got)) {
+                            job.err.store(res < 0 ? res : -EIO, std::memory_order_relaxed);
+                            ok = false;
+                        }
+                    }
+                }
+                if (ok) {
+                    copy_run_items(job, run, buf);
+                }
+                free_slots.push_back(slot);
+            }
+            __atomic_store_n(cq_head, h, __ATOMIC_RELEASE);
+            return reaped;
+        };
+
+        auto reap = [&](int min_wait) -> bool {
+            int retries = 0;
+            while (pending_sq > 0 || (defer_taskrun && in_flight > 0) || min_wait > 0) {
+                unsigned flags = (min_wait > 0 || defer_taskrun) ? IORING_ENTER_GETEVENTS : 0;
+                int mw = min_wait > in_flight ? in_flight : min_wait;
+                int r = sys_io_uring_enter(rfd, pending_sq, (unsigned)mw, flags);
+                if (r >= 0) {
+                    if (r > 0 && pending_sq > 0) {
+                        pending_sq = (uint32_t)r >= pending_sq ? 0 : (pending_sq - (uint32_t)r);
+                    }
+                    break;
+                }
+                int e = errno;
+                if ((e == EAGAIN || e == EBUSY) && ++retries <= 64) {
+                    drain_cq();
+                    std::this_thread::yield();
+                    continue;
+                }
+                broken = true;
+                pool_disabled.store(true, std::memory_order_release);
+                job.err.store(-(e > 0 ? e : EIO), std::memory_order_relaxed);
+                // Only release ring/buffers immediately when zero kernel I/O is in flight; otherwise quarantine until process exit.
+                if (in_flight == 0) cleanup();
+                return false;
+            }
+            int reaped = drain_cq();
+            if (min_wait > 0 && reaped == 0) {
+                if (++zero_prog > 1024) {
+                    broken = true;
+                    pool_disabled.store(true, std::memory_order_release);
+                    job.err.store(-EIO, std::memory_order_relaxed);
+                    if (in_flight == 0) cleanup();
+                    return false;
+                }
+            } else {
+                zero_prog = 0;
+            }
+            return true;
+        };
+
+        while (!done_claiming || in_flight > 0) {
+            if (job.err.load(std::memory_order_relaxed) != 0) {
+                done_claiming = true;
+            }
+            while (!done_claiming && !free_slots.empty() && pending_sq < sq_entries) {
+                if (job.err.load(std::memory_order_relaxed) != 0) {
+                    done_claiming = true;
+                    break;
+                }
+                size_t k = job.next_run.fetch_add(1, std::memory_order_relaxed);
+                if (k >= job.n_runs) {
+                    done_claiming = true;
+                    break;
+                }
+                const EngramRunC& run = job.runs[k];
+                size_t bytes = (size_t)run.np * ENG_PAGE;
+                if (run.np > ENG_SLOT_PAGES || bytes > ENG_SLOT_BYTES) {
+                    if (bytes <= ENG_FALLBACK_BYTES) {
+                        ssize_t got = pread_full(job.fd, big_buf, bytes, run.p0 * ENG_PAGE);
+                        if (got < 0 || !run_items_covered(job, run, (size_t)got)) {
+                            job.err.store(-EIO, std::memory_order_relaxed);
+                        } else {
+                            copy_run_items(job, run, big_buf);
+                        }
+                    } else {
+                        uint8_t* tmp = nullptr;
+                        if (posix_memalign((void**)&tmp, ENG_PAGE, bytes) == 0) {
+                            ssize_t got = pread_full(job.fd, tmp, bytes, run.p0 * ENG_PAGE);
+                            if (got < 0 || !run_items_covered(job, run, (size_t)got)) {
+                                job.err.store(-EIO, std::memory_order_relaxed);
+                            } else {
+                                copy_run_items(job, run, tmp);
+                            }
+                            free(tmp);
+                        } else {
+                            job.err.store(-ENOMEM, std::memory_order_relaxed);
+                        }
+                    }
+                    continue;
+                }
+                uint32_t slot = free_slots.back();
+                free_slots.pop_back();
+                slot_run[slot] = k;
+                uint32_t tail = *sq_tail;
+                uint32_t idx = tail & *sq_mask;
+                struct io_uring_sqe* sqe = &sqes[idx];
+                memset(sqe, 0, sizeof(*sqe));
+                if (fixed_bufs) {
+                    sqe->opcode = IORING_OP_READ_FIXED;
+                    sqe->buf_index = (uint16_t)slot;
+                } else {
+                    sqe->opcode = IORING_OP_READ;
+                }
+                sqe->fd = job.fd;
+                sqe->off = run.p0 * ENG_PAGE;
+                sqe->addr = (uint64_t)(slab + (size_t)slot * ENG_SLOT_BYTES);
+                sqe->len = (uint32_t)bytes;
+                sqe->user_data = (uint64_t)slot;
+                sq_arr[idx] = idx;
+                __atomic_store_n(sq_tail, tail + 1, __ATOMIC_RELEASE);
+                pending_sq++;
+                in_flight++;
+                if (pending_sq >= 32) {
+                    if (!reap(0)) return;
+                }
+            }
+            if (in_flight > 0) {
+                int mw = (done_claiming || free_slots.empty()) ? (in_flight >= 16 ? 8 : 1) : 0;
+                if (!reap(mw)) return;
+            }
+        }
+    }
+};
+
+struct EngramUringPool {
+    std::mutex call_mu;
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::vector<std::thread> threads;
+    EngramJob* cur_job = nullptr;
+    uint64_t epoch = 0;
+    int active_workers = 0;
+    int n_workers = 0;
+    bool ok = false;
+    std::atomic<bool> disabled{false};
+
+    bool init(int nw, int qd) {
+        n_workers = nw < 1 ? 1 : (nw > 16 ? 16 : nw);
+        std::atomic<int> ready{0};
+        std::atomic<int> failed{0};
+        threads.reserve((size_t)n_workers);
+        for (int i = 0; i < n_workers; ++i) {
+            threads.emplace_back([this, qd, &ready, &failed]() {
+                EngramWorker w;
+                if (!w.init_on_thread(qd)) {
+                    failed.fetch_add(1, std::memory_order_relaxed);
+                    ready.fetch_add(1, std::memory_order_release);
+                    return;
+                }
+                ready.fetch_add(1, std::memory_order_release);
+                uint64_t seen = 0;
+                while (true) {
+                    EngramJob* job = nullptr;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&]() { return epoch != seen; });
+                        seen = epoch;
+                        job = cur_job;
+                    }
+                    if (!job) break;
+                    w.run_job(*job, disabled);
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        active_workers--;
+                        if (active_workers == 0) cv_done.notify_one();
+                    }
+                }
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < n_workers) {
+            usleep(100);
+        }
+        ok = (failed.load(std::memory_order_relaxed) == 0);
+        if (!ok) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                cur_job = nullptr;
+                epoch++;
+            }
+            cv_work.notify_all();
+            for (auto& t : threads) {
+                if (t.joinable()) t.join();
+            }
+            threads.clear();
+        }
+        return ok;
+    }
+
+    int run(int fd, const EngramRunC* runs, size_t n_runs, const EngramItemC* items, uint8_t* wbuf, uint8_t* sbuf) {
+        if (!ok || disabled.load(std::memory_order_acquire)) return -1;
+        if (fd < 0) return -EBADF;
+        std::lock_guard<std::mutex> call_lk(call_mu);
+        EngramJob job;
+        job.fd = fd;
+        job.runs = runs;
+        job.n_runs = n_runs;
+        job.items = items;
+        job.wbuf = wbuf;
+        job.sbuf = sbuf;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            cur_job = &job;
+            active_workers = n_workers;
+            epoch++;
+        }
+        cv_work.notify_all();
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return active_workers == 0; });
+            cur_job = nullptr;
+        }
+        return job.err.load(std::memory_order_relaxed);
+    }
+};
+
+EngramUringPool* get_engram_pool(int n_workers, int qd) {
+    static std::mutex init_mu;
+    static EngramUringPool* pool = nullptr;
+    static bool tried = false;
+    std::lock_guard<std::mutex> lk(init_mu);
+    if (!tried) {
+        tried = true;
+        auto* p = new EngramUringPool();
+        if (p->init(n_workers, qd)) {
+            pool = p;
+        } else {
+            delete p;
+        }
+    }
+    return pool;
+}
+
+} // namespace
+
+int ds41_uring_engram_gather(
+    int fd,
+    const EngramRunC* runs, size_t n_runs,
+    const EngramItemC* items,
+    uint8_t* wbuf, uint8_t* sbuf,
+    int n_workers, int qd_per_worker) {
+    if (n_runs == 0) return 0;
+    EngramUringPool* p = get_engram_pool(n_workers, qd_per_worker);
+    if (!p) return -1;
+    return p->run(fd, runs, n_runs, items, wbuf, sbuf);
 }
 
 } // extern "C"

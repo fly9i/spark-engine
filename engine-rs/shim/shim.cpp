@@ -646,6 +646,32 @@ extern "C" int rs_is_capturing() {
 }
 // The caller's current CUDA stream (prefix cache: the writer thread waits on an event recorded on it).
 extern "C" void* rs_current_stream() { return (void*)at::cuda::getCurrentCUDAStream().stream(); }
+
+// DS41 async vision: launch the ViT on a non-default pool stream so its GPU work overlaps decoding kernels on the
+// default stream. enter() switches this thread's current PyTorch CUDA stream and returns the side stream handle;
+// leave() restores the previous stream. Both must be called on the serving thread.
+static c10::cuda::CUDAStream& spark_side_stream() {
+    static c10::cuda::CUDAStream s = c10::cuda::getStreamFromPool(false, 0);
+    return s;
+}
+static thread_local std::optional<c10::cuda::CUDAStream> spark_prev_stream;
+extern "C" void* spark_side_stream_enter() {
+    spark_prev_stream = c10::cuda::getCurrentCUDAStream();
+    c10::cuda::setCurrentCUDAStream(spark_side_stream());
+    return (void*)spark_side_stream().stream();
+}
+extern "C" void spark_side_stream_leave() {
+    if (spark_prev_stream) { c10::cuda::setCurrentCUDAStream(*spark_prev_stream); spark_prev_stream.reset(); }
+}
+// Mark a CUDA tensor's storage as used on the caller's current CUDA stream so CUDACachingAllocator will not
+// recycle a side-stream allocation while the main stream is still reading it (prevents cross-stream UAF).
+extern "C" void spark_tensor_record_current_stream(const void* c_tensor) {
+    if (!c_tensor) return;
+    const auto& t = *static_cast<const torch::Tensor*>(c_tensor);
+    if (!t.defined() || !t.is_cuda()) return;
+    c10::cuda::CUDACachingAllocator::recordStream(
+        t.storage().data_ptr(), c10::cuda::getCurrentCUDAStream(t.get_device()));
+}
 extern "C" int rs_graph_destroy() {
     if (g_graph) { delete g_graph; g_graph = nullptr; g_dead_pools = true; }
     if (g_capture_raw) { cudaStreamSynchronize(g_capture_raw); cudaStreamDestroy(g_capture_raw); g_capture_raw = nullptr; }

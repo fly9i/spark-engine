@@ -15,7 +15,8 @@ use tch::{Device, Kind, Tensor};
 pub struct TensorRef { file: usize, offset: usize, len: usize, pub dtype: String, pub shape: Vec<i64> }
 
 pub struct Checkpoint {
-    pub dir: PathBuf, maps: Vec<Mmap>, files: Vec<PathBuf>, pub tensors: HashMap<String, TensorRef>, pub dev: Device,
+    pub id: u64,
+    pub dir: PathBuf, maps: std::sync::Arc<Vec<Mmap>>, files: Vec<PathBuf>, pub tensors: HashMap<String, TensorRef>, pub dev: Device,
     /// A per-rank shard written by `ds41-shard`: every tensor is already this rank's slice, so `rows`/`cols` return
     /// it whole. `source` is the original checkpoint (engram tables stay there).
     pub sliced: bool,
@@ -27,6 +28,12 @@ pub struct Checkpoint {
     staging: std::cell::RefCell<Option<Tensor>>,
     /// Shard loads: the files read ahead on a background thread (Prefetch), until `finish_prefetch`.
     prefetch: std::cell::RefCell<Option<Prefetch>>,
+}
+
+impl Drop for Checkpoint {
+    fn drop(&mut self) {
+        super::engram::io::evict_checkpoint(self.id);
+    }
 }
 
 /// Bytes per O_DIRECT read of the shard loader (DS41_LOAD_CHUNK_MB, 64).
@@ -59,7 +66,10 @@ impl Checkpoint {
         files.sort();
         files.dedup();
         let meta = &idx["metadata"]["ds41_shard"];
-        let mut ck = Checkpoint { dir: dir.into(), maps: vec![], files: vec![], tensors: HashMap::new(), dev, sliced: meta.is_object(),
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut maps = Vec::new();
+        let mut ck = Checkpoint { id, dir: dir.into(), maps: std::sync::Arc::new(vec![]), files: vec![], tensors: HashMap::new(), dev, sliced: meta.is_object(),
                                   source: meta["source"].as_str().map(PathBuf::from), record: Default::default(),
                                   direct: vec![], staging: Default::default(), prefetch: Default::default() };
         // shards go to the GPU through O_DIRECT reads (page-cache reads of the mmap ran at ~0.5 GB/s, O_DIRECT ~10 GB/s)
@@ -76,18 +86,21 @@ impl Checkpoint {
                 let shape = v["shape"].as_array().unwrap().iter().map(|d| d.as_i64().unwrap()).collect();
                 ck.tensors.insert(k, TensorRef { file: fi, offset: base + a, len: b - a, dtype: v["dtype"].as_str().unwrap().into(), shape });
             }
-            ck.maps.push(map);
+            maps.push(map);
             ck.files.push(path.clone());
             ck.direct.push(if use_direct {
                 use std::os::unix::fs::OpenOptionsExt;
                 std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(&path).ok()
             } else { None });
         }
+        ck.maps = std::sync::Arc::new(maps);
         if allow_prefetch && use_direct && std::env::var("DS41_LOAD_PREFETCH").map_or(true, |v| v != "0") {
             *ck.prefetch.borrow_mut() = Some(Prefetch::start(&ck.files, dev));
         }
         ck
     }
+    /// Clone the `Arc` owning all checkpoint mmaps so background readers cannot outlive the mapped memory.
+    pub fn maps_keepalive(&self) -> std::sync::Arc<Vec<Mmap>> { self.maps.clone() }
     /// Ends the read-ahead (after the last tensor is loaded): the reader stops, its device buffers are freed.
     pub fn finish_prefetch(&self) { self.prefetch.borrow_mut().take(); }
     pub fn has(&self, k: &str) -> bool { self.tensors.contains_key(k) }
@@ -235,27 +248,38 @@ impl Prefetch {
         let thread = std::thread::spawn(move || {
             use std::os::unix::fs::{FileExt, OpenOptionsExt};
             const READ: usize = 64 << 20;
-            let mut bufs: Vec<PageBuf> = Vec::new();
-            for (i, (path, len)) in files.iter().enumerate() {
+            // RAII guard ensures `bufs` stays alive until `Prefetch::drop` syncs CUDA and closes `release`,
+            // even if `PageBuf::new` or `ev.sync()` unwinds on panic.
+            struct HoldBufs {
+                bufs: Vec<PageBuf>,
+                tx: Option<std::sync::mpsc::Sender<(usize, usize)>>,
+                rx: std::sync::mpsc::Receiver<super::kern::Event>,
+            }
+            impl Drop for HoldBufs {
+                fn drop(&mut self) {
+                    self.tx.take();
+                    while self.rx.recv().is_ok() {}
+                }
+            }
+            let mut h = HoldBufs { bufs: Vec::new(), tx: Some(tx_ready), rx: rx_release };
+            'read_files: for (i, (path, len)) in files.iter().enumerate() {
                 let b = i % 2;
-                if bufs.len() <= b { bufs.push(PageBuf::new(cap)); }
+                if h.bufs.len() <= b { h.bufs.push(PageBuf::new(cap)); }
                 if i >= 2 {
                     // released in file order: the next release is file i - 2's, the holder of buffer b; its copies ran
-                    match rx_release.recv() { Ok(ev) => ev.sync(), Err(_) => return }
+                    match h.rx.recv() { Ok(ev) => ev.sync(), Err(_) => break 'read_files }
                 }
-                let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path) else { return };
-                let dst = bufs[b].as_mut();
+                let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path) else { break 'read_files };
+                let dst = h.bufs[b].as_mut();
                 let span = len.div_ceil(ALIGN) * ALIGN;
                 let mut off = 0usize;
                 while off < *len {
-                    if st.load(std::sync::atomic::Ordering::Relaxed) { return; }
+                    if st.load(std::sync::atomic::Ordering::Relaxed) { break 'read_files; }
                     let end = (off + READ).min(span);
-                    match f.read_at(&mut dst[off..end], off as u64) { Ok(0) | Err(_) => return, Ok(n) => off += n }
+                    match f.read_at(&mut dst[off..end], off as u64) { Ok(0) | Err(_) => break 'read_files, Ok(n) => off += n }
                 }
-                if tx_ready.send((i, dst.as_ptr() as usize)).is_err() { return; }
+                if h.tx.as_ref().is_none_or(|tx| tx.send((i, dst.as_ptr() as usize)).is_err()) { break 'read_files; }
             }
-            // the buffers stay until the loader is done with them (Drop: device synchronized, release sender dropped)
-            while rx_release.recv().is_ok() {}
         });
         Prefetch { ready, release: Some(release), held: Default::default(), cur: None, stop, thread: Some(thread), dev,
                    waited: Default::default(), t0: std::time::Instant::now() }
@@ -270,6 +294,7 @@ impl Prefetch {
                 let done: Vec<usize> = self.held.keys().copied().filter(|&fi| fi < f).collect();
                 for fi in done {
                     self.held.remove(&fi);
+                    if self.cur == Some(fi) { self.cur = None; }
                     let ev = super::kern::Event::new();
                     ev.record();
                     let _ = self.release.as_ref()?.send(ev);
@@ -283,7 +308,7 @@ impl Prefetch {
             }
             self.cur = Some(f);
         }
-        let src = self.held[&f] + off;
+        let src = *self.held.get(&f)? + off;
         let dst = Tensor::empty([len as i64], (Kind::Uint8, self.dev));
         assert_eq!(unsafe { ds41_copy_bytes(dst.data_ptr(), src as *const std::ffi::c_void, len as i64, super::kern::current_stream()) }, 0, "ds41_copy_bytes");
         Some(dst)

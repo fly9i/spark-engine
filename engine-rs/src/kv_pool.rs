@@ -149,6 +149,16 @@ impl KvPool {
         cap <= self.rows && Self::chunks_of(&self.arrs, cap, v.chunk) - Self::chunks_of(&self.arrs, lease.len, v.chunk) <= unsafe { rs_vmm_free_chunks() }
     }
 
+    /// Whether `lease` can grow to `cap` rows after idle leases with the given old lengths are shrunk to one granule each
+    /// (the serve scheduler uses this to plan evictions without mutating state).
+    pub fn can_grow_reclaim(&self, lease: &Lease, cap: i64, reclaim: &[i64], granule: i64) -> bool {
+        let Some(v) = &self.vmm else { return false };
+        if cap > self.rows { return false; }
+        let need = Self::chunks_of(&self.arrs, cap, v.chunk) - Self::chunks_of(&self.arrs, lease.len, v.chunk);
+        let freed: i64 = reclaim.iter().map(|&old| Self::chunks_of(&self.arrs, old, v.chunk) - Self::chunks_of(&self.arrs, granule, v.chunk)).sum();
+        need <= unsafe { rs_vmm_free_chunks() } + freed
+    }
+
     /// First fit; `cap` must be whole granules.
     pub fn alloc(self: &Rc<Self>, cap: i64) -> Option<Lease> {
         assert!(cap > 0 && cap % self.granule == 0, "KV pool leases are whole granules");

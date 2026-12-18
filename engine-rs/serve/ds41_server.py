@@ -435,9 +435,11 @@ class DsApp(o.App):
                     calls.append(c)
                 mm["tool_calls"] = calls
             messages.append(mm)
-        t0, good_items = time.time(), {}
+        prep_ms, good_items = 0.0, {}
         if media:
+            t0 = time.time()
             loaded = self._load_media_safe(media, body)
+            prep_ms = (time.time() - t0) * 1000
             failed = {}
             for idx, (it, err) in enumerate(loaded):
                 if it is not None:
@@ -516,7 +518,7 @@ class DsApp(o.App):
             ids, specs, plain = o.media_mod.expand(ids, items, lambda t: self.tok.encode(t, add_special_tokens=False).ids)
         except o.media_mod.MediaError as e:
             raise o.ApiError(e.code, e.message, param="messages")
-        specs[0]["prep_ms"] = (time.time() - t0) * 1000
+        specs[0]["prep_ms"] = prep_ms
         return ids, reasoning, specs, plain
 
     def tool_parser(self, tools, body):

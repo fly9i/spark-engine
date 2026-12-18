@@ -102,6 +102,36 @@ impl MmState {
     /// The rows of the placeholders in prompt positions [begin, end): (their offsets in the chunk, rows [k, dim] FP32
     /// in position order), None when the chunk has none. Segments are encoded on first use, `encode(item, segment
     /// indices)` -> one [len, dim] tensor per segment; segments ending at or before `end` are released.
+    /// Encode every segment not yet done that is not entirely before `from` (the reused prefix; the async vision path
+    /// launches this on a side CUDA stream at admission; the later `chunk_rows` calls then find their rows in `done` and
+    /// never run the encoder inside the scheduling loop).
+    /// Returns true if at least one segment was encoded (false when every segment was already done or before `from`).
+    pub fn encode_from(&mut self, from: usize, mut encode: impl FnMut(&MmItem, &[usize]) -> Vec<Tensor>) -> bool {
+        let t0 = std::time::Instant::now();
+        let mut ran = false;
+        for (ii, it) in self.items.iter().enumerate() {
+            let need: Vec<usize> = (0..it.segments.len()).filter(|&si| {
+                let (p, l, _) = it.segments[si]; p + l > from && !self.done.contains_key(&(ii, si))
+            }).collect();
+            if need.is_empty() { continue; }
+            ran = true;
+            let ys = encode(it, &need);
+            assert_eq!(ys.len(), need.len(), "mm encoder: one tensor per segment");
+            for (&si, y) in need.iter().zip(ys) {
+                assert_eq!(y.size()[0] as usize, it.segments[si].1, "mm encoder: rows of a segment");
+                self.encoded_tokens += it.segments[si].1;
+                self.done.insert((ii, si), y);
+            }
+        }
+        if ran { self.encode_ms += t0.elapsed().as_secs_f64() * 1e3; }
+        ran
+    }
+
+    /// Visit every pre-encoded segment tensor currently held in `done` (e.g. to record main-stream usage).
+    pub fn for_each_done(&self, mut f: impl FnMut(&Tensor)) {
+        for t in self.done.values() { f(t); }
+    }
+
     pub fn chunk_rows(&mut self, begin: usize, end: usize, mut encode: impl FnMut(&MmItem, &[usize]) -> Vec<Tensor>) -> Option<(Vec<i64>, Tensor)> {
         let t0 = std::time::Instant::now();
         let mut pieces: Vec<(usize, Tensor)> = Vec::new();
@@ -132,5 +162,30 @@ impl MmState {
         let rows = Tensor::cat(&pieces.into_iter().map(|p| p.1).collect::<Vec<_>>(), 0).to_kind(Kind::Float);
         self.encode_ms += t0.elapsed().as_secs_f64() * 1e3;
         Some((offs, rows))
+    }
+}
+
+#[cfg(test)]
+mod async_encode_tests {
+    use super::*;
+
+    #[test]
+    fn encode_all_fills_done_once_and_chunk_rows_reuses_it() {
+        let mut st = MmState::new(vec![MmItem { path: "unused".into(), frames: 1, height: 14, width: 14, segments: vec![(0, 2, 0)] }]);
+        let mut calls = 0;
+        st.encode_from(0, |_it, segs| { calls += 1; assert_eq!(segs, &[0]); vec![Tensor::zeros([2, 4], (Kind::Float, Device::Cpu))] });
+        assert_eq!(calls, 1);
+        assert_eq!(st.encoded_tokens, 2);
+        st.encode_from(0, |_, _| panic!("second encode_from must find every segment done"));
+        let (offs, rows) = st.chunk_rows(0, 2, |_, _| panic!("chunk_rows must reuse the pre-encoded rows")).unwrap();
+        assert_eq!(offs, vec![0, 1]);
+        assert_eq!(rows.size(), &[2, 4]);
+        assert!(st.chunk_rows(2, 4, |_, _| panic!("no encoder calls for already-encoded rows")).is_none());
+        // a segment entirely inside the reused prefix is not encoded again
+        let mut st2 = MmState::new(vec![MmItem { path: "unused".into(), frames: 1, height: 14, width: 14, segments: vec![(5, 2, 0)] }]);
+        st2.encode_from(7, |_, _| panic!("segment before the reused prefix must not be encoded"));
+        assert_eq!(st2.encoded_tokens, 0);
+        st2.encode_from(6, |_, segs| { assert_eq!(segs, &[0]); vec![Tensor::zeros([2, 4], (Kind::Float, Device::Cpu))] });
+        assert_eq!(st2.encoded_tokens, 2);
     }
 }

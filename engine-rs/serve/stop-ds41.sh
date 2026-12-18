@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Stop DeepSeek-V4.1-Flash: front end first, then a graceful engine shutdown (all ranks exit together, the prefix cache
 # finishes its writes), then terminate leftovers on the three nodes.
+unset LD_PRELOAD LD_LIBRARY_PATH LIBTORCH
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 socket=/tmp/spark-ds41.sock
 pat="[d]s41-serve .*/rank[0-9] "

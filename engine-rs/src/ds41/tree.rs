@@ -19,13 +19,13 @@ pub fn tree_max_batch() -> usize {
 }
 
 /// Conservative multiplier on the estimated top-2 branch acceptance probability (DS41_TREE_SCALE, default 0.75).
-fn tree_scale() -> f64 {
+pub fn tree_scale() -> f64 {
     static S: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *S.get_or_init(|| std::env::var("DS41_TREE_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.75))
 }
 
 /// Maximum total nodes (including root) in one sequence's verify tree (DS41_TREE_MAX_NODES, default 12).
-fn tree_max_nodes() -> usize {
+pub fn tree_max_nodes() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("DS41_TREE_MAX_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(12).clamp(2, 16))
 }
@@ -154,6 +154,7 @@ pub fn build_trees(
     temps: &[f32],
     max_rows: usize,
     cost_cfg: (f64, f64, f64),
+    step_cfg: (usize, f64),
     calib: impl Fn(f32) -> (f64, f64),
 ) -> Vec<VerifyTree> {
     let b = toks.len();
@@ -271,6 +272,9 @@ pub fn build_trees(
     let mut total_rows = b;
     let mut has_any_branch = false;
     let (mut gain, mut cost) = (b as f64, base + (seq_c + row_c) * b as f64);
+    let (step_at, step_ms) = step_cfg;
+    let step_enabled = step_ms > 0.0 && step_at < max_rows;
+    let mut best_lo: Option<(Vec<VerifyTree>, f64)> = None;
 
     loop {
         let row_lim = if has_any_branch { max_rows.min(16) } else { max_rows };
@@ -300,7 +304,12 @@ pub fn build_trees(
             }
         }
         let Some((s, k, g)) = best else { break };
-        if (gain + g) / (cost + row_c) <= gain / cost {
+        if step_enabled && !has_any_branch && total_rows == step_at && best_lo.is_none() {
+            // Snapshot the best <= step_at plan, pay the one-off step_ms cost once, and let subsequent
+            // high-confidence drafts amortize it; fall back to the <= step_at snapshot if wide rate is not better.
+            best_lo = Some((trees.clone(), gain / cost));
+            cost += step_ms;
+        } else if (gain + g) / (cost + row_c) <= gain / cost {
             break;
         }
         let c = &pools[s][k];
@@ -316,6 +325,11 @@ pub fn build_trees(
         total_rows += 1;
         gain += g;
         cost += row_c;
+    }
+    if let Some((lo_trees, rate_lo)) = best_lo {
+        if gain / cost <= rate_lo {
+            trees = lo_trees;
+        }
     }
 
     // Reorder nodes within each tree so primary chain precedes branches while preserving topological order
@@ -407,6 +421,7 @@ mod tests {
             &[0.0],
             32,
             (22.0, 0.5, 2.5),
+            (usize::MAX, 0.0),
             |_| (1.0, 0.0),
         );
         assert!(trees[0].is_chain());
@@ -434,6 +449,7 @@ mod tests {
             &[0.0],
             32,
             (22.0, 0.5, 2.5),
+            (usize::MAX, 0.0),
             |_| (1.0, 0.0),
         );
         let t = &trees[0];
@@ -470,5 +486,32 @@ mod tests {
         let (path, emit) = accept_tree_path(&t, &ys, &[1]);
         assert_eq!(path, vec![0, 3]);
         assert_eq!(emit, vec![20, 1]);
+    }
+
+    #[test]
+    fn build_trees_step_cost_holds_c6_at_32_and_lets_c8_cross_to_48() {
+        let calib = |_t: f32| (1.04, 0.11);
+        let cost = (28.0, 1.0, 2.8);
+        // c6 with 5 high-confidence drafts per seq (max 36 rows): 4 extra rows cannot amortize 12 ms step -> stays at 32.
+        let toks6 = vec![10i64; 6];
+        let drafts6 = vec![vec![1, 2, 3, 4, 5]; 6];
+        let confs6 = vec![vec![6.0f32; 5]; 6];
+        let br6 = vec![None; 6];
+        let rooms6 = vec![5usize; 6];
+        let temps6 = vec![0.0f32; 6];
+        let t6 = build_trees(&toks6, &drafts6, &confs6, &br6, &rooms6, &temps6, 64, cost, (32, 12.0), calib);
+        let rows6: usize = t6.iter().map(|t| t.len()).sum();
+        assert_eq!(rows6, 32, "c6 must stay at 32 rows with 12 ms step, got {rows6}");
+
+        // c8 with 5 high-confidence drafts per seq (max 48 rows): 16 extra rows amortize 12 ms step -> crosses to 48.
+        let toks8 = vec![10i64; 8];
+        let drafts8 = vec![vec![1, 2, 3, 4, 5]; 8];
+        let confs8 = vec![vec![6.0f32; 5]; 8];
+        let br8 = vec![None; 8];
+        let rooms8 = vec![5usize; 8];
+        let temps8 = vec![0.0f32; 8];
+        let t8 = build_trees(&toks8, &drafts8, &confs8, &br8, &rooms8, &temps8, 64, cost, (32, 12.0), calib);
+        let rows8: usize = t8.iter().map(|t| t.len()).sum();
+        assert_eq!(rows8, 48, "c8 high-confidence must cross to 48 rows with 12 ms step, got {rows8}");
     }
 }

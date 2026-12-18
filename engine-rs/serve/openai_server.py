@@ -102,7 +102,7 @@ class Metrics:
         ("vllm:prefix_cache_queries_total", "Prefix cache queries, in terms of number of queried tokens."),
         ("vllm:prefix_cache_hits_total", "Prefix cache hits, in terms of number of cached tokens."),
         ("vllm:prompt_tokens_cached_total", "Number of cached prompt tokens (reused from a sequence store)."),
-        ("vllm:num_preemptions_total", "Cumulative number of preemptions (always 0: this engine does not preempt)."),
+        ("vllm:num_preemptions_total", "Cumulative number of preemptions (prefilling requests returned to the queue under KV pressure)."),
         ("vllm:spec_decode_num_drafts_total", "Number of speculative verification rounds."),
         ("vllm:spec_decode_num_draft_tokens_total", "Number of draft tokens proposed for verification."),
         ("vllm:spec_decode_num_accepted_tokens_total", "Number of accepted draft tokens."),
@@ -161,7 +161,8 @@ class Metrics:
         g("vllm:num_requests_waiting", "Number of requests waiting to be processed.", waiting)
         g("vllm:kv_cache_usage_perc", "KV-cache usage: tokens held by active sequence stores / KV budget (0..1).", kv_perc)
         for n, help_ in self.COUNTERS:
-            g(n, help_, c[n], "counter")
+            val = stats.get("kv_preemptions", c[n]) if (up and n == "vllm:num_preemptions_total") else c[n]
+            g(n, help_, val, "counter")
         out.extend(["# HELP vllm:request_success_total Count of successfully processed requests.",
                     "# TYPE vllm:request_success_total counter"])
         for r, v in succ.items():
@@ -178,6 +179,10 @@ class Metrics:
             g("glm53_kv_active_tokens", "KV tokens allocated to stores of admitted sequences.", stats["kv_active_tokens"])
             g("glm53_kv_budget_tokens", "KV budget in tokens (GLM53_SERVE_KV_TOKENS).", stats["kv_budget_tokens"])
             g("glm53_batched_verify", "1 if multi-sequence batched verification is enabled.", int(bool(stats["batch"])))
+            g("glm53_kv_pressure", "1 while active sequences are under KV growth pressure (admission paused).", int(bool(stats.get("kv_pressure", False))))
+            g("glm53_kv_pressure_events_total", "Cumulative KV pressure episodes entered under concurrent load.", stats.get("kv_pressure_events", 0), "counter")
+            g("glm53_kv_preemptions_total", "Cumulative prefilling requests preempted back to the queue under KV pressure.", stats.get("kv_preemptions", 0), "counter")
+            g("glm53_kv_aborts_total", "Cumulative sequences aborted to break an all-blocked KV pool deadlock.", stats.get("kv_aborts", 0), "counter")
         return "\n".join(out) + "\n"
 
 
@@ -292,7 +297,10 @@ class Engine:
                     if msg.get("lost"):
                         raise ApiError(503, "engine connection lost", "server_error")
                     if "error" in msg:
-                        raise ApiError(400, msg["error"])
+                        code = msg.get("error_code")
+                        code = code if isinstance(code, int) and 400 <= code <= 599 else 400
+                        etype = msg.get("error_type") or ("server_error" if code >= 500 else "invalid_request_error")
+                        raise ApiError(code, msg["error"], etype)
                     return msg
                 if "delta" in msg:
                     seen_ids.extend(msg["delta"])
@@ -754,9 +762,11 @@ class App:
                     calls.append(tc)
                 mm["tool_calls"] = calls
             messages.append(mm)
-        t0, good_items = time.time(), {}
+        prep_ms, good_items = 0.0, {}
         if media:
+            t0 = time.time()
             loaded = self._load_media_safe(media, body)
+            prep_ms = (time.time() - t0) * 1000
             failed = {}
             for idx, (it, err) in enumerate(loaded):
                 if it is not None:
@@ -815,7 +825,7 @@ class App:
             ids, specs, plain = media_mod.expand(ids, items, lambda t: self.tok.encode(t, add_special_tokens=False).ids)
         except media_mod.MediaError as e:
             raise ApiError(e.code, e.message, param="messages")
-        specs[0]["prep_ms"] = (time.time() - t0) * 1000     # fetch + decode + canvas (cached items: lookup only)
+        specs[0]["prep_ms"] = prep_ms                       # fetch + decode + canvas (cached items: lookup only)
         return ids, reasoning, specs, plain
 
     def tool_parser(self, tools, body):
@@ -1228,6 +1238,9 @@ def make_handler(app):
                     self._sse(u)
                 self._sse("[DONE]")
             except ApiError as e:
+                with app.mlock:
+                    app.m["errors"] += 1
+                    app.metrics.add("glm53_errors_total", 1)
                 self._sse({"error": {"message": e.message, "type": e.etype, "code": e.code}})
                 self._sse("[DONE]")
 
@@ -1290,6 +1303,9 @@ def make_handler(app):
                                "choices": [], "usage": usage})
                 self._sse("[DONE]")
             except ApiError as e:
+                with app.mlock:
+                    app.m["errors"] += 1
+                    app.metrics.add("glm53_errors_total", 1)
                 self._sse({"error": {"message": e.message, "type": e.etype, "code": e.code}})
                 self._sse("[DONE]")
 

@@ -1306,7 +1306,7 @@ int ds41_rms_norm_cl_q8(const void* x, const void* w, void* y, void* yq, void* y
   SparkClamp c{};
   if (cl && cl->d) c = *cl;
   if (c.k > 4) return -1;
-  if (pad_rows <= 32 || x_ld != n) {
+  if (pad_rows <= 64 || x_ld != n) {
     const bool has_cl = (c.d != nullptr && c.k > 0);
     if (!has_cl) {
       if (y) pdl_launch((rms_norm_q8_1row_kernel<false, 1, true>), dim3(pad_rows), dim3(threads), 0, st, (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (__nv_bfloat16*)y, (uint8_t*)yq, (uint8_t*)ys, rows, pad_rows, n, x_ld, eps, c);

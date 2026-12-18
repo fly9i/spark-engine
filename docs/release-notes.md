@@ -1,3 +1,43 @@
+spark-engine v0.3.32 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
+
+> **Major lossless speed optimizations for DeepSeek-V4.1-Flash (TP3 & TP2) are now largely complete.**
+
+### DeepSeek-V4.1-Flash-1214 Final Lossless Speedup, 8-Way TP3 Concurrency & Production Hardening
+
+- **TP3 8-way concurrency & 64-row batch-invariant speculative verify**:
+  - Defaults to `DS41_SERVE_STORES=8`, `DS41_SPEC_MAX_BATCH=8`, `DS41_INV_ROWS=64` (covering 33–64 row Q8 norm & direct MXFP8 `wo_a` bit-exact parity), and `DS41_SPEC_ROW_STEP_MS=12`, alongside `DS41_CHAIN2_MIN_P=0.82` / `MAX_D=10` / `MAX_BATCH=2` and early Engram host gather overlapped with layer 0 (`DS41_ENGRAM_EARLY=1`).
+- **TP2 hot-expert residency (69.3% / 96.53% hit rate), draft-only FP4 & `hot_experts.bin` scan protection**:
+  - Lowers `DS41_EXPERT_CACHE_HEADROOM_GB` to `9.0` (**10,647 / 15,360 slots**, **69.3%** resident, **96.53%** hit rate) with a refreshed multi-domain `engine-rs/serve/seed/hot_experts_1214.bin` pre-warm seed.
+  - Enables draft-only MXFP4 Markov head & MTP `main_proj` (`DS41_MARKOV_FP4=1`, `DS41_MTP_MAIN_PROJ_FP4=1`, saving ~28 MiB/rank while target verification remains 100% lossless) and calibrated `DS41_SPEC_COST=41.5,2.0,5.3` / `DS41_CHAIN2_MIN_P=0.78`.
+  - Fixes `scan_resist` to skip `key_hits` updates during cold prefill scans, preventing 64K prefills from polluting `hot_experts.bin`.
+- **Unified lossless prefill & n-gram lookup acceleration (TP3 & TP2)**:
+  - `O_DIRECT` `io_uring` Engram gather (`DS41_ENGRAM_URING=1`), `O(1)` incremental prompt/global n-gram lookup index (`DS41_LOOKUP_FASTPATH=1`, with multimodal placeholder token filtering), BF16 MoE down-pair prefill intermediate (`DS41_MOE_PAIR_BF16=1`), and guarded prefill workspace retention (`DS41_MEM_KEEP_PREFILL=1`) enabled by default on both topologies.
+- **Serving responsiveness, KV growth metrics & cross-rank safety hardening**:
+  - Non-blocking vision preprocessing & prefix-cache writes, on-demand KV pool growth with preemption/pressure Prometheus metrics (`glm53_kv_pressure*`, `glm53_kv_preemptions_total`, 503 `error_code` forwarding), launcher `LD_PRELOAD` cleanup (`-570 MiB` wasted frontend RSS), in-flight DMA drain on `io_uring` teardown, unwind-safe prefetch buffer lifetime, and a 34-field pre-warmup rank config consistency guard (`cfg_check` + all-rank ACK barrier).
+
+### Authoritative Benchmarks (`DeepSeek-V4.1-Flash-1214`, lossless defaults, `DS41_GLOBAL_LOOKUP=0`)
+
+| Category | Scenario / Length | Mode / Conc | TP3 (3× DGX Spark) | TP2 (2× DGX Spark) |
+| --- | --- | --- | ---: | ---: |
+| Cold Prefill (no cache) | `8K` (8,172 tok) | 2-rep median | **6,916 tok/s** (TTFT 1,258 ms) | **3,320 tok/s** (TTFT 2,580 ms) |
+| Cold Prefill (no cache) | `16K` (16,364 tok) | 2-rep median | **7,540 tok/s** (TTFT 2,248 ms) | **4,465 tok/s** (TTFT 3,784 ms) |
+| Cold Prefill (no cache) | `32K` (32,748 tok) | 2-rep median | **7,695 tok/s** (TTFT 4,333 ms) | **4,922 tok/s** (TTFT 6,773 ms) |
+| Cold Prefill (no cache) | `64K` (65,516 tok) | 2-rep median | **7,638 tok/s** (TTFT 8,656 ms) | **5,042 tok/s** (TTFT 13,114 ms) |
+| Greedy Decode (`T=0`) | `prose` | `c1 / c2 / c4` | **83.1 / 110.2 / 138.8 tok/s** | **54.0 / 64.3 / 88.9 tok/s** |
+| Greedy Decode (`T=0`) | `structured` | `c1 / c2 / c4` | **154.8 / 218.9 / 280.1 tok/s** | **105.5 / 156.5 / 201.1 tok/s** |
+| Greedy Decode (`T=0`) | `code` | `c1 / c2 / c4` | **127.5 / 162.4 / 203.9 tok/s** | **79.5 / 101.3 / 117.4 tok/s** |
+| Greedy Decode (`T=0`) | `zh_prose` | `c1` | **57.6 tok/s** (up to 59.5 w/ tree verify) | **33.7 tok/s** |
+| Greedy Decode (`T=0`) | `story` | `c1` | **51.4 tok/s** | **32.2 tok/s** |
+| Greedy Decode (`T=0`) | `qa` | `c1` | **57.7 tok/s** | **37.1 tok/s** |
+| Greedy Decode (`T=0`) | `COPY_BENCH` | `c1` | **126.2 tok/s** | **70.7 tok/s** |
+| Sampled Decode (`T=1.0`) | `prose / code / zh_prose / qa` | `c1` | **75.8 / 122.1 / 51.5 / 59.3 tok/s** | **48.9 / 71.3 / 31.5 / 32.7 tok/s** |
+| Sampled Decode (`T=0.7`) | `prose / code / zh_prose / qa` | `c1` | **76.3 / 121.3 / 54.1 / 59.8 tok/s** | — |
+| Resource Capacity | KV pool / hot-expert residency | — | **3.0M tok / 100% resident** | **1.1M tok / 69.3% (10,647 slots, 96.53% hit)** |
+
+- **Verification**: `cargo test --release` **80/80 passed**; TP3 & TP2 `serve_test.py` **9/9 passed**; multimodal lookup/vision & 64K needle-in-a-haystack verified; GitHub Actions `aarch64-cu130-sm121` CI build passed.
+
+---
+
 spark-engine v0.3.30 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
 
 ### DeepSeek-V4.1-Flash Lossless Packed FP4 KV (3M TP3 Default), TP2 Vision Offload & Hybrid NVMe I/O

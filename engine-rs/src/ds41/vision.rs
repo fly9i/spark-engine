@@ -173,13 +173,16 @@ impl Vision {
         let (px, nh, nw) = self.patches(canvas);
         let rows = self.encode(&px, nh, nw);
         let (gh, gw) = self.grid(nh * self.patch, nw * self.patch);
-        // rows of [aligner rows; start; end; newline] in span order
-        let l = gh * gw;
-        let mut idx = Vec::with_capacity((gh * (gw + 1) + 2) as usize);
-        idx.push(l);
-        for y in 0..gh { idx.extend((0..gw).map(|x| y * gw + x)); idx.push(l + 2); }
-        idx.push(l + 1);
-        Tensor::cat(&[rows, self.delims.shallow_clone()], 0).index_select(0, &Tensor::from_slice(&idx).to_device(self.dev))
+        // Assemble [IMAGE_START] + ([IMAGE] * gw + [IMAGE_NEW_LINE]) * gh + [IMAGE_END] purely on device:
+        // avoids a post-encode pageable H2D index copy that would synchronously drain the async vision stream.
+        Self::assemble_span(&rows, &self.delims, gh, gw)
+    }
+
+    fn assemble_span(rows: &Tensor, delims: &Tensor, gh: i64, gw: i64) -> Tensor {
+        let dim = rows.size()[1];
+        let nl = delims.narrow(0, 2, 1).unsqueeze(0).expand([gh, 1, dim], false);
+        let grid = Tensor::cat(&[rows.view([gh, gw, dim]), nl], 1).reshape([gh * (gw + 1), dim]);
+        Tensor::cat(&[delims.narrow(0, 0, 1), grid, delims.narrow(0, 1, 1)], 0)
     }
 
     /// mm_canvas::MmState's encoder: one span per segment (images: one segment, frame 0).
@@ -218,4 +221,25 @@ pub fn probe(args: &[String]) {
     };
     dump(&v.patches(&canvas).0, "pixels");
     dump(&y, "span");
+}
+
+#[cfg(test)]
+mod vision_span_tests {
+    use super::*;
+
+    #[test]
+    fn assemble_span_matches_index_select_order() {
+        let (gh, gw, dim) = (3i64, 4i64, 8i64);
+        let rows = Tensor::arange(gh * gw * dim, (Kind::Float, Device::Cpu)).view([gh * gw, dim]);
+        let delims = (Tensor::arange(3 * dim, (Kind::Float, Device::Cpu)).view([3, dim]) + 1000.0);
+        let got = Vision::assemble_span(&rows, &delims, gh, gw);
+        let l = gh * gw;
+        let mut idx = Vec::with_capacity((gh * (gw + 1) + 2) as usize);
+        idx.push(l);
+        for y in 0..gh { idx.extend((0..gw).map(|x| y * gw + x)); idx.push(l + 2); }
+        idx.push(l + 1);
+        let want = Tensor::cat(&[rows, delims], 0).index_select(0, &Tensor::from_slice(&idx));
+        assert_eq!(got.size(), want.size());
+        assert_eq!(Vec::<f32>::try_from(got.reshape([-1])).unwrap(), Vec::<f32>::try_from(want.reshape([-1])).unwrap());
+    }
 }

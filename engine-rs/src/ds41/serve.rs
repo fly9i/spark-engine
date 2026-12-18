@@ -63,6 +63,168 @@ fn kv_evict(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store]
     let _ = kv_set(m, stores, s, g);
 }
 
+/// One queued request's admission plan: which store it gets, its (granule-aligned) lease need, and the idle stores
+/// evicted (LRU first) to make room. Pure selection (`pick_admission`) is unit-tested without the engine.
+#[derive(Debug, PartialEq)]
+struct AdmissionPlan { queue_idx: usize, store: usize, need: i64, evictions: Vec<usize> }
+
+/// First-FIFO (unless the head has aged past `aging_ms`) request and its preferred free store that can be admitted.
+/// `order(qi)` returns the free stores in preference order for queued request `qi`; `fit(store, need)` returns the idle
+/// stores to evict (in LRU order) when `store` can be grown to `need` (empty when it already fits), or None.
+fn pick_admission(
+    waits_ms: &[f64], needs: &[i64], aging_ms: f64,
+    mut order: impl FnMut(usize) -> Vec<usize>,
+    mut fit: impl FnMut(usize, i64) -> Option<Vec<usize>>,
+) -> Option<AdmissionPlan> {
+    if waits_ms.is_empty() || waits_ms.len() != needs.len() { return None; }
+    let allow_skip = waits_ms[0] < aging_ms;
+    for qi in 0..waits_ms.len() {
+        if qi > 0 && !allow_skip { return None; }
+        let need = needs[qi];
+        for s in order(qi) {
+            if let Some(evictions) = fit(s, need) {
+                return Some(AdmissionPlan { queue_idx: qi, store: s, need, evictions });
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn kv_need(prompt_len: usize, max_new: usize, granule: i64) -> i64 {
+    ((prompt_len + max_new) as i64 + granule - 1) / granule * granule
+}
+
+/// Initial lease at admission: prompt + the next `admit_extra` output tokens (capped by max_new), rounded to granules;
+/// the rest of `max_new` grows the lease on demand as the sequence runs (DS41_KV_ADMIT_EXTRA, default 2048).
+fn kv_initial_need(prompt_len: usize, max_new: usize, admit_extra: i64, granule: i64) -> i64 {
+    let extra = admit_extra.max(0) as usize;
+    let want = prompt_len as i64 + max_new.min(extra) as i64;
+    ((want + granule - 1) / granule * granule).max(granule)
+}
+
+/// Lease target to stay `ahead` tokens in front of `pos`, never past the rounded prompt + max_new limit.
+fn kv_grow_need(pos: i64, prompt_len: usize, max_new: usize, ahead: i64, granule: i64) -> i64 {
+    let limit = (prompt_len + max_new) as i64;
+    let want = (pos + ahead.max(1)).min(limit);
+    let rounded = (want + granule - 1) / granule * granule;
+    let cap = (limit + granule - 1) / granule * granule;
+    rounded.min(cap).max(granule)
+}
+
+/// (hard_need, soft_need) for a running sequence's next step:
+/// - Prefill: admission already reserved at least `ceil(prompt_len, granule)`, so never over-request `chunk_idle` past
+///   the prompt (which would immediately block newly admitted short prompts under KV pressure).
+/// - Decode: `soft_need` prefetches `grow_tokens` ahead to amortize VMM resizes, while `hard_need` only requires room
+///   for the immediate next token (`pos + 1`, granule-aligned), so a sequence with remaining lease room keeps decoding
+///   even when the pool cannot grant a full 8K lookahead.
+///   Invariant: speculative verify relies on `rooms = (seq.cap - seq.pos - 1).max(0)` so a step never writes past
+///   `lease.len` when the lease did not grow to `soft_need`; any future draft/verify refactor must preserve that bound.
+fn kv_step_needs(pos: i64, done_prompt: usize, prompt_len: usize, max_new: usize, grow_tokens: i64, granule: i64) -> (i64, i64) {
+    if done_prompt < prompt_len {
+        let prompt_cap = ((prompt_len as i64 + granule - 1) / granule * granule).max(granule);
+        return (prompt_cap, prompt_cap);
+    }
+    let hard = kv_grow_need(pos, prompt_len, max_new, 1, granule);
+    let soft = kv_grow_need(pos, prompt_len, max_new, grow_tokens, granule);
+    (hard, soft.max(hard))
+}
+
+/// Idle stores (not `exclude`, not busy) with a lease larger than one granule, LRU first: (store, old lease length).
+fn reclaim_candidates(stores: &[Store], exclude: usize, granule: i64) -> Vec<(usize, i64)> {
+    let mut v: Vec<(u64, usize, i64)> = (0..stores.len())
+        .filter(|&i| i != exclude && !stores[i].busy)
+        .filter_map(|i| stores[i].lease.as_ref().map(|l| (stores[i].used, i, l.len)))
+        .filter(|&(_, _, len)| len > granule)
+        .collect();
+    v.sort_unstable_by_key(|&(used, i, _)| (used, i));
+    v.into_iter().map(|(_, i, len)| (i, len)).collect()
+}
+
+/// The idle stores `store` must evict before its lease can grow to `need`, or None if it cannot fit.
+fn plan_lease_fit(stores: &[Store], store: usize, need: i64, granule: i64) -> Option<Vec<usize>> {
+    let lease = stores[store].lease.as_ref().expect("store without a lease");
+    if lease.len >= need { return Some(Vec::new()); }
+    let pool = crate::kv_pool::installed().expect("KV pool");
+    if pool.can_grow(lease, need) { return Some(Vec::new()); }
+    let mut victims = Vec::new();
+    let mut old_lens = Vec::new();
+    for (v, len) in reclaim_candidates(stores, store, granule) {
+        victims.push(v);
+        old_lens.push(len);
+        if pool.can_grow_reclaim(lease, need, &old_lens, granule) { return Some(victims); }
+    }
+    None
+}
+
+/// Apply a plan from [`plan_lease_fit`] on every rank (followers apply the same `evict`/`kv` control lines).
+fn execute_lease_plan(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], ctrl: &mut Ctrl, store: usize, need: i64, evictions: &[usize]) {
+    for &v in evictions {
+        ctrl.send(&json!({"op": "evict", "store": v}));
+        kv_evict(m, pc, stores, v);
+    }
+    if stores[store].lease.as_ref().expect("store without a lease").len < need {
+        ctrl.send(&json!({"op": "kv", "store": store, "cap": need}));
+        let ok = kv_set(m, stores, store, need);
+        assert!(ok, "KV pool: grow failed after fit check");
+    }
+}
+
+/// Grow store `s`'s lease to `need` on every rank, evicting idle stores when needed; false when it cannot fit yet.
+fn ensure_kv_lease(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], ctrl: &mut Ctrl, s: usize, need: i64, granule: i64) -> bool {
+    if stores[s].lease.as_ref().expect("store without a lease").len >= need { return true; }
+    let Some(evictions) = plan_lease_fit(stores, s, need, granule) else { return false; };
+    execute_lease_plan(m, pc, stores, ctrl, s, need, &evictions);
+    true
+}
+
+/// Decode share of wall time while a prompt prefills and `n_dec` sequences decode (see the serve loop comment).
+fn mix_share_for(fixed: Option<f64>, adapt: bool, n_dec: usize) -> f64 {
+    if let Some(v) = fixed { return v.clamp(0.0, 0.9); }
+    if !adapt || n_dec == 0 { return 0.0; }
+    (0.12 * n_dec as f64).clamp(0.0, 0.5)
+}
+
+/// Whether the next prefill chunk may run now given the decode share f and the time spent in each since the last chunk.
+fn pf_turn_allowed(share: f64, decoding: bool, dec_since_pf_ms: f64, last_pf_ms: f64) -> bool {
+    share <= 0.0 || !decoding || dec_since_pf_ms >= share / (1.0 - share) * last_pf_ms
+}
+
+extern "C" {
+    fn spark_side_stream_enter() -> *mut std::ffi::c_void;
+    fn spark_side_stream_leave();
+    fn spark_tensor_record_current_stream(t: *const std::ffi::c_void);
+    fn cudaEventCreateWithFlags(ev: *mut *mut std::ffi::c_void, flags: u32) -> i32;
+    fn cudaEventRecord(ev: *mut std::ffi::c_void, stream: *mut std::ffi::c_void) -> i32;
+    fn cudaEventQuery(ev: *mut std::ffi::c_void) -> i32;
+    fn cudaEventSynchronize(ev: *mut std::ffi::c_void) -> i32;
+    fn cudaEventDestroy(ev: *mut std::ffi::c_void) -> i32;
+    fn cudaStreamWaitEvent(stream: *mut std::ffi::c_void, ev: *mut std::ffi::c_void, flags: u32) -> i32;
+    fn rs_current_stream() -> *mut std::ffi::c_void;
+}
+
+/// Completion gate for one request's asynchronous vision encoding (launched on a side CUDA stream at admission).
+struct VisGate { ev: *mut std::ffi::c_void }
+impl VisGate {
+    fn new() -> Self {
+        let mut ev = std::ptr::null_mut();
+        assert_eq!(unsafe { cudaEventCreateWithFlags(&mut ev, 2) }, 0, "vision event create");
+        Self { ev }
+    }
+    fn ready(&self) -> bool { unsafe { cudaEventQuery(self.ev) == 0 } }
+    /// Order the main stream after the side stream (non-blocking; the event is complete when this is used in practice).
+    fn wait_main(&self) { assert_eq!(unsafe { cudaStreamWaitEvent(rs_current_stream(), self.ev, 0) }, 0, "vision stream wait"); }
+    fn sync(&self) { assert_eq!(unsafe { cudaEventSynchronize(self.ev) }, 0, "vision event sync"); }
+}
+impl Drop for VisGate { fn drop(&mut self) { unsafe { cudaEventDestroy(self.ev); } } }
+
+/// Record every pre-encoded side-stream vision tensor on the main CUDA stream before it is consumed/released.
+fn vis_record_main_stream(mm: &Option<crate::mm_canvas::MmState>) {
+    if let Some(st) = mm.as_ref() {
+        st.for_each_done(|t| unsafe { spark_tensor_record_current_stream(t.as_ptr() as *const std::ffi::c_void) });
+    }
+}
+
 struct Active {
     id: Value, store: usize, prompt: Vec<i64>, done_prompt: usize, max_new: usize, stop_ids: Vec<i64>, temp: f32, seed: u64,
     out: Vec<i64>, sent: usize, hit: usize, t_queue: Instant, queue_ms: f64, prefill_ms: f64, t_first: Option<Instant>, cancelled: bool,
@@ -79,6 +241,10 @@ struct Active {
     mm_sent: HashSet<(usize, usize)>,
     /// the client connection the request came from (replies go there)
     conn: u64,
+    /// async NVMe prefix-cache restore in flight (rank 0): entry id, loading, restored prefix length, start time
+    restore: Option<(u64, pcache_core::Loading, usize, Instant)>,
+    /// async local-vision encoding (vis_rank == 0): completion gate; the sequence is not prefilled until it is ready
+    vis_gate: Option<VisGate>,
 }
 
 /// A speculative verify in flight on this rank (between the `sverify` and `scommit` steps).
@@ -133,9 +299,50 @@ fn chain2_conf_bias() -> &'static [f32] {
         vec![1.0, 1.0, 0.0]
     })
 }
-fn spec_draft_branches(
-    m: &Model, stores: &mut [Store], sidx: &[usize], toks: &[i64], temps: &[f32], seeds: &[u64],
-) -> (Vec<Vec<i64>>, Vec<Vec<f32>>, Vec<Option<super::tree::DraftBranch>>) {
+    /// L2 fast-path decision (computed once on rank 0 and carried in `sdraft` so all TP ranks stay 100% lockstep).
+    /// Rejects continuations containing out-of-vocab multimodal image placeholder IDs so follower ranks never fail validation.
+    fn try_lookup_fastpath(
+        stores: &[Store], sidx: &[usize], toks: &[i64], temps: &[f32], vocab: i64,
+    ) -> Option<(Vec<Vec<i64>>, Vec<Vec<f32>>)> {
+        let diag = super::spec::rs_on() || super::spec::stats_on() || super::spec::ranks_on();
+        if diag || sidx.len() > 2 || !super::lookup::fastpath_on() {
+            return None;
+        }
+        let fast_cap = if sidx.len() == 1 { chain2_max_d().max(8) } else { 8 };
+        let mut fast_d: Vec<Vec<i64>> = Vec::with_capacity(sidx.len());
+        let mut fast_c: Vec<Vec<f32>> = Vec::with_capacity(sidx.len());
+        for b in 0..sidx.len() {
+            let st = &stores[sidx[b]];
+            let room = (st.seq.cap - st.seq.pos - 1).max(0) as usize;
+            let (d, c) = super::lookup::fastpath_draft(&st.history, toks[b], fast_cap.min(room), temps[b])?;
+            if d.is_empty() || d.iter().any(|&tok| tok < 0 || tok >= vocab) || c.iter().any(|cf| !cf.is_finite()) {
+                return None;
+            }
+            fast_d.push(d);
+            fast_c.push(c);
+        }
+        Some((fast_d, fast_c))
+    }
+    fn spec_draft_branches(
+        m: &Model, stores: &mut [Store], sidx: &[usize], toks: &[i64], temps: &[f32], seeds: &[u64],
+        fastpath: Option<(Vec<Vec<i64>>, Vec<Vec<f32>>)>,
+    ) -> (Vec<Vec<i64>>, Vec<Vec<f32>>, Vec<Option<super::tree::DraftBranch>>) {
+        let diag = super::spec::rs_on() || super::spec::stats_on() || super::spec::ranks_on();
+        // L2 fast-path: rank 0 decided and broadcast the exact fast-path drafts in `sdraft`, so every rank skips
+        // the 3-layer MTP draft step in lockstep (~5-8 ms saved/round, 100% bit-exact, zero collective divergence).
+        if let Some((fast_d, fast_c)) = fastpath {
+            let seqs = seqs_of(stores, sidx);
+            m.engram_early(&seqs, toks);
+            if m.expert_cache.is_some() {
+                let mut early: Vec<i64> = Vec::with_capacity(toks.len() * 4);
+                for (b, &tk) in toks.iter().enumerate() {
+                    early.push(tk);
+                    early.extend_from_slice(&fast_d[b][..fast_d[b].len().min(3)]);
+                }
+                m.prefetch_layer0_early(&early);
+            }
+            return (fast_d, fast_c, vec![None; sidx.len()]);
+        }
     let (mut drafts, mut confs, branches) = {
         let seqs = seqs_of(stores, sidx);
         m.prefetch_layer0_early(toks);
@@ -152,7 +359,6 @@ fn spec_draft_branches(
         }
         m.prefetch_layer0_early(&early);
     }
-    let diag = super::spec::rs_on() || super::spec::stats_on() || super::spec::ranks_on();
     let blk = m.c.dspark_block as usize;
     if dspark_chain2_on() && !diag && sidx.len() <= chain2_max_batch() && blk > 0 {
         let min_p = chain2_min_p();
@@ -192,7 +398,7 @@ fn spec_draft_branches(
 fn plan_verify_trees(
     stores: &[Store], sidx: &[usize], toks: &[i64],
     drafts: &mut [Vec<i64>], confs: &mut [Vec<f32>], branches: &mut [Option<super::tree::DraftBranch>],
-    rooms: &[usize], temps: &[f32],
+    rooms: &[usize], temps: &[f32], vocab: i64,
 ) -> Vec<super::tree::VerifyTree> {
     let diag = super::spec::rs_on() || super::spec::stats_on() || super::spec::ranks_on();
     if !diag {
@@ -200,14 +406,22 @@ fn plan_verify_trees(
         let lcap = match sidx.len() { 1 => 12, 2 => 10, 3 => 7, _ => 5 };
         for b in 0..sidx.len() {
             let orig_prefix = drafts[b].clone();
+            let orig_confs = confs[b].clone();
             super::lookup::apply_lookup_capped(&stores[sidx[b]].history, toks[b], &mut drafts[b], &mut confs[b], rooms[b], lcap, temps[b]);
+            // Guard against multimodal image placeholder IDs in history leaking into lookup drafts/branches.
+            if drafts[b].iter().any(|&tok| tok < 0 || tok >= vocab) {
+                drafts[b] = orig_prefix.clone();
+                confs[b] = orig_confs;
+            }
             // If lookup overrode inside DSpark's original prefix, drop DSpark's stale alt candidates for this sequence.
             let kept_orig = drafts[b].len() >= orig_prefix.len() && drafts[b][..orig_prefix.len()] == orig_prefix[..];
             if !kept_orig { branches[b] = None; }
             else if sidx.len() <= super::tree::tree_max_batch() {
                 if let Some(lb) = super::lookup::find_lookup_branch(&stores[sidx[b]].history, toks[b], &drafts[b], &confs[b], rooms[b], temps[b]) {
-                    if let Some(br) = branches[b].as_mut() {
-                        br.lookup_branch = Some(lb);
+                    if lb.1.iter().all(|&tok| tok >= 0 && tok < vocab) {
+                        if let Some(br) = branches[b].as_mut() {
+                            br.lookup_branch = Some(lb);
+                        }
                     }
                 }
             }
@@ -222,7 +436,8 @@ fn plan_verify_trees(
         let rows = verify_rows(toks, drafts, &choose_drafts(confs, &maxd, temps));
         return rows.into_iter().map(super::tree::VerifyTree::chain).collect();
     }
-    super::tree::build_trees(toks, drafts, confs, branches, rooms, temps, spec_max_rows(), spec_cost(), spec_calib)
+    let step_at = if super::kern::inv_rows() > 32 { 32 } else { usize::MAX };
+    super::tree::build_trees(toks, drafts, confs, branches, rooms, temps, spec_max_rows(), spec_cost(), (step_at, spec_row_step_ms()), spec_calib)
 }
 fn spec_verify(m: &Model, stores: &mut [Store], sidx: &[usize], rows: &[Vec<i64>]) -> (Tensor, SpecPending) {
     let trees: Vec<super::tree::VerifyTree> = rows.iter().cloned().map(super::tree::VerifyTree::chain).collect();
@@ -423,6 +638,12 @@ fn inv_rows_check(rows: usize) {
         eprintln!("[ds41-serve] batch invariance: a decode call of {rows} rows exceeds {}, row-count-dependent paths used", inv_rows());
     }
 }
+/// One-off cost (ms) of crossing from <= 32 to > 32 verify rows when DS41_INV_ROWS=64 (0 = linear model).
+fn spec_row_step_ms() -> f64 {
+    static S: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("DS41_SPEC_ROW_STEP_MS").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0))
+}
+
 fn choose_drafts(confs: &[Vec<f32>], maxd: &[usize], temps: &[f32]) -> Vec<usize> {
     let b = confs.len();
     let max_rows = spec_max_rows();
@@ -438,6 +659,7 @@ fn choose_drafts(confs: &[Vec<f32>], maxd: &[usize], temps: &[f32]) -> Vec<usize
         return d;
     }
     let (base, seq, row) = spec_cost();
+    let step_ms = spec_row_step_ms();
     // P[s][i]: probability that the first i + 1 drafts of sequence s are all accepted
     let p: Vec<Vec<f64>> = confs.iter().zip(maxd).zip(temps).map(|((c, &m), &t)| {
         let (a, bb) = spec_calib(t);
@@ -449,15 +671,40 @@ fn choose_drafts(confs: &[Vec<f32>], maxd: &[usize], temps: &[f32]) -> Vec<usize
     // max_rows (spec_max_rows: DS41_SPEC_MAX_ROWS, default none; 32 with DS41_BATCH_INVARIANT=1): at most this many
     // rows in all (b alone when b >= max_rows). Without the switch it stays off: a cap of 16 measured worse (10-28, c4
     // structured 202 -> 181 tok/s: the dropped drafts were worth more than the time).
+    let step_at = if super::kern::inv_rows() > 32 { 32 } else { usize::MAX };
+    choose_drafts_with(&p, base, seq, row, max_rows, step_at, step_ms)
+}
+
+/// Core greedy draft selector: picks drafts in descending acceptance order while marginal rate beats current rate.
+/// When `step_ms > 0` and `step_at < max_rows` (DS41_INV_ROWS=64 crossing 32 verify rows), compares the best
+/// `<= step_at` plan against paying the one-off `step_ms` cost once and letting subsequent high-confidence drafts
+/// amortize it, returning whichever achieves higher overall throughput `gain / cost`.
+fn choose_drafts_with(p: &[Vec<f64>], base: f64, seq: f64, row: f64, max_rows: usize, step_at: usize, step_ms: f64) -> Vec<usize> {
+    let b = p.len();
     let mut d = vec![0usize; b];
+    let mut rows = b;
     let (mut gain, mut cost) = (b as f64, base + (seq + row) * b as f64);
+    let step_enabled = step_ms > 0.0 && step_at < max_rows;
+    let mut best_lo: Option<(Vec<usize>, f64)> = None;
     loop {
-        if b + d.iter().sum::<usize>() >= max_rows { break; }
+        if rows >= max_rows { break; }
         let best = (0..b).filter(|&s| d[s] < p[s].len()).max_by(|&x, &y| p[x][d[x]].total_cmp(&p[y][d[y]]));   // (total_cmp: a NaN confidence must not panic every rank)
         let Some(s) = best else { break };
         let g = p[s][d[s]];
+        if step_enabled && rows == step_at && best_lo.is_none() {
+            best_lo = Some((d.clone(), gain / cost));
+            cost += step_ms;
+            gain += g;
+            cost += row;
+            d[s] += 1;
+            rows += 1;
+            continue;
+        }
         if (gain + g) / (cost + row) <= gain / cost { break; }
-        gain += g; cost += row; d[s] += 1;
+        gain += g; cost += row; d[s] += 1; rows += 1;
+    }
+    if let Some((d_lo, rate_lo)) = best_lo {
+        if gain / cost <= rate_lo { return d_lo; }
     }
     d
 }
@@ -576,9 +823,13 @@ fn warm_stores(m: &Model, n: usize) -> Vec<Store> {
     for s in 0..n { let _ = step(m, &mut st, s, &ids, true, true, &[], None); }
     st
 }
-/// Graph memory set aside per graph of the deferred warm-up when the KV pool is sized (DS41_WARM_GRAPH_MB, 104: its 23
-/// graphs, batched row signatures and draft graphs, took 2.0-2.4 GiB per rank).
-fn warm_graph_bytes() -> i64 { std::env::var("DS41_WARM_GRAPH_MB").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(104) << 20 }
+/// Graph memory set aside per graph of the deferred warm-up when the KV pool is sized (DS41_WARM_GRAPH_MB;
+/// default 56 MiB without expert_cache after DecodeGraph dead-tensor cleanup where 38 graphs use ~1.5 GiB,
+/// 104 MiB with expert_cache where CacheGraph vsplit_t holds ~95 MiB/graph).
+fn warm_graph_bytes(_has_cache: bool) -> i64 {
+    // Both TP3 DecodeGraph (~40 MiB/graph) and slimmed TP2 CacheGraph (~48 MiB/graph) fit cleanly under 56 MiB/graph.
+    std::env::var("DS41_WARM_GRAPH_MB").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(56) << 20
+}
 
 /// One forward step every rank runs: `ids` appended to store `s` (reset first when asked); returns the logits of the
 /// last row.
@@ -641,16 +892,28 @@ fn step_batch(m: &Model, stores: &mut [Store], sidx: &[usize], ids: &[i64]) -> T
 
 /// Prefix cache restore of entry `id` (holding exactly `ids`) into store `s`, on every rank (its lease already holds
 /// them); the ranks agree (allreduce) and on any failure all reset the store and drop the entry.
-fn pc_restore(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], s: usize, id: u64, ids: &[i64]) -> bool {
-    let t0 = Instant::now();
+/// Begin an asynchronous disk restore into store `s` (readers stage chunks in the background; the serve loop polls
+/// [`pcache_core::Cache::poll`] and finishes with [`pc_restore_finish`] once all ranks' loads are ready).
+fn pc_restore_begin(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], s: usize, id: u64) -> pcache_core::Loading {
     pc_fence(pc, stores, s);
     m.reset_seq(&mut stores[s].seq);
     stores[s].history.clear();
-    let Some(p) = pc.as_mut() else { return false };
+    stores[s].segs.clear();
+    let Some(p) = pc.as_mut() else { return pcache_core::Loading::failed("prefix cache off"); };
     let rows = m.pcache_rows(&stores[s].seq);
-    let ld = p.start(id, &rows, &std::collections::HashMap::new(), &pcache::HOST, m.dev, true);
-    let seq = &mut stores[s].seq;
-    let segs = ld.finish(ids, p, |l| { let segs = l.segs.clone(); m.pcache_install(seq, l).map(|_| segs) });
+    p.start(id, &rows, &std::collections::HashMap::new(), &pcache::HOST, m.dev, true)
+}
+
+/// Finish an async restore on this rank (all ranks call it at the same point): drain the remaining staged chunks,
+/// install the state, agree across ranks and keep/drop the store state. Returns true when every rank restored.
+fn pc_restore_finish(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], s: usize, ld: pcache_core::Loading, id: u64, ids: &[i64], t0: Instant) -> bool {
+    let segs = if let Some(p) = pc.as_mut() {
+        let seq = &mut stores[s].seq;
+        ld.finish(ids, p, |l| { let segs = l.segs.clone(); m.pcache_install(seq, l).map(|_| segs) })
+    } else {
+        ld.abandon();
+        None
+    };
     let all = pcache_core::agree(segs.is_some(), m.dev);
     if all {
         stores[s].history = ids.to_vec();
@@ -659,10 +922,27 @@ fn pc_restore(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Stor
     } else {
         // (a rank whose restore succeeded resets too: the store must be the same everywhere)
         m.reset_seq(&mut stores[s].seq);
+        stores[s].history.clear();
         stores[s].segs.clear();
-        p.drop_entry(id);
+        if let Some(p) = pc.as_mut() { p.drop_entry(id); }
     }
     all
+}
+
+/// Fork checkpoint position for `prompt`: the longest prefix shared with a cached prompt or a store's history that the
+/// prompt then leaves (the prefill saves a checkpoint there, GLM's fork checkpoint).
+fn fork_point_at(pc: &Option<pcache_core::Cache>, stores: &[Store], prompt: &[i64], hit: usize, pc_min: usize) -> usize {
+    let fork = pc.as_ref().map_or(0, |p| p.fork_point(prompt)).max(stores.iter().map(|st| {
+        let (l, whole) = crate::pcache_core::common_prefix(prompt, &st.history);
+        if whole { 0 } else { l }
+    }).max().unwrap_or(0));
+    if pc.is_some() && fork >= pc_min && fork > hit && fork + 1 < prompt.len() { fork } else { usize::MAX }
+}
+
+#[derive(Debug, PartialEq)]
+struct RestoreOutcome { done_prompt: usize, hit: usize, src: &'static str }
+fn restore_outcome(ok: bool, len: usize) -> RestoreOutcome {
+    if ok { RestoreOutcome { done_prompt: len, hit: len, src: "disk" } } else { RestoreOutcome { done_prompt: 0, hit: 0, src: "cold" } }
 }
 fn pc_save(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], s: usize) {
     if let Some(p) = pc.as_mut() {
@@ -721,6 +1001,10 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             if custom_chunk { chunk } else { 16384.max(chunk) }
         }
     };
+    let kv_admit_extra = env_i64("DS41_KV_ADMIT_EXTRA", 2048).max(0);
+    let kv_grow_tokens = env_i64("DS41_KV_GROW_TOKENS", 8192).max(granule);
+    let admit_aging_ms = env_i64("DS41_ADMIT_AGING_MS", 2000).max(0) as f64;
+    let restore_tick_ms = env_i64("DS41_RESTORE_TICK_MS", 5).max(1) as u64;
     let eos: Vec<i64> = std::env::var("DS41_EOS").unwrap_or_else(|_| "1".into()).split(',').map(|v| v.parse().unwrap()).collect();
     // warm-up stores: their own small KV (the pool is sized after the warm-up)
     let warm_cap = (chunk_idle as i64 + 1024 + granule - 1) / granule * granule;
@@ -740,6 +1024,64 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     if tp.rank == 0 && super::kern::batch_inv_on() {
         if let Some(r) = clamped { eprintln!("[ds41-serve] warning: DS41_SPEC_MAX_ROWS={r} clamped to {} (DS41_BATCH_INVARIANT=1 covers calls of up to {} rows)", inv_rows(), inv_rows()); }
         eprintln!("[ds41-serve] batch invariance on: decode / verify calls of up to {} rows are bit-identical to single-stream; draft rows capped at {max_rows} per call", inv_rows());
+    }
+    // One-time startup consistency guard with all-rank ACK: fail fast before warm-up/ready if any TP rank disagrees
+    // on control, speculative planning, or lookup knobs.
+    if tp.world > 1 {
+        let (sc_b, sc_s, sc_r) = spec_cost();
+        let (c0, c1) = (spec_calib(0.0), spec_calib(1.0));
+        let bias_bits: Vec<u32> = chain2_conf_bias().iter().map(|v| v.to_bits()).collect();
+        let my_cfg = json!({
+            "ctrl_local": ctrl_local_on(),
+            "ctrl_check": ctrl_check_on(),
+            "spec": spec,
+            "spec_tree": super::tree::spec_tree_on(),
+            "tree_max_batch": super::tree::tree_max_batch(),
+            "tree_scale_bits": super::tree::tree_scale().to_bits(),
+            "tree_max_nodes": super::tree::tree_max_nodes(),
+            "alt1_chain": super::tree::alt1_chain_on(),
+            "markov_fused": super::kern::markov_fused_on(),
+            "warm_graphs_env": std::env::var("DS41_WARM_GRAPHS").ok(),
+            "warm_defer_env": std::env::var("DS41_WARM_DEFER").ok(),
+            "dspark_chain2": dspark_chain2_on(),
+            "chain2_min_p_bits": chain2_min_p().to_bits(),
+            "chain2_max_d": chain2_max_d(),
+            "chain2_max_batch": chain2_max_batch(),
+            "chain2_conf_bias_bits": bias_bits,
+            "spec_max_batch": spec_max_batch(),
+            "spec_max_rows": max_rows,
+            "inv_rows": inv_rows(),
+            "spec_cost_bits": [sc_b.to_bits(), sc_s.to_bits(), sc_r.to_bits()],
+            "spec_calib_bits": [[c0.0.to_bits(), c0.1.to_bits()], [c1.0.to_bits(), c1.1.to_bits()]],
+            "spec_row_step_ms_bits": spec_row_step_ms().to_bits(),
+            "spec_min_p_env": std::env::var("DS41_SPEC_MIN_P").ok(),
+            "spec_d_env": std::env::var("DS41_SPEC_D").ok(),
+            "prompt_lookup": super::lookup::prompt_lookup_on(),
+            "global_lookup": super::lookup::global_lookup_on(),
+            "lookup_fastpath": super::lookup::fastpath_on(),
+            "lookup_window": super::lookup::lookup_window(),
+            "lookup_max": super::lookup::lookup_max(),
+            "lookup_override_p_bits": super::lookup::override_p().to_bits(),
+            "spec_rs": super::spec::rs_on(),
+            "spec_stats": super::spec::stats_on(),
+            "spec_ranks": super::spec::ranks_on(),
+            "verify_split": verify_split_on(),
+        });
+        if tp.rank == 0 {
+            ctrl.send(&json!({"op": "cfg_check", "cfg": my_cfg}));
+        } else {
+            let v = ctrl.recv();
+            assert_eq!(v["op"].as_str(), Some("cfg_check"), "expected startup cfg_check");
+            assert_eq!(
+                v["cfg"], my_cfg,
+                "DS41 startup config mismatch between rank 0 and rank {}! All TP ranks must share identical control/spec/lookup env vars.",
+                tp.rank
+            );
+        }
+        // All-rank ACK barrier: rank 0 cannot proceed to warm-up/ready until every follower passed `cfg_check`.
+        let ack = Tensor::ones([1], (Kind::Float, dev));
+        crate::tp::allreduce(&ack);
+        assert_eq!(ack.double_value(&[]).round() as usize, tp.world, "DS41 startup cfg_check ACK failed");
     }
     // memory budget (ds41/mem.rs): cap, warm up within it, then occupy the rest of the budget; every rank runs the
     // same steps. First the row graphs serving uses (DS41_WARM_GRAPHS, default on; captured now instead of in the first
@@ -775,8 +1117,15 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 for k in 2..=top { v.push(Warm::Rows(vec![k])); }
             } else if spec_b {
                 if dspark_chain2_on() && b == 2 && chain2_max_batch() >= 2 { v.push(Warm::Chain2(2)); }
-                // totals b + 1 ..= b (nd + 1), at most max_rows (choose_drafts): the extra rows spread over the stores
-                for extra in 1..=(b * nd).min(max_rows.saturating_sub(b)) { v.push(Warm::Rows((0..b).map(|i| 1 + extra / b + usize::from(i < extra % b)).collect())); }
+                // totals b + 1 ..= b (nd + 1), at most max_rows: spread extra rows over the stores.
+                // Above 32 rows (DS41_INV_ROWS=64), pre-warm only the widest batch (b >= 8, even totals like 34..48)
+                // to save ~2 GiB of graph memory while keeping c8's hot 33..48-row paths pre-captured.
+                let hi = (b * nd).min(max_rows.saturating_sub(b));
+                for extra in 1..=hi {
+                    let tot = b + extra;
+                    if tot > 32 && (b < 8 || (tot & 1) == 1) { continue; }
+                    v.push(Warm::Rows((0..b).map(|i| 1 + extra / b + usize::from(i < extra % b)).collect()));
+                }
             }
             v
         };
@@ -812,10 +1161,11 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     let chunk_min: u64 = 2 << 20;
     let slack = (arrs.len() * n_stores) as i64 * chunk_min as i64 * 2;
     // (the deferred warm-up's graphs: their memory stays under the cap, outside the pool)
-    let spare = (super::mem::spare() - deferred_graphs as i64 * warm_graph_bytes()).max(0);
+    let wgb = warm_graph_bytes(m.expert_cache.is_some());
+    let spare = (super::mem::spare() - deferred_graphs as i64 * wgb).max(0);
     if !deferred.is_empty() {
         eprintln!("[ds41-serve] rank{} deferred warm-up: {} items, {deferred_graphs} graphs, {:.2} GiB set aside", tp.rank, deferred.len(),
-                  (deferred_graphs as i64 * warm_graph_bytes()) as f64 / (1u64 << 30) as f64);
+                  (deferred_graphs as i64 * wgb) as f64 / (1u64 << 30) as f64);
     }
     let mine = ((spare - slack).max(0) / per) as f32;
     let units = {
@@ -850,6 +1200,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
         let mut round_ts: (Vec<f32>, Vec<u64>) = (Vec::new(), Vec::new());   // this round's temperatures / seeds (sdraft)
         let mut wstores: Vec<Store> = Vec::new();
         let mut remote_vis: HashMap<(u64, usize, usize), Tensor> = HashMap::new();
+        let mut f_restore: Option<(usize, u64, pcache_core::Loading, Vec<i64>, Instant)> = None;
         // DS41_CTRL_STATS=1: per op, host time blocked in ctrl.recv and spent handling it; printed every 300 speculative
         // rounds (only waits right after an sdraft/sverify/scommit count, i.e. inside a decode loop)
         let cstats = std::env::var("DS41_CTRL_STATS").is_ok_and(|v| v == "1");
@@ -937,12 +1288,51 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                     let toks: Vec<i64> = v["toks"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect();
                     let temps: Vec<f32> = v["temps"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as f32).collect();
                     let seeds: Vec<u64> = v["seeds"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect();
-                    let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds);
+                    assert!(!sidx.is_empty(), "sdraft empty batch");
+                    assert_eq!(toks.len(), sidx.len(), "sdraft toks batch mismatch");
+                    assert_eq!(temps.len(), sidx.len(), "sdraft temps batch mismatch");
+                    assert_eq!(seeds.len(), sidx.len(), "sdraft seeds batch mismatch");
+                    for &tok in &toks {
+                        assert!(tok >= 0 && tok < m.c.vocab, "sdraft tok out of range: {tok}");
+                    }
+                    for &tp_v in &temps {
+                        assert!(tp_v.is_finite() && tp_v >= 0.0, "sdraft invalid temp: {tp_v}");
+                    }
+                    let fastpath: Option<(Vec<Vec<i64>>, Vec<Vec<f32>>)> = match v.get("fastpath") {
+                        None | Some(Value::Null) => None,
+                        Some(fp) => {
+                            let d_arr = fp.get("d").and_then(|x| x.as_array()).expect("sdraft fastpath.d array");
+                            let c_arr = fp.get("c").and_then(|x| x.as_array()).expect("sdraft fastpath.c array");
+                            assert_eq!(d_arr.len(), sidx.len(), "sdraft fastpath.d batch mismatch");
+                            assert_eq!(c_arr.len(), sidx.len(), "sdraft fastpath.c batch mismatch");
+                            let d: Vec<Vec<i64>> = d_arr.iter().map(|a| {
+                                a.as_array().expect("sdraft fastpath.d row").iter().map(|x| {
+                                    let tok = x.as_i64().expect("sdraft fastpath.d tok");
+                                    assert!(tok >= 0 && tok < m.c.vocab, "sdraft fastpath tok out of range: {tok}");
+                                    tok
+                                }).collect()
+                            }).collect();
+                            let c: Vec<Vec<f32>> = c_arr.iter().map(|a| {
+                                a.as_array().expect("sdraft fastpath.c row").iter().map(|x| {
+                                    let cf = x.as_f64().expect("sdraft fastpath.c conf") as f32;
+                                    assert!(cf.is_finite(), "sdraft fastpath non-finite conf");
+                                    cf
+                                }).collect()
+                            }).collect();
+                            for b in 0..sidx.len() {
+                                assert!(!d[b].is_empty() && d[b].len() == c[b].len(), "sdraft fastpath row {b} invalid len");
+                            }
+                            Some((d, c))
+                        }
+                    };
+                    let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds, fastpath);
                     if let Some(rooms) = v["rooms"].as_array() {
                         // DS41_CTRL_LOCAL: the rest of the round here, as rank 0 does it
                         let rooms: Vec<usize> = rooms.iter().map(|x| x.as_u64().unwrap() as usize).collect();
                         let stops: Vec<Vec<i64>> = v["stops"].as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect()).collect();
-                        let trees = plan_verify_trees(&stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps);
+                        assert_eq!(rooms.len(), sidx.len(), "sdraft rooms batch mismatch");
+                        assert_eq!(stops.len(), sidx.len(), "sdraft stops batch mismatch");
+                        let trees = plan_verify_trees(&stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps, m.c.vocab);
                         if ctrl_check_on() {
                             let w = ctrl.recv();
                             let theirs: Vec<Vec<i64>> = w["rows"].as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect()).collect();
@@ -993,9 +1383,24 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                         spec_commit(&m, &mut stores, pending.take().expect("scommit without sverify"), &keep);
                     }
                 }
-                Some("restore") => {
+                Some("restore_begin") => {
+                    let sidx = v["store"].as_u64().unwrap() as usize;
+                    let id = v["id"].as_u64().unwrap();
                     let ids: Vec<i64> = v["ids"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect();
-                    let _ = pc_restore(&m, &mut pc, &mut stores, v["store"].as_u64().unwrap() as usize, v["id"].as_u64().unwrap(), &ids);
+                    let t0 = Instant::now();
+                    let ld = pc_restore_begin(&m, &mut pc, &mut stores, sidx, id);
+                    f_restore = Some((sidx, id, ld, ids, t0));
+                }
+                Some("restore_tick") => {
+                    if let Some(p) = pc.as_mut() { p.poll(); }
+                    let local_ready = f_restore.as_ref().map_or(true, |r| r.2.ready());
+                    let _ = pcache_core::agree(local_ready, m.dev);
+                }
+                Some("restore_finish") => {
+                    let sidx = v["store"].as_u64().unwrap() as usize;
+                    let Some((st, id, ld, ids, t0)) = f_restore.take() else { panic!("restore_finish without begin") };
+                    assert_eq!(st, sidx, "restore_finish store");
+                    let _ = pc_restore_finish(&m, &mut pc, &mut stores, st, ld, id, &ids, t0);
                 }
                 Some("save") => pc_save(&m, &mut pc, &mut stores, v["store"].as_u64().unwrap() as usize),
                 Some("kv") => assert!(kv_set(&m, &mut stores, v["store"].as_u64().unwrap() as usize, v["cap"].as_i64().unwrap()), "KV pool: follower grow failed"),
@@ -1043,14 +1448,21 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
         pc_save_caps(&m, pc, stores, s);
         lg
     };
-    // DS41_MIX_DECODE_SHARE (0..0.9, default 0): while a prompt prefills and other sequences decode, the decode steps'
-    // share of the time (a prefill chunk of 8192 runs ~1.5 s; with the default one decode step follows each chunk, so a
-    // decoding stream gets a token or one speculative round per chunk). With a share f the next chunk waits until the
-    // decode steps since the last chunk took f / (1 - f) of its time. Only the timing changes (the chunks and every
-    // computation are the same), and a prompt prefilling alone is not affected.
-    let mix_share = std::env::var("DS41_MIX_DECODE_SHARE").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0).clamp(0.0, 0.9);
+    // Prefill/decode time sharing while both exist (one 8K chunk runs ~1.5 s and blocks decoders):
+    // - DS41_MIX_DECODE_SHARE=f explicitly sets a fixed decode share of wall time (0 disables; old behavior: one decode
+    //   step after every chunk);
+    // - otherwise (unset) adaptive mode (DS41_MIX_DECODE_ADAPT=1 default) gives each decoding sequence a 12% share
+    //   (capped at 50%: 1 -> 12%, 2 -> 24%, 3 -> 36%, 4+ -> 50%), so decoders keep moving during a long prompt prefill
+    //   while a prompt prefilling alone (no decoders) runs at full speed.
+    // With a share f the next chunk waits until the decode steps since the last chunk took f / (1 - f) of its time.
+    // Only the timing changes (the chunks and every computation are the same).
+    let mix_fixed: Option<f64> = std::env::var("DS41_MIX_DECODE_SHARE").ok().and_then(|v| v.parse::<f64>().ok()).map(|v| v.clamp(0.0, 0.9));
+    let mix_adapt = std::env::var("DS41_MIX_DECODE_ADAPT").map_or(true, |v| v != "0");
     let (mut last_pf_ms, mut dec_since_pf_ms) = (0.0f64, 0.0f64);
     let (mut wk, mut wt, mut wstores) = (0usize, None::<Instant>, Vec::<Store>::new());
+    let mut last_restore_tick: Option<Instant> = None;
+    let mut kv_pressure = false;
+    let (mut kv_pressure_events, mut kv_preemptions, mut kv_aborts) = (0u64, 0u64, 0u64);
     loop {
         let t_loop = Instant::now();
         if let Some(p) = pc.as_mut() { p.poll(); }
@@ -1100,7 +1512,9 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 let alloc: i64 = stores.iter().map(|s| s.lease.as_ref().map_or(0, |l| l.len)).sum();
                 conns.send(cid, &json!({"id": v["id"], "stats": {"running": active.len(), "waiting": queue.len(), "decoding": decoding,
                     "max_seqs": n_stores, "stores": n_stores, "max_stores": n_stores, "kv_allocated_tokens": alloc,
-                    "kv_active_tokens": held, "kv_budget_tokens": rows, "batch": false, "pcache": pc.as_ref().map_or(Value::Null, |p| p.stats()),
+                    "kv_active_tokens": held, "kv_budget_tokens": rows, "kv_pressure": kv_pressure,
+                    "kv_pressure_events": kv_pressure_events, "kv_preemptions": kv_preemptions, "kv_aborts": kv_aborts,
+                    "batch": false, "pcache": pc.as_ref().map_or(Value::Null, |p| p.stats()),
                     "inv_over_calls": INV_OVER.load(std::sync::atomic::Ordering::Relaxed), "inv_rows": inv_rows(), "clients": conns.count()}}));
                 continue;
             }
@@ -1123,71 +1537,242 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             };
             let stop: Vec<i64> = v["stop_token_ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
             let temp = v["temperature"].as_f64().unwrap_or(0.0) as f32;
+            if !temp.is_finite() || temp < 0.0 {
+                conns.send(cid, &json!({"id": v["id"], "done": true, "error": format!("invalid request: temperature must be finite and >= 0 (got {temp})")}));
+                continue;
+            }
             let seed = v["seed"].as_u64().unwrap_or(0);
             conns.send(cid, &json!({"id": v["id"], "queued": true}));
             queue.push_back((v["id"].clone(), ids, max_new, stop, temp, seed, Instant::now(), mm, cid));
         }
-        // ---- admit: the idle store sharing the longest committed prefix, else the least recently used idle store
-        while let Some(q) = queue.front() {
+        // ---- admit: scan the queue FIFO (aging bounds skipping): a request that fits a free store is admitted even when
+        // an earlier request is waiting for KV; each request prefers the idle store sharing the longest committed prefix,
+        // else the least recently used idle store
+        if active.is_empty() { kv_pressure = false; }
+        loop {
+            if kv_pressure { break; }
             let free: Vec<usize> = (0..stores.len()).filter(|&i| !stores[i].busy).collect();
-            if free.is_empty() { break; }
-            let prompt = &q.1;
-            let best = free.iter().copied().max_by_key(|&i| {
-                let h = &stores[i].history;
-                let ok = !h.is_empty() && h.len() < prompt.len() && prompt.starts_with(h);
-                (if ok { h.len() } else { 0 }, u64::MAX - stores[i].used)
-            }).unwrap();
+            if free.is_empty() || queue.is_empty() { break; }
+            let any_restoring = active.iter().any(|a| a.restore.is_some());
+            let waits: Vec<f64> = queue.iter().map(|q| q.6.elapsed().as_secs_f64() * 1e3).collect();
+            let needs: Vec<i64> = queue.iter().map(|q| kv_initial_need(q.1.len(), q.2, kv_admit_extra, granule)).collect();
+            let plan = {
+                let order = |qi: usize| -> Vec<usize> {
+                    let prompt = &queue[qi].1;
+                    let mut fs = free.clone();
+                    fs.sort_by_key(|&i| {
+                        let h = &stores[i].history;
+                        let ok = !h.is_empty() && h.len() < prompt.len() && prompt.starts_with(h);
+                        (std::cmp::Reverse(if ok { h.len() } else { 0 }), stores[i].used, i)
+                    });
+                    // While an NVMe restore is already in flight, hold back another queued request that also has a
+                    // longer NVMe prefix hit rather than silently degrading it to a cold prefill; non-hitting requests
+                    // in the queue can still be admitted immediately.
+                    if any_restoring && pc.is_some() {
+                        let best_hit = fs.first().map_or(0, |&i| {
+                            let h = &stores[i].history;
+                            if !h.is_empty() && h.len() < prompt.len() && prompt.starts_with(h) { h.len() } else { 0 }
+                        });
+                        if pc.as_ref().and_then(|p| p.lookup(prompt, best_hit, pc_min, |_| false)).is_some() {
+                            return Vec::new();
+                        }
+                    }
+                    fs
+                };
+                let fit = |s: usize, need: i64| -> Option<Vec<usize>> { plan_lease_fit(&stores, s, need, granule) };
+                pick_admission(&waits, &needs, admit_aging_ms, order, fit)
+            };
+            let Some(plan) = plan else { break; };
+            let best = plan.store;
             // KV: the store's lease grows to prompt + max_new; idle stores (LRU) give theirs back until it fits, else
             // the request waits for a running one to finish
-            let need = ((prompt.len() + q.2) as i64 + granule - 1) / granule * granule;
-            let mut fits = stores[best].lease.as_ref().unwrap().len >= need;
-            while !fits {
-                if crate::kv_pool::installed().unwrap().can_grow(stores[best].lease.as_ref().unwrap(), need) {
-                    ctrl.send(&json!({"op": "kv", "store": best, "cap": need}));
-                    fits = kv_set(&m, &mut stores, best, need);
-                    assert!(fits, "KV pool: grow failed after can_grow");
-                    break;
-                }
-                let victim = (0..stores.len()).filter(|&i| i != best && !stores[i].busy && stores[i].lease.as_ref().unwrap().len > granule)
-                    .min_by_key(|&i| stores[i].used);
-                let Some(v) = victim else { break };
-                ctrl.send(&json!({"op": "evict", "store": v}));
-                kv_evict(&m, &mut pc, &mut stores, v);
-            }
-            if !fits { break; }
+            execute_lease_plan(&m, &mut pc, &mut stores, &mut ctrl, best, plan.need, &plan.evictions);
+            let prompt = &queue[plan.queue_idx].1;
             let h = &stores[best].history;
             let mut hit = if !h.is_empty() && h.len() < prompt.len() && prompt.starts_with(h) { h.len() } else { 0 };
             let mut src = if hit > 0 { "store" } else { "cold" };
-            // a longer prefix on the NVMe prefix cache: restore it into the store (all ranks)
-            if let Some((id, len)) = pc.as_ref().and_then(|p| p.lookup(prompt, hit, pc_min, |_| false)) {
-                let ids = prompt[..len].to_vec();
-                ctrl.send(&json!({"op": "restore", "store": best, "id": id, "ids": ids}));
-                hit = if pc_restore(&m, &mut pc, &mut stores, best, id, &ids) { src = "disk"; len } else { src = "cold"; 0 };
+            // a longer prefix on the NVMe prefix cache: begin an asynchronous restore into the store (all ranks; readers
+            // stage chunks in the background while the serve loop keeps decoding other streams; one restore at a time)
+            let mut restore: Option<(u64, pcache_core::Loading, usize, Instant)> = None;
+            if !active.iter().any(|a| a.restore.is_some()) {
+                if let Some((pid, len)) = pc.as_ref().and_then(|p| p.lookup(prompt, hit, pc_min, |_| false)) {
+                    let ids = prompt[..len].to_vec();
+                    ctrl.send(&json!({"op": "restore_begin", "store": best, "id": pid, "ids": ids}));
+                    let t_r = Instant::now();
+                    let ld = pc_restore_begin(&m, &mut pc, &mut stores, best, pid);
+                    hit = 0;
+                    src = "restoring";
+                    restore = Some((pid, ld, len, t_r));
+                }
             }
             // fork point: the longest prefix this prompt shares with a cached prompt or a store's history and then leaves;
             // the prefill saves a checkpoint there, so the next prompt with that prefix restores it (GLM's fork checkpoint)
-            let fork = pc.as_ref().map_or(0, |p| p.fork_point(prompt)).max(stores.iter().map(|st| {
-                let (l, whole) = crate::pcache_core::common_prefix(prompt, &st.history);
-                if whole { 0 } else { l }
-            }).max().unwrap_or(0));
-            let fork_at = if pc.is_some() && fork >= pc_min && fork > hit && fork + 1 < prompt.len() { fork } else { usize::MAX };
-            let (id, prompt, max_new, stop_ids, temp, seed, tq, mm, conn) = queue.pop_front().unwrap();
+            let fork_at = if restore.is_some() { usize::MAX } else { fork_point_at(&pc, &stores, prompt, hit, pc_min) };
+            let (id, prompt, max_new, stop_ids, temp, seed, tq, mm, conn) = queue.remove(plan.queue_idx).unwrap();
             tick += 1;
             vis_uid += 1;
             let mm_uid = vis_uid;
             stores[best].busy = true;
             stores[best].used = tick;
-            if hit == 0 { stores[best].history.clear(); }
+            if hit == 0 && restore.is_none() { stores[best].history.clear(); }
             active.push(Active { id, store: best, done_prompt: hit, prompt, max_new, stop_ids, temp, seed, out: vec![], sent: 0, hit,
                                  queue_ms: tq.elapsed().as_secs_f64() * 1e3, t_queue: tq, prefill_ms: 0.0, t_first: None, cancelled: false,
-                                 rounds: 0, drafted: 0, accepted: 0, pf_started: false, fork_at, src, mm, mm_uid, mm_sent: HashSet::new(), conn });
+                                 rounds: 0, drafted: 0, accepted: 0, pf_started: false, fork_at, src, mm, mm_uid, mm_sent: HashSet::new(), conn, restore, vis_gate: None });
+            // local Vision (TP3 / DS41_VISION_RANK=0): launch the ViT for every image segment still past the reused
+            // prefix now on a non-default CUDA stream; the prefill chunk that consumes the rows waits until the gate is
+            // ready (decoding keeps running). A pending disk restore launches it after the restore completes (with the
+            // restored prefix length), so an image inside the restored prefix is not encoded again.
+            if vis_on && vis_rank == 0 && active[active.len() - 1].restore.is_none() {
+                let aidx = active.len() - 1;
+                let from = active[aidx].hit;
+                if let (Some(v), Some(st)) = (&vision, active[aidx].mm.as_mut()) {
+                    let stream = unsafe { spark_side_stream_enter() };
+                    let ran = st.encode_from(from, |it, segs| v.encode_segments(it, segs));
+                    let gate = if ran {
+                        let g = VisGate::new();
+                        let rc = unsafe { cudaEventRecord(g.ev, stream) };
+                        assert_eq!(rc, 0, "vision event record");
+                        Some(g)
+                    } else { None };
+                    unsafe { spark_side_stream_leave() };
+                    active[aidx].vis_gate = gate;
+                }
+            }
         }
         if active.is_empty() { continue; }
+        // ---- asynchronous NVMe prefix-cache restores: tick every rank (poll staged chunks + one readiness allreduce)
+        // at most every 2 ms and finish on all ranks once every loading rank's readers are done. A restoring sequence
+        // is never scheduled for prefill/decode, so decoding streams keep running while the restore reads.
+        if active.iter().any(|a| a.restore.is_some()) {
+            let only_restoring = active.iter().all(|a| a.restore.is_some() || a.cancelled);
+            let tick_iv = std::time::Duration::from_millis(if only_restoring { 2 } else { restore_tick_ms });
+            let tick_due = last_restore_tick.map_or(true, |t| t.elapsed() >= tick_iv);
+            if tick_due {
+                last_restore_tick = Some(Instant::now());
+                ctrl.send(&json!({"op": "restore_tick"}));
+                if let Some(p) = pc.as_mut() { p.poll(); }
+                let local_ready = active.iter().filter_map(|a| a.restore.as_ref()).all(|(_, ld, _, _)| ld.ready());
+                let all_ready = pcache_core::agree(local_ready, m.dev);
+                if all_ready {
+                    let idx = active.iter().position(|a| a.restore.is_some()).unwrap();
+                    let store = active[idx].store;
+                    let (pid, ld, len, t_r) = active[idx].restore.take().unwrap();
+                    let ids = active[idx].prompt[..len].to_vec();
+                    ctrl.send(&json!({"op": "restore_finish", "store": store}));
+                    let ok = pc_restore_finish(&m, &mut pc, &mut stores, store, ld, pid, &ids, t_r);
+                    let o = restore_outcome(ok, len);
+                    let fork_at = fork_point_at(&pc, &stores, &active[idx].prompt, o.hit, pc_min);
+                    active[idx].done_prompt = o.done_prompt;
+                    active[idx].hit = o.hit;
+                    active[idx].src = o.src;
+                    active[idx].fork_at = fork_at;
+                    // a restored image prefix is not encoded again: launch only the segments past the restored prefix
+                    if vis_on && vis_rank == 0 && !active[idx].cancelled && active[idx].mm.is_some() && active[idx].vis_gate.is_none() {
+                        let from = active[idx].hit;
+                        if let (Some(v), Some(st)) = (&vision, active[idx].mm.as_mut()) {
+                            let stream = unsafe { spark_side_stream_enter() };
+                            let ran = st.encode_from(from, |it, segs| v.encode_segments(it, segs));
+                            let gate = if ran {
+                                let g = VisGate::new();
+                                let rc = unsafe { cudaEventRecord(g.ev, stream) };
+                                assert_eq!(rc, 0, "vision event record");
+                                Some(g)
+                            } else { None };
+                            unsafe { spark_side_stream_leave() };
+                            active[idx].vis_gate = gate;
+                        }
+                    }
+                }
+            } else if active.iter().all(|a| a.restore.is_some() || a.cancelled) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        // ---- async local vision: consume completed side-stream gates (main stream waits on the event, no host stall)
+        for a in active.iter_mut() {
+            if a.vis_gate.as_ref().is_some_and(|g| g.ready()) {
+                if let Some(g) = a.vis_gate.take() { g.wait_main(); vis_record_main_stream(&a.mm); }
+            }
+        }
+        // ---- on-demand KV leases: distinguish soft lookahead (kv_grow_tokens) from hard next-step requirement so a
+        // sequence with remaining lease room keeps progressing even under KV pressure; resolve true all-blocked deadlock.
+        let mut kv_blocked = vec![false; active.len()];
+        let mut iter_kv_pressure = false;
+        for i in 0..active.len() {
+            let a = &active[i];
+            if a.cancelled || a.restore.is_some() { continue; }
+            if a.done_prompt >= a.prompt.len() && (a.out.len() >= a.max_new
+                || a.out.last().is_some_and(|t| eos.contains(t) || a.stop_ids.contains(t))) { continue; }
+            let st = a.store;
+            let pos = stores[st].seq.pos;
+            let (hard_need, soft_need) = kv_step_needs(pos, a.done_prompt, a.prompt.len(), a.max_new, kv_grow_tokens, granule);
+            let cur_len = stores[st].lease.as_ref().expect("store without a lease").len;
+            if cur_len < soft_need {
+                if !ensure_kv_lease(&m, &mut pc, &mut stores, &mut ctrl, st, soft_need, granule) {
+                    iter_kv_pressure = true;
+                    if cur_len < hard_need && !ensure_kv_lease(&m, &mut pc, &mut stores, &mut ctrl, st, hard_need, granule) {
+                        kv_blocked[i] = true;
+                    }
+                }
+            }
+        }
+        if iter_kv_pressure && !kv_pressure { kv_pressure_events += 1; }
+        kv_pressure = iter_kv_pressure;
         // ---- one prefill chunk (prefilling sequences in turn)
-        let pre: Vec<usize> = (0..active.len()).filter(|&i| active[i].done_prompt < active[i].prompt.len() && !active[i].cancelled).collect();
-        let decoding = active.iter().any(|a| !a.cancelled && a.done_prompt >= a.prompt.len() && !a.out.is_empty() && a.out.len() < a.max_new
-            && !eos.contains(a.out.last().unwrap()) && !a.stop_ids.contains(a.out.last().unwrap()));
-        let pf_turn = mix_share == 0.0 || !decoding || dec_since_pf_ms >= mix_share / (1.0 - mix_share) * last_pf_ms;
+        let pre: Vec<usize> = (0..active.len()).filter(|&i| active[i].done_prompt < active[i].prompt.len() && !active[i].cancelled && !kv_blocked[i] && active[i].restore.is_none() && active[i].vis_gate.is_none()).collect();
+        let n_dec = active.iter().enumerate().filter(|(i, a)| !kv_blocked[*i] && !a.cancelled && a.done_prompt >= a.prompt.len() && !a.out.is_empty() && a.out.len() < a.max_new
+            && !eos.contains(a.out.last().unwrap()) && !a.stop_ids.contains(a.out.last().unwrap())).count();
+        let decoding = n_dec > 0;
+        let mix_share = mix_share_for(mix_fixed, mix_adapt, n_dec);
+        let pf_turn = pf_turn_allowed(mix_share, decoding, dec_since_pf_ms, last_pf_ms);
+        // nothing else runnable while an image encode is still in flight: wait for the side stream (single-request case)
+        if pre.is_empty() && n_dec == 0 && active.iter().any(|a| a.vis_gate.is_some()) {
+            for a in active.iter_mut() {
+                if let Some(g) = a.vis_gate.take() { g.sync(); g.wait_main(); vis_record_main_stream(&a.mm); }
+            }
+            continue;
+        }
+        // True KV deadlock: nothing runnable, no async restore/vision in flight, no sequence ready to retire, yet at
+        // least one sequence cannot grow to its hard_need. Preempt a prefilling request (no emitted tokens) back to the
+        // queue, or abort the newest active sequence as a last resort so the remaining sequences finish without hanging.
+        let any_retiring = active.iter().any(|a| a.cancelled || a.out.len() >= a.max_new
+            || a.out.last().is_some_and(|t| eos.contains(t) || a.stop_ids.contains(t)));
+        if pre.is_empty() && n_dec == 0 && !any_retiring && !active.iter().any(|a| a.restore.is_some() || a.vis_gate.is_some()) && kv_blocked.iter().any(|&b| b) {
+            if let Some(victim) = (0..active.len()).rev().find(|&i| active[i].sent == 0 && active[i].out.is_empty()) {
+                let a = active.remove(victim);
+                if vis_rank != 0 && !a.mm_sent.is_empty() {
+                    ctrl.send_to(vis_rank, &json!({"op": "vis_clear", "req": a.mm_uid}), &[]);
+                }
+                ctrl.send(&json!({"op": "evict", "store": a.store}));
+                kv_evict(&m, &mut pc, &mut stores, a.store);
+                stores[a.store].busy = false;
+                kv_preemptions += 1;
+                eprintln!("[ds41-serve] KV pool full: preempted prefilling request {} (store {}) back to queue (preemptions={kv_preemptions})", a.id, a.store);
+                queue.push_front((a.id, a.prompt, a.max_new, a.stop_ids, a.temp, a.seed, a.t_queue, a.mm, a.conn));
+                if !kv_pressure { kv_pressure_events += 1; }
+                kv_pressure = true;
+                continue;
+            }
+            if let Some(victim) = (0..active.len()).rev().find(|&i| kv_blocked[i]) {
+                let a = active.remove(victim);
+                if vis_rank != 0 && !a.mm_sent.is_empty() {
+                    ctrl.send_to(vis_rank, &json!({"op": "vis_clear", "req": a.mm_uid}), &[]);
+                }
+                let freed = stores[a.store].lease.as_ref().map_or(0, |l| l.len);
+                ctrl.send(&json!({"op": "evict", "store": a.store}));
+                kv_evict(&m, &mut pc, &mut stores, a.store);
+                stores[a.store].busy = false;
+                kv_aborts += 1;
+                eprintln!("[ds41-serve] KV pool deadlock: aborted newest sequence {} (store {}, freed {} tokens, aborts={kv_aborts}) so remaining {} sequences can finish", a.id, a.store, freed, active.len());
+                conns.send(a.conn, &json!({
+                    "id": a.id, "done": true, "error": "KV pool exhausted under concurrent load",
+                    "error_code": 503, "error_type": "server_overloaded",
+                    "token_ids": a.out, "cancelled": false
+                }));
+                if !kv_pressure { kv_pressure_events += 1; }
+                kv_pressure = true;
+                continue;
+            }
+        }
         if !pre.is_empty() && pf_turn {
             turn = (turn + 1) % pre.len();
             let a = &mut active[pre[turn]];
@@ -1294,7 +1879,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
         let t_dec = Instant::now();
         let mut dec: Vec<(usize, usize)> = Vec::new();   // (store, active index)
         for (i, a) in active.iter().enumerate() {
-            if a.cancelled || a.done_prompt < a.prompt.len() || a.out.is_empty() || a.out.len() >= a.max_new { continue; }
+            if a.cancelled || kv_blocked[i] || a.done_prompt < a.prompt.len() || a.out.is_empty() || a.out.len() >= a.max_new { continue; }
             let last = *a.out.last().unwrap();
             if eos.contains(&last) || a.stop_ids.contains(&last) { continue; }
             dec.push((a.store, i));
@@ -1313,14 +1898,19 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             }).collect();
             let t_round = Instant::now();
             let local = ctrl_local_on();
-            if local {
+            let fastpath = try_lookup_fastpath(&stores, &sidx, &toks, &temps, m.c.vocab);
+            let mut msg = if local {
                 let stops: Vec<Vec<i64>> = dec.iter().map(|&(_, i)| eos.iter().chain(&active[i].stop_ids).copied().collect()).collect();
-                ctrl.send(&json!({"op": "sdraft", "stores": sidx, "toks": toks, "temps": temps, "seeds": seeds, "rooms": rooms, "stops": stops}));
+                json!({"op": "sdraft", "stores": sidx, "toks": toks, "temps": temps, "seeds": seeds, "rooms": rooms, "stops": stops})
             } else {
-                ctrl.send(&json!({"op": "sdraft", "stores": sidx, "toks": toks, "temps": temps, "seeds": seeds}));
+                json!({"op": "sdraft", "stores": sidx, "toks": toks, "temps": temps, "seeds": seeds})
+            };
+            if let Some((ref d, ref c)) = fastpath {
+                msg["fastpath"] = json!({"d": d, "c": c});
             }
-            let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds);
-            let trees = plan_verify_trees(&stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps);
+            ctrl.send(&msg);
+            let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds, fastpath);
+            let trees = plan_verify_trees(&stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps, m.c.vocab);
             if !local || ctrl_check_on() {
                 let rows: Vec<&Vec<i64>> = trees.iter().map(|t| &t.ids).collect();
                 let parents: Vec<&Vec<i32>> = trees.iter().map(|t| &t.parents).collect();
@@ -1407,6 +1997,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 a.sent = a.out.len();
             }
             if !finished { i += 1; continue; }
+            if a.restore.is_some() || a.vis_gate.is_some() { i += 1; continue; }   // let an async restore/vision finish first
             let a = active.remove(i);
             if vis_rank != 0 && !a.mm_sent.is_empty() {
                 ctrl.send_to(vis_rank, &json!({"op": "vis_clear", "req": a.mm_uid}), &[]);
@@ -1431,5 +2022,126 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 "prefix_hit_tokens": a.hit, "rounds": if a.rounds > 0 { a.rounds } else { a.out.len() }, "accepted_drafts": a.accepted, "drafted_tokens": a.drafted,
                 "mm_encode_ms": a.mm.as_ref().map(|x| x.encode_ms), "mm_encoded_tokens": a.mm.as_ref().map(|x| x.encoded_tokens)}));
         }
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    fn fit_caps(caps: &'static [i64]) -> impl Fn(usize, i64) -> Option<Vec<usize>> {
+        move |s, need| (need <= caps[s]).then(Vec::new)
+    }
+
+    #[test]
+    fn admission_skips_blocked_head_for_a_smaller_request() {
+        let waits = [10.0, 20.0, 30.0];
+        let needs = [1000, 100, 50];
+        let free = [0usize, 1];
+        let p = pick_admission(&waits, &needs, 2000.0, |_| free.to_vec(), fit_caps(&[100, 200])).unwrap();
+        assert_eq!(p, AdmissionPlan { queue_idx: 1, store: 0, need: 100, evictions: vec![] });
+    }
+
+    #[test]
+    fn admission_never_skips_an_aged_head() {
+        let waits = [2500.0, 20.0];
+        let needs = [1000, 50];
+        assert!(pick_admission(&waits, &needs, 2000.0, |_| vec![0], fit_caps(&[200])).is_none());
+        assert_eq!(pick_admission(&[1999.9, 20.0], &needs, 2000.0, |_| vec![0], fit_caps(&[200])).unwrap().queue_idx, 1);
+    }
+
+    #[test]
+    fn admission_uses_store_preference_order_and_reports_evictions() {
+        let waits = [1.0];
+        let needs = [500];
+        let order = |_qi: usize| vec![1usize, 0];
+        let fit = |s: usize, need: i64| match (s, need) { (1, 500) => Some(vec![0]), (0, 500) => None, _ => None };
+        let p = pick_admission(&waits, &needs, 2000.0, order, fit).unwrap();
+        assert_eq!(p, AdmissionPlan { queue_idx: 0, store: 1, need: 500, evictions: vec![0] });
+        assert!(pick_admission(&[], &[], 2000.0, order, fit).is_none());
+        assert!(pick_admission(&[1.0], &[500, 1], 2000.0, order, fit).is_none());
+    }
+
+    #[test]
+    fn spec_row_step_amortizes_across_wide_high_confidence_drafts() {
+        // 8 sequences, each with 6 drafts: 32 rows uses 24 drafts (3 per seq); remaining 24 drafts decide crossing.
+        // High-confidence tail (0.98) can amortize a 20 ms step cost and beat the 32-row rate.
+        let p_hi: Vec<Vec<f64>> = (0..8).map(|_| vec![0.99, 0.99, 0.99, 0.98, 0.98, 0.98]).collect();
+        let d_hi = choose_drafts_with(&p_hi, 28.0, 1.0, 2.8, 64, 32, 20.0);
+        assert!(8 + d_hi.iter().sum::<usize>() > 32, "high-confidence batch should cross 32 rows, got {d_hi:?}");
+
+        // Mid-confidence tail after 32 rows (0.80: beats linear row rate 0.253, but cannot amortize a 30 ms step).
+        let p_lo: Vec<Vec<f64>> = (0..8).map(|_| vec![0.99, 0.99, 0.99, 0.80, 0.78, 0.76]).collect();
+        let d_lo = choose_drafts_with(&p_lo, 28.0, 1.0, 2.8, 64, 32, 30.0);
+        assert_eq!(8 + d_lo.iter().sum::<usize>(), 32, "low-confidence tail must stay at 32 rows, got {d_lo:?}");
+
+        // When step is disabled (INV_ROWS=32 -> step_at=usize::MAX or step_ms=0), linear model applies.
+        let d_lin = choose_drafts_with(&p_lo, 28.0, 1.0, 2.8, 64, usize::MAX, 30.0);
+        assert!(8 + d_lin.iter().sum::<usize>() > 32, "linear model without step should take >32 rows");
+    }
+
+    #[test]
+    fn kv_step_needs_separates_prefill_and_decode_hard_soft() {
+        // Prefill: never over-request chunk_idle (16384) past the prompt's granule-rounded size.
+        assert_eq!(kv_step_needs(0, 0, 8000, 32768, 8192, 256), (8192, 8192));
+        assert_eq!(kv_step_needs(4096, 4096, 10000, 32768, 8192, 256), (10240, 10240));
+        // Decode with remaining lease room: hard_need is <= current lease while soft_need asks for +8K.
+        let (hard, soft) = kv_step_needs(8100, 8000, 8000, 32768, 8192, 256);
+        assert_eq!(hard, 8192);
+        assert_eq!(soft, 16384);
+        // Decode right at granule boundary: hard_need grows by just 1 granule (256), not 8192.
+        let (hard2, soft2) = kv_step_needs(8192, 8000, 8000, 32768, 8192, 256);
+        assert_eq!(hard2, 8448);
+        assert_eq!(soft2, 16384);
+    }
+
+    #[test]
+    fn adaptive_mix_gives_decoders_a_bounded_share() {
+        assert_eq!(mix_share_for(None, true, 0), 0.0);
+        assert!((mix_share_for(None, true, 1) - 0.12).abs() < 1e-12);
+        assert!((mix_share_for(None, true, 2) - 0.24).abs() < 1e-12);
+        assert!((mix_share_for(None, true, 4) - 0.48).abs() < 1e-12);
+        assert_eq!(mix_share_for(None, true, 8), 0.5);
+        assert_eq!(mix_share_for(Some(0.0), true, 4), 0.0);
+        assert_eq!(mix_share_for(Some(0.2), true, 4), 0.2);
+        assert_eq!(mix_share_for(None, false, 4), 0.0);
+    }
+
+    #[test]
+    fn prefill_turn_waits_for_the_decode_share() {
+        assert!(pf_turn_allowed(0.0, true, 0.0, 1000.0));
+        assert!(pf_turn_allowed(0.2, false, 0.0, 1000.0));
+        assert!(!pf_turn_allowed(0.2, true, 249.0, 1000.0));
+        assert!(pf_turn_allowed(0.2, true, 250.0, 1000.0));
+        assert!(!pf_turn_allowed(0.5, true, 1499.0, 1500.0));
+        assert!(pf_turn_allowed(0.5, true, 1500.0, 1500.0));
+    }
+
+    #[test]
+    fn restore_outcome_keeps_or_resets_the_prefix() {
+        assert_eq!(restore_outcome(true, 1024), RestoreOutcome { done_prompt: 1024, hit: 1024, src: "disk" });
+        assert_eq!(restore_outcome(false, 1024), RestoreOutcome { done_prompt: 0, hit: 0, src: "cold" });
+    }
+
+    #[test]
+    fn kv_lease_is_reserved_incrementally() {
+        assert_eq!(kv_initial_need(1000, 262144, 2048, 256), 3072);
+        assert_eq!(kv_initial_need(1000, 100, 2048, 256), 1280);
+        assert_eq!(kv_grow_need(1000, 1000, 10000, 8192, 256), 9216);
+        assert_eq!(kv_grow_need(10900, 1000, 10000, 8192, 256), 11008);
+        assert_eq!(kv_grow_need(0, 10, 1, 8192, 256), 256);
+        let cap = kv_need(1000, 10000, 256);
+        for pos in [0i64, 100, 9192, 10999] {
+            let g = kv_grow_need(pos, 1000, 10000, 8192, 256);
+            assert!(g % 256 == 0 && g <= cap && g >= pos);
+        }
+    }
+
+    #[test]
+    fn admission_keeps_fifo_when_the_head_fits() {
+        let waits = [10.0, 20.0];
+        let needs = [50, 100];
+        let p = pick_admission(&waits, &needs, 2000.0, |_| vec![0], fit_caps(&[1000])).unwrap();
+        assert_eq!(p, AdmissionPlan { queue_idx: 0, store: 0, need: 50, evictions: vec![] });
     }
 }

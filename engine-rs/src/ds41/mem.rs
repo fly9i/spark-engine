@@ -37,6 +37,7 @@ extern "C" {
     fn rs_cuda_set_memory_fraction(fraction: f64, total: *mut i64) -> i32;
     fn rs_empty_cache();
 }
+pub fn empty_cache() { unsafe { rs_empty_cache() } }
 
 fn mem_available() -> i64 {
     let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
@@ -115,13 +116,13 @@ pub fn occupy() {
 }
 
 // Each deferred capture already has a separate budget. Keep the last
-// 16K prefill's reusable blocks on TP3 while recording those graphs, but
+// 16K prefill's reusable blocks while recording those graphs (TP3 & TP2, guarded by room_for_capture), but
 // never extend the exception to ordinary requests or initial captures.
 thread_local! { static DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
-pub(super) fn deferred_capture(world: usize, run: impl FnOnce()) {
+pub(super) fn deferred_capture(_world: usize, run: impl FnOnce()) {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if world != 3 || !*KEEP.get_or_init(|| std::env::var("DS41_MEM_KEEP_PREFILL").as_deref() == Ok("1")) {
+    if !*KEEP.get_or_init(|| std::env::var("DS41_MEM_KEEP_PREFILL").as_deref() == Ok("1")) {
         return run();
     }
     struct Reset(bool);

@@ -600,8 +600,14 @@ impl Fp8W {
     }
     /// `mm_f32_q` rounded to BF16 in the GEMM's epilogue (bitwise bf16(mm_f32_q)): no FP32 rows written and read back.
     pub fn mm_bf16_q(&self, xq: &Tensor, xs: &Tensor) -> Option<Tensor> {
-        if self.fp4.is_some() || !gemv_on() { return None; }
+        if !gemv_on() { return None; }
         let (m, k) = (xq.size()[0], xq.size()[1]);
+        if let Some(q4) = &self.fp4 {
+            if m >= 1 && m <= 32 && k == q4.k && (q4.k & 127) == 0 && (q4.n & 7) == 0 {
+                return Some(super::kern::mxfp4_gemv_mx_q(xq, xs, &q4.w, &q4.s, q4.n, q4.k, true));
+            }
+            return None;
+        }
         if mx_gemv_ok(m, k, self.n()) {
             return Some(super::kern::fp8_gemv_mx_q(xq, xs, &self.w, &self.s, true));
         }
@@ -685,6 +691,8 @@ pub struct Model {
     pub(super) head8: Option<Fp8W>,
     /// Optional L2 MXFP4 copy of this rank's draft head (DS41_DRAFT_HEAD_FP4=1): 149 MB vs 280 MB FP8.
     pub(super) head4: Option<Mxfp4W>,
+    /// Standalone bit-exact C12 coding of `head` (lets serving drop the dead 441-662 MB BF16 `head` copy).
+    pub(super) head_c12: Option<super::kern::C12Weight>,
     /// Optional L0 Per-row FP8 Tensor Core certified coarse verify head (DS41_VERIFY_HEAD_COARSE, default on): 221 MB vs 331 MB C12.
     pub(super) head_c6: Option<super::kern::HeadC6>,
     pub(super) head_ws: std::cell::RefCell<Option<super::kern::HeadCoarseWs>>,
@@ -951,17 +959,24 @@ impl Model {
             h4
         });
         let head8 = (mtp.is_some() && head4.is_none() && std::env::var("DS41_DRAFT_HEAD_FP8").map_or(true, |v| v != "0")).then(|| quant_fp8_blocks(&head));
+        let mut head_c12 = None;
         if dev.is_cuda() && super::kern::c12_on() {
-            // DS41_C12: C12 codings of the BF16 weights the decode-sized bf16_gemv reads (the sources stay for prefill)
-            let mut ws: Vec<&Tensor> = vec![&head];
+            // DS41_C12: C12 codings of the BF16 weights the decode-sized bf16_gemv reads (the sources stay for prefill,
+            // except `head` which only runs through C12/head_c6/head4 and can be dropped below to free 441-662 MB/rank).
+            let t1 = std::time::Instant::now();
+            let mut bytes = 0i64;
+            if let Some((hc, hb)) = super::kern::c12_encode_owned(&head) {
+                bytes += hb;
+                head_c12 = Some(hc);
+            }
+            let mut ws: Vec<&Tensor> = Vec::new();
             for l in layers.iter().chain(mtp.iter().flat_map(|m| m.layers.iter())) {
                 ws.push(&l.moe.gate);
                 if let Some(cm) = &l.attn.comp { ws.push(cm.w2.as_ref().unwrap_or(&cm.wkv)); }
                 if let Some(ix) = &l.attn.idx { ws.push(&ix.weights_proj); }
             }
             if let Some(m) = &mtp { if !m.markov_fp4_enabled() { ws.push(m.markov_head()); } }
-            let t1 = std::time::Instant::now();
-            let bytes: i64 = ws.iter().map(|w| super::kern::c12_register(w)).sum();
+            bytes += ws.iter().map(|w| super::kern::c12_register(w)).sum::<i64>();
             let (a, _) = crate::tp::graph::memory();
             eprintln!("[ds41] rank{rank} C12 codings: {:.0} MB in {:.1}s (allocated {:.1} GiB)", bytes as f64 / 1e6, t1.elapsed().as_secs_f64(), a as f64 / (1u64 << 30) as f64);
         }
@@ -969,6 +984,14 @@ impl Model {
             eprintln!("[ds41] rank{rank} verify_head FP8-row: {:.1} MB (vs {:.1} MB C12)", h.bytes() as f64 / 1e6, head.numel() as f64 * 1.5 / 1e6);
             h
         });
+        let head = if head_c12.is_some() && std::env::var("DS41_KEEP_BF16_HEAD").as_deref() != Ok("1") {
+            let freed_mb = (head.numel() as f64 * 2.0) / 1e6;
+            drop(head);
+            if use_cache { super::mem::empty_cache(); }
+            let (a, _) = crate::tp::graph::memory();
+            eprintln!("[ds41] rank{rank} dropped dead BF16 head ({freed_mb:.0} MB freed -> allocated {:.1} GiB)", a as f64 / (1u64 << 30) as f64);
+            Tensor::empty([0, c.dim], (Kind::BFloat16, dev))
+        } else { head };
         if (sp.world == 2 || sp.world == 3) && dev.is_cuda() && Self::rdma_arn_on() && sp_woa_exch_on(sp.world) && layers.len() >= c.n_layers / 2 {
             let enc = c.n_layers / 2;
             let nw = sp.world;
@@ -1009,6 +1032,14 @@ impl Model {
             if sp.rank == 0 {
                 eprintln!("[ds41] encoder wo_b peers gathered (world={nw}, {enc} layers, max_k={max_k}) in {:.0}ms", t_wb.elapsed().as_secs_f64() * 1e3);
             }
+        }
+        if use_cache {
+            // Drop non-engram checkpoint page cache (e.g. ~1.2 GiB Vision mmap on rank1), return freed glibc
+            // loader arenas, and flush any free CUDA caching-allocator blocks before sizing the expert cache.
+            let engram: Vec<String> = c.engram_layers.iter().flat_map(|l| ["weight", "scale"].map(|x| format!("layers.{l}.engram.embed.{x}"))).collect();
+            crate::host_memory::release_files(&tables.files_without(&engram));
+            crate::host_memory::finish_loading("ds41-pre-excache");
+            super::mem::empty_cache();
         }
         let expert_cache = use_cache.then(|| super::expert_cache::ExpertCache::open(ckpt, rank, world, dev));
         let pred_mlps = if use_cache {
@@ -1066,7 +1097,7 @@ impl Model {
             }
         }
         let model = Model { c, sp, ck, tables, dev, embed, head, norm, layers, hash, fp4, graph: std::cell::RefCell::new(HashMap::new()), graph_clock: std::cell::Cell::new(0), mtp, head8, head4,
-                head_c6, head_ws: std::cell::RefCell::new(None),
+                head_c12, head_c6, head_ws: std::cell::RefCell::new(None),
                 last_hidden: std::cell::RefCell::new(None), draft_debug: std::cell::RefCell::new(None), draft_q: std::cell::RefCell::new(None),
                 mtp_graphs: std::cell::RefCell::new(HashMap::new()),
                 mtp_chain2_graphs: std::cell::RefCell::new(HashMap::new()),
@@ -1555,9 +1586,15 @@ impl Model {
     /// This rank's vocabulary slice [T, v1 - v0] of the logits (the head's rows of this rank).
     pub fn logits_local(&self, x: &Tensor) -> Tensor {
         let m = x.size()[0];
+        if let Some(hc) = &self.head_c12 {
+            if gemv_on() || self.head.size()[0] == 0 {
+                // (16-row chunks also under DS41_GEMV32: one 17..32-row call of the head is FMA-bound, slower than 16 + rest,
+                // ds41-kernel-test w32 24 rows 3390 vs 3120 us; bit-exact to BF16 for all m)
+                let parts: Vec<Tensor> = (0..m).step_by(16).map(|r| super::kern::bf16_gemv_c12(&x.narrow(0, r, 16.min(m - r)), hc)).collect();
+                return if parts.len() == 1 { parts.into_iter().next().unwrap() } else { Tensor::cat(&parts, 0) };
+            }
+        }
         if gemv_on() && m <= 64 {
-            // (16-row chunks also under DS41_GEMV32: one 17..32-row call of the head is FMA-bound, slower than 16 + rest,
-            // ds41-kernel-test w32 24 rows 3390 vs 3120 us)
             let parts: Vec<Tensor> = (0..m).step_by(16).map(|r| super::kern::bf16_gemv(&x.narrow(0, r, 16.min(m - r)), &self.head)).collect();
             if parts.len() == 1 { parts.into_iter().next().unwrap() } else { Tensor::cat(&parts, 0) }
         } else { x.to_kind(Kind::Float).matmul(&self.head.to_kind(Kind::Float).tr()) }
@@ -1611,6 +1648,24 @@ impl Model {
         let a = post.unsqueeze(-1) * x.to_kind(Kind::Float).unsqueeze(1);
         let b = (comb.unsqueeze(-1) * res.to_kind(Kind::Float).unsqueeze(2)).sum_dim_intlist([1].as_slice(), false, Kind::Float);
         bf16(a + b)
+    }
+    pub(super) fn hc_post_into(x: &Tensor, res: &Tensor, post: &Tensor, comb: &Tensor, y_dst: &Tensor) {
+        if hc_fused() {
+            super::kern::hc_post_into(x, res, post, comb, y_dst);
+            return;
+        }
+        let y = Self::hc_post(x, res, post, comb);
+        let _ = y_dst.shallow_clone().copy_(&y);
+    }
+    pub(super) fn hc_post_pre_into(x: &Tensor, res: &Tensor, post: &Tensor, comb: &Tensor, pre: &Tensor, y_dst: &Tensor, pre_dst: &Tensor) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if hc_fused() && *ON.get_or_init(|| std::env::var("DS41_HC_POST_PRE").map_or(true, |v| v != "0")) {
+            super::kern::hc_post_pre_into(x, res, post, comb, pre, y_dst, pre_dst);
+            return;
+        }
+        let (y, p) = Self::hc_post_pre(x, res, post, comb, pre);
+        let _ = y_dst.shallow_clone().copy_(&y);
+        let _ = pre_dst.shallow_clone().copy_(&p);
     }
 
     /// The image-row mask of positions [a, b) (bool on the device), None when none of them is an image position: image
@@ -2061,7 +2116,7 @@ impl Model {
                 }
                 mg.fence[cur].record();
                 mg.calls.set(mg.calls.get() + 1);
-                for i in 0..self.layers.len() { rows_dbg(i, &mid[i], &obuf[i], &hs[i]); }
+                if !hs.is_empty() { for i in 0..self.layers.len() { rows_dbg(i, &mid[i], &obuf[i], &hs[i]); } }
                 prof("graph.fin_x", || g.fin_x.replay());
                 let skip = skip_head();
                 if !skip { prof("graph.fin", || g.fin_head.replay()); }
@@ -2131,23 +2186,14 @@ impl Model {
                             prof("moe.verify_cold", || moe_slot_ar(&self.sp.world, &vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_cold, il, c.n_experts, Some(&y_hot)))
                         };
                         if let Some((fp, hp_buf)) = &cg.vsplit_pre[i] {
-                            let (h3_new, h3_pre_new) = Self::hc_post_pre(&m_all, &vt[5], &vt[6], &vt[7], fp);
-                            let _ = vt[8].shallow_clone().copy_(&h3_new);
-                            let _ = hp_buf.shallow_clone().copy_(&h3_pre_new);
+                            Self::hc_post_pre_into(&m_all, &vt[5], &vt[6], &vt[7], fp, &vt[8], hp_buf);
                         } else {
-                            if let Some((fp, hp_buf)) = &cg.vsplit_pre[i] {
-                                let (h3_new, h3_pre_new) = Self::hc_post_pre(&m_all, &vt[5], &vt[6], &vt[7], fp);
-                                let _ = vt[8].shallow_clone().copy_(&h3_new);
-                                let _ = hp_buf.shallow_clone().copy_(&h3_pre_new);
-                            } else {
-                                let h3_new = Self::hc_post(&m_all, &vt[5], &vt[6], &vt[7]);
-                                let _ = vt[8].shallow_clone().copy_(&h3_new);
-                            }
+                            Self::hc_post_into(&m_all, &vt[5], &vt[6], &vt[7], &vt[8]);
                         }
                     } else {
                         prof("graph.s3b", || cg.s3b[i].replay());
                     }
-                    rows_dbg(i, &mid[i], &obuf[i], &hs[i]);
+                    if !hs.is_empty() { rows_dbg(i, &mid[i], &obuf[i], &hs[i]); }
                 }
                 if let Some(fence) = &cg.mg_fence {
                     fence[cur].record();
@@ -2160,7 +2206,7 @@ impl Model {
                     if let Some((oq, os)) = &g.obuf_q8[i] { let _ = run_mid_q8(layer, &g.mid[i], &g.pos, Some((oq, os)), &mut sh, seqs); }
                     else { let _ = run_mid(layer, &g.mid[i], &g.pos, Some(&g.obuf[i]), &mut sh, seqs); }
                     prof("graph.s3", || g.s3[i].replay());
-                    rows_dbg(i, &g.mid[i], &g.obuf[i], &g.hs[i]);
+                    if !g.hs.is_empty() { rows_dbg(i, &g.mid[i], &g.obuf[i], &g.hs[i]); }
                 }
             }
             prof("graph.fin_x", || g.fin_x.replay());
@@ -2252,7 +2298,7 @@ impl Model {
                         super::kern::win_commit_rows(unsafe { md.add(rings_at) }.cast(), &m4[3], &pos, c.window);
                         seg_layers.last_mut().unwrap().push(i);
                         let y = self.attn_out_from_q8(layer, &oq, &os);
-                        keep.extend([oq, os]);
+                        if debug_rows() { keep.extend([oq, os]); }
                         (Tensor::empty([0], (Kind::BFloat16, dev)), None, y)
                     } else {
                         close(&mut segs, seg_layers.last().unwrap(), host, &mid, seqs);
@@ -2299,20 +2345,22 @@ impl Model {
                 } else {
                     (Self::hc_post(&m, &h2, &f_post, &f_comb), None)
                 };
-                if let Some(hp) = &h3_pre { keep.push(hp.shallow_clone()); }
                 next_x_pre = h3_pre;
-                let hd = [y.shallow_clone(), h2.shallow_clone(), x2.shallow_clone(), m.shallow_clone(), h3.shallow_clone()];
-                keep.extend([hh, a_pre, a_post, a_comb, y, h2, f_post, f_comb, x2, m]);
+                if debug_rows() {
+                    if let Some(hp) = &next_x_pre { keep.push(hp.shallow_clone()); }
+                    let hd = [y.shallow_clone(), h2.shallow_clone(), x2.shallow_clone(), m.shallow_clone(), h3.shallow_clone()];
+                    keep.extend([hh, a_pre, a_post, a_comb, y, h2, f_post, f_comb, x2, m]);
+                    hs.push(hd);
+                }
                 mid.push(m4);
                 obuf.push(o);
                 obuf_q8.push(oq8_opt);
-                hs.push(hd);
                 h = h3;
                 pre_mix = f_pre;
-                keep.extend([h.shallow_clone(), pre_mix.shallow_clone()]);
+                if debug_rows() { keep.extend([h.shallow_clone(), pre_mix.shallow_clone()]); }
             }
             close(&mut segs, seg_layers.last().unwrap(), host, &mid, seqs);
-            for i in 0..mid.len() { rows_dbg(i, &mid[i], &obuf[i], &hs[i]); }
+            if !hs.is_empty() { for i in 0..mid.len() { rows_dbg(i, &mid[i], &obuf[i], &hs[i]); } }
             begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
             let fin_pre = match next_x_pre.take() { Some(p) => p, None => Self::hc_pre(&h, &pre_mix) };
             let x = crate::ablate::clamp_final(rmsn(&fin_pre, &self.norm, c.norm_eps));
@@ -2327,7 +2375,7 @@ impl Model {
             let skip = skip_head();
             if !skip { fin_head.replay(); }
             if !skip && debug_rows() { ROWS_DBG.with(|d| d.borrow_mut().push(("logits".into(), self.logits_full(&logits).narrow(0, 0, 1).to_device(Device::Cpu)))); }
-            keep.extend(hid_parts);
+            if debug_rows() { keep.extend(hid_parts); }
             for (s, &n) in seqs.iter_mut().zip(&key) { s.advance(n as i64); }
             let out = (if skip { x.copy() } else { logits.copy() }, hid.as_ref().map(|h| h.copy()));
             let fence = [super::kern::Event::new(), super::kern::Event::new()];
@@ -2355,19 +2403,35 @@ impl Model {
         let mg_host = use_cmg.then(|| [super::kern::HostBuf::new(nl * mg_slot), super::kern::HostBuf::new(nl * mg_slot)]);
         let mg_fence = use_cmg.then(|| { let f = [super::kern::Event::new(), super::kern::Event::new()]; f[0].record(); f[1].record(); f });
         let scale = (c.head_dim as f64).powf(-0.5);
+        let dbg = debug_rows();
+        let mut shared_o: Option<Tensor> = None;
+        let mut shared_oq8: Option<(Tensor, Tensor)> = None;
+        // TP2 CacheGraph cross-layer reusable buffers (!dbg): avoids pinning 40 distinct [T, 4, D] h2 & h3 + [T, D] pre
+        // buffers in GRAPH_POOL across layers (only one layer executes at a time; h3 ping-pongs across 2 buffers so layer i
+        // reads h_buf[(i-1)%2] and writes h_buf[i%2] with zero aliasing).
+        let cg_shared = (self.expert_cache.is_some() && !dbg).then(|| (
+            Tensor::empty([total, 4, c.dim], (Kind::BFloat16, dev)),
+            Tensor::empty([total, c.dim], (Kind::BFloat16, dev)),
+            [Tensor::empty([total, 4, c.dim], (Kind::BFloat16, dev)), Tensor::empty([total, 4, c.dim], (Kind::BFloat16, dev))],
+            Tensor::empty([total, c.dim], (Kind::BFloat16, dev)),
+        ));
+        if let Some((sh2, sh2p, [sh3a, sh3b], sh3p)) = &cg_shared {
+            keep.extend([sh2.shallow_clone(), sh2p.shallow_clone(), sh3a.shallow_clone(), sh3b.shallow_clone(), sh3p.shallow_clone()]);
+        }
         let n_idx = (total * c.n_active) as usize;
         for (i, layer) in self.layers.iter().enumerate() {
             let l = layer.id;
-            let idx_h_opt = self.expert_cache.is_some().then(|| super::kern::HostBuf::new(n_idx * 8));
-            let wts_h_opt = self.expert_cache.is_some().then(|| super::kern::HostBuf::new(n_idx * 4));
-            let pred_h_opt = self.expert_cache.is_some().then(|| super::kern::HostBuf::new(n_idx * 8));
-            let pred_w_h_opt = self.expert_cache.is_some().then(|| super::kern::HostBuf::new(n_idx * 4));
-            let pred_l2_h_opt = self.expert_cache.is_some().then(|| super::kern::HostBuf::new(n_idx * 8));
-            let pred_l2_w_h_opt = self.expert_cache.is_some().then(|| super::kern::HostBuf::new(n_idx * 4));
-            let ev_opt = self.expert_cache.is_some().then(super::kern::Event::new);
-            let p2_h = self.expert_cache.is_some().then(|| super::kern::HostBuf::new(n_idx * 8));
-            let p2w_h = self.expert_cache.is_some().then(|| super::kern::HostBuf::new(n_idx * 4));
-            let ev_s1 = self.expert_cache.is_some().then(super::kern::Event::new);
+            let has_ec = self.expert_cache.is_some();
+            let idx_h_opt = has_ec.then(|| super::kern::HostBuf::new(n_idx * 8));
+            let wts_h_opt = has_ec.then(|| super::kern::HostBuf::new(n_idx * 4));
+            let pred_h_opt = (has_ec && pf_s1).then(|| super::kern::HostBuf::new(n_idx * 8));
+            let pred_w_h_opt = (has_ec && pf_s1).then(|| super::kern::HostBuf::new(n_idx * 4));
+            let pred_l2_h_opt = (has_ec && pf_l2).then(|| super::kern::HostBuf::new(n_idx * 8));
+            let pred_l2_w_h_opt = (has_ec && pf_l2).then(|| super::kern::HostBuf::new(n_idx * 4));
+            let ev_opt = has_ec.then(super::kern::Event::new);
+            let p2_h = (has_ec && pf_s2).then(|| super::kern::HostBuf::new(n_idx * 8));
+            let p2w_h = (has_ec && pf_s2).then(|| super::kern::HostBuf::new(n_idx * 4));
+            let ev_s1 = (has_ec && pf_s2).then(super::kern::Event::new);
             begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
             let hh = match (&layer.engram, rows.get(&l)) { (Some(en), Some(r)) => self.engram(en, &h, r), _ => h.shallow_clone() };
             if want_hid && c.dspark_targets.contains(&l) { hid_parts.push(hh.mean_dim([1].as_slice(), false, Kind::BFloat16)); }
@@ -2389,10 +2453,10 @@ impl Model {
                 let cache = self.expert_cache.as_ref().unwrap();
                 let idx_h = idx_h_opt.unwrap();
                 let wts_h = wts_h_opt.unwrap();
-                let pred_h = pred_h_opt.unwrap();
-                let pred_w_h = pred_w_h_opt.unwrap();
-                let pred_l2_h = pred_l2_h_opt.unwrap();
-                let pred_l2_w_h = pred_l2_w_h_opt.unwrap();
+                let pred_h = pred_h_opt;
+                let pred_w_h = pred_w_h_opt;
+                let pred_l2_h = pred_l2_h_opt;
+                let pred_l2_w_h = pred_l2_w_h_opt;
                 let ev = ev_opt.unwrap();
                 let v = self.mid_seqs(layer, &m4[3], &pos, seqs, &offs, &key, &starts, &mut sh);
                 let refs: Vec<_> = v.iter().map(|(a, b, cc, ix, st, lo)| (a, b, cc.as_ref(), ix, *st, *lo)).collect();
@@ -2404,7 +2468,7 @@ impl Model {
                     let _ = super::kern::sparse_attn_multi_dev_raq_q8(&m4[2], &refs, c.window, &pos, &layer.attn.sink, scale, &oq, &os, md.cast(), layer.attn.rope.freqs());
                     super::kern::win_commit_rows(unsafe { md.add(mg_rings_at) }.cast(), &m4[3], &pos, c.window);
                     let y = self.attn_out_from_q8(layer, &oq, &os);
-                    keep.extend([oq, os]);
+                    if dbg { keep.extend([oq, os]); }
                     (Tensor::empty([0], (Kind::BFloat16, dev)), y)
                 } else {
                     let o = Tensor::empty_like(&m4[2]);
@@ -2413,7 +2477,12 @@ impl Model {
                     let y = self.attn_out_ex(layer, &o, &pos, self.attn_raq_on());
                     (o, y)
                 };
-                let (h2, h2_pre) = Self::hc_post_pre(&y, &hh, &a_post, &a_comb, &a_pre);
+                let (h2, h2_pre) = if let Some((sh2, sh2p, _, _)) = &cg_shared {
+                    Self::hc_post_pre_into(&y, &hh, &a_post, &a_comb, &a_pre, sh2, sh2p);
+                    (sh2.shallow_clone(), sh2p.shallow_clone())
+                } else {
+                    Self::hc_post_pre(&y, &hh, &a_post, &a_comb, &a_pre)
+                };
                 let (x2, x2_q8) = site_z_q8_opt(&layer.ffn_norm, &h2_pre, c.norm_eps);
                 let (top, wts) = self.moe_route(&layer.moe, &x2);
                 let top = top.to_kind(Kind::Int64).contiguous();
@@ -2429,18 +2498,18 @@ impl Model {
                     };
                     let ptop = ptop.to_kind(Kind::Int64).contiguous();
                     let pwts = pwts.to_kind(Kind::Float).contiguous();
-                    super::kern::d2h(&mut pred_h.bytes()[..n_idx * 8], ptop.data_ptr());
-                    super::kern::d2h(&mut pred_w_h.bytes()[..n_idx * 4], pwts.data_ptr());
-                    keep.extend([ptop, pwts]);
+                    super::kern::d2h(&mut pred_h.as_ref().unwrap().bytes()[..n_idx * 8], ptop.data_ptr());
+                    super::kern::d2h(&mut pred_w_h.as_ref().unwrap().bytes()[..n_idx * 4], pwts.data_ptr());
+                    if dbg { keep.extend([ptop, pwts]); }
                 }
                 if pf_l2 && i + 2 < self.layers.len() {
                     let x2_l2 = rmsn(&h2_pre, &self.layers[i + 2].ffn_norm, c.norm_eps);
                     let (ptop2, pwts2) = self.moe_route(&self.layers[i + 2].moe, &x2_l2);
                     let ptop2 = ptop2.to_kind(Kind::Int64).contiguous();
                     let pwts2 = pwts2.to_kind(Kind::Float).contiguous();
-                    super::kern::d2h(&mut pred_l2_h.bytes()[..n_idx * 8], ptop2.data_ptr());
-                    super::kern::d2h(&mut pred_l2_w_h.bytes()[..n_idx * 4], pwts2.data_ptr());
-                    keep.extend([ptop2, pwts2]);
+                    super::kern::d2h(&mut pred_l2_h.as_ref().unwrap().bytes()[..n_idx * 8], ptop2.data_ptr());
+                    super::kern::d2h(&mut pred_l2_w_h.as_ref().unwrap().bytes()[..n_idx * 4], pwts2.data_ptr());
+                    if dbg { keep.extend([ptop2, pwts2]); }
                 }
                 end().expect("capture end");
                 let g13a = Owned::take();
@@ -2463,13 +2532,13 @@ impl Model {
                 let idx_slice = unsafe { std::slice::from_raw_parts(idx_h.bytes().as_ptr() as *const i64, n_idx) };
                 let wts_slice = unsafe { std::slice::from_raw_parts(wts_h.bytes().as_ptr() as *const f32, n_idx) };
                 let next_pred = (pf_s1 && i + 1 < self.layers.len()).then(|| {
-                    let ps = unsafe { std::slice::from_raw_parts(pred_h.bytes().as_ptr() as *const i64, n_idx) };
-                    let pw = unsafe { std::slice::from_raw_parts(pred_w_h.bytes().as_ptr() as *const f32, n_idx) };
+                    let ps = unsafe { std::slice::from_raw_parts(pred_h.as_ref().unwrap().bytes().as_ptr() as *const i64, n_idx) };
+                    let pw = unsafe { std::slice::from_raw_parts(pred_w_h.as_ref().unwrap().bytes().as_ptr() as *const f32, n_idx) };
                     (self.layers[i + 1].id, ps, Some(pw), total)
                 });
                 let next2_pred = (pf_l2 && i + 2 < self.layers.len()).then(|| {
-                    let ps = unsafe { std::slice::from_raw_parts(pred_l2_h.bytes().as_ptr() as *const i64, n_idx) };
-                    let pw = unsafe { std::slice::from_raw_parts(pred_l2_w_h.bytes().as_ptr() as *const f32, n_idx) };
+                    let ps = unsafe { std::slice::from_raw_parts(pred_l2_h.as_ref().unwrap().bytes().as_ptr() as *const i64, n_idx) };
+                    let pw = unsafe { std::slice::from_raw_parts(pred_l2_w_h.as_ref().unwrap().bytes().as_ptr() as *const f32, n_idx) };
                     (self.layers[i + 2].id, ps, Some(pw), total)
                 });
                 let _ = cache.ensure_layer(l, idx_slice, Some(wts_slice), next_pred, next2_pred);
@@ -2477,7 +2546,16 @@ impl Model {
                 let il = self.sp.i1 - self.sp.i0;
                 let m = moe_slot_ar(&self.sp.world, &xq, &xs, &top, &wts, cache.pool_ptrs(), cache.slot_dev(l), il, c.n_experts, Some(&ys));
                 let fuse_next = i + 1 >= self.layers.len() || !engram_layers.contains(&self.layers[i + 1].id);
-                let (h3, h3_pre) = if fuse_next {
+                let (h3, h3_pre) = if let Some((_, _, sh3_pair, sh3p)) = &cg_shared {
+                    let h3_dst = &sh3_pair[i % 2];
+                    if fuse_next {
+                        Self::hc_post_pre_into(&m, &h2, &f_post, &f_comb, &f_pre, h3_dst, sh3p);
+                        (h3_dst.shallow_clone(), Some(sh3p.shallow_clone()))
+                    } else {
+                        Self::hc_post_into(&m, &h2, &f_post, &f_comb, h3_dst);
+                        (h3_dst.shallow_clone(), None)
+                    }
+                } else if fuse_next {
                     let (h3, hp) = Self::hc_post_pre(&m, &h2, &f_post, &f_comb, &f_pre);
                     (h3, Some(hp))
                 } else {
@@ -2486,7 +2564,6 @@ impl Model {
                 end().expect("capture end");
                 let g3b = Owned::take();
                 g3b.replay();
-                if let Some(hp) = &h3_pre { keep.push(hp.shallow_clone()); }
                 vsplit_pre.push(h3_pre.as_ref().map(|hp| (f_pre.shallow_clone(), hp.shallow_clone())));
                 next_x_pre = h3_pre;
                 s13a.push(Some(g13a));
@@ -2496,25 +2573,23 @@ impl Model {
                 s3b.push(g3b);
                 idx_hosts.push(idx_h);
                 wts_hosts.push(wts_h);
-                pred_hosts.push(pred_h);
-                pred_w_hosts.push(pred_w_h);
-                pred_l2_hosts.push(pred_l2_h);
-                pred_l2_w_hosts.push(pred_l2_w_h);
-                pred2_hosts.push(p2_h.unwrap());
-                pred2_w_hosts.push(p2w_h.unwrap());
+                if let (Some(ph), Some(pwh)) = (pred_h, pred_w_h) { pred_hosts.push(ph); pred_w_hosts.push(pwh); }
+                if let (Some(pl2), Some(pl2w)) = (pred_l2_h, pred_l2_w_h) { pred_l2_hosts.push(pl2); pred_l2_w_hosts.push(pl2w); }
+                if let (Some(p2), Some(p2w)) = (p2_h, p2w_h) { pred2_hosts.push(p2); pred2_w_hosts.push(p2w); }
                 vsplit_t.push([xq.shallow_clone(), xs.shallow_clone(), top.shallow_clone(), wts.shallow_clone(), ys.shallow_clone(), h2.shallow_clone(), f_post.shallow_clone(), f_comb.shallow_clone(), h3.shallow_clone()]);
                 evs.push(ev);
-                evs_s1.push(ev_s1.unwrap());
-                keep.extend([top, wts, xq, xs, ys]);
-                let hd = [y.shallow_clone(), h2.shallow_clone(), x2.shallow_clone(), m.shallow_clone(), h3.shallow_clone()];
-                keep.extend([hh, a_pre, a_post, a_comb, y, h2, f_post, f_comb, x2, m]);
-                rows_dbg(mid.len() - 1, mid.last().unwrap(), &o, &hd);
+                if let Some(es1) = ev_s1 { evs_s1.push(es1); }
+                if dbg {
+                    let hd = [y.shallow_clone(), h2.shallow_clone(), x2.shallow_clone(), m.shallow_clone(), h3.shallow_clone()];
+                    keep.extend([hh, a_pre, a_post, a_comb, y, x2, m]);
+                    rows_dbg(mid.len() - 1, mid.last().unwrap(), &o, &hd);
+                    hs.push(hd);
+                }
                 obuf.push(o);
                 obuf_q8.push(None);
-                hs.push(hd);
                 h = h3;
                 pre_mix = f_pre;
-                keep.extend([h.shallow_clone(), pre_mix.shallow_clone()]);
+                if dbg { keep.extend([h.shallow_clone(), pre_mix.shallow_clone()]); }
                 continue;
             }
             if pf_s2 {
@@ -2525,7 +2600,7 @@ impl Model {
                     let p2wts = p2wts.to_kind(Kind::Float).contiguous();
                     super::kern::d2h(&mut p2h.bytes()[..n_idx * 8], p2top.data_ptr());
                     super::kern::d2h(&mut p2wh.bytes()[..n_idx * 4], p2wts.data_ptr());
-                    keep.extend([p2top, p2wts]);
+                    if dbg { keep.extend([p2top, p2wts]); }
                 }
             }
             end().expect("capture end");
@@ -2539,9 +2614,27 @@ impl Model {
                 s1.push(g1);
             }
             let (o, oq8_opt) = if direct_q8 {
-                (Tensor::empty([0], (Kind::BFloat16, dev)), Some(run_mid_q8(layer, &m4, &pos, None, &mut sh, seqs).unwrap()))
+                let (oq, os) = if dbg {
+                    run_mid_q8(layer, &m4, &pos, None, &mut sh, seqs).unwrap()
+                } else {
+                    let (soq, sos) = shared_oq8.get_or_insert_with(|| {
+                        let hh = m4[2].size()[1];
+                        (Tensor::empty([total, hh * c.head_dim], (Kind::Uint8, dev)),
+                         Tensor::empty([total, hh * c.head_dim / 32], (Kind::Uint8, dev)))
+                    });
+                    let _ = run_mid_q8(layer, &m4, &pos, Some((soq, sos)), &mut sh, seqs);
+                    (soq.shallow_clone(), sos.shallow_clone())
+                };
+                (Tensor::empty([0], (Kind::BFloat16, dev)), Some((oq, os)))
             } else {
-                (run_mid(layer, &m4, &pos, None, &mut sh, seqs).unwrap(), None)
+                let oo = if dbg {
+                    run_mid(layer, &m4, &pos, None, &mut sh, seqs).unwrap()
+                } else {
+                    let so = shared_o.get_or_insert_with(|| Tensor::empty_like(&m4[2]));
+                    let _ = run_mid(layer, &m4, &pos, Some(so), &mut sh, seqs);
+                    so.shallow_clone()
+                };
+                (oo, None)
             };
             if pf_s2 {
                 if let (Some(cache), Some(ev), Some(p2h), Some(p2wh)) = (&self.expert_cache, ev_s1.as_ref(), p2_h.as_ref(), p2w_h.as_ref()) {
@@ -2554,14 +2647,19 @@ impl Model {
             let (y, h2, f_pre, f_post, f_comb, x2, m, h3) = if let Some(cache) = &self.expert_cache {
                 let idx_h = idx_h_opt.unwrap();
                 let wts_h = wts_h_opt.unwrap();
-                let pred_h = pred_h_opt.unwrap();
-                let pred_w_h = pred_w_h_opt.unwrap();
-                let pred_l2_h = pred_l2_h_opt.unwrap();
-                let pred_l2_w_h = pred_l2_w_h_opt.unwrap();
+                let pred_h = pred_h_opt;
+                let pred_w_h = pred_w_h_opt;
+                let pred_l2_h = pred_l2_h_opt;
+                let pred_l2_w_h = pred_l2_w_h_opt;
                 let ev = ev_opt.unwrap();
                 begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
                 let y = if let Some((oq, os)) = &oq8_opt { self.attn_out_from_q8(layer, oq, os) } else { self.attn_out_ex(layer, &o, &pos, self.attn_raq_on()) };
-                let (h2, h2_pre) = Self::hc_post_pre(&y, &hh, &a_post, &a_comb, &a_pre);
+                let (h2, h2_pre) = if let Some((sh2, sh2p, _, _)) = &cg_shared {
+                    Self::hc_post_pre_into(&y, &hh, &a_post, &a_comb, &a_pre, sh2, sh2p);
+                    (sh2.shallow_clone(), sh2p.shallow_clone())
+                } else {
+                    Self::hc_post_pre(&y, &hh, &a_post, &a_comb, &a_pre)
+                };
                 let (x2, x2_q8) = site_z_q8_opt(&layer.ffn_norm, &h2_pre, c.norm_eps);
                 let (top, wts) = self.moe_route(&layer.moe, &x2);
                 let top = top.to_kind(Kind::Int64).contiguous();
@@ -2578,18 +2676,18 @@ impl Model {
                     };
                     let ptop = ptop.to_kind(Kind::Int64).contiguous();
                     let pwts = pwts.to_kind(Kind::Float).contiguous();
-                    super::kern::d2h(&mut pred_h.bytes()[..n_idx * 8], ptop.data_ptr());
-                    super::kern::d2h(&mut pred_w_h.bytes()[..n_idx * 4], pwts.data_ptr());
-                    keep.extend([ptop, pwts]);
+                    super::kern::d2h(&mut pred_h.as_ref().unwrap().bytes()[..n_idx * 8], ptop.data_ptr());
+                    super::kern::d2h(&mut pred_w_h.as_ref().unwrap().bytes()[..n_idx * 4], pwts.data_ptr());
+                    if dbg { keep.extend([ptop, pwts]); }
                 }
                 if pf_l2 && i + 2 < self.layers.len() {
                     let x2_l2 = rmsn(&h2_pre, &self.layers[i + 2].ffn_norm, c.norm_eps);
                     let (ptop2, pwts2) = self.moe_route(&self.layers[i + 2].moe, &x2_l2);
                     let ptop2 = ptop2.to_kind(Kind::Int64).contiguous();
                     let pwts2 = pwts2.to_kind(Kind::Float).contiguous();
-                    super::kern::d2h(&mut pred_l2_h.bytes()[..n_idx * 8], ptop2.data_ptr());
-                    super::kern::d2h(&mut pred_l2_w_h.bytes()[..n_idx * 4], pwts2.data_ptr());
-                    keep.extend([ptop2, pwts2]);
+                    super::kern::d2h(&mut pred_l2_h.as_ref().unwrap().bytes()[..n_idx * 8], ptop2.data_ptr());
+                    super::kern::d2h(&mut pred_l2_w_h.as_ref().unwrap().bytes()[..n_idx * 4], pwts2.data_ptr());
+                    if dbg { keep.extend([ptop2, pwts2]); }
                 }
                 end().expect("capture end");
                 let g3a = Owned::take();
@@ -2607,13 +2705,13 @@ impl Model {
                 let idx_slice = unsafe { std::slice::from_raw_parts(idx_h.bytes().as_ptr() as *const i64, n_idx) };
                 let wts_slice = unsafe { std::slice::from_raw_parts(wts_h.bytes().as_ptr() as *const f32, n_idx) };
                 let next_pred = (pf_s1 && i + 1 < self.layers.len()).then(|| {
-                    let ps = unsafe { std::slice::from_raw_parts(pred_h.bytes().as_ptr() as *const i64, n_idx) };
-                    let pw = unsafe { std::slice::from_raw_parts(pred_w_h.bytes().as_ptr() as *const f32, n_idx) };
+                    let ps = unsafe { std::slice::from_raw_parts(pred_h.as_ref().unwrap().bytes().as_ptr() as *const i64, n_idx) };
+                    let pw = unsafe { std::slice::from_raw_parts(pred_w_h.as_ref().unwrap().bytes().as_ptr() as *const f32, n_idx) };
                     (self.layers[i + 1].id, ps, Some(pw), total)
                 });
                 let next2_pred = (pf_l2 && i + 2 < self.layers.len()).then(|| {
-                    let ps = unsafe { std::slice::from_raw_parts(pred_l2_h.bytes().as_ptr() as *const i64, n_idx) };
-                    let pw = unsafe { std::slice::from_raw_parts(pred_l2_w_h.bytes().as_ptr() as *const f32, n_idx) };
+                    let ps = unsafe { std::slice::from_raw_parts(pred_l2_h.as_ref().unwrap().bytes().as_ptr() as *const i64, n_idx) };
+                    let pw = unsafe { std::slice::from_raw_parts(pred_l2_w_h.as_ref().unwrap().bytes().as_ptr() as *const f32, n_idx) };
                     (self.layers[i + 2].id, ps, Some(pw), total)
                 });
                 let _ = cache.ensure_layer(l, idx_slice, Some(wts_slice), next_pred, next2_pred);
@@ -2621,7 +2719,16 @@ impl Model {
                 let il = self.sp.i1 - self.sp.i0;
                 let m = moe_slot_ar(&self.sp.world, &xq, &xs, &top, &wts, cache.pool_ptrs(), cache.slot_dev(l), il, c.n_experts, Some(&ys));
                 let fuse_next = i + 1 >= self.layers.len() || !engram_layers.contains(&self.layers[i + 1].id);
-                let (h3, h3_pre) = if fuse_next {
+                let (h3, h3_pre) = if let Some((_, _, sh3_pair, sh3p)) = &cg_shared {
+                    let h3_dst = &sh3_pair[i % 2];
+                    if fuse_next {
+                        Self::hc_post_pre_into(&m, &h2, &f_post, &f_comb, &f_pre, h3_dst, sh3p);
+                        (h3_dst.shallow_clone(), Some(sh3p.shallow_clone()))
+                    } else {
+                        Self::hc_post_into(&m, &h2, &f_post, &f_comb, h3_dst);
+                        (h3_dst.shallow_clone(), None)
+                    }
+                } else if fuse_next {
                     let (h3, hp) = Self::hc_post_pre(&m, &h2, &f_post, &f_comb, &f_pre);
                     (h3, Some(hp))
                 } else {
@@ -2630,7 +2737,6 @@ impl Model {
                 end().expect("capture end");
                 let g3b = Owned::take();
                 g3b.replay();
-                if let Some(hp) = &h3_pre { keep.push(hp.shallow_clone()); }
                 vsplit_pre.push(h3_pre.as_ref().map(|hp| (f_pre.shallow_clone(), hp.shallow_clone())));
                 next_x_pre = h3_pre;
                 s3a.push(Some(g3a));
@@ -2638,16 +2744,12 @@ impl Model {
                 s3b.push(g3b);
                 idx_hosts.push(idx_h);
                 wts_hosts.push(wts_h);
-                pred_hosts.push(pred_h);
-                pred_w_hosts.push(pred_w_h);
-                pred_l2_hosts.push(pred_l2_h);
-                pred_l2_w_hosts.push(pred_l2_w_h);
-                pred2_hosts.push(p2_h.unwrap());
-                pred2_w_hosts.push(p2w_h.unwrap());
+                if let (Some(ph), Some(pwh)) = (pred_h, pred_w_h) { pred_hosts.push(ph); pred_w_hosts.push(pwh); }
+                if let (Some(pl2), Some(pl2w)) = (pred_l2_h, pred_l2_w_h) { pred_l2_hosts.push(pl2); pred_l2_w_hosts.push(pl2w); }
+                if let (Some(p2), Some(p2w)) = (p2_h, p2w_h) { pred2_hosts.push(p2); pred2_w_hosts.push(p2w); }
                 vsplit_t.push([xq.shallow_clone(), xs.shallow_clone(), top.shallow_clone(), wts.shallow_clone(), ys.shallow_clone(), h2.shallow_clone(), f_post.shallow_clone(), f_comb.shallow_clone(), h3.shallow_clone()]);
                 evs.push(ev);
-                evs_s1.push(ev_s1.unwrap());
-                keep.extend([top, wts, xq, xs, ys]);
+                if let Some(es1) = ev_s1 { evs_s1.push(es1); }
                 (y, h2, f_pre, f_post, f_comb, x2, m, h3)
             } else {
                 begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
@@ -2669,21 +2771,23 @@ impl Model {
                 end().expect("capture end");
                 let g3 = Owned::take();
                 g3.replay();
-                if let Some(hp) = &h3_pre { keep.push(hp.shallow_clone()); }
+                if dbg { if let Some(hp) = &h3_pre { keep.push(hp.shallow_clone()); } }
                 next_x_pre = h3_pre;
                 s3.push(g3);
                 (y, h2, f_pre, f_post, f_comb, x2, m, h3)
             };
-            let hd = [y.shallow_clone(), h2.shallow_clone(), x2.shallow_clone(), m.shallow_clone(), h3.shallow_clone()];
-            keep.extend([hh, a_pre, a_post, a_comb, y, h2, f_post, f_comb, x2, m]);
-            rows_dbg(mid.len(), &m4, &o, &hd);
+            if dbg {
+                let hd = [y.shallow_clone(), h2.shallow_clone(), x2.shallow_clone(), m.shallow_clone(), h3.shallow_clone()];
+                keep.extend([hh, a_pre, a_post, a_comb, y, h2, f_post, f_comb, x2, m]);
+                rows_dbg(mid.len(), &m4, &o, &hd);
+                hs.push(hd);
+            }
             mid.push(m4);
             obuf.push(o);
             obuf_q8.push(oq8_opt);
-            hs.push(hd);
             h = h3;
             pre_mix = f_pre;
-            keep.extend([h.shallow_clone(), pre_mix.shallow_clone()]);
+            if dbg { keep.extend([h.shallow_clone(), pre_mix.shallow_clone()]); }
         }
         if let Some(f) = &mg_fence { f[0].record(); }
         let cg = self.expert_cache.is_some().then(|| CacheGraph {
@@ -2704,7 +2808,7 @@ impl Model {
         let skip = skip_head();
         if !skip { fin_head.replay(); }
         if !skip && debug_rows() { ROWS_DBG.with(|d| d.borrow_mut().push(("logits".into(), self.logits_full(&logits).narrow(0, 0, 1).to_device(Device::Cpu)))); }
-        keep.extend(hid_parts);
+        if dbg { keep.extend(hid_parts); }
         for (s, &n) in seqs.iter_mut().zip(&key) { s.advance(n as i64); }
         let out = (if skip { x.copy() } else { logits.copy() }, hid.as_ref().map(|h| h.copy()));
         graphs.insert(gkey, DecodeGraph { mg: None, cg, pos, h0, rows, s1, s3, fin_x, fin_head, mid, obuf, obuf_q8, hs, x_out: x, logits, hid, used: self.graph_clock.get(), _keep: keep });
@@ -2849,6 +2953,23 @@ impl Model {
             }
             obuf.is_none().then(|| Tensor::cat(&outs, 0))
         };
+        let run_mid_tree_q8 = |layer: &Layer, mid: &[Tensor; 4], pos: &Tensor, obuf: (&Tensor, &Tensor),
+                               sh: &mut Vec<Shared>, seqs: &mut [&mut Seq], tstates: &mut [Option<TreeState>]| {
+            let [x, qr, q, kv] = mid;
+            let (oq, os) = obuf;
+            for (b, seq) in seqs.iter_mut().enumerate() {
+                let n = key[b] as i64;
+                let r = |t: &Tensor| t.narrow(0, offs[b], n);
+                if let Some(ts) = tstates[b].as_mut() {
+                    self.attn_mid_tree_q8(layer, &r(x), &r(qr), &r(q), &r(kv), seq, &r(pos), starts[b],
+                                          &anc_tabs[b], anc_tensors[b].as_ref().unwrap(), &mut sh[b], ts, (&r(oq), &r(os)));
+                } else {
+                    let (ring, ckv, ci) = self.attn_prep(layer, &r(x), &r(qr), seq, &r(pos), starts[b], &mut sh[b]);
+                    self.attn_core_q8(layer, &r(q), &r(kv), &ring, ckv.as_ref(), &ci, &r(pos), starts[b], sh[b].win_lo, (&r(oq), &r(os)));
+                    self.attn_commit(layer, seq, &r(kv), &r(pos), starts[b]);
+                }
+            }
+        };
 
         let gkey: Vec<usize> = vec![total as usize];
         self.graph_clock.set(self.graph_clock.get() + 1);
@@ -2866,7 +2987,7 @@ impl Model {
                 };
                 if !jit { for &l in &engram_layers { upload(l, &mut g.rows); } }
                 if g.mg.is_some() {
-                    let DecodeGraph { mg, rows, mid, pos, obuf, .. } = &mut *g;
+                    let DecodeGraph { mg, rows, mid, pos, obuf, obuf_q8, .. } = &mut *g;
                     let mg = mg.as_ref().unwrap();
                     let cur = mg.calls.get() % 2;
                     mg.fence[cur].sync();
@@ -2883,7 +3004,8 @@ impl Model {
                         }
                         prof("graph.seg", || mg.segs[k].replay());
                         if let Some(&Some(i)) = mg.eager.get(k) {
-                            let _ = run_mid_tree(&self.layers[i], &mid[i], pos, Some(&obuf[i]), &mut sh, seqs, &mut tstates);
+                            if let Some((oq, os)) = &obuf_q8[i] { run_mid_tree_q8(&self.layers[i], &mid[i], pos, (oq, os), &mut sh, seqs, &mut tstates); }
+                            else { let _ = run_mid_tree(&self.layers[i], &mid[i], pos, Some(&obuf[i]), &mut sh, seqs, &mut tstates); }
                         }
                     }
                     mg.fence[cur].record();
@@ -2891,7 +3013,7 @@ impl Model {
                     prof("graph.fin_x", || g.fin_x.replay());
                     if !skip_head() { prof("graph.fin", || g.fin_head.replay()); }
                 } else if g.cg.is_some() {
-                    let DecodeGraph { cg, rows, mid, pos, obuf, .. } = &mut *g;
+                    let DecodeGraph { cg, rows, mid, pos, obuf, obuf_q8, .. } = &mut *g;
                     let cg = cg.as_ref().unwrap();
                     let cache = self.expert_cache.as_ref().unwrap();
                     let n_idx = (cg.total_rows * cg.topk) as usize;
@@ -2913,7 +3035,8 @@ impl Model {
                         } else {
                             prof("graph.s1", || cg.s1_eager[i].as_ref().unwrap().replay());
                             if pf_s2 { cg.evs_s1[i].record(); }
-                            let _ = run_mid_tree(layer, &mid[i], pos, Some(&obuf[i]), &mut sh, seqs, &mut tstates);
+                            if let Some((oq, os)) = &obuf_q8[i] { run_mid_tree_q8(layer, &mid[i], pos, (oq, os), &mut sh, seqs, &mut tstates); }
+                            else { let _ = run_mid_tree(layer, &mid[i], pos, Some(&obuf[i]), &mut sh, seqs, &mut tstates); }
                             if pf_s2 {
                                 cg.evs_s1[i].sync();
                                 let p2i = unsafe { std::slice::from_raw_parts(cg.pred2_hosts[i].bytes().as_ptr() as *const i64, n_idx) };
@@ -2948,8 +3071,11 @@ impl Model {
                                 let slot_cold = prof("moe.excache", || cache.finish_verify_split(sv, next_pred, next2_pred));
                                 prof("moe.verify_cold", || moe_slot_ar(&self.sp.world, &vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_cold, il, c.n_experts, Some(&y_hot)))
                             };
-                            let h3_new = Self::hc_post(&m_all, &vt[5], &vt[6], &vt[7]);
-                            let _ = vt[8].shallow_clone().copy_(&h3_new);
+                            if let Some((fp, hp_buf)) = &cg.vsplit_pre[i] {
+                                Self::hc_post_pre_into(&m_all, &vt[5], &vt[6], &vt[7], fp, &vt[8], hp_buf);
+                            } else {
+                                Self::hc_post_into(&m_all, &vt[5], &vt[6], &vt[7], &vt[8]);
+                            }
                         } else {
                             prof("graph.s3b", || cg.s3b[i].replay());
                         }
@@ -2964,7 +3090,8 @@ impl Model {
                     for (i, layer) in self.layers.iter().enumerate() {
                         if jit { upload(layer.id, &mut g.rows); }
                         prof("graph.s1", || g.s1[i].replay());
-                        let _ = run_mid_tree(layer, &g.mid[i], &g.pos, Some(&g.obuf[i]), &mut sh, seqs, &mut tstates);
+                        if let Some((oq, os)) = &g.obuf_q8[i] { run_mid_tree_q8(layer, &g.mid[i], &g.pos, (oq, os), &mut sh, seqs, &mut tstates); }
+                        else { let _ = run_mid_tree(layer, &g.mid[i], &g.pos, Some(&g.obuf[i]), &mut sh, seqs, &mut tstates); }
                         prof("graph.s3", || g.s3[i].replay());
                     }
                     prof("graph.fin_x", || g.fin_x.replay());
@@ -3151,6 +3278,59 @@ impl Model {
         let main_len = ts.tree.main_chain_len() as i64;
         self.attn_commit(layer, seq, &kv.narrow(0, 0, main_len), &pos.narrow(0, 0, main_len), start);
         o
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_mid_tree_q8(
+        &self, layer: &Layer, x: &Tensor, qr: &Tensor, q: &Tensor, kv: &Tensor, seq: &mut Seq,
+        pos: &Tensor, start: i64, anc_tab: &[[u8; 16]], anc_t: &Tensor, sh: &mut Shared, ts: &mut TreeState, out_q8: (&Tensor, &Tensor),
+    ) {
+        let c = &self.c;
+        let l = layer.id;
+        let n = x.size()[0];
+        let w = c.window;
+        let ring = seq.win[l].shallow_clone();
+        let mut ckv = None;
+        let mut ci = Tensor::empty([n, 0], (Kind::Int64, self.dev));
+        let ratio = c.compress[l];
+        if ratio > 0 {
+            let src = c.kv_source_of(l).expect("compressed layer without KV source");
+            if c.is_kv_source(l) && !sh.skip_compress {
+                prof("attn.compress", || self.compress_tree(layer, x, seq, pos, start, ts));
+            }
+            let clen_tmp = start / ratio + ts.tail_cnt[&src];
+            if c.is_index_source(l) {
+                sh.topk = Some(prof("attn.indexer", || self.indexer_tree(layer, x, qr, seq, pos, start, src, ratio, w + n, sh, ts)));
+            }
+            ci = sh.topk.as_ref().expect("no index source before reuse layer").shallow_clone();
+            ckv = Some(seq.ckv[&src].narrow(0, 0, clen_tmp.max(1)));
+        }
+        let scale = (c.head_dim as f64).powf(-0.5);
+        let ok = attn_fused() && n <= 16 && prof("attn.sparse", || {
+            super::kern::sparse_attn_multi_tree_raq_q8(q, &[(&ring, kv, ckv.as_ref(), &ci, start, sh.win_lo, Some(anc_tab))], w, pos, &layer.attn.sink, scale, out_q8.0, out_q8.1, layer.attn.rope.freqs())
+        });
+        if !ok {
+            let off = Tensor::arange(w, (Kind::Int64, self.dev));
+            let kpos = pos.unsqueeze(-1) - (w - 1) + off.unsqueeze(0);
+            let d = (&kpos - start).clamp(0, 15);
+            let anc_slot = anc_t.gather(1, &d, false) + w;
+            let widx = anc_slot.where_self(&kpos.ge(start), &kpos.remainder(w)).masked_fill(&kpos.lt(sh.win_lo.max(0)), -1);
+            let full_idx = Tensor::cat(&[widx, ci], 1);
+            let ok2 = attn_fused() && prof("attn.sparse", || {
+                super::kern::sparse_attn_into_raq_q8(q, [Some(&ring), Some(kv), ckv.as_ref()], None, sh.win_lo, &full_idx, &layer.attn.sink, scale, out_q8.0, out_q8.1, pos, layer.attn.rope.freqs())
+            });
+            if !ok2 {
+                let mut full = vec![ring.shallow_clone(), kv.shallow_clone()];
+                if let Some(k) = &ckv { full.push(if k.kind() == Kind::Uint8 { super::kern::fp4_unpack(k, c.head_dim, 16, true) } else { k.shallow_clone() }); }
+                let o = ops::sparse_attn(q, &Tensor::cat(&full, 0), &full_idx, &layer.attn.sink, scale, 256);
+                let o = if o.kind() == Kind::BFloat16 { super::kern::rope_act_quant(&o, pos, layer.attn.rope.freqs(), c.rope_dim, true) } else { o };
+                let (oq, os) = super::kern::act_quant_fp8(&o.reshape([q.size()[0], -1]));
+                let _ = out_q8.0.shallow_clone().copy_(&oq);
+                let _ = out_q8.1.shallow_clone().copy_(&os);
+            }
+        }
+        let main_len = ts.tree.main_chain_len() as i64;
+        self.attn_commit(layer, seq, &kv.narrow(0, 0, main_len), &pos.narrow(0, 0, main_len), start);
     }
 
     fn compress_tree(&self, layer: &Layer, x: &Tensor, seq: &mut Seq, pos: &Tensor, start: i64, ts: &mut TreeState) {
@@ -4717,7 +4897,7 @@ impl Model {
             && decode_norm_q8_on()
             && moe_mx_on()
             && t >= 1
-            && t <= super::kern::grouped_max_rows()
+            && t <= super::kern::grouped_max_rows().max(super::kern::wide_rows())
             && (c.head_dim & 31) == 0
             && mx_gemv_ok(t, gl * c.o_lora, c.dim)
     }

@@ -137,20 +137,37 @@ fn tables(ck: &Checkpoint, layer: usize) -> (&'static [u8], &'static [u8]) {
     unsafe { (std::mem::transmute::<&[u8], &'static [u8]>(ck.bytes(&wn)), std::mem::transmute::<&[u8], &'static [u8]>(ck.bytes(&sn))) }
 }
 
-/// DS41_ENGRAM_EARLY: the pages of these rows read into the page cache on a background thread (a gather whose result
-/// is dropped); the real gather later reads the same bytes, only sooner from memory.
+/// DS41_ENGRAM_EARLY: the pages of these rows read into the page cache on a single persistent background worker
+/// (no per-round thread spawn; drops stale bursts if backed up); holds `Arc<Vec<Mmap>>` keepalive so mmaps cannot
+/// be unmapped while queued.
 pub fn warm(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) {
     if rows.is_empty() { return; }
+    let keep = ck.maps_keepalive();
     let (w, s) = tables(ck, layer);
-    std::thread::spawn(move || { let _ = gather(w, s, &rows, head_dim); });
+    type WarmMsg = (std::sync::Arc<Vec<memmap2::Mmap>>, &'static [u8], &'static [u8], Vec<i64>, i64);
+    static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<WarmMsg>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<WarmMsg>(8);
+        std::thread::Builder::new().name("ds41-engram-warm".into()).spawn(move || {
+            while let Ok((_keep, w, s, rows, hd)) = rx.recv() {
+                let _ = gather(w, s, &rows, hd);
+            }
+        }).expect("spawn ds41-engram-warm");
+        tx
+    });
+    let _ = tx.try_send((keep, w, s, rows, head_dim));
 }
 
 /// The host gather of a later engram layer's rows started on a background thread (the encoder layers before it run
 /// meanwhile); `upload` the result when the layer is reached.
 pub fn rows_async(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) -> std::thread::JoinHandle<(Vec<u8>, Vec<u8>)> {
     if let Some(h) = io::take(ck, layer, &rows) { return h; }
+    let keep = ck.maps_keepalive();
     let (w, s) = tables(ck, layer);
-    std::thread::spawn(move || gather(w, s, &rows, head_dim))
+    std::thread::spawn(move || {
+        let _keep = keep;
+        gather(w, s, &rows, head_dim)
+    })
 }
 
 /// `rows` as the act_quant operands of their BF16 values (E4M3 bytes [n, head_dim], UE8M0 bytes [n, head_dim / 32]).
@@ -218,12 +235,26 @@ pub fn gather(w: &[u8], s: &[u8], rows: &[i64], head_dim: i64) -> (Vec<u8>, Vec<
     let willneed = *WN.get_or_init(|| std::env::var("DS41_ENGRAM_WILLNEED").map_or(true, |v| v != "0"));
     static DP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let dec_per = *DP.get_or_init(|| std::env::var("DS41_ENGRAM_DEC_PER").ok().and_then(|v| v.parse().ok()).unwrap_or(64usize).max(1));
-    for &r in rows.iter().take(if rows.len() <= 1024 && willneed { rows.len() } else { 0 }) {
-        let r = r as usize;
-        for (buf, b) in [(w, wb), (s, sb)] {
-            let a = buf.as_ptr() as usize + r * b;
-            let p0 = a & !(page - 1);
-            unsafe { madvise(p0 as *mut std::ffi::c_void, a + b - p0, MADV_WILLNEED); }
+    if rows.len() <= 1024 && willneed && !rows.is_empty() {
+        // Deduplicate page ranges before issuing madvise(MADV_WILLNEED) so repeated n-grams don't repeat syscalls.
+        let mut pages: Vec<(usize, usize)> = Vec::with_capacity(rows.len() * 2);
+        for &r in rows {
+            let r = r as usize;
+            for (buf, b) in [(w, wb), (s, sb)] {
+                let a = buf.as_ptr() as usize + r * b;
+                let p0 = a & !(page - 1);
+                let p1 = (a + b + page - 1) & !(page - 1);
+                pages.push((p0, p1 - p0));
+            }
+        }
+        pages.sort_unstable();
+        let mut prev_end = 0usize;
+        for (p0, len) in pages {
+            let p1 = p0 + len;
+            if p1 <= prev_end { continue; }
+            let start = p0.max(prev_end);
+            unsafe { madvise(start as *mut std::ffi::c_void, p1 - start, MADV_WILLNEED); }
+            prev_end = p1;
         }
     }
     let per = if rows.len() <= 1024 { dec_per } else { rows.len().div_ceil(threads).max(64) };
@@ -276,8 +307,9 @@ pub fn prefetch(ck: &Checkpoint, rows: Vec<(usize, Vec<i64>)>, head_dim: i64) {
         }
     }
     if addrs.is_empty() { return; }
-    // the mapping lives as long as the model (the whole process)
+    let keep = ck.maps_keepalive();
     std::thread::spawn(move || {
+        let _keep = keep;
         let threads = 16usize;
         let per = addrs.len().div_ceil(threads);
         std::thread::scope(|sc| {
@@ -342,13 +374,23 @@ pub mod io {
     /// One engram layer's weight [rows, head_dim] FP8 and scale [rows, head_dim / 32] tables in their file.
     pub struct Table { file: File, w0: usize, s0: usize }
 
-    fn key(ck: &Checkpoint, layer: usize) -> (usize, usize) { (ck as *const Checkpoint as usize, layer) }
+    fn key(ck: &Checkpoint, layer: usize) -> (u64, usize) { (ck.id, layer) }
 
-    /// The layer's tables (opened once per process); None in the mmap mode or when the tables are missing.
+    fn table_map() -> &'static Mutex<HashMap<(u64, usize), Arc<Table>>> {
+        static T: OnceLock<Mutex<HashMap<(u64, usize), Arc<Table>>>> = OnceLock::new();
+        T.get_or_init(Default::default)
+    }
+
+    /// Evict cached tables and pending background gathers for a dropped `Checkpoint`.
+    pub fn evict_checkpoint(ck_id: u64) {
+        table_map().lock().unwrap_or_else(|e| e.into_inner()).retain(|&(id, _), _| id != ck_id);
+        pending().lock().unwrap_or_else(|e| e.into_inner()).retain(|&(id, _), _| id != ck_id);
+    }
+
+    /// The layer's tables (opened once per checkpoint instance); None in the mmap mode or when the tables are missing.
     pub fn table(ck: &Checkpoint, layer: usize) -> Option<Arc<Table>> {
         if mode() == Mode::Mmap { return None; }
-        static T: OnceLock<Mutex<HashMap<(usize, usize), Arc<Table>>>> = OnceLock::new();
-        let mut m = T.get_or_init(Default::default).lock().unwrap();
+        let mut m = table_map().lock().unwrap();
         if let Some(t) = m.get(&key(ck, layer)) { return Some(t.clone()); }
         let (wn, sn) = (format!("layers.{layer}.engram.embed.weight"), format!("layers.{layer}.engram.embed.scale"));
         if !ck.has(&wn) || !ck.has(&sn) { return None; }
@@ -365,8 +407,8 @@ pub mod io {
 
     type Gathered = JoinHandle<(Vec<u8>, Vec<u8>)>;
     /// Background gathers by layer: (rows, handle), the newest last; a few per layer (this chunk's and the next).
-    fn pending() -> &'static Mutex<HashMap<(usize, usize), Vec<(Vec<i64>, Gathered)>>> {
-        static P: OnceLock<Mutex<HashMap<(usize, usize), Vec<(Vec<i64>, Gathered)>>>> = OnceLock::new();
+    fn pending() -> &'static Mutex<HashMap<(u64, usize), Vec<(Vec<i64>, Gathered)>>> {
+        static P: OnceLock<Mutex<HashMap<(u64, usize), Vec<(Vec<i64>, Gathered)>>>> = OnceLock::new();
         P.get_or_init(Default::default)
     }
     /// A background gather's completion, for the one queued after it (`prefetch_rows`).
@@ -416,7 +458,7 @@ pub mod io {
     struct Buf { p: *mut u8, n: usize }
     impl Buf {
         fn new(n: usize) -> Buf {
-            let p = unsafe { std::alloc::alloc(std::alloc::Layout::from_size_align(n, PAGE).unwrap()) };
+            let p = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(n, PAGE).unwrap()) };
             assert!(!p.is_null(), "engram read buffer");
             Buf { p, n }
         }
@@ -429,6 +471,37 @@ pub mod io {
     unsafe impl Send for Out {}
     unsafe impl Sync for Out {}
     impl Out { fn ptr(self) -> *mut u8 { self.0 } }
+
+    fn uring_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DS41_ENGRAM_URING").map_or(true, |v| v != "0"))
+    }
+    fn uring_threads() -> i32 {
+        static N: OnceLock<i32> = OnceLock::new();
+        *N.get_or_init(|| std::env::var("DS41_ENGRAM_URING_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4i32).clamp(1, 16))
+    }
+    fn uring_qd() -> i32 {
+        static N: OnceLock<i32> = OnceLock::new();
+        *N.get_or_init(|| std::env::var("DS41_ENGRAM_URING_QD").ok().and_then(|v| v.parse().ok()).unwrap_or(128i32).clamp(16, 256))
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ItemC { addr: u64, dst: u64, len: u32, scale: u32 }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RunC { p0: u64, np: u32, lo: u32, hi: u32 }
+
+    extern "C" {
+        fn ds41_uring_engram_gather(
+            fd: i32,
+            runs: *const RunC, n_runs: usize,
+            items: *const ItemC,
+            wbuf: *mut u8, sbuf: *mut u8,
+            n_workers: i32, qd_per_worker: i32,
+        ) -> i32;
+    }
 
     /// A row piece: file address, length, destination (true: scale buffer) and its offset there.
     #[derive(Clone, Copy)]
@@ -458,18 +531,16 @@ pub mod io {
             (items, runs)
         }
 
-        /// The rows' weight bytes [n * head_dim] and scale bytes [n * head_dim / 32], as `super::gather`.
-        pub fn gather(&self, rows: &[i64], head_dim: i64) -> (Vec<u8>, Vec<u8>) {
-            let t0 = std::time::Instant::now();
-            let (items, runs) = self.plan(rows, head_dim);
+        /// Production Rust `pread` fallback path (used when `DS41_ENGRAM_URING=0` or `io_uring` returns an error).
+        fn gather_pread(&self, items: &[Item], runs: &[(usize, usize, usize, usize)], rows_len: usize, head_dim: i64) -> (Vec<u8>, Vec<u8>) {
             let (wb, sb) = (head_dim as usize, head_dim as usize / 32);
-            let mut wbuf = super::buf(rows.len() * wb);
-            let mut sbuf = super::buf(rows.len() * sb);
+            let mut wbuf = super::buf(rows_len * wb);
+            let mut sbuf = super::buf(rows_len * sb);
             let (wo, so) = (Out(wbuf.as_mut_ptr()), Out(sbuf.as_mut_ptr()));
             let next = AtomicUsize::new(0);
             std::thread::scope(|sc| {
                 for _ in 0..threads().min(runs.len()) {
-                    let (items, runs, next) = (&items, &runs, &next);
+                    let next = &next;
                     sc.spawn(move || {
                         let mut buf = Buf::new(RUN * PAGE);
                         loop {
@@ -481,9 +552,12 @@ pub mod io {
                                 let m = self.file.read_at(&mut b[got..], (p0 * PAGE + got) as u64).expect("engram table read");
                                 if m == 0 { break; }   // the file's end (its last page is partial)
                                 got += m;
+                                // Under O_DIRECT, a short read not aligned to PAGE can only happen at EOF; do not issue an unaligned retry.
+                                if (got & (PAGE - 1)) != 0 { break; }
                             }
                             for it in &items[lo..hi] {
                                 let a = it.addr - p0 * PAGE;
+                                assert!(a + it.len as usize <= got, "engram table short read: need {}, got {}", a + it.len as usize, got);
                                 let dst = if it.scale { so.ptr() } else { wo.ptr() };
                                 // SAFETY: every item has its own destination range inside the output buffers
                                 unsafe { std::ptr::copy_nonoverlapping(b.as_ptr().add(a), dst.add(it.dst), it.len as usize) };
@@ -492,6 +566,39 @@ pub mod io {
                     });
                 }
             });
+            (wbuf, sbuf)
+        }
+
+        /// The rows' weight bytes [n * head_dim] and scale bytes [n * head_dim / 32], as `super::gather`.
+        pub fn gather(&self, rows: &[i64], head_dim: i64) -> (Vec<u8>, Vec<u8>) {
+            let t0 = std::time::Instant::now();
+            let (items, runs) = self.plan(rows, head_dim);
+            let (wb, sb) = (head_dim as usize, head_dim as usize / 32);
+            if uring_on() && !runs.is_empty() {
+                let mut wbuf = super::buf(rows.len() * wb);
+                let mut sbuf = super::buf(rows.len() * sb);
+                use std::os::unix::io::AsRawFd;
+                let items_c: Vec<ItemC> = items.iter().map(|it| ItemC {
+                    addr: it.addr as u64, dst: it.dst as u64, len: it.len, scale: u32::from(it.scale),
+                }).collect();
+                let runs_c: Vec<RunC> = runs.iter().map(|&(p0, np, lo, hi)| RunC {
+                    p0: p0 as u64, np: np as u32, lo: lo as u32, hi: hi as u32,
+                }).collect();
+                let rc = unsafe {
+                    ds41_uring_engram_gather(
+                        self.file.as_raw_fd(),
+                        runs_c.as_ptr(), runs_c.len(),
+                        items_c.as_ptr(),
+                        wbuf.as_mut_ptr(), sbuf.as_mut_ptr(),
+                        uring_threads(), uring_qd(),
+                    )
+                };
+                if rc == 0 {
+                    super::stats(rows.len(), t0);
+                    return (wbuf, sbuf);
+                }
+            }
+            let (wbuf, sbuf) = self.gather_pread(&items, &runs, rows.len(), head_dim);
             super::stats(rows.len(), t0);
             (wbuf, sbuf)
         }
@@ -504,6 +611,163 @@ pub mod io {
             for (p0, n, _, _) in self.plan(rows, head_dim).1 {
                 unsafe { posix_fadvise(self.file.as_raw_fd(), (p0 * PAGE) as i64, (n * PAGE) as i64, POSIX_FADV_WILLNEED); }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+
+        #[test]
+        fn engram_uring_matches_pread_bitwise() {
+            let path = std::env::temp_dir().join(format!("ds41_engram_uring_test_{}.bin", std::process::id()));
+            // 128 KiB + 777 bytes (intentionally non-page-aligned EOF!)
+            let n_rows = 256usize;
+            let head_dim = 384i64;
+            let wb = head_dim as usize;
+            let sb = wb / 32;
+            let w0 = 4096usize;
+            let s0 = w0 + n_rows * wb + 1234;
+            let total = s0 + n_rows * sb + 777;
+            let data: Vec<u8> = (0..total).map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xff) as u8).collect();
+            {
+                let mut f = File::create(&path).unwrap();
+                f.write_all(&data).unwrap();
+                f.sync_all().unwrap();
+            }
+            let file = File::open(&path).unwrap();
+            let tbl = Table { file, w0, s0 };
+            // Mix single-page random rows, contiguous >4-page run (0..64), duplicate rows, and last EOF row (255).
+            let mut rows: Vec<i64> = (0..64).collect();
+            rows.extend([255, 190, 128, 255, 7, 200, 190, 254, 129, 255]);
+            let (items, runs) = tbl.plan(&rows, head_dim);
+            let mut w_uring = vec![0u8; rows.len() * wb];
+            let mut s_uring = vec![0u8; rows.len() * sb];
+            let items_c: Vec<ItemC> = items.iter().map(|it| ItemC {
+                addr: it.addr as u64, dst: it.dst as u64, len: it.len, scale: u32::from(it.scale),
+            }).collect();
+            let runs_c: Vec<RunC> = runs.iter().map(|&(p0, np, lo, hi)| RunC {
+                p0: p0 as u64, np: np as u32, lo: lo as u32, hi: hi as u32,
+            }).collect();
+            let rc = unsafe {
+                ds41_uring_engram_gather(
+                    tbl.file.as_raw_fd(),
+                    runs_c.as_ptr(), runs_c.len(),
+                    items_c.as_ptr(),
+                    w_uring.as_mut_ptr(), s_uring.as_mut_ptr(),
+                    4, 64,
+                )
+            };
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(rc, 0, "ds41_uring_engram_gather failed");
+            for (i, &r) in rows.iter().enumerate() {
+                let r = r as usize;
+                assert_eq!(&w_uring[i * wb..(i + 1) * wb], &data[w0 + r * wb..w0 + (r + 1) * wb], "weight mismatch at row {i} (r={r})");
+                assert_eq!(&s_uring[i * sb..(i + 1) * sb], &data[s0 + r * sb..s0 + (r + 1) * sb], "scale mismatch at row {i} (r={r})");
+            }
+        }
+
+        #[test]
+        fn engram_uring_odirect_and_error_handling() {
+            use std::os::unix::fs::OpenOptionsExt;
+            let base_dir = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+            let path = base_dir.join(format!(".ds41_engram_odirect_test_{}.bin", std::process::id()));
+            let n_rows = 128usize;
+            let head_dim = 384i64;
+            let wb = head_dim as usize;
+            let sb = wb / 32;
+            let w0 = 4096usize;
+            let s0 = w0 + n_rows * wb + 512;
+            let total = s0 + n_rows * sb + 333; // intentionally non-4K-aligned EOF
+            let data: Vec<u8> = (0..total).map(|i| ((i.wrapping_mul(173) ^ (i >> 5)) & 0xff) as u8).collect();
+            {
+                let mut f = File::create(&path).unwrap();
+                f.write_all(&data).unwrap();
+                f.sync_all().unwrap();
+            }
+            // Open with real O_DIRECT (falls back to buffered only if filesystem rejects O_DIRECT)
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(crate::ds41::load::O_DIRECT)
+                .open(&path)
+                .unwrap_or_else(|_| File::open(&path).unwrap());
+            let tbl = Table { file, w0, s0 };
+            let mut rows: Vec<i64> = (0..48).collect();
+            rows.extend([127, 64, 127, 3, 126]);
+            let (items, runs) = tbl.plan(&rows, head_dim);
+            let items_c: Vec<ItemC> = items.iter().map(|it| ItemC {
+                addr: it.addr as u64, dst: it.dst as u64, len: it.len, scale: u32::from(it.scale),
+            }).collect();
+            let runs_c: Vec<RunC> = runs.iter().map(|&(p0, np, lo, hi)| RunC {
+                p0: p0 as u64, np: np as u32, lo: lo as u32, hi: hi as u32,
+            }).collect();
+            let mut w_out = vec![0u8; rows.len() * wb];
+            let mut s_out = vec![0u8; rows.len() * sb];
+            let rc = unsafe {
+                ds41_uring_engram_gather(
+                    tbl.file.as_raw_fd(), runs_c.as_ptr(), runs_c.len(),
+                    items_c.as_ptr(), w_out.as_mut_ptr(), s_out.as_mut_ptr(), 4, 64,
+                )
+            };
+            assert_eq!(rc, 0, "O_DIRECT gather failed");
+            for (i, &r) in rows.iter().enumerate() {
+                let r = r as usize;
+                assert_eq!(&w_out[i * wb..(i + 1) * wb], &data[w0 + r * wb..w0 + (r + 1) * wb]);
+                assert_eq!(&s_out[i * sb..(i + 1) * sb], &data[s0 + r * sb..s0 + (r + 1) * sb]);
+            }
+
+            // Error injection 1: bad fd must return non-zero without hanging
+            let rc_bad = unsafe {
+                ds41_uring_engram_gather(
+                    -1, runs_c.as_ptr(), runs_c.len(),
+                    items_c.as_ptr(), w_out.as_mut_ptr(), s_out.as_mut_ptr(), 4, 64,
+                )
+            };
+            assert_ne!(rc_bad, 0, "bad fd must fail cleanly");
+
+            // Error injection 2: truncated file where requested item lies past EOF must return non-zero
+            let trunc_path = base_dir.join(format!(".ds41_engram_trunc_test_{}.bin", std::process::id()));
+            {
+                let mut f = File::create(&trunc_path).unwrap();
+                f.write_all(&data[..s0 + 10]).unwrap();
+                f.sync_all().unwrap();
+            }
+            let tf = File::open(&trunc_path).unwrap();
+            let rc_trunc = unsafe {
+                ds41_uring_engram_gather(
+                    tf.as_raw_fd(), runs_c.as_ptr(), runs_c.len(),
+                    items_c.as_ptr(), w_out.as_mut_ptr(), s_out.as_mut_ptr(), 4, 64,
+                )
+            };
+            let _ = std::fs::remove_file(&trunc_path);
+            assert_ne!(rc_trunc, 0, "truncated file must fail cleanly instead of silent corruption");
+
+            // Recovery: subsequent valid O_DIRECT gather after errors must still succeed bit-for-bit
+            w_out.fill(0);
+            s_out.fill(0);
+            let rc_after = unsafe {
+                ds41_uring_engram_gather(
+                    tbl.file.as_raw_fd(), runs_c.as_ptr(), runs_c.len(),
+                    items_c.as_ptr(), w_out.as_mut_ptr(), s_out.as_mut_ptr(), 4, 64,
+                )
+            };
+            assert_eq!(rc_after, 0, "valid gather after error calls must succeed");
+            for (i, &r) in rows.iter().enumerate() {
+                let r = r as usize;
+                assert_eq!(&w_out[i * wb..(i + 1) * wb], &data[w0 + r * wb..w0 + (r + 1) * wb]);
+                assert_eq!(&s_out[i * sb..(i + 1) * sb], &data[s0 + r * sb..s0 + (r + 1) * sb]);
+            }
+
+            // Exercise the real production Rust O_DIRECT pread fallback (`Table::gather_pread`) directly on the non-4K EOF file
+            let (w_fb, s_fb) = tbl.gather_pread(&items, &runs, rows.len(), head_dim);
+            for (i, &r) in rows.iter().enumerate() {
+                let r = r as usize;
+                assert_eq!(&w_fb[i * wb..(i + 1) * wb], &data[w0 + r * wb..w0 + (r + 1) * wb], "rust fallback weight mismatch");
+                assert_eq!(&s_fb[i * sb..(i + 1) * sb], &data[s0 + r * sb..s0 + (r + 1) * sb], "rust fallback scale mismatch");
+            }
+            let _ = std::fs::remove_file(&path);
         }
     }
 }

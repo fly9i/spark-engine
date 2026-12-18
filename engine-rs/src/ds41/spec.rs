@@ -66,12 +66,16 @@ impl Mtp {
             eprintln!("[ds41] rank{} MTP main_proj slice MXFP4: saved {:.1} MB", sp.rank, saved as f64 / 1e6);
             mine
         });
-        let markov_head = ck.rows(&format!("mtp.{last}.markov_head.head.weight"), sp.v0, sp.v1 - sp.v0, Kind::BFloat16);
+        let mut markov_head = ck.rows(&format!("mtp.{last}.markov_head.head.weight"), sp.v0, sp.v1 - sp.v0, Kind::BFloat16);
         let markov_fp4 = (dev.is_cuda() && super::kern::markov_fp4_on() && markov_head.size()[1] == 256 && markov_head.size()[0] % 16 == 0).then(|| {
             let (wq, ws) = super::kern::markov_fp4_quant(&markov_head);
             eprintln!("[ds41] rank{} markov_head MXFP4: {:.1} MB (vs {:.1} MB BF16)", sp.rank, (wq.numel() + ws.numel()) as f64 / 1e6, (markov_head.numel() * 2) as f64 / 1e6);
             (wq, ws)
         });
+        if markov_fp4.is_some() {
+            // BF16 markov_head is unused when markov_fp4 is active; drop it before ExpertCache sizing.
+            markov_head = Tensor::empty([0], (Kind::BFloat16, dev));
+        }
         let wkv_stack_on = std::env::var("DS41_MTP_WKV_STACK").map_or(true, |v| v != "0");
         let wkv_all = (wkv_stack_on && dev.is_cuda() && layers.len() > 1
             && layers.iter().all(|l| l.attn.wkv.fp4.is_none() && l.attn.wkv.n() % 32 == 0)).then(|| {
@@ -200,7 +204,9 @@ impl Model {
             let parts: Vec<Tensor> = (0..m).step_by(32).map(|r| super::kern::mxfp4_gemv_mx(&x.narrow(0, r, 32.min(m - r)), &h4.w, &h4.s, h4.n, h4.k)).collect();
             return Tensor::cat(&parts, 0);
         }
-        let Some(h8) = &self.head8 else { return head_rows(x, &self.head) };
+        let Some(h8) = &self.head8 else {
+            return if self.head.size()[0] == 0 { self.logits_local(x) } else { head_rows(x, &self.head) };
+        };
         let m = x.size()[0];
         let parts: Vec<Tensor> = (0..m).step_by(16).map(|r| super::kern::fp8_gemv_mx(&x.narrow(0, r, 16.min(m - r)), &h8.w, &h8.s)).collect();
         Tensor::cat(&parts, 0)
@@ -236,7 +242,12 @@ impl Model {
         for a in (0..r).step_by(32) {
             let n = 32.min(r - a);
             let xc = x.narrow(0, a as i64, n as i64);
-            let Some(pkt) = super::kern::c12_head_coarse_argmax(&xc, &self.head, c6, ws, self.sp.v0, &temps[a..a + n], &keys[a..a + n], world, rank) else {
+            let pkt_opt = if let Some(hc) = &self.head_c12 {
+                super::kern::c12_head_coarse_argmax_c12(&xc, hc, c6, ws, self.sp.v0, &temps[a..a + n], &keys[a..a + n], world, rank)
+            } else {
+                super::kern::c12_head_coarse_argmax(&xc, &self.head, c6, ws, self.sp.v0, &temps[a..a + n], &keys[a..a + n], world, rank)
+            };
+            let Some(pkt) = pkt_opt else {
                 out.extend(self.sample_rows(&self.logits_local(&xc), &temps[a..a + n], &keys[a..a + n]));
                 continue;
             };
@@ -486,7 +497,7 @@ impl Model {
         let mut qs = Vec::new();
         for j in 0..blk {
             let emb = mt.markov_embed.index_select(0, &super::kern::upload_i64(&prev, dev));     // [B, rank]
-            let bias = super::kern::bf16_gemv(&emb, &mt.markov_head);                                 // [B, v1 - v0]
+            let bias = if let Some((wq, ws)) = &mt.markov_fp4 { super::kern::markov_fp4_gemv(&emb, wq, ws) } else { super::kern::bf16_gemv(&emb, &mt.markov_head) };                                 // [B, v1 - v0]
             let rows = super::kern::upload_i64(&(0..bsz as i64).map(|b| b * blk + j).collect::<Vec<_>>(), dev);
             let lg = logits.index_select(0, &rows) + bias;
             if let Some(v) = self.draft_debug.borrow_mut().as_mut() {
@@ -852,7 +863,7 @@ impl Model {
                 None => super::kern::c12_markov_argmax(&emb, &mt.markov_head, logits, rows.len() as i64, j as i64, self.sp.v0, temps, &kj, &packet, world, rank),
             };
             if !fused_ok {
-                let bias = super::kern::bf16_gemv(&emb, &mt.markov_head);                             // [B, v1 - v0]
+                let bias = if let Some((wq, ws)) = &mt.markov_fp4 { super::kern::markov_fp4_gemv(&emb, wq, ws) } else { super::kern::bf16_gemv(&emb, &mt.markov_head) };                             // [B, v1 - v0]
                 let lg = (logits.index_select(0, r) + bias).to_kind(Kind::Float).contiguous();
                 let width = lg.size()[1];
                 if let Some(ql) = qloc { let _ = ql.get(j as i64).copy_(&lg); }

@@ -943,7 +943,7 @@ __global__ __launch_bounds__(TK_THREADS) void topk_idx_kernel(const __nv_bfloat1
 // MT==1 (128 threads, 4 warps): 1 head-tile (wm=0) x 4 key-tiles (wn=warp, 8 keys each = 32 keys), ZERO split-K SMEM!
 // Every warp computes 4-way running max & alpha in registers -> only 3 __syncthreads() per 32-key tile, zero warp-0 bottleneck.
 constexpr int OTILE = 32, OTP = OTILE + 8;
-template <int MT, bool RAQ>
+template <int MT, bool RAQ, bool DOUBLE_BUF = true>
 __global__ __launch_bounds__(MT * 128, 1) void sparse_attn_online_kernel(
     const __nv_bfloat16* __restrict__ q, Pools pl, const int64_t* __restrict__ idx,
     const float* __restrict__ sink, __nv_bfloat16* __restrict__ out,
@@ -952,13 +952,14 @@ __global__ __launch_bounds__(MT * 128, 1) void sparse_attn_online_kernel(
   constexpr int OW = MT * 4;           // 8 warps for MT=2, 4 warps for MT=1
   constexpr int NTH = OW * 32;         // 256 for MT=2, 128 for MT=1
   constexpr int ON = 64 / OW;          // n8 output tiles per warp in PV: 8 for MT=2 (64 dims), 16 for MT=1 (128 dims)
+  constexpr int KV_ROWS = DOUBLE_BUF ? TILE : OTILE;
   if (H_stride <= 0) H_stride = H;
   pdl_entry();
   extern __shared__ __align__(16) unsigned char smem[];
-  __nv_bfloat16* kvs0 = reinterpret_cast<__nv_bfloat16*>(smem);            // [2][OTILE][DP] == [TILE][DP]
-  __nv_bfloat16* qs = kvs0 + TILE * DP;                                    // [H][DP]
+  __nv_bfloat16* kvs0 = reinterpret_cast<__nv_bfloat16*>(smem);            // [2 or 1][OTILE][DP]
+  __nv_bfloat16* qs = kvs0 + KV_ROWS * DP;                                 // [H][DP]
   __nv_bfloat16* ps = qs + H * DP;                                         // [32][OTP]
-  float* red = reinterpret_cast<float*>(ps + 32 * TP);                     // [4][32]
+  float* red = reinterpret_cast<float*>(ps + 32 * (DOUBLE_BUF ? TP : OTP)); // [WARPS][32]
   float* mxs = red + WARPS * 32;                                           // [32]
   __shared__ int rows2[2][OTILE];
   __shared__ float den_s[32];
@@ -1078,11 +1079,22 @@ __global__ __launch_bounds__(MT * 128, 1) void sparse_attn_online_kernel(
   for (int m = 0; m < MT; ++m) { m_reg[m][0] = -INFINITY; m_reg[m][1] = -INFINITY; }
 
   for (int tl = 0; tl < ntiles; ++tl) {
-    const int cur = tl & 1, nxt = cur ^ 1;
-    cp_wait_all();
-    if (tl + 1 < ntiles) resolve_rows(tl + 1, nxt);
-    __syncthreads();
-    if (tl + 1 < ntiles) issue_tile(nxt);
+    const int cur = DOUBLE_BUF ? (tl & 1) : 0;
+    const int nxt = cur ^ 1;
+    if constexpr (DOUBLE_BUF) {
+      cp_wait_all();
+      if (tl + 1 < ntiles) resolve_rows(tl + 1, nxt);
+      __syncthreads();
+      if (tl + 1 < ntiles) issue_tile(nxt);
+    } else {
+      if (tl > 0) {
+        resolve_rows(tl, 0);
+        __syncthreads();
+        issue_tile(0);
+      }
+      cp_wait_all();
+      __syncthreads();
+    }
     if (pl.c_packed) { unpack_tile(cur); __syncthreads(); }
 
     __nv_bfloat16* kb = kvs0 + cur * OTILE * DP;
@@ -1126,12 +1138,15 @@ __global__ __launch_bounds__(MT * 128, 1) void sparse_attn_online_kernel(
       const float mn0 = fmaxf(mo0, mt0), mn1 = fmaxf(mo1, mt1);
       m_reg[m][0] = mn0; m_reg[m][1] = mn1;
       if (tl > 0) {
-        const float a0 = (mo0 > -1e30f && mn0 > -1e30f) ? expf(mo0 - mn0) : 0.f;
-        const float a1 = (mo1 > -1e30f && mn1 > -1e30f) ? expf(mo1 - mn1) : 0.f;
+        if (mn0 > mo0 || mo0 <= -1e30f) {
+          const float a0 = (mo0 > -1e30f && mn0 > -1e30f) ? expf(mo0 - mn0) : 0.f;
 #pragma unroll
-        for (int n = 0; n < ON; ++n) {
-          o[m][n][0] *= a0; o[m][n][1] *= a0;
-          o[m][n][2] *= a1; o[m][n][3] *= a1;
+          for (int n = 0; n < ON; ++n) { o[m][n][0] *= a0; o[m][n][1] *= a0; }
+        }
+        if (mn1 > mo1 || mo1 <= -1e30f) {
+          const float a1 = (mo1 > -1e30f && mn1 > -1e30f) ? expf(mo1 - mn1) : 0.f;
+#pragma unroll
+          for (int n = 0; n < ON; ++n) { o[m][n][2] *= a1; o[m][n][3] *= a1; }
         }
       }
     }
@@ -1182,6 +1197,7 @@ __global__ __launch_bounds__(MT * 128, 1) void sparse_attn_online_kernel(
         }
       }
     }
+    if constexpr (!DOUBLE_BUF) { if (tl + 1 < ntiles) __syncthreads(); }
   }
 
   __syncthreads();
@@ -1323,7 +1339,20 @@ static int sparse_attn_impl(const void* q, const void* a, int na, const void* b,
     } else { pdl_launch((sparse_attn_kernel<MT, 1>), dim3(dim3(T, S)), dim3(WARPS * 32), sm, st, Qq, pl, idx, sk, Oo, Hh, K, scale, pmx, pden, po, none, Hs, (const float*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr); \
              pdl_launch((sparse_attn_kernel<MT, 2>), dim3(dim3(T, S)), dim3(WARPS * 32), sm, st, Qq, pl, idx, sk, Oo, Hh, K, scale, pmx, pden, po, none, Hs, (const float*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr); \
              pdl_launch(attn_fin_kernel<false>, dim3(dim3(T, Hh)), dim3(128), 0, st, pmx, pden, po, sk, Oo, Hh, S, none, (const Multi*)nullptr, Hs, pos, freqs, Oqq, Oss); } } while (0)
-  if (H > 24) {
+  static const bool online_h32 = !(std::getenv("DS41_ATTN_H32") && std::getenv("DS41_ATTN_H32")[0] == '0');
+  if (H > 24 && S == 1 && use_online && online_h32) {
+    const size_t sm_sb = (size_t)((OTILE + H) * DP + 32 * OTP) * 2 + (WARPS * 32 + 32) * 4;
+    static size_t set_sb = 0;
+    if (sm_sb > set_sb) {
+      if (cudaFuncSetAttribute(sparse_attn_online_kernel<2, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm_sb) ||
+          cudaFuncSetAttribute(sparse_attn_online_kernel<2, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm_sb)) {
+        cudaGetLastError(); return 2;
+      }
+      set_sb = sm_sb;
+    }
+    if (freqs) pdl_launch((sparse_attn_online_kernel<2, true, false>), dim3(T), dim3(256), sm_sb, st, Q, pl, idx, sink, O, H, K, scale, H, mode0_freqs, OQ, OS);
+    else pdl_launch((sparse_attn_online_kernel<2, false, false>), dim3(T), dim3(256), sm_sb, st, Q, pl, idx, sink, O, H, K, scale, H, (const float*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr);
+  } else if (H > 24) {
     for (int h0 = 0; h0 < H; h0 += 16) {
       const int hs = (H - h0 < 16) ? (H - h0) : 16;
       DS41_ATTN_LAUNCH(1, Q + (long long)h0 * D, sink + h0, O ? O + (long long)h0 * D : nullptr, OQ ? OQ + (long long)h0 * D : nullptr, OS ? OS + (long long)h0 * (D >> 5) : nullptr, hs, H);

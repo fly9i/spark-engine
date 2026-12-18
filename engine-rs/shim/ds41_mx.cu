@@ -637,7 +637,7 @@ __global__ __launch_bounds__(256, 2) void up_mx_pipe(const uint8_t* __restrict__
   uint4 bw[8]; uint32_t bs[8];
 #pragma unroll
   for (int t = 0; t < 8; ++t) { bw[t] = ld_up_w(t, 0); bs[t] = s_word(sr[t], 0); }
-#pragma unroll
+#pragma unroll 1
   for (int s = 0; s < STEPS; ++s) {
     const uint32_t sfa4 = *reinterpret_cast<const uint32_t*>(xsa + s * 4);
     // Half 0: w1 (t = 0..3), then immediately prefetch w1(s+1) into bw[0..3]
@@ -675,33 +675,16 @@ __global__ __launch_bounds__(256, 2) void up_mx_pipe(const uint8_t* __restrict__
       for (int t = 4; t < 8; ++t) { bw[t] = ld_up_w(t, s + 1); bs[t] = s_word(sr[t], s + 1); }
     }
   }
-  __shared__ float red[4][32][32];
-  if (warp >= 4) {
+  __shared__ float red[7][32][32];
+  if (warp > 0) {
 #pragma unroll
-    for (int t = 0; t < 8; ++t) for (int c = 0; c < 4; ++c) red[warp - 4][t * 4 + c][lane] = acc[t][c];
-  }
-  __syncthreads();
-  if (warp >= 4) return;
-#pragma unroll
-  for (int t = 0; t < 8; ++t) for (int c = 0; c < 4; ++c) acc[t][c] += red[warp][t * 4 + c][lane];
-  __syncthreads();
-  if (warp >= 2) {
-#pragma unroll
-    for (int t = 0; t < 8; ++t) for (int c = 0; c < 4; ++c) red[warp - 2][t * 4 + c][lane] = acc[t][c];
-  }
-  __syncthreads();
-  if (warp >= 2) return;
-#pragma unroll
-  for (int t = 0; t < 8; ++t) for (int c = 0; c < 4; ++c) acc[t][c] += red[warp][t * 4 + c][lane];
-  __syncthreads();
-  if (warp == 1) {
-#pragma unroll
-    for (int t = 0; t < 8; ++t) for (int c = 0; c < 4; ++c) red[0][t * 4 + c][lane] = acc[t][c];
+    for (int t = 0; t < 8; ++t) for (int c = 0; c < 4; ++c) red[warp - 1][t * 4 + c][lane] = acc[t][c];
   }
   __syncthreads();
   if (warp > 0) return;
 #pragma unroll
-  for (int t = 0; t < 8; ++t) for (int c = 0; c < 4; ++c) acc[t][c] += red[0][t * 4 + c][lane];
+  for (int w = 0; w < 7; ++w)
+    for (int t = 0; t < 8; ++t) for (int c = 0; c < 4; ++c) acc[t][c] += red[w][t * 4 + c][lane];
 #pragma unroll
   for (int hh = 0; hh < 2; ++hh) {
     const int r = hh * 8 + g;
@@ -710,8 +693,9 @@ __global__ __launch_bounds__(256, 2) void up_mx_pipe(const uint8_t* __restrict__
 #pragma unroll
     for (int t = 0; t < 4; ++t)
       for (int c = 0; c < 2; ++c) {
-        const float ga = acc[t][hh * 2 + c], up = acc[4 + t][hh * 2 + c];
-        const float z = wgt * (ga / (1.f + expf(-ga)) * up);
+        const float gt = fminf(bf16r(acc[t][hh * 2 + c]), 10.f);
+        const float up = fminf(fmaxf(bf16r(acc[4 + t][hh * 2 + c]), -10.f), 10.f);
+        const float z = bf16r(gt / (1.f + expf(-gt)) * up * wgt);
         v[2 * t + c] = z; amax = fmaxf(amax, fabsf(z));
       }
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
@@ -1373,8 +1357,8 @@ int g_gemm_version = 0;   // 0: default; ds41_gemm_version (benches) forces one
 constexpr int UG_NS = 3, UG_AP = 144;
 // RT rows per block (64, or 128: an expert's rows up to 128 share one read of its weights), RT / 32 row groups x 8 / (RT
 // / 32) column groups of warps (the 64-row block: 2 x 4 warps of 32 rows x 32 columns, up_mx<2, 1>'s tile); NS stages.
-template <int RT> struct UgStageT { uint8_t a[RT][UG_AP]; uint32_t as[RT]; uint4 b[32][32]; uint32_t bs[32][8]; uint8_t bc[32][8]; };   // bc: 2-bit codes (C2)
-using UgStage = UgStageT<64>;
+template <int RT, int BN = 128> struct UgStageT { uint8_t a[RT][UG_AP]; uint32_t as[RT]; uint4 b[BN / 4][32]; uint32_t bs[BN / 4][8]; uint8_t bc[BN / 4][8]; };   // bc: 2-bit codes (C2)
+using UgStage = UgStageT<64, 128>;
 __device__ __forceinline__ void cpa16(void* dst, const void* src, bool valid) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"((unsigned)__cvta_generic_to_shared(dst)), "l"(src), "r"(valid ? 16 : 0));
 }
@@ -1387,12 +1371,12 @@ __device__ __forceinline__ void cpa8(void* dst, const void* src) {
 __device__ __forceinline__ void cpa_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template <int N> __device__ __forceinline__ void cpa_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory"); }
 
-template <int RT, int NS, bool C2>
+template <int RT, int BN, int NS, bool C2>
 __global__ __launch_bounds__(256, 1) void up_gemm(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs, const uint8_t* __restrict__ w1,
     const ScaleV s1, const uint8_t* __restrict__ w3, const ScaleV s3, int I,
     const float* __restrict__ rw, const int* __restrict__ G, const Item* __restrict__ items, const int* __restrict__ prow,
     uint8_t* __restrict__ hq, uint8_t* __restrict__ hs, int topk, int panel) {
-  constexpr int WMR = RT / 32, WNC = 8 / WMR, TPW = 16 / WNC, AJ = RT * 8 / 256;   // TPW: n8 tiles per warp and matrix
+  constexpr int NT = BN / 8, WMR = RT / 32, WNC = 8 / WMR, TPW = NT / WNC, AJ = RT * 8 / 256, BJ = (2 * NT * 32) / 256, BS_TH = 4 * NT;
   int bx = blockIdx.x, by = blockIdx.y;
   if (panel > 1) {
     const int nx = gridDim.x, ny = gridDim.y;
@@ -1406,13 +1390,13 @@ __global__ __launch_bounds__(256, 1) void up_gemm(const uint8_t* __restrict__ xq
   pdl_entry();
   if (by >= *(const volatile int*)G) return;
   extern __shared__ __align__(16) unsigned char ug_smem[];
-  UgStageT<RT>* st = reinterpret_cast<UgStageT<RT>*>(ug_smem);
+  UgStageT<RT, BN>* st = reinterpret_cast<UgStageT<RT, BN>*>(ug_smem);
   const Item it = items[by];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, q = lane & 3;
   const int wm = warp / WNC, wn = warp % WNC;
-  const int jb = bx * 128;
+  const int jb = bx * BN;
   constexpr int ALL = H / 128;
-  // this thread's load jobs: A rows (AJ x 16 B), A scales (threads < RT), B blocks (4 x 16 B), B scales (threads < 64)
+  // this thread's load jobs: A rows (AJ x 16 B), A scales (threads < RT), B blocks (BJ x 16 B), B scales (threads < BS_TH)
   int a_row[AJ]; const uint8_t* a_src[AJ]; bool a_ok[AJ];
   for (int j = 0; j < AJ; ++j) {
     const int i = tid + 256 * j, r = i >> 3;
@@ -1420,18 +1404,18 @@ __global__ __launch_bounds__(256, 1) void up_gemm(const uint8_t* __restrict__ xq
     a_src[j] = xq + (long long)(a_ok[j] ? prow[it.off + r] / topk : 0) * H + (i & 7) * 16;
   }
   const uint8_t* as_src = xs + (long long)(tid < RT && tid < it.n ? prow[it.off + tid] / topk : 0) * (H / 32);
-  const uint8_t* b_src[4];
-  for (int j = 0; j < 4; ++j) {
+  const uint8_t* b_src[BJ];
+  for (int j = 0; j < BJ; ++j) {
     const int i = tid + 256 * j, t = i >> 5, l = i & 31;
-    const long long tile = ((long long)it.e * I + jb + 8 * (t & 15)) / 8;
-    b_src[j] = (t < 16 ? w1 : w3) + tile * ALL * 512 + l * 16;
+    const long long tile = ((long long)it.e * I + jb + 8 * (t & (NT - 1))) / 8;
+    b_src[j] = (t < NT ? w1 : w3) + tile * ALL * 512 + l * 16;
   }
-  // B scales: raw words (threads < 64: half a tile's 32 bytes each) or a coded tile's 8 code bytes (even threads)
+  // B scales: raw words (threads < BS_TH: half a tile's 32 bytes each) or a coded tile's 8 code bytes (even threads)
   const uint8_t* bs_src = nullptr; bool bs_raw = true;
-  if (tid < 64) {
+  if (tid < BS_TH) {
     const int t = tid >> 1;
-    const long long tile = ((long long)it.e * I + jb + 8 * (t & 15)) / 8;
-    const ScaleV& v = t < 16 ? s1 : s3;
+    const long long tile = ((long long)it.e * I + jb + 8 * (t & (NT - 1))) / 8;
+    const ScaleV& v = t < NT ? s1 : s3;
     if (!C2) bs_src = v.raw + tile * ALL * 32 + (tid & 1) * 16;
     else {
       const int ri = (int)__ldg(v.desc + tile).z;
@@ -1439,11 +1423,11 @@ __global__ __launch_bounds__(256, 1) void up_gemm(const uint8_t* __restrict__ xq
       bs_src = bs_raw ? v.raw + (long long)ri * ALL * 32 + (tid & 1) * 16 : v.code + tile * ALL * 8;
     }
   }
-  auto load = [&](int s, UgStageT<RT>& b) {
+  auto load = [&](int s, UgStageT<RT, BN>& b) {
     for (int j = 0; j < AJ; ++j) cpa16(&b.a[a_row[j]][((tid + 256 * j) & 7) * 16], a_src[j] + s * 128, a_ok[j]);
     if (tid < RT) cpa4(&b.as[tid], as_src + s * 4, tid < it.n);
-    for (int j = 0; j < 4; ++j) { const int i = tid + 256 * j; cpa16(&b.b[i >> 5][i & 31], b_src[j] + s * 512, true); }
-    if (tid < 64) {
+    for (int j = 0; j < BJ; ++j) { const int i = tid + 256 * j; cpa16(&b.b[i >> 5][i & 31], b_src[j] + s * 512, true); }
+    if (tid < BS_TH) {
       if (bs_raw) cpa16(reinterpret_cast<uint8_t*>(&b.bs[tid >> 1][0]) + (tid & 1) * 16, bs_src + s * 32, true);
       else if (!(tid & 1)) cpa8(&b.bc[tid >> 1][0], bs_src + s * 8);
     }
@@ -1452,9 +1436,9 @@ __global__ __launch_bounds__(256, 1) void up_gemm(const uint8_t* __restrict__ xq
   uint32_t bmul[2 * TPW]; uint32_t rawm = 0;
   if (C2)
     for (int t = 0; t < 2 * TPW; ++t) {
-      const int tb = (t < TPW ? 0 : 16) + wn * TPW + (t % TPW);
-      const long long tile = ((long long)it.e * I + jb + 8 * (tb & 15)) / 8;
-      const uint4 d = __ldg((tb < 16 ? s1 : s3).desc + tile);
+      const int tb = (t < TPW ? 0 : NT) + wn * TPW + (t % TPW);
+      const long long tile = ((long long)it.e * I + jb + 8 * (tb & (NT - 1))) / 8;
+      const uint4 d = __ldg((tb < NT ? s1 : s3).desc + tile);
       if ((int)d.z >= 0) rawm |= 1u << t;
       bmul[t] = (((g < 4 ? d.x : d.y) >> (8 * (g & 3))) & 0xFFu) * 0x01010101u;
     }
@@ -1467,11 +1451,11 @@ __global__ __launch_bounds__(256, 1) void up_gemm(const uint8_t* __restrict__ xq
     __syncthreads();
     if (s + NS - 1 < ALL) load(s + NS - 1, st[(s + NS - 1) % NS]);
     cpa_commit();
-    const UgStageT<RT>& b = st[s % NS];
+    const UgStageT<RT, BN>& b = st[s % NS];
     uint4 bw[2 * TPW]; uint32_t bsc[2 * TPW];
 #pragma unroll
     for (int t = 0; t < 2 * TPW; ++t) {
-      const int tb = (t < TPW ? 0 : 16) + wn * TPW + (t % TPW);
+      const int tb = (t < TPW ? 0 : NT) + wn * TPW + (t % TPW);
       bw[t] = b.b[tb][lane]; bsc[t] = (!C2 || ((rawm >> t) & 1)) ? b.bs[tb][g] : bmul[t] + s2_spread(b.bc[tb][g]);
     }
     uint32_t sfa4[2];
@@ -1532,11 +1516,11 @@ __global__ __launch_bounds__(256, 1) void up_gemm(const uint8_t* __restrict__ xq
 // of 8), 8 warps (2 row halves x 4 groups of 32 columns), I in steps of 128 through shared memory, UG_NS stages in flight.
 // down_mx<4> reads the item's A rows from global memory in every warp and the weights into registers without prefetch;
 // here each block loads both once per step. Same MMA sequence per output as down_mx (bitwise equal).
-template <int RT> struct DgStageT { uint8_t a[RT][UG_AP]; uint32_t as[RT]; uint4 b[16][32]; uint32_t bs[16][8]; uint8_t bc[16][8]; };
-template <int RT, int NS, bool C2, class OT = float>
-__global__ __launch_bounds__(256, (RT == 64 && NS == 2) ? 2 : 1) void down_gemm(const uint8_t* __restrict__ hq, const uint8_t* __restrict__ hs, const uint8_t* __restrict__ w2,
+template <int RT, int BN = 128> struct DgStageT { uint8_t a[RT][UG_AP]; uint32_t as[RT]; uint4 b[BN / 8][32]; uint32_t bs[BN / 8][8]; uint8_t bc[BN / 8][8]; };
+template <int RT, int BN, int NS, bool C2, class OT = float>
+__global__ __launch_bounds__(256, (((RT == 64 && BN == 128) || (RT == 128 && BN == 64)) && NS == 2) ? 2 : 1) void down_gemm(const uint8_t* __restrict__ hq, const uint8_t* __restrict__ hs, const uint8_t* __restrict__ w2,
     const ScaleV s2, int I, const int* __restrict__ G, const Item* __restrict__ items, OT* __restrict__ out, int c0, int ldo, int panel, int stcs) {
-  constexpr int WMR = RT / 32, WNC = 8 / WMR, TPW = 16 / WNC, AJ = RT * 8 / 256;
+  constexpr int NT = BN / 8, WMR = RT / 32, WNC = 8 / WMR, TPW = NT / WNC, AJ = RT * 8 / 256, BJ = (NT * 32) / 256, BS_TH = 2 * NT;
   int bx = blockIdx.x, by = blockIdx.y;
   if (panel > 1) {
     const int nx = gridDim.x, ny = gridDim.y;
@@ -1550,13 +1534,13 @@ __global__ __launch_bounds__(256, (RT == 64 && NS == 2) ? 2 : 1) void down_gemm(
   pdl_entry();
   if (by >= *(const volatile int*)G) return;
   extern __shared__ __align__(16) unsigned char dg_smem[];
-  DgStageT<RT>* st = reinterpret_cast<DgStageT<RT>*>(dg_smem);
+  DgStageT<RT, BN>* st = reinterpret_cast<DgStageT<RT, BN>*>(dg_smem);
   const Item it = items[by];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, q = lane & 3;
   const int wm = warp / WNC, wn = warp % WNC;
-  const int nb = c0 + bx * 128;   // output columns [c0, ..) into out rows of ldo (a column pass, see moe_mx)
+  const int nb = c0 + bx * BN;   // output columns [c0, ..) into out rows of ldo (a column pass, see moe_mx)
   const int steps = I / 128;
-  // load jobs: A rows (AJ x 16 B), A scales (threads < RT), B blocks (2 x 16 B), B scales (threads < 32)
+  // load jobs: A rows (AJ x 16 B), A scales (threads < RT), B blocks (BJ x 16 B), B scales (threads < BS_TH)
   int a_row[AJ]; const uint8_t* a_src[AJ]; bool a_ok[AJ];
   for (int j = 0; j < AJ; ++j) {
     const int i = tid + 256 * j, r = i >> 3;
@@ -1564,14 +1548,14 @@ __global__ __launch_bounds__(256, (RT == 64 && NS == 2) ? 2 : 1) void down_gemm(
     a_src[j] = hq + (long long)(it.off + (a_ok[j] ? r : 0)) * I + (i & 7) * 16;
   }
   const uint8_t* as_src = hs + (long long)(it.off + (tid < RT && tid < it.n ? tid : 0)) * (I / 32);
-  const uint8_t* b_src[2];
-  for (int j = 0; j < 2; ++j) {
+  const uint8_t* b_src[BJ];
+  for (int j = 0; j < BJ; ++j) {
     const int i = tid + 256 * j, t = i >> 5, l = i & 31;
     const long long tile = ((long long)it.e * H + nb + 8 * t) / 8;
     b_src[j] = w2 + tile * steps * 512 + l * 16;
   }
   const uint8_t* bs_src = nullptr; bool bs_raw = true;   // (as up_gemm)
-  if (tid < 32) {
+  if (tid < BS_TH) {
     const int t = tid >> 1;
     const long long tile = ((long long)it.e * H + nb + 8 * t) / 8;
     if (!C2) bs_src = s2.raw + tile * steps * 32 + (tid & 1) * 16;
@@ -1581,11 +1565,11 @@ __global__ __launch_bounds__(256, (RT == 64 && NS == 2) ? 2 : 1) void down_gemm(
       bs_src = bs_raw ? s2.raw + (long long)ri * steps * 32 + (tid & 1) * 16 : s2.code + tile * steps * 8;
     }
   }
-  auto load = [&](int s, DgStageT<RT>& b) {
+  auto load = [&](int s, DgStageT<RT, BN>& b) {
     for (int j = 0; j < AJ; ++j) cpa16(&b.a[a_row[j]][((tid + 256 * j) & 7) * 16], a_src[j] + s * 128, a_ok[j]);
     if (tid < RT) cpa4(&b.as[tid], as_src + s * 4, tid < it.n);
-    for (int j = 0; j < 2; ++j) { const int i = tid + 256 * j; cpa16(&b.b[i >> 5][i & 31], b_src[j] + s * 512, true); }
-    if (tid < 32) {
+    for (int j = 0; j < BJ; ++j) { const int i = tid + 256 * j; cpa16(&b.b[i >> 5][i & 31], b_src[j] + s * 512, true); }
+    if (tid < BS_TH) {
       if (bs_raw) cpa16(reinterpret_cast<uint8_t*>(&b.bs[tid >> 1][0]) + (tid & 1) * 16, bs_src + s * 32, true);
       else if (!(tid & 1)) cpa8(&b.bc[tid >> 1][0], bs_src + s * 8);
     }
@@ -1607,7 +1591,7 @@ __global__ __launch_bounds__(256, (RT == 64 && NS == 2) ? 2 : 1) void down_gemm(
     __syncthreads();
     if (s + NS - 1 < steps) load(s + NS - 1, st[(s + NS - 1) % NS]);
     cpa_commit();
-    const DgStageT<RT>& b = st[s % NS];
+    const DgStageT<RT, BN>& b = st[s % NS];
     uint4 bw[TPW]; uint32_t bsc[TPW];
 #pragma unroll
     for (int t = 0; t < TPW; ++t) {
@@ -2474,11 +2458,17 @@ __global__ __launch_bounds__(256) void fp8_gemv_mx_grouped_f32(
 // prefill (R > 64): 64-row items for the grouped GEMM (up_gemm; DS41_MOE_GEMM=0 the earlier 32-row up_mx items)
 inline bool moe_gemm(int R) { static const bool on = !(std::getenv("DS41_MOE_GEMM") && std::getenv("DS41_MOE_GEMM")[0] == '0'); return on && R > 64; }
 // DS41_MOE_ROWS (prefill items, 64 default, or 128: an expert's rows up to 128 share one read of its weights; measured no faster)
-inline int gemm_rows() { static const int r = std::getenv("DS41_MOE_ROWS") && std::atoi(std::getenv("DS41_MOE_ROWS")) == 128 ? 128 : 64; return r; }
+// DS41_MOE_ROWS: 64 (default) or 128 (zero-spill up_gemm<128,64,3> + down_gemm<128,128,2>).
+inline int gemm_rows_env() { static const int r = std::getenv("DS41_MOE_ROWS") ? std::atoi(std::getenv("DS41_MOE_ROWS")) : 64; return r; }
+inline int gemm_rows_for(int R, int topk, int E) {
+  const int r = gemm_rows_env();
+  if (r == 128) return (long long)R * topk >= 96LL * E ? 128 : 64;
+  return 64;
+}
 // rows up to which the routed experts take 16-row items with the K-split gate/up kernel (8; ds41_moe_gr16_max: 32 inside
 // a DS41_BATCH_INVARIANT / DS41_INV_MOE16 decode / verify forward, so every row gets its <= 8-row call's sums)
 static int g_gr16_max = 8;
-inline int gr_of(int R, int topk, int E) { (void)topk; (void)E; return R <= g_gr16_max ? 16 : moe_gemm(R) ? gemm_rows() : 32; }   // (64-row up_mx items: register-bound, 2.4x slower)
+inline int gr_of(int R, int topk, int E) { return R <= g_gr16_max ? 16 : moe_gemm(R) ? gemm_rows_for(R, topk, E) : 32; }   // (64-row up_mx items: register-bound, 2.4x slower)
 inline int gmax_of(int R, int topk, int E) { const int P = R * topk; return (P < E ? P : E) + P / gr_of(R, topk, E) + 1; }
 inline size_t al(size_t b) { return (b + 255) & ~(size_t)255; }
 // DS41_DOWN_GEMM=0: down_mx<4> instead of down_gemm for one-pass 64-row items (the same MMA sequence per output)
@@ -2522,21 +2512,23 @@ int moe_launch(const uint8_t* X, const uint8_t* XS, int R, const float* rw, cons
     static const int moe_swz = std::getenv("DS41_MOE_SWIZZLE") ? std::atoi(std::getenv("DS41_MOE_SWIZZLE")) : 2;
     static const int down_ns = std::getenv("DS41_DOWN_NS") ? std::atoi(std::getenv("DS41_DOWN_NS")) : 2;
     static const int down_stcs = !(std::getenv("DS41_DOWN_STCS") && std::getenv("DS41_DOWN_STCS")[0] == '0');
-#define MOE_GEMM(RT, UNS, DNS) do { \
-      const int usm = UNS * (int)sizeof(UgStageT<RT>), dsm = DNS * (int)sizeof(DgStageT<RT>); \
-      static const bool attr = cudaFuncSetAttribute(up_gemm<RT, UNS, C2>, cudaFuncAttributeMaxDynamicSharedMemorySize, usm) == cudaSuccess && \
-                               cudaFuncSetAttribute(down_gemm<RT, DNS, C2>, cudaFuncAttributeMaxDynamicSharedMemorySize, dsm) == cudaSuccess && \
-                               cudaFuncSetAttribute(down_gemm<RT, DNS, C2, __nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, dsm) == cudaSuccess; \
+#define MOE_GEMM(RT, UBN, DBN, UNS, DNS) do { \
+      const int usm = UNS * (int)sizeof(UgStageT<RT, UBN>), dsm = DNS * (int)sizeof(DgStageT<RT, DBN>); \
+      static const bool attr = cudaFuncSetAttribute(up_gemm<RT, UBN, UNS, C2>, cudaFuncAttributeMaxDynamicSharedMemorySize, usm) == cudaSuccess && \
+                               cudaFuncSetAttribute(down_gemm<RT, DBN, DNS, C2>, cudaFuncAttributeMaxDynamicSharedMemorySize, dsm) == cudaSuccess && \
+                               cudaFuncSetAttribute(down_gemm<RT, DBN, DNS, C2, __nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, dsm) == cudaSuccess; \
       if (!attr) return 3; \
-      pdl_launch((up_gemm<RT, UNS, C2>), dim3(dim3(I / 128, Gm)), dim3(256), usm, st, X, XS, W1, S1, W3, S3, I, rw, G, items, prow, hq, hs, topk, moe_swz); \
+      pdl_launch((up_gemm<RT, UBN, UNS, C2>), dim3(dim3(I / UBN, Gm)), dim3(256), usm, st, X, XS, W1, S1, W3, S3, I, rw, G, items, prow, hq, hs, topk, moe_swz); \
       if (np > 1 || dg || RT != 64) { \
         for (int pc = 0; pc < np; ++pc) { \
-          if (pb16) pdl_launch((down_gemm<RT, DNS, C2, __nv_bfloat16>), dim3(dim3(hn / 128, Gm)), dim3(256), dsm, st, hq, hs, W2, S2, I, G, items, (__nv_bfloat16*)outv, pc * hn, hn, moe_swz, 0); \
-          else pdl_launch((down_gemm<RT, DNS, C2>), dim3(dim3(hn / 128, Gm)), dim3(256), dsm, st, hq, hs, W2, S2, I, G, items, out, pc * hn, hn, moe_swz, down_stcs); \
+          if (pb16) pdl_launch((down_gemm<RT, DBN, DNS, C2, __nv_bfloat16>), dim3(dim3(hn / DBN, Gm)), dim3(256), dsm, st, hq, hs, W2, S2, I, G, items, (__nv_bfloat16*)outv, pc * hn, hn, moe_swz, 0); \
+          else pdl_launch((down_gemm<RT, DBN, DNS, C2>), dim3(dim3(hn / DBN, Gm)), dim3(256), dsm, st, hq, hs, W2, S2, I, G, items, out, pc * hn, hn, moe_swz, down_stcs); \
           if (np > 1 && pb16) pdl_launch(combine_kernel<__nv_bfloat16>, dim3((unsigned)(((long long)R * (hn / 4) + 255) / 256)), dim3(256), 0, st, (const __nv_bfloat16*)outv, (const int*)pairmap, add, y, R, topk, pc * hn, hn); \
           else if (np > 1) pdl_launch(combine_kernel<float>, dim3((unsigned)(((long long)R * (hn / 4) + 255) / 256)), dim3(256), 0, st, (const float*)out, (const int*)pairmap, add, y, R, topk, pc * hn, hn); } } \
       else pdl_launch((down_mx<4, C2>), dim3(dim3(H / 128, Gm)), dim3(128), 0, st, hq, hs, W2, S2, I, G, items, out); } while (0)
-    if (GR == 128) MOE_GEMM(128, 2, 3); else if (down_ns == 3) MOE_GEMM(64, 3, 3); else MOE_GEMM(64, 3, 2);
+    if (GR == 128) { if (down_ns == 3) MOE_GEMM(128, 64, 128, 3, 3); else MOE_GEMM(128, 64, 128, 3, 2); }
+    else if (down_ns == 3) MOE_GEMM(64, 128, 128, 3, 3);
+    else MOE_GEMM(64, 128, 128, 3, 2);
 #undef MOE_GEMM
   } else if (GR == 32) {
     pdl_launch((up_mx<2, 1, C2>), dim3(dim3(I / 128, Gm)), dim3(128), 0, st, X, XS, W1, S1, W3, S3, I, rw, G, items, prow, hq, hs, topk);
