@@ -1091,10 +1091,11 @@ impl Model {
 
     /// Adaptive 2-block DSpark chaining (L2, DS41_DSPARK_CHAIN2): runs a 2nd DSpark block on
     /// `[tok, d1..d5, NOISE x (blk - 1)]` (2 * blk rows per sequence) through the 3 MTP layers with causal/block-causal
-    /// prefix attention and `draft_head` + top-1 Markov steps on only the last `blk` rows, producing `d6..d10` and their
-    /// confidence logits. Pure draft-side L2 optimization: main-model verification remains 100% bit-exact.
+    /// prefix attention and `draft_head` + top-1 Markov steps on only `steps = max_extra.clamp(1, blk)` rows
+    /// (`blk .. blk + steps`), producing `d6..d{5+steps}` and their confidence logits. Pure draft-side L2 optimization:
+    /// main-model verification remains 100% bit-exact.
     pub fn mtp_draft_chain2(
-        &self, seqs: &[&mut Seq], toks: &[i64], d1: &[Vec<i64>], temps: &[f32], seeds: &[u64],
+        &self, seqs: &[&mut Seq], toks: &[i64], d1: &[Vec<i64>], temps: &[f32], seeds: &[u64], max_extra: usize,
     ) -> (Vec<Vec<i64>>, Vec<Vec<f32>>) {
         use crate::tp::graph::{begin_pool, end, Owned};
         let _g = tch::no_grad_guard();
@@ -1103,11 +1104,13 @@ impl Model {
         let dev = self.dev;
         let (bsz, blk) = (seqs.len(), c.dspark_block as usize);
         let blk2 = 2 * blk;
-        if bsz == 0 || bsz > 3 || !graph_on() || !draft_graph_on() || !mtp_single_graph_on() || !attn_fused()
+        if bsz == 0 || bsz > 3 || blk == 0 || !graph_on() || !draft_graph_on() || !mtp_single_graph_on() || !attn_fused()
             || (c.window + blk2 as i64 + 63) / 64 > 10 || mt.layers.is_empty() || mt.layers[0].attn.sink.size()[0] > 32
         {
             return (vec![Vec::new(); bsz], vec![Vec::new(); bsz]);
         }
+        let steps = max_extra.clamp(1, blk);
+        let gkey = (bsz, steps);
         let scaled: Vec<f32> = temps.iter().map(|&t| t * draft_tscale()).collect();
         let temps = &scaled[..];
         let mut ids = Vec::with_capacity(bsz * blk2);
@@ -1132,7 +1135,7 @@ impl Model {
         };
 
         let mut graphs = self.mtp_chain2_graphs.borrow_mut();
-        if let Some(g) = graphs.get_mut(&bsz) {
+        if let Some(g) = graphs.get_mut(&gkey) {
             let sg = g.single.as_ref().expect("chain2 single graph");
             let cur = sg.calls.get() % 2;
             sg.fence[cur].sync();
@@ -1170,7 +1173,9 @@ impl Model {
                 super::kern::h2d(desc_dev.data_ptr(), buf);
                 fence[0].record();
             }
-            let tail_idx: Vec<i64> = (0..bsz as i64).flat_map(|b| (b * blk2 as i64 + blk as i64)..((b + 1) * blk2 as i64)).collect();
+            let tail_idx: Vec<i64> = (0..bsz as i64)
+                .flat_map(|b| (b * blk2 as i64 + blk as i64)..(b * blk2 as i64 + blk as i64 + steps as i64))
+                .collect();
             let tail_t = Tensor::from_slice(&tail_idx).to_device(dev);
             keep.push(tail_t.shallow_clone());
             tch::Cuda::synchronize(0);
@@ -1179,42 +1184,48 @@ impl Model {
             let ws = (wsb > 0).then(|| Tensor::empty([wsb], (Kind::Uint8, dev)));
             if let Some(w) = &ws { keep.push(w.shallow_clone()); }
             let (mut h, mut pre_mix) = (h0.shallow_clone(), pre0.shallow_clone());
+            let mut next_x_pre: Option<Tensor> = None;
             begin_pool(super::mem::GRAPH_POOL).expect("chain2 capture begin");
             for (i, layer) in mt.layers.iter().enumerate() {
-                let (a_pre, a_post, a_comb) = self.hc_mixes(&h, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base);
-                let x = rmsn(&Self::hc_pre(&h, &pre_mix), &layer.attn_norm, c.norm_eps);
-                let (_qr, q, kv) = self.attn_in(layer, &x, &pos);
+                let (a_pre, a_post, a_comb) = self.hc_mixes_jobs(&h, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base);
+                let x_pre = match next_x_pre.take() { Some(p) => p, None => Self::hc_pre(&h, &pre_mix) };
+                let (x, x_q8) = super::model::site_z_q8_opt(&layer.attn_norm, &x_pre, c.norm_eps);
+                let (_qr, q, kv) = self.attn_in_with_q8(layer, &x, x_q8.as_ref(), &pos);
+                assert!(super::kern::hc_jobs_done(), "mHC mix jobs left after chain2 MTP attn_in");
                 let o = Tensor::empty_like(&q);
                 let desc_i = unsafe { (desc_dev.data_ptr() as *const u8).add(i * slot) }.cast();
                 assert!(super::kern::mtp_window_attn_causal_dev(&q, &kv, desc_i, &layer.attn.sink, &o, bsz as i64, blk2 as i64, c.window, scale, ws.as_ref(), prefix), "mtp_window_attn_causal_dev");
                 let y = self.attn_out(layer, &o, &pos);
-                let h2 = Self::hc_post(&y, &h, &a_post, &a_comb);
-                let (f_pre, f_post, f_comb) = self.hc_mixes(&h2, &layer.hc.ffn_fn, &layer.hc.ffn_scale, &layer.hc.ffn_base);
-                let x2 = rmsn(&Self::hc_pre(&h2, &a_pre), &layer.ffn_norm, c.norm_eps);
-                let m = self.moe(&layer.moe, &x2);
-                h = Self::hc_post(&m, &h2, &f_post, &f_comb);
+                let (h2, h2_pre) = Self::hc_post_pre(&y, &h, &a_post, &a_comb, &a_pre);
+                let (f_pre, f_post, f_comb) = self.hc_mixes_jobs(&h2, &layer.hc.ffn_fn, &layer.hc.ffn_scale, &layer.hc.ffn_base);
+                let (x2, x2_q8) = super::model::site_z_q8_opt(&layer.ffn_norm, &h2_pre, c.norm_eps);
+                let m = self.moe_with_q8(&layer.moe, &x2, x2_q8.as_ref());
+                assert!(super::kern::hc_jobs_done(), "mHC mix jobs left after chain2 MTP moe");
+                let (h3, h3_pre) = Self::hc_post_pre(&m, &h2, &f_post, &f_comb, &f_pre);
+                h = h3;
+                next_x_pre = Some(h3_pre);
                 pre_mix = f_pre;
             }
-            let xf_all = Self::hc_pre(&h, &pre_mix);
-            let xf = if bsz == 1 { xf_all.narrow(0, blk as i64, blk as i64).contiguous() } else { xf_all.index_select(0, &tail_t) };
+            let xf_all = match next_x_pre.take() { Some(p) => p, None => Self::hc_pre(&h, &pre_mix) };
+            let xf = if bsz == 1 { xf_all.narrow(0, blk as i64, steps as i64).contiguous() } else { xf_all.index_select(0, &tail_t) };
             let logits = self.draft_head(&rmsn(&xf, &mt.norm, c.norm_eps));
             end().expect("chain2 capture end");
             let sg = Owned::take();
             sg.replay();
-            graphs.insert(bsz, MtpGraph {
+            graphs.insert(gkey, MtpGraph {
                 pos, h0, s1: Vec::new(), s3: Vec::new(), fin: None,
                 single: Some(MtpSingleGraph { g: sg, desc_dev, slot, host, fence, calls: std::cell::Cell::new(1) }),
                 mid: Vec::new(), obuf: Vec::new(), xf, logits, _keep: keep, mk: None,
             });
             super::mem::occupy();
         }
-        let g = graphs.get_mut(&bsz).expect("chain2 graph");
+        let g = graphs.get_mut(&gkey).expect("chain2 graph");
         if g.mk.is_none() {
             super::mem::release();
             let prev = Tensor::zeros([bsz as i64], (Kind::Int64, dev));
             let tbuf = Tensor::zeros([64], (Kind::Float, dev));
-            let kbuf = Tensor::zeros([blk as i64 * 64], (Kind::Int64, dev));
-            let rows: Vec<Tensor> = (0..blk as i64).map(|j| Tensor::from_slice(&(0..bsz as i64).map(|b| b * blk as i64 + j).collect::<Vec<_>>()).to_device(dev)).collect();
+            let kbuf = Tensor::zeros([steps as i64 * 64], (Kind::Int64, dev));
+            let rows: Vec<Tensor> = (0..steps as i64).map(|j| Tensor::from_slice(&(0..bsz as i64).map(|b| b * steps as i64 + j).collect::<Vec<_>>()).to_device(dev)).collect();
             tch::Cuda::synchronize(0);
             begin_pool(super::mem::GRAPH_POOL).expect("chain2 markov capture begin");
             let out = self.markov_steps(&g.xf, &g.logits, &prev, &tbuf, &kbuf, &rows, None, false);
@@ -1227,8 +1238,8 @@ impl Model {
         }
         let mut tv = vec![0f32; 64];
         tv[..bsz].copy_from_slice(temps);
-        let mut kv = vec![0i64; blk * 64];
-        for j in 0..blk {
+        let mut kv = vec![0i64; steps * 64];
+        for j in 0..steps {
             for (b, s) in seqs.iter().enumerate() {
                 kv[j * 64 + b] = crate::sampling::key(draft_seed(seeds[b], temps[b], s.pos), (s.pos + blk as i64 + j as i64 + 1) as u64) as i64;
             }
@@ -1239,9 +1250,9 @@ impl Model {
         super::kern::upload_into(&mk.keys, &kv);
         mk.g.replay();
         let host: Vec<f32> = Vec::<f32>::try_from(mk.out.to_device(Device::Cpu).view(-1)).unwrap();
-        let mut drafts = vec![Vec::with_capacity(blk); bsz];
-        let mut confs = vec![Vec::with_capacity(blk); bsz];
-        for j in 0..blk {
+        let mut drafts = vec![Vec::with_capacity(steps); bsz];
+        let mut confs = vec![Vec::with_capacity(steps); bsz];
+        for j in 0..steps {
             for b in 0..bsz {
                 let base = (j * bsz + b) * 2;
                 drafts[b].push(host[base] as i64);

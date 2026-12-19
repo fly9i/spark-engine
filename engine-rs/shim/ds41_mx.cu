@@ -115,7 +115,7 @@ __global__ __launch_bounds__(1024) void group_kernel(const int64_t* __restrict__
   __syncthreads();
   for (int p = threadIdx.x; p < P; p += blockDim.x) {
     const int e = (int)idx[p];
-    if (!slot_of_e || slot_of_e[e] >= 0) atomicAdd(&cnt[e], 1);
+    if (e >= 0 && (!slot_of_e || slot_of_e[e] >= 0)) atomicAdd(&cnt[e], 1);
   }
   __syncthreads();
   {
@@ -138,7 +138,9 @@ __global__ __launch_bounds__(1024) void group_kernel(const int64_t* __restrict__
   __syncthreads();
   for (int p = threadIdx.x; p < P; p += blockDim.x) {
     const int e = (int)idx[p];
-    if (slot_of_e && slot_of_e[e] < 0) {
+    if (e < 0) {
+      if constexpr (!Append) pairmap[p] = -1;
+    } else if (slot_of_e && slot_of_e[e] < 0) {
       if constexpr (Append) {
         if (pairmap[p] < 0) asm volatile("trap;");
       } else {
@@ -154,7 +156,7 @@ __global__ __launch_bounds__(1024) void group_kernel(const int64_t* __restrict__
     }
   }
 }
-// Fast decode/verify group kernel for P <= 128 (R <= 21) and E <= NT (256 or 512): pure warp-shuffle scan, zero cub::BlockScan<1024>.
+// Fast decode/verify group kernel for P <= 192 (R <= 32) and E <= NT (256 or 512): pure warp-shuffle scan, zero cub::BlockScan<1024>.
 template <int NT, bool Append>
 __global__ __launch_bounds__(NT) void group_small_kernel(const int64_t* __restrict__ idx, int P, int GR, int E, int* __restrict__ G,
                                                          Item* __restrict__ items, int* __restrict__ pairmap, int* __restrict__ prow,
@@ -167,7 +169,7 @@ __global__ __launch_bounds__(NT) void group_small_kernel(const int64_t* __restri
   __syncthreads();
   if (tid < P) {
     const int e = (int)idx[tid];
-    if (!slot_of_e || slot_of_e[e] >= 0) atomicAdd(&cnt[e], 1);
+    if (e >= 0 && (!slot_of_e || slot_of_e[e] >= 0)) atomicAdd(&cnt[e], 1);
   }
   __syncthreads();
   const int c = tid < E ? cnt[tid] : 0;
@@ -205,7 +207,9 @@ __global__ __launch_bounds__(NT) void group_small_kernel(const int64_t* __restri
   __syncthreads();
   if (tid < P) {
     const int e = (int)idx[tid];
-    if (slot_of_e && slot_of_e[e] < 0) {
+    if (e < 0) {
+      if constexpr (!Append) pairmap[tid] = -1;
+    } else if (slot_of_e && slot_of_e[e] < 0) {
       if constexpr (Append) {
         if (pairmap[tid] < 0) asm volatile("trap;");
       } else {
@@ -225,7 +229,7 @@ template<bool Append>
 inline void launch_group_kernel(const int64_t* idx, int P, int GR, int E, int* G, Item* items, int* pairmap, int* prow, const int32_t* slot_of_e, cudaStream_t st) {
   static const bool sm = !(std::getenv("DS41_GROUP_SMALL") && std::getenv("DS41_GROUP_SMALL")[0] == '0');
   if (sm && P <= 128 && E <= 256) pdl_launch((group_small_kernel<256, Append>), dim3(1), dim3(256), 0, st, idx, P, GR, E, G, items, pairmap, prow, slot_of_e);
-  else if (sm && P <= 128 && E <= 512) pdl_launch((group_small_kernel<512, Append>), dim3(1), dim3(512), 0, st, idx, P, GR, E, G, items, pairmap, prow, slot_of_e);
+  else if (sm && P <= 192 && E <= 512) pdl_launch((group_small_kernel<512, Append>), dim3(1), dim3(512), 0, st, idx, P, GR, E, G, items, pairmap, prow, slot_of_e);
   else pdl_launch(group_kernel<Append>, dim3(1), dim3(1024), 0, st, idx, P, GR, E, G, items, pairmap, prow, slot_of_e);
 }
 

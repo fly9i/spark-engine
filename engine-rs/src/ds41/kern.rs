@@ -10,7 +10,8 @@ extern "C" {
     fn ds41_fp8_gemv_bx(x: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, y: *mut f32, m: i32, n: i32, k: i32, xs: i32, rpg: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_fp8_gemv_mx_grouped_q8(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, yq: *mut std::ffi::c_void, ys: *mut std::ffi::c_void, m: i32, n: i32, k: i32, xs: i32, rpg: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_fp8_gemv_mx_grouped_f32(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, y: *mut f32, m: i32, n: i32, k: i32, xs: i32, rpg: i32, st: *mut std::ffi::c_void) -> i32;
-    fn ds41_route(logits: *const f32, bias: *const f32, idx: *mut i64, w: *mut f32, t: i32, e: i32, k: i32, scale: f32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_route_topp(logits: *const f32, bias: *const f32, idx: *mut i64, w: *mut f32, t: i32, e: i32, k: i32, scale: f32,
+                       topp: f32, min_k: i32, hot_mask: *const u8, st: *mut std::ffi::c_void) -> i32;
     fn ds41_engram_gate(h: *const std::ffi::c_void, kv: *const std::ffi::c_void, qk: *const f32, qk_stride: i32, out: *mut std::ffi::c_void,
                         t: i32, hc: i32, d: i32, eps: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_win_commit(ring: *mut std::ffi::c_void, kv: *const std::ffi::c_void, pos: *const i64, t: i32, w: i32, d: i32, st: *mut std::ffi::c_void) -> i32;
@@ -715,13 +716,25 @@ pub fn fp8_gemv_grouped(x: &Tensor, w: &Tensor, ws: &Tensor, rpg: i64) -> Tensor
 /// MoE routing (sqrtsoftplus, biased top-k, normalized weights * scale) from FP32 logits [T, E]: (experts [T, k] Int64,
 /// weights [T, k] FP32).
 pub fn route(logits: &Tensor, bias: &Tensor, k: i64, scale: f64) -> (Tensor, Tensor) {
+    route_topp(logits, bias, k, scale, 0.0, k as i32, None)
+}
+
+/// MoE routing with optional deterministic Top-P dynamic expert pruning and `hot_mask` (cold-only) protection.
+pub fn route_topp(logits: &Tensor, bias: &Tensor, k: i64, scale: f64, topp: f32, min_k: i32, hot_mask: Option<&Tensor>) -> (Tensor, Tensor) {
     let (t, e) = (logits.size()[0], logits.size()[1]);
     let l = logits.to_kind(Kind::Float).contiguous();
     let b = bias.to_kind(Kind::Float).contiguous();
     let idx = Tensor::empty([t, k], (Kind::Int64, l.device()));
     let w = Tensor::empty([t, k], (Kind::Float, l.device()));
-    assert_eq!(unsafe { ds41_route(l.data_ptr() as *const f32, b.data_ptr() as *const f32, idx.data_ptr() as *mut i64, w.data_ptr() as *mut f32,
-        t as i32, e as i32, k as i32, scale as f32, rs_current_stream()) }, 0, "ds41_route");
+    let hm_ptr = match hot_mask {
+        Some(hm) => {
+            assert_eq!(hm.kind(), Kind::Uint8, "hot_mask must be Uint8");
+            hm.data_ptr() as *const u8
+        }
+        None => std::ptr::null(),
+    };
+    assert_eq!(unsafe { ds41_route_topp(l.data_ptr() as *const f32, b.data_ptr() as *const f32, idx.data_ptr() as *mut i64, w.data_ptr() as *mut f32,
+        t as i32, e as i32, k as i32, scale as f32, topp, min_k, hm_ptr, rs_current_stream()) }, 0, "ds41_route_topp");
     (idx, w)
 }
 /// Router logits FP32 [m, n] of x [m, k] (BF16 or FP32) and gate_f32 [n, k] with the bits these rows get in the FP32

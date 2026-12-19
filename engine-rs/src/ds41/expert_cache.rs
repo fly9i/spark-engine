@@ -418,6 +418,56 @@ fn log_on() -> bool {
     *E.get_or_init(|| std::env::var("DS41_EXPERT_CACHE_LOG").as_deref() == Ok("1"))
 }
 
+fn log_interval() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS41_EXPERT_CACHE_LOG_INTERVAL").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(4000).max(1))
+}
+
+/// Route 2C: skip cold prefill experts not in `init_hot` whose token count in the chunk is `< min_cnt`
+/// (`DS41_EXPERT_PREFILL_MIN_CNT`, default 0 = disabled). Deterministic across TP ranks.
+pub fn prefill_min_cnt() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS41_EXPERT_PREFILL_MIN_CNT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+pub fn prefill_skip_min_layer() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS41_EXPERT_PREFILL_SKIP_MIN_LAYER").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+pub fn prefill_skip_max_layer() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS41_EXPERT_PREFILL_SKIP_MAX_LAYER").ok().and_then(|v| v.parse().ok()).unwrap_or(40))
+}
+
+/// Optional read-only hot-list seed file decoupling router mask (`router_hot`) from mutable `hot_experts.bin`
+/// (`DS41_EXPERT_ROUTER_HOT_SEED`, empty/unset = reuse `init_hot`).
+pub fn router_hot_seed() -> Option<String> {
+    static S: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        std::env::var("DS41_EXPERT_ROUTER_HOT_SEED")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+    .clone()
+}
+
+/// Top-N count used when `DS41_EXPERT_ROUTER_HOT_SEED` is set (`DS41_EXPERT_ROUTER_HOT_TOPN`, default 10700).
+pub fn router_hot_topn() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS41_EXPERT_ROUTER_HOT_TOPN").ok().and_then(|v| v.parse().ok()).unwrap_or(10700))
+}
+
+fn fnv1a_bools(vals: &[bool]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in vals {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 fn io_threads() -> usize {
     std::env::var("DS41_EXPERT_IO_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(12).clamp(1, 32)
 }
@@ -1695,6 +1745,9 @@ pub struct ExpertCacheStats {
     pub total_lookups: u64,
     pub cache_hits: u64,
     pub demand_misses: u64,
+    pub prefill_skipped: u64,
+    pub pruned_slots: u64,
+    pub total_slots: u64,
     pub prefetch_issued: u64,
     pub prefetch_landed_hits: u64,
     pub prefetch_promoted: u64,
@@ -1757,6 +1810,12 @@ struct CacheInner {
     slot_shadow: Vec<Vec<i32>>,
     /// Cumulative hit counts per `(layer, expert)` persisted to `hot_experts.bin` for instant warm restarts
     key_hits: Vec<u32>,
+    /// Deterministic initial hot set loaded identically across all TP ranks at startup (size `n_layers * n_experts`)
+    init_hot: Vec<bool>,
+    /// Decoupled static hot mask used by router bias / cold-only pruning / prefill-skip (size `n_layers * n_experts`)
+    router_hot: Vec<bool>,
+    /// FNV-1a 64-bit checksum of `router_hot` for cross-rank cfg_check verification
+    router_hot_checksum: u64,
     /// Online cross-layer co-activation transition table `P(e_{L+1} | e_L)`
     coact: CoactTable,
     stats: ExpertCacheStats,
@@ -1942,12 +2001,18 @@ impl ExpertCache {
             scan_lookups: 0,
             prior_denom: 1500.0,
             key_hits: vec![0u32; total_experts],
+            init_hot: vec![false; total_experts],
+            router_hot: vec![false; total_experts],
+            router_hot_checksum: 0,
             coact,
             stats: ExpertCacheStats {
                 calls: 0,
                 total_lookups: 0,
                 cache_hits: 0,
                 demand_misses: 0,
+                prefill_skipped: 0,
+                pruned_slots: 0,
+                total_slots: 0,
                 prefetch_issued: 0,
                 prefetch_landed_hits: 0,
                 prefetch_promoted: 0,
@@ -1986,6 +2051,49 @@ impl ExpertCache {
                 t0.elapsed().as_secs_f64(),
                 pool_gib / t0.elapsed().as_secs_f64().max(1e-3)
             );
+        }
+        // Build static `router_hot` mask (decoupled from mutable `hot_experts.bin` when DS41_EXPERT_ROUTER_HOT_SEED is set).
+        {
+            let (rh, source, top_n_used) = if let Some(seed_path) = router_hot_seed() {
+                let bytes = std::fs::read(&seed_path)
+                    .unwrap_or_else(|e| panic!("DS41_EXPERT_ROUTER_HOT_SEED={seed_path} read failed: {e}"));
+                assert_eq!(
+                    bytes.len(),
+                    total_experts * 4,
+                    "DS41_EXPERT_ROUTER_HOT_SEED={seed_path} size mismatch: got {} bytes, expected {}",
+                    bytes.len(),
+                    total_experts * 4
+                );
+                let mut hits = vec![0u32; total_experts];
+                for (i, ch) in bytes.chunks_exact(4).enumerate() {
+                    hits[i] = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                }
+                let mut order: Vec<usize> = (0..total_experts).collect();
+                order.sort_unstable_by(|&a, &b| hits[b].cmp(&hits[a]).then_with(|| a.cmp(&b)));
+                let top_n = router_hot_topn().min(total_experts);
+                let mut rh = vec![false; total_experts];
+                for &k in order.iter().take(top_n) {
+                    rh[k] = true;
+                }
+                (rh, seed_path, top_n)
+            } else {
+                let g = cache.inner.lock().unwrap();
+                let rh = g.init_hot.clone();
+                let cnt = rh.iter().filter(|&&b| b).count();
+                (rh, "init_hot".to_string(), cnt)
+            };
+            let hot_cnt = rh.iter().filter(|&&b| b).count();
+            let csum = fnv1a_bools(&rh);
+            {
+                let mut g = cache.inner.lock().unwrap();
+                g.router_hot = rh;
+                g.router_hot_checksum = csum;
+            }
+            if rank == 0 {
+                eprintln!(
+                    "[ds41-excache] router_hot mask: source={source} top_n={top_n_used} hot_cnt={hot_cnt} checksum={csum:#018x}"
+                );
+            }
         }
         cache
     }
@@ -2072,6 +2180,11 @@ impl ExpertCache {
             g.key_hits.copy_from_slice(hits);
             g.prior_denom = prior_denominator(hits);
         }
+        for &k in &keys {
+            if k < g.init_hot.len() {
+                g.init_hot[k] = true;
+            }
+        }
         // Double-buffered pipelined pre-warm (20 experts per batch x 2 in flight = 40 of 48 staging buffers)
         const BATCH: usize = 20;
         let chunks: Vec<&[usize]> = keys.chunks(BATCH).collect();
@@ -2124,6 +2237,30 @@ impl ExpertCache {
         }
         tch::Cuda::synchronize(0);
         use_hot
+    }
+
+    pub fn router_hot_layer(&self, layer: usize) -> Vec<bool> {
+        let g = self.inner.lock().unwrap();
+        let ne = self.meta.n_experts;
+        let base = layer * ne;
+        g.router_hot[base..base + ne].to_vec()
+    }
+
+    pub fn router_hot_checksum(&self) -> u64 {
+        self.inner.lock().unwrap().router_hot_checksum
+    }
+
+    pub fn log_stats_summary(&self, tag: &str) {
+        let g = self.inner.lock().unwrap();
+        let s = &g.stats;
+        let hr = 100.0 * s.cache_hits as f64 / s.total_lookups.max(1) as f64;
+        let pr = 100.0 * s.pruned_slots as f64 / s.total_slots.max(1) as f64;
+        eprintln!(
+            "[ds41-excache:{tag}] calls={} lookups={} hit={:.2}% miss={} skip_pf={} pruned={}/{}({:.1}%) l2={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
+            s.calls, s.total_lookups, hr, s.demand_misses, s.prefill_skipped, s.pruned_slots, s.total_slots, pr, g.io.pool.staged_l2_hits,
+            s.prefetch_issued, s.prefetch_landed_hits, s.prefetch_promoted, s.prefetch_canceled, s.prefetch_abandoned, s.prefetch_dropped,
+            s.io_wait_us as f64 / 1e3
+        );
     }
 
     pub fn pool_ptrs(&self) -> super::kern::CachePoolPtrs {
@@ -2739,8 +2876,9 @@ impl ExpertCache {
         let mut hit_cnt = [0u32; 384];
         let mut hit_e2 = [0.0f32; 384];
         let mut uniq = Vec::with_capacity(active_experts.len().min(ne));
+        let mut pruned = 0u64;
         for (idx_i, &e) in active_experts.iter().enumerate() {
-            if e < 0 { continue; }
+            if e < 0 { pruned += 1; continue; }
             let eu = e as usize;
             if eu < ne {
                 if hit_cnt[eu] == 0 {
@@ -2759,6 +2897,8 @@ impl ExpertCache {
 
         let el_on = energy_lfu_on();
         let mut g = self.inner.lock().unwrap();
+        g.stats.total_slots += active_experts.len() as u64;
+        g.stats.pruned_slots += pruned;
         g.coact.observe(layer, &uniq);
         g.clock += 1;
         g.pin_gen += 1;
@@ -2921,12 +3061,13 @@ impl ExpertCache {
             self.save_hot_hits_locked(&g.key_hits);
             if hot_save_on() { g.coact.save(); }
         }
-        if log_on() && g.stats.calls % 4000 == 0 {
+        if log_on() && g.stats.calls % log_interval() == 0 {
             let s = &g.stats;
             let hr = 100.0 * s.cache_hits as f64 / s.total_lookups.max(1) as f64;
+            let pr = 100.0 * s.pruned_slots as f64 / s.total_slots.max(1) as f64;
             eprintln!(
-                "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} l2={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
-                s.calls, s.total_lookups, hr, s.demand_misses, g.io.pool.staged_l2_hits,
+                "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} skip_pf={} pruned={}/{}({:.1}%) l2={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
+                s.calls, s.total_lookups, hr, s.demand_misses, s.prefill_skipped, s.pruned_slots, s.total_slots, pr, g.io.pool.staged_l2_hits,
                 s.prefetch_issued, s.prefetch_landed_hits, s.prefetch_promoted, s.prefetch_canceled, s.prefetch_abandoned, s.prefetch_dropped,
                 s.io_wait_us as f64 / 1e3
             );
@@ -2945,19 +3086,31 @@ impl ExpertCache {
         let t0 = Instant::now();
         let ne = self.meta.n_experts;
         let base = layer * ne;
+        let min_cnt = prefill_min_cnt();
+        let do_skip = min_cnt > 0 && layer >= prefill_skip_min_layer() && layer < prefill_skip_max_layer();
         let mut seen = [false; 384];
+        let mut cnt = [0u32; 384];
         let mut uniq = Vec::with_capacity(active_experts.len().min(ne));
+        let mut pruned = 0u64;
         for &e in active_experts {
+            if e < 0 { pruned += 1; continue; }
             let eu = e as usize;
-            if eu < ne && !seen[eu] {
-                seen[eu] = true;
-                uniq.push(eu);
+            if eu < ne {
+                if do_skip {
+                    cnt[eu] = cnt[eu].saturating_add(1);
+                }
+                if !seen[eu] {
+                    seen[eu] = true;
+                    uniq.push(eu);
+                }
             }
         }
         uniq.sort_unstable();
 
         let scan_resist = scan_resist_on();
         let mut g = self.inner.lock().unwrap();
+        g.stats.total_slots += active_experts.len() as u64;
+        g.stats.pruned_slots += pruned;
         g.scan_lookups = active_experts.len();
         if !scan_resist {
             g.clock += 1;
@@ -2968,10 +3121,18 @@ impl ExpertCache {
         g.note_access();
         g.stats.total_lookups += uniq.len() as u64;
 
+        let mut skip_mask = [false; 384];
+        let mut skipped_any = false;
         let mut hot_count = 0usize;
         let mut misses = Vec::new();
         for &e in &uniq {
             let k = base + e;
+            if do_skip && !g.router_hot[k] && (cnt[e] as usize) < min_cnt {
+                skip_mask[e] = true;
+                skipped_any = true;
+                g.stats.prefill_skipped += 1;
+                continue;
+            }
             if !scan_resist {
                 g.key_hits[k] = g.key_hits[k].saturating_add(1);
             }
@@ -3081,11 +3242,28 @@ impl ExpertCache {
                 self.upload_layer_slots_locked(&mut g, layer);
             }
             g.stats.io_wait_us += t0.elapsed().as_micros() as u64;
+            if skipped_any {
+                let mut snap = g.slot_shadow[layer].clone();
+                for e in 0..ne {
+                    if skip_mask[e] {
+                        snap[e] = -1;
+                    }
+                }
+                self.upload_aux_slots_locked(&mut g, 0, &snap);
+                return (None, Some(&self.slot_devs_aux[0]));
+            }
             return (None, Some(&self.slot_devs[layer]));
         }
 
-        // Upload `slot_hot` (`aux[0]`): hot + landed experts have slot >= 0, remaining cold experts have -1!
-        let hot_snap = g.slot_shadow[layer].clone();
+        // Upload `slot_hot` (`aux[0]`): hot + landed experts have slot >= 0, remaining cold (and skipped) experts have -1!
+        let mut hot_snap = g.slot_shadow[layer].clone();
+        if skipped_any {
+            for e in 0..ne {
+                if skip_mask[e] {
+                    hot_snap[e] = -1;
+                }
+            }
+        }
         self.upload_aux_slots_locked(&mut g, 0, &hot_snap);
         // Kick off first batch of cold expert reads asynchronously BEFORE returning so NVMe overlaps Pass 1 immediately!
         const BATCH: usize = 20;
@@ -3168,12 +3346,13 @@ impl ExpertCache {
             self.save_hot_hits_locked(&g.key_hits);
             if hot_save_on() { g.coact.save(); }
         }
-        if log_on() && g.stats.calls % 4000 == 0 {
+        if log_on() && g.stats.calls % log_interval() == 0 {
             let s = &g.stats;
             let hr = 100.0 * s.cache_hits as f64 / s.total_lookups.max(1) as f64;
+            let pr = 100.0 * s.pruned_slots as f64 / s.total_slots.max(1) as f64;
             eprintln!(
-                "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} l2={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
-                s.calls, s.total_lookups, hr, s.demand_misses, g.io.pool.staged_l2_hits,
+                "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} skip_pf={} pruned={}/{}({:.1}%) l2={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
+                s.calls, s.total_lookups, hr, s.demand_misses, s.prefill_skipped, s.pruned_slots, s.total_slots, pr, g.io.pool.staged_l2_hits,
                 s.prefetch_issued, s.prefetch_landed_hits, s.prefetch_promoted, s.prefetch_canceled, s.prefetch_abandoned, s.prefetch_dropped,
                 s.io_wait_us as f64 / 1e3
             );
@@ -3207,8 +3386,9 @@ impl ExpertCache {
         let mut hit_cnt = [0u32; 384];
         let mut hit_e2 = [0.0f32; 384];
         let mut uniq = Vec::with_capacity(active_experts.len().min(ne));
+        let mut pruned = 0u64;
         for (idx_i, &e) in active_experts.iter().enumerate() {
-            if e < 0 { continue; }
+            if e < 0 { pruned += 1; continue; }
             let eu = e as usize;
             if eu < ne {
                 if hit_cnt[eu] == 0 {
@@ -3227,6 +3407,8 @@ impl ExpertCache {
 
         let el_on = energy_lfu_on();
         let mut g = self.inner.lock().unwrap();
+        g.stats.total_slots += active_experts.len() as u64;
+        g.stats.pruned_slots += pruned;
         g.coact.observe(layer, &uniq);
         g.clock += 1;
         g.pin_gen += 1;
@@ -3367,12 +3549,12 @@ impl ExpertCache {
                 self.save_hot_hits_locked(&g.key_hits);
                 if hot_save_on() { g.coact.save(); }
             }
-            if log_on() && g.stats.calls % 4000 == 0 {
+            if log_on() && g.stats.calls % log_interval() == 0 {
                 let s = &g.stats;
                 let hr = 100.0 * s.cache_hits as f64 / s.total_lookups.max(1) as f64;
                 eprintln!(
-                    "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} l2={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
-                    s.calls, s.total_lookups, hr, s.demand_misses, g.io.pool.staged_l2_hits,
+                    "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} skip_pf={} l2={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
+                    s.calls, s.total_lookups, hr, s.demand_misses, s.prefill_skipped, g.io.pool.staged_l2_hits,
                     s.prefetch_issued, s.prefetch_landed_hits, s.prefetch_promoted, s.prefetch_canceled, s.prefetch_abandoned, s.prefetch_dropped,
                     s.io_wait_us as f64 / 1e3
                 );
@@ -3502,12 +3684,13 @@ impl ExpertCache {
             self.save_hot_hits_locked(&g.key_hits);
             if hot_save_on() { g.coact.save(); }
         }
-        if log_on() && g.stats.calls % 4000 == 0 {
+        if log_on() && g.stats.calls % log_interval() == 0 {
             let s = &g.stats;
             let hr = 100.0 * s.cache_hits as f64 / s.total_lookups.max(1) as f64;
+            let pr = 100.0 * s.pruned_slots as f64 / s.total_slots.max(1) as f64;
             eprintln!(
-                "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} l2={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
-                s.calls, s.total_lookups, hr, s.demand_misses, g.io.pool.staged_l2_hits,
+                "[ds41-excache] calls={} lookups={} hit={:.2}% miss={} skip_pf={} pruned={}/{}({:.1}%) l2={} pf(iss={},land={},prom={},canc={},abnd={},drop={}) wait={:.1}ms",
+                s.calls, s.total_lookups, hr, s.demand_misses, s.prefill_skipped, s.pruned_slots, s.total_slots, pr, g.io.pool.staged_l2_hits,
                 s.prefetch_issued, s.prefetch_landed_hits, s.prefetch_promoted, s.prefetch_canceled, s.prefetch_abandoned, s.prefetch_dropped,
                 s.io_wait_us as f64 / 1e3
             );

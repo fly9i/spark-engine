@@ -59,6 +59,7 @@ pub fn golden(ckpt: &Path, golden: &Path, hash: &str, out: &Path, decode_tail: i
         }
     }
     results.push(compare("prefill", logits, &la));
+    m.log_expert_cache_stats(&format!("golden-prefill-r{}", tp.rank));
     // A2. CED prefill (encoder over all, decoder replaying the last window, chunks of 512): the last position's
     // logits against the reference and against the exact engine prefill, then decode of the reference tail
     {
@@ -124,6 +125,7 @@ pub fn golden(ckpt: &Path, golden: &Path, hash: &str, out: &Path, decode_tail: i
     let d1 = (bl.select(1, 1) - &lb).abs().max().double_value(&[]);
     eprintln!("[ds41-golden] batched decode (B=2) vs single: max |logit diff| row0 {d0:.3e} row1 {d1:.3e}");
     results.push(json!({"mode": "batched_vs_single", "max_abs_logit_diff": [d0, d1]}));
+    m.log_expert_cache_stats(&format!("golden-r{}", tp.rank));
     if tp.rank == 0 {
         std::fs::write(out, serde_json::to_string_pretty(&json!({"T": t, "world": tp.world, "prefill_s": ta, "results": results})).unwrap()).unwrap();
     }

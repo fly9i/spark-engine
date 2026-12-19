@@ -776,8 +776,53 @@ __global__ void rope_act_quant_q8_kernel(const __nv_bfloat16* __restrict__ x, co
 // MoE routing (model.py Gate, sqrtsoftplus): s = sqrt(softplus(logit)) (softplus threshold 20 like torch), experts =
 // top-k of s + bias (descending; lower index first on ties), weights = s[experts] / (sum + 1e-20) (k > 1) * scale.
 // One warp per row, E <= 384 (12 per lane), k <= 8.
+// Shared tail writer for route_kernel / route_small_kernel with optional deterministic Top-P pruning + hot_mask guard.
+__device__ __forceinline__ void write_route_row(int64_t* __restrict__ idx, float* __restrict__ wts,
+                                                int row, int K, float scale, float* picked, int* pid,
+                                                float topp, int min_k, const uint8_t* __restrict__ hot_mask) {
+  if (!(topp > 0.f && topp < 1.f && K > 1)) {
+    float sum = 0.f;
+    for (int k = 0; k < K; ++k) sum += picked[k];
+    for (int k = 0; k < K; ++k) {
+      idx[(long long)row * K + k] = pid[k];
+      wts[(long long)row * K + k] = (K > 1 ? picked[k] / (sum + 1e-20f) : picked[k]) * scale;
+    }
+    return;
+  }
+  // Stable deterministic sort: descending picked[k], ascending pid[k] on tie (K <= 8).
+  for (int i = 0; i < K - 1; ++i) {
+    int best = i;
+    for (int j = i + 1; j < K; ++j) {
+      if (picked[j] > picked[best] || (picked[j] == picked[best] && pid[j] < pid[best])) best = j;
+    }
+    if (best != i) {
+      float tp = picked[i]; picked[i] = picked[best]; picked[best] = tp;
+      int ti = pid[i]; pid[i] = pid[best]; pid[best] = ti;
+    }
+  }
+  float total = 0.f;
+  for (int k = 0; k < K; ++k) total += picked[k];
+  const float thresh = topp * total;
+  float cum = 0.f, kept_sum = 0.f;
+  for (int k = 0; k < K; ++k) {
+    bool keep = (k < min_k) || (cum < thresh);
+    cum += picked[k];
+    if (!keep && hot_mask && hot_mask[pid[k]] != 0) keep = true;
+    if (keep) {
+      kept_sum += picked[k];
+    } else {
+      pid[k] = -1;
+      picked[k] = 0.f;
+    }
+  }
+  for (int k = 0; k < K; ++k) {
+    idx[(long long)row * K + k] = pid[k];
+    wts[(long long)row * K + k] = (pid[k] >= 0) ? (picked[k] / (kept_sum + 1e-20f)) * scale : 0.f;
+  }
+}
 __global__ void route_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int64_t* __restrict__ idx,
-                             float* __restrict__ wts, int T, int E, int K, float scale) {
+                             float* __restrict__ wts, int T, int E, int K, float scale,
+                             float topp, int min_k, const uint8_t* __restrict__ hot_mask) {
   pdl_entry();
   const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (row >= T) return;
@@ -809,19 +854,15 @@ __global__ void route_kernel(const float* __restrict__ logits, const float* __re
     picked[k] = __shfl_sync(0xffffffffu, s, bi & 31);
   }
   if (lane == 0) {
-    float sum = 0.f;
-    for (int k = 0; k < K; ++k) sum += picked[k];
-    for (int k = 0; k < K; ++k) {
-      idx[(long long)row * K + k] = pid[k];
-      wts[(long long)row * K + k] = (K > 1 ? picked[k] / (sum + 1e-20f) : picked[k]) * scale;
-    }
+    write_route_row(idx, wts, row, K, scale, picked, pid, topp, min_k, hot_mask);
   }
 }
 // Fast decode/verify route kernel (T <= 32, E <= 384, K <= 8): 1 CTA (4 warps = 128 threads) per row,
 // 3 experts per thread -> STACK:0, 4x fewer transcendentals, 100% bitwise identical to route_kernel.
 __global__ __launch_bounds__(128) void route_small_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
                                                           int64_t* __restrict__ idx, float* __restrict__ wts,
-                                                          int T, int E, int K, float scale) {
+                                                          int T, int E, int K, float scale,
+                                                          float topp, int min_k, const uint8_t* __restrict__ hot_mask) {
   pdl_entry();
   const int row = blockIdx.x;
   if (row >= T) return;
@@ -865,12 +906,7 @@ __global__ __launch_bounds__(128) void route_small_kernel(const float* __restric
   }
   __syncthreads();
   if (tid == 0) {
-    float sum = 0.f;
-    for (int k = 0; k < K; ++k) sum += s_picked[k];
-    for (int k = 0; k < K; ++k) {
-      idx[(long long)row * K + k] = s_pid[k];
-      wts[(long long)row * K + k] = (K > 1 ? s_picked[k] / (sum + 1e-20f) : s_picked[k]) * scale;
-    }
+    write_route_row(idx, wts, row, K, scale, s_picked, s_pid, topp, min_k, hot_mask);
   }
 }
 
@@ -1166,16 +1202,20 @@ int ds41_ring_restore(void* const* rings, int L, const void* saved, long long po
   pdl_launch(ring_restore_kernel, dim3(L, n - j0), dim3(64), 0, st, r, (const uint4*)saved, pos0, n, j0, w, (int)(row_bytes / 16));
   return (int)cudaGetLastError();
 }
-int ds41_route(const float* logits, const float* bias, int64_t* idx, float* w, int T, int E, int K, float scale, cudaStream_t st) {
+int ds41_route_topp(const float* logits, const float* bias, int64_t* idx, float* w, int T, int E, int K, float scale,
+                    float topp, int min_k, const uint8_t* hot_mask, cudaStream_t st) {
   if (T < 1) return 0;
   if (E > 384 || K > 8 || K < 1) return 1;
   static const bool fast_route = !(std::getenv("DS41_ROUTE_FAST") && std::getenv("DS41_ROUTE_FAST")[0] == '0');
   if (fast_route && T <= 32) {
-    pdl_launch(route_small_kernel, dim3(T), dim3(128), 0, st, logits, bias, idx, w, T, E, K, scale);
+    pdl_launch(route_small_kernel, dim3(T), dim3(128), 0, st, logits, bias, idx, w, T, E, K, scale, topp, min_k, hot_mask);
   } else {
-    pdl_launch(route_kernel, dim3((T + 3) / 4), dim3(128), 0, st, logits, bias, idx, w, T, E, K, scale);
+    pdl_launch(route_kernel, dim3((T + 3) / 4), dim3(128), 0, st, logits, bias, idx, w, T, E, K, scale, topp, min_k, hot_mask);
   }
   return (int)cudaGetLastError();
+}
+int ds41_route(const float* logits, const float* bias, int64_t* idx, float* w, int T, int E, int K, float scale, cudaStream_t st) {
+  return ds41_route_topp(logits, bias, idx, w, T, E, K, scale, 0.f, K, nullptr, st);
 }
 // Fused vocab-sliced embedding gather into FP32 (out-of-slice tokens -> 0.f) for ar_bf16 / rs_allreduce_b16.
 // 1 launch + BF16-on-wire RDMA allreduce (100% bitwise identical since exactly 1 rank owns each token ID).

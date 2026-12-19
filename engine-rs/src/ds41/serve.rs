@@ -326,11 +326,13 @@ fn chain2_conf_bias() -> &'static [f32] {
     fn spec_draft_branches(
         m: &Model, stores: &mut [Store], sidx: &[usize], toks: &[i64], temps: &[f32], seeds: &[u64],
         fastpath: Option<(Vec<Vec<i64>>, Vec<Vec<f32>>)>,
+        mut timing: Option<&mut SpecDraftTiming>,
     ) -> (Vec<Vec<i64>>, Vec<Vec<f32>>, Vec<Option<super::tree::DraftBranch>>) {
         let diag = super::spec::rs_on() || super::spec::stats_on() || super::spec::ranks_on();
         // L2 fast-path: rank 0 decided and broadcast the exact fast-path drafts in `sdraft`, so every rank skips
         // the 3-layer MTP draft step in lockstep (~5-8 ms saved/round, 100% bit-exact, zero collective divergence).
         if let Some((fast_d, fast_c)) = fastpath {
+            if let Some(timing) = timing { timing.lookup_fastpath = true; }
             let seqs = seqs_of(stores, sidx);
             m.engram_early(&seqs, toks);
             if m.expert_cache.is_some() {
@@ -343,12 +345,16 @@ fn chain2_conf_bias() -> &'static [f32] {
             }
             return (fast_d, fast_c, vec![None; sidx.len()]);
         }
+    let t_draft1 = timing.is_some().then(Instant::now);
     let (mut drafts, mut confs, branches) = {
         let seqs = seqs_of(stores, sidx);
         m.prefetch_layer0_early(toks);
         m.engram_early(&seqs, toks);
         m.mtp_draft_branches(&seqs, toks, temps, seeds)
     };
+    if let (Some(timing), Some(t)) = (timing.as_deref_mut(), t_draft1) {
+        timing.draft1_host_ms = Some(t.elapsed().as_secs_f64() * 1e3);
+    }
     if m.expert_cache.is_some() {
         let mut early: Vec<i64> = Vec::with_capacity(toks.len() * 4);
         for (b, &tk) in toks.iter().enumerate() {
@@ -383,7 +389,12 @@ fn chain2_conf_bias() -> &'static [f32] {
             let sub_temps: Vec<f32> = chunk.iter().map(|&b| temps[b]).collect();
             let sub_seeds: Vec<u64> = chunk.iter().map(|&b| seeds[b]).collect();
             let sub_seqs = seqs_of(stores, &sub_sidx);
-            let (d2, c2) = m.mtp_draft_chain2(&sub_seqs, &sub_toks, &sub_d1, &sub_temps, &sub_seeds);
+            let t_chain2 = timing.is_some().then(Instant::now);
+            let (d2, c2) = m.mtp_draft_chain2(&sub_seqs, &sub_toks, &sub_d1, &sub_temps, &sub_seeds, max_extra);
+            if let (Some(timing), Some(t)) = (timing.as_deref_mut(), t_chain2) {
+                timing.chain2_host_ms += t.elapsed().as_secs_f64() * 1e3;
+                timing.chain2_batch += chunk.len();
+            }
             for (ci, &b) in chunk.iter().enumerate() {
                 let take = max_extra.min(d2[ci].len()).min(c2[ci].len());
                 drafts[b].extend_from_slice(&d2[ci][..take]);
@@ -437,7 +448,8 @@ fn plan_verify_trees(
         return rows.into_iter().map(super::tree::VerifyTree::chain).collect();
     }
     let step_at = if super::kern::inv_rows() > 32 { 32 } else { usize::MAX };
-    super::tree::build_trees(toks, drafts, confs, branches, rooms, temps, spec_max_rows(), spec_cost(), (step_at, spec_row_step_ms()), spec_calib)
+    let cost_use = if sidx.len() == 1 { spec_cost_b1().unwrap_or_else(spec_cost) } else { spec_cost() };
+    super::tree::build_trees(toks, drafts, confs, branches, rooms, temps, spec_max_rows(), cost_use, (step_at, spec_row_step_ms()), spec_cost_steps(), spec_calib)
 }
 fn spec_verify(m: &Model, stores: &mut [Store], sidx: &[usize], rows: &[Vec<i64>]) -> (Tensor, SpecPending) {
     let trees: Vec<super::tree::VerifyTree> = rows.iter().cloned().map(super::tree::VerifyTree::chain).collect();
@@ -581,6 +593,39 @@ fn spec_cost() -> (f64, f64, f64) {
         if v.len() == 3 { (v[0], v[1], v[2]) } else { (25.0, 0.5, 3.5) }
     })
 }
+/// Optional B=1 verify cost override (`DS41_SPEC_COST_B1="base,seq,row"`, default unset = reuse `DS41_SPEC_COST`).
+fn spec_cost_b1() -> Option<(f64, f64, f64)> {
+    static C: std::sync::OnceLock<Option<(f64, f64, f64)>> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        let v: Vec<f64> = std::env::var("DS41_SPEC_COST_B1")
+            .ok()?
+            .split(',')
+            .filter_map(|x| x.trim().parse().ok())
+            .collect();
+        (v.len() == 3).then_some((v[0], v[1], v[2]))
+    })
+}
+/// Optional piecewise step penalties (`DS41_SPEC_COST_STEPS="th:extra_ms,..."`, e.g. `"5:1.5,16:4.0,21:2.0"`).
+fn spec_cost_steps() -> &'static [(usize, f64)] {
+    static S: std::sync::OnceLock<Vec<(usize, f64)>> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let mut out: Vec<(usize, f64)> = std::env::var("DS41_SPEC_COST_STEPS")
+            .ok()
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|part| {
+                        let (a, b) = part.trim().split_once(':')?;
+                        let th = a.trim().parse::<usize>().ok()?;
+                        let ms = b.trim().parse::<f64>().ok()?;
+                        (ms.is_finite() && ms >= 0.0).then_some((th, ms))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by_key(|&(th, _)| th);
+        out
+    })
+}
 /// The acceptance model of choose_drafts: P(draft accepted | its predecessors accepted) = sigmoid(a conf + b), (a, b)
 /// per temperature class (greedy, sampled), DS41_SPEC_CALIB="a0,b0;a1,b1" (default 1.165,0.085;0.90,0.05: greedy fitted
 /// with bench/ds41/spec_calib.py on DS41_SPEC_LOG rounds under DS41_DRAFT_HEAD_FP4=1). Only the number of verified drafts changes.
@@ -709,15 +754,14 @@ fn choose_drafts_with(p: &[Vec<f64>], base: f64, seq: f64, row: f64, max_rows: u
     d
 }
 
-/// DS41_SPEC_LOG=<file> (rank 0): one JSON line per sequence and round {t, conf (every draft's confidence), d (verified),
-/// k (accepted)}, for fitting the acceptance model of choose_drafts (bench/ds41/spec_calib.py)
-/// (also the round's batch b, total verified rows, and ms: the round on rank 0 from its sdraft to the verified tokens on
-/// the host, i.e. draft + verify; and ts, unix ms)
-fn spec_log(temp: f32, conf: &[f32], d: usize, k: usize, b: usize, rows: usize, ms: f64) {
-    static F: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
-    let f = F.get_or_init(|| std::env::var("DS41_SPEC_LOG").ok().map(|p| std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(p).expect("DS41_SPEC_LOG"))));
-    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |x| x.as_millis() as u64);
-    if let Some(f) = f { let _ = writeln!(f.lock().unwrap(), "{}", json!({"t": temp, "conf": conf, "d": d, "k": k, "b": b, "rows": rows, "ms": ms, "ts": ts})); }
+/// Host time in the first draft block (including early prefetch) and the dispatched chain2 calls.
+/// A lookup fast-path round skips both blocks, leaving `draft1_host_ms` unset and `chain2_batch` zero.
+#[derive(Default)]
+struct SpecDraftTiming {
+    draft1_host_ms: Option<f64>,
+    chain2_host_ms: f64,
+    chain2_batch: usize,
+    lookup_fastpath: bool,
 }
 fn spec_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_SPEC").map_or(true, |v| v != "0")) }
 
@@ -797,7 +841,8 @@ fn warm_run(m: &Model, stores: &mut [Store], w: &Warm, spec: bool) -> usize {
             let blk = m.c.dspark_block as usize;
             let d1: Vec<Vec<i64>> = (0..*b).map(|i| (0..blk as i64).map(|j| toks[i] + j + 1).collect()).collect();
             let seqs = seqs_of(stores, &sidx);
-            let _ = m.mtp_draft_chain2(&seqs, &toks[..*b], &d1, &vec![0.0; *b], &vec![0; *b]);
+            let max_extra = chain2_max_d().saturating_sub(blk).clamp(1, blk);
+            let _ = m.mtp_draft_chain2(&seqs, &toks[..*b], &d1, &vec![0.0; *b], &vec![0; *b], max_extra);
             0
         }
         Warm::Rows(lens) => {
@@ -1028,10 +1073,11 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     // One-time startup consistency guard with all-rank ACK: fail fast before warm-up/ready if any TP rank disagrees
     // on control, speculative planning, or lookup knobs.
     if tp.world > 1 {
+        let m_model_checksum = m.router_hot_checksum();
         let (sc_b, sc_s, sc_r) = spec_cost();
         let (c0, c1) = (spec_calib(0.0), spec_calib(1.0));
         let bias_bits: Vec<u32> = chain2_conf_bias().iter().map(|v| v.to_bits()).collect();
-        let my_cfg = json!({
+        let mut my_cfg = json!({
             "ctrl_local": ctrl_local_on(),
             "ctrl_check": ctrl_check_on(),
             "spec": spec,
@@ -1066,7 +1112,25 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             "spec_stats": super::spec::stats_on(),
             "spec_ranks": super::spec::ranks_on(),
             "verify_split": verify_split_on(),
+            "expert_cache_bias": super::model::expert_cache_bias(),
+            "expert_cache_bias_prefill": super::model::expert_cache_bias_prefill(),
+            "expert_cache_bias_min_layer": super::model::expert_cache_bias_min_layer(),
+            "expert_cache_bias_max_layer": super::model::expert_cache_bias_max_layer(),
+            "expert_prefill_min_cnt": super::expert_cache::prefill_min_cnt(),
+            "expert_prefill_skip_min_layer": super::expert_cache::prefill_skip_min_layer(),
+            "expert_prefill_skip_max_layer": super::expert_cache::prefill_skip_max_layer(),
         });
+        if let Some(m) = my_cfg.as_object_mut() {
+            m.insert("expert_topp".into(), json!(super::model::expert_topp()));
+            m.insert("expert_topp_prefill".into(), json!(super::model::expert_topp_prefill()));
+            m.insert("expert_topp_min_k".into(), json!(super::model::expert_topp_min_k()));
+            m.insert("expert_topp_cold_only".into(), json!(super::model::expert_topp_cold_only()));
+            m.insert("expert_topp_min_layer".into(), json!(super::model::expert_topp_min_layer()));
+            m.insert("expert_topp_max_layer".into(), json!(super::model::expert_topp_max_layer()));
+            m.insert("router_hot_checksum".into(), json!(m_model_checksum));
+            m.insert("spec_cost_b1_bits".into(), json!(spec_cost_b1().map(|(a, b, c)| [a.to_bits(), b.to_bits(), c.to_bits()])));
+            m.insert("spec_cost_steps_bits".into(), json!(spec_cost_steps().iter().map(|&(th, ms)| (th, ms.to_bits())).collect::<Vec<_>>()));
+        }
         if tp.rank == 0 {
             ctrl.send(&json!({"op": "cfg_check", "cfg": my_cfg}));
         } else {
@@ -1325,7 +1389,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                             Some((d, c))
                         }
                     };
-                    let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds, fastpath);
+                    let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds, fastpath, None);
                     if let Some(rooms) = v["rooms"].as_array() {
                         // DS41_CTRL_LOCAL: the rest of the round here, as rank 0 does it
                         let rooms: Vec<usize> = rooms.iter().map(|x| x.as_u64().unwrap() as usize).collect();
@@ -1463,6 +1527,9 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     let mut last_restore_tick: Option<Instant> = None;
     let mut kv_pressure = false;
     let (mut kv_pressure_events, mut kv_preemptions, mut kv_aborts) = (0u64, 0u64, 0u64);
+    // One JSON line per sequence per round for bench/ds41_spec_calib.py and bench/ds41_spec_rounds.py.
+    let spec_log_path = std::env::var("DS41_SPEC_LOG").ok();
+    let mut spec_log_file = None;
     loop {
         let t_loop = Instant::now();
         if let Some(p) = pc.as_mut() { p.poll(); }
@@ -1896,9 +1963,11 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 let a = &active[i];
                 (a.max_new - a.out.len()).saturating_sub(1).min((stores[st].seq.cap - stores[st].seq.pos - 1).max(0) as usize)
             }).collect();
-            let t_round = Instant::now();
+            let t_round = spec_log_path.as_ref().map(|_| Instant::now());
             let local = ctrl_local_on();
+            let t_lookup = t_round.map(|_| Instant::now());
             let fastpath = try_lookup_fastpath(&stores, &sidx, &toks, &temps, m.c.vocab);
+            let lookup_fastpath_host_ms = t_lookup.map(|t| t.elapsed().as_secs_f64() * 1e3);
             let mut msg = if local {
                 let stops: Vec<Vec<i64>> = dec.iter().map(|&(_, i)| eos.iter().chain(&active[i].stop_ids).copied().collect()).collect();
                 json!({"op": "sdraft", "stores": sidx, "toks": toks, "temps": temps, "seeds": seeds, "rooms": rooms, "stops": stops})
@@ -1909,20 +1978,25 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 msg["fastpath"] = json!({"d": d, "c": c});
             }
             ctrl.send(&msg);
-            let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds, fastpath);
+            let mut draft_timing = t_round.map(|_| SpecDraftTiming::default());
+            let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds, fastpath, draft_timing.as_mut());
+            let t_plan = t_round.map(|_| Instant::now());
             let trees = plan_verify_trees(&stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps, m.c.vocab);
+            let plan_host_ms = t_plan.map(|t| t.elapsed().as_secs_f64() * 1e3);
             if !local || ctrl_check_on() {
                 let rows: Vec<&Vec<i64>> = trees.iter().map(|t| &t.ids).collect();
                 let parents: Vec<&Vec<i32>> = trees.iter().map(|t| &t.parents).collect();
                 let depths: Vec<&Vec<i32>> = trees.iter().map(|t| &t.depths).collect();
                 ctrl.send(&json!({"op": "sverify", "stores": sidx, "rows": rows, "parents": parents, "depths": depths}));
             }
+            let t_verify = t_round.map(|_| Instant::now());
             let (lg_loc, sp) = spec_verify_trees(&m, &mut stores, &sidx, &trees);
             // (lg: the full logits when needed, else the slice, which only verify_tokens reads)
             let lg = if verify_need_full() { m.logits_full(&lg_loc) } else { lg_loc.shallow_clone() };
             let nr: Vec<usize> = trees.iter().map(|t| t.len()).collect();
             let yv = verify_split_on().then(|| verify_tokens(&m, &lg_loc, &sp, &nr, &temps, &seeds));
-            let round_ms = t_round.elapsed().as_secs_f64() * 1e3;
+            // Preserve the legacy `ms` boundary used by bench/ds41_spec_rounds.py.
+            let round_ms = t_round.map(|t| t.elapsed().as_secs_f64() * 1e3);
             let nrows: usize = nr.iter().sum();
             inv_rows_check(nrows);
             let mut keep = Vec::new();
@@ -1953,7 +2027,6 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 a.rounds += 1;
                 a.drafted += d;
                 a.accepted += k;
-                spec_log(a.temp, &confs[b], d, k, dec.len(), nrows, round_ms);
                 if let (Some(q), Some(v)) = (&dq, &yv) {
                     if super::spec::ranks_on() {
                         super::spec::spec_ranks(&lg.narrow(0, off, d as i64 + 1), &q.select(1, b as i64), &tree.ids[1..], &v[off as usize..off as usize + d], a.temp,
@@ -1968,8 +2041,30 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 keep.push(k as i64 + 1);
                 paths.push(path);
             }
+            let verify_sample_host_ms = t_verify.map(|t| t.elapsed().as_secs_f64() * 1e3);
             if !local || ctrl_check_on() { ctrl.send(&json!({"op": "scommit", "keep": keep, "paths": paths})); }
+            let t_commit = t_round.map(|_| Instant::now());
             spec_commit_paths(&m, &mut stores, sp, &paths);
+            if let (Some(path), Some(t), Some(draft)) = (&spec_log_path, t_commit, draft_timing) {
+                // Rank 0 host wall times include existing waits. Commit ends when the local call returns.
+                // plan_host_ms includes prompt lookup extension/branch planning, and verify_sample_host_ms
+                // includes acceptance and any enabled diagnostics. The shared timings repeat for each sequence.
+                let commit_host_ms = t.elapsed().as_secs_f64() * 1e3;
+                let f = spec_log_file.get_or_insert_with(|| {
+                    std::fs::OpenOptions::new().create(true).append(true).open(path).expect("DS41_SPEC_LOG")
+                });
+                let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |x| x.as_millis() as u64);
+                for b in 0..dec.len() {
+                    let _ = writeln!(f, "{}", json!({
+                        "t": temps[b], "conf": confs[b], "d": nr[b] - 1, "k": keep[b] - 1,
+                        "b": dec.len(), "rows": nrows, "ms": round_ms, "ts": ts,
+                        "lookup_fastpath": draft.lookup_fastpath, "lookup_fastpath_host_ms": lookup_fastpath_host_ms,
+                        "draft1_host_ms": draft.draft1_host_ms, "chain2_host_ms": draft.chain2_host_ms,
+                        "chain2_batch": draft.chain2_batch, "plan_host_ms": plan_host_ms,
+                        "verify_sample_host_ms": verify_sample_host_ms, "commit_host_ms": commit_host_ms,
+                    }));
+                }
+            }
         } else if !dec.is_empty() {
             dec.sort();
             let sidx: Vec<usize> = dec.iter().map(|d| d.0).collect();

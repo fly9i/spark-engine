@@ -68,7 +68,10 @@ fn moe_ar_b16_on() -> bool {
 // Default ON (DS41_EXPERT_ORDERED=0 to fall back): exact ordered reduction on TP2 split hot+cold MoE.
 fn ordered_split() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS41_EXPERT_ORDERED").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| {
+        std::env::var("DS41_EXPERT_ORDERED").map_or(true, |v| v != "0")
+            && super::expert_cache::prefill_min_cnt() == 0
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -280,7 +283,10 @@ impl FfnQ8 {
             let wp = Tensor::zeros([lj, 8], (Kind::Float, m.dev));
             if nrj > 0 {
                 let lg = match &own { Some(o) => o[i].as_ref().unwrap().shallow_clone(), None => logits.as_ref().unwrap().narrow(0, aj + loj - g0, nrj) };
-                let (tj, wj) = prof("moe.route", || super::kern::route(&lg, &moe.bias, moe.topk, m.c.route_scale));
+                let (tj, wj) = prof("moe.route", || super::kern::route_topp(
+                    &lg, moe.bias_prefill.as_ref().unwrap_or(&moe.bias), moe.topk, m.c.route_scale,
+                    moe.topp_prefill, moe.topp_min_k, moe.hot_mask.as_ref(),
+                ));
                 let _ = tp.narrow(0, 0, nrj).copy_(&tj);
                 let _ = wp.narrow(0, 0, nrj).narrow(1, 0, moe.topk).copy_(&wj);
             }
@@ -652,7 +658,73 @@ pub struct Attn {
 pub struct Experts { w1: Tensor, w1s: Tensor, w3: Tensor, w3s: Tensor, w2: Tensor, w2s: Tensor, packed: Option<[Tensor; 6]> }
 /// Shared expert: w1 and w3 stacked (one GEMV over the same input) and views of them.
 pub struct Mlp { w13: Fp8W, w1: Fp8W, w3: Fp8W, w2: Fp8W }
-pub struct Moe { pub(super) gate: Tensor, bias: Tensor, bias_vl: Option<Tensor>, experts: Experts, shared: Mlp, topk: i64, layer_id: Option<usize> }
+pub struct Moe {
+    pub(super) gate: Tensor,
+    bias: Tensor,
+    bias_vl: Option<Tensor>,
+    bias_prefill: Option<Tensor>,
+    bias_vl_prefill: Option<Tensor>,
+    topp_decode: f32,
+    topp_prefill: f32,
+    topp_min_k: i32,
+    hot_mask: Option<Tensor>,
+    experts: Experts,
+    shared: Mlp,
+    topk: i64,
+    layer_id: Option<usize>,
+}
+
+/// Dynamic runtime expert Top-P pruning (`DS41_EXPERT_TOPP`, default 0.0 = disabled).
+pub fn expert_topp() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS41_EXPERT_TOPP").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0))
+}
+
+pub fn expert_topp_prefill() -> Option<f32> {
+    static V: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS41_EXPERT_TOPP_PREFILL").ok().and_then(|v| v.parse().ok()))
+}
+
+pub fn expert_topp_min_k() -> i32 {
+    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS41_EXPERT_TOPP_MIN_K").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(3).clamp(1, 8))
+}
+
+pub fn expert_topp_cold_only() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS41_EXPERT_TOPP_COLD_ONLY").as_deref() == Ok("1"))
+}
+
+pub fn expert_topp_min_layer() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS41_EXPERT_TOPP_MIN_LAYER").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+pub fn expert_topp_max_layer() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS41_EXPERT_TOPP_MAX_LAYER").ok().and_then(|v| v.parse().ok()).unwrap_or(40))
+}
+
+/// Route 2A: cache-aware soft routing bias penalty applied to cold experts (not in `init_hot`).
+pub fn expert_cache_bias() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS41_EXPERT_CACHE_BIAS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0))
+}
+
+pub fn expert_cache_bias_prefill() -> Option<f32> {
+    static V: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS41_EXPERT_CACHE_BIAS_PREFILL").ok().and_then(|v| v.parse().ok()))
+}
+
+pub fn expert_cache_bias_min_layer() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS41_EXPERT_CACHE_BIAS_MIN_LAYER").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+pub fn expert_cache_bias_max_layer() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS41_EXPERT_CACHE_BIAS_MAX_LAYER").ok().and_then(|v| v.parse().ok()).unwrap_or(40))
+}
 /// wkv: this rank's 32-row blocks of the output rows (decode: each rank reads its share), a view of `full` (the whole
 /// matrix, kept for the sequence-parallel prefill: each rank projects its own rows over every output, no collective).
 pub struct Engram { wkv: Fp8W, row0: i64, qk: Tensor, full: Fp8W }
@@ -705,7 +777,7 @@ pub struct Model {
     /// set by mtp_draft when a sequence samples (T > 0) under DS41_SPEC_RS, read by rs_tokens
     pub draft_q: std::cell::RefCell<Option<Tensor>>,
     pub(super) mtp_graphs: std::cell::RefCell<HashMap<usize, super::spec::MtpGraph>>,
-    pub(super) mtp_chain2_graphs: std::cell::RefCell<HashMap<usize, super::spec::MtpGraph>>,
+    pub(super) mtp_chain2_graphs: std::cell::RefCell<HashMap<(usize, usize), super::spec::MtpGraph>>,
     /// Global GPU expert cache + O_DIRECT NVMe streaming coordinator (`DS41_EXPERT_CACHE=1`).
     pub expert_cache: Option<super::expert_cache::ExpertCache>,
     /// Optional offline-trained cross-layer MLP expert predictors (`DS41_EXPERT_PREDICTOR=<dir>`).
@@ -1042,6 +1114,74 @@ impl Model {
             super::mem::empty_cache();
         }
         let expert_cache = use_cache.then(|| super::expert_cache::ExpertCache::open(ckpt, rank, world, dev));
+        if let Some(ref cache) = expert_cache {
+            let bias_decode = expert_cache_bias();
+            let bias_prefill_opt = expert_cache_bias_prefill();
+            let bias_prefill_eff = bias_prefill_opt.unwrap_or(bias_decode);
+            if bias_decode != 0.0 || bias_prefill_eff != 0.0 {
+                let bmin = expert_cache_bias_min_layer();
+                let bmax = expert_cache_bias_max_layer().min(layers.len());
+                for l in bmin..bmax {
+                    let hot = cache.router_hot_layer(l);
+                    let cold_vec: Vec<f32> = hot.iter().map(|&h| if h { 0.0 } else { 1.0 }).collect();
+                    let cold_t = Tensor::from_slice(&cold_vec).to_device(dev);
+                    let orig_bias = layers[l].moe.bias.shallow_clone();
+                    let orig_vl = layers[l].moe.bias_vl.as_ref().map(|t| t.shallow_clone());
+                    if let Some(bp) = bias_prefill_opt {
+                        if bp != bias_decode {
+                            layers[l].moe.bias_prefill = Some(&orig_bias - &cold_t * (bp as f64));
+                            if let Some(ref ovl) = orig_vl {
+                                layers[l].moe.bias_vl_prefill = Some(ovl - &cold_t * (bp as f64));
+                            }
+                        }
+                    }
+                    if bias_decode != 0.0 {
+                        layers[l].moe.bias = &orig_bias - &cold_t * (bias_decode as f64);
+                        if let Some(ref ovl) = orig_vl {
+                            layers[l].moe.bias_vl = Some(ovl - &cold_t * (bias_decode as f64));
+                        }
+                    }
+                }
+                if rank == 0 {
+                    eprintln!(
+                        "[ds41-excache] cache-aware bias enabled: decode={:.4} prefill={:.4} layers=[{}..{})",
+                        bias_decode, bias_prefill_eff, bmin, bmax
+                    );
+                }
+            }
+        }
+        {
+            let topp_dec = expert_topp();
+            let topp_pf = expert_topp_prefill().unwrap_or(topp_dec);
+            let dec_on = topp_dec > 0.0 && topp_dec < 1.0;
+            let pf_on = topp_pf > 0.0 && topp_pf < 1.0;
+            if dec_on || pf_on {
+                let min_k = expert_topp_min_k();
+                let cold_only = expert_topp_cold_only();
+                let tmin = expert_topp_min_layer();
+                let tmax = expert_topp_max_layer().min(layers.len());
+                for l in tmin..tmax {
+                    layers[l].moe.topp_decode = if dec_on { topp_dec } else { 0.0 };
+                    layers[l].moe.topp_prefill = if pf_on { topp_pf } else { 0.0 };
+                    layers[l].moe.topp_min_k = min_k;
+                    if cold_only {
+                        if let Some(ref cache) = expert_cache {
+                            let hot = cache.router_hot_layer(l);
+                            let hm_vec: Vec<u8> = hot.iter().map(|&h| if h { 1u8 } else { 0u8 }).collect();
+                            layers[l].moe.hot_mask = Some(Tensor::from_slice(&hm_vec).to_device(dev).contiguous());
+                        }
+                    }
+                }
+                if rank == 0 {
+                    eprintln!(
+                        "[ds41-excache] dynamic expert top-p enabled: decode={:.3} prefill={:.3} min_k={} cold_only={} layers=[{}..{})",
+                        if dec_on { topp_dec } else { 0.0 },
+                        if pf_on { topp_pf } else { 0.0 },
+                        min_k, cold_only, tmin, tmax
+                    );
+                }
+            }
+        }
         let pred_mlps = if use_cache {
             if let Ok(pdir) = std::env::var("DS41_EXPERT_PREDICTOR") {
                 if !pdir.is_empty() && Path::new(&pdir).exists() {
@@ -1127,7 +1267,8 @@ impl Model {
             let mut tab = vec![([0u16; 6], [0u8; 6]); vocab];
             for t in 0..vocab {
                 for j in 0..k.min(6) {
-                    tab[t].0[j] = ids_cpu[t * k + j].round().clamp(0.0, 65535.0) as u16;
+                    let raw_id = ids_cpu[t * k + j].round();
+                    tab[t].0[j] = if raw_id < 0.0 { 65535u16 } else { raw_id.clamp(0.0, 65535.0) as u16 };
                     tab[t].1[j] = (wts_cpu[t * k + j] * 255.0).round().clamp(0.0, 255.0) as u8;
                 }
             }
@@ -1296,6 +1437,12 @@ impl Model {
             gate: ck.get(&format!("{f}.gate.weight"), Kind::BFloat16),
             bias: ck.get(&format!("{f}.gate.bias"), Kind::Float),
             bias_vl: ck.has(&format!("{f}.gate.bias_vl")).then(|| ck.get(&format!("{f}.gate.bias_vl"), Kind::Float)),
+            bias_prefill: None,
+            bias_vl_prefill: None,
+            topp_decode: 0.0,
+            topp_prefill: 0.0,
+            topp_min_k: 3,
+            hot_mask: None,
             experts, shared, topk,
             layer_id: (l < c.n_layers).then_some(l),
         };
@@ -2052,12 +2199,39 @@ impl Model {
                 let descs: Vec<_> = preps.iter().zip(&kvs).enumerate().map(|(b, ((ring, ckv, ci), kb))| (ring, kb, ckv.as_ref(), ci, starts[b], sh[b].win_lo)).collect();
                 let scale = (hd as f64).powf(-0.5);
                 let done = prof("attn.sparse", || super::kern::sparse_attn_multi_raq_q8(q, &descs, c.window, pos, &layer.attn.sink, scale, &oq, &os, layer.attn.rope.freqs()));
+                if !done {
+                    // When total rows > 16, greedily partition contiguous complete sequences into subgroups with <= 16 rows
+                    // so multi-seq RAQ attention still fuses instead of falling back to per-seq launches for all sequences.
+                    let mut g0 = 0usize;
+                    while g0 < seqs.len() {
+                        let mut g1 = g0 + 1;
+                        let mut sub_rows = key[g0] as i64;
+                        while g1 < seqs.len() && sub_rows + key[g1] as i64 <= 16 {
+                            sub_rows += key[g1] as i64;
+                            g1 += 1;
+                        }
+                        let sub_done = if g1 - g0 >= 2 {
+                            let off0 = offs[g0];
+                            let q_sub = q.narrow(0, off0, sub_rows);
+                            let pos_sub = pos.narrow(0, off0, sub_rows);
+                            let oq_sub = oq.narrow(0, off0, sub_rows);
+                            let os_sub = os.narrow(0, off0, sub_rows);
+                            prof("attn.sparse", || super::kern::sparse_attn_multi_raq_q8(&q_sub, &descs[g0..g1], c.window, &pos_sub, &layer.attn.sink, scale, &oq_sub, &os_sub, layer.attn.rope.freqs()))
+                        } else {
+                            false
+                        };
+                        if !sub_done {
+                            for b in g0..g1 {
+                                let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
+                                let (ring, ckv, ci) = &preps[b];
+                                self.attn_core_q8(layer, &r(q), &r(kv), ring, ckv.as_ref(), ci, &r(pos), starts[b], sh[b].win_lo, (&r(&oq), &r(&os)));
+                            }
+                        }
+                        g0 = g1;
+                    }
+                }
                 for (b, seq) in seqs.iter_mut().enumerate() {
                     let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
-                    if !done {
-                        let (ring, ckv, ci) = &preps[b];
-                        self.attn_core_q8(layer, &r(q), &r(kv), ring, ckv.as_ref(), ci, &r(pos), starts[b], sh[b].win_lo, (&r(&oq), &r(&os)));
-                    }
                     self.attn_commit(layer, seq, &r(kv), &r(pos), starts[b]);
                 }
                 return obuf.is_none().then_some((oq, os));
@@ -5311,6 +5485,16 @@ impl Model {
         }
     }
 
+    pub fn log_expert_cache_stats(&self, tag: &str) {
+        if let Some(ref c) = self.expert_cache {
+            c.log_stats_summary(tag);
+        }
+    }
+
+    pub fn router_hot_checksum(&self) -> u64 {
+        self.expert_cache.as_ref().map_or(0, |c| c.router_hot_checksum())
+    }
+
     fn moe_route(&self, m: &Moe, x: &Tensor) -> (Tensor, Tensor) {
         let c = &self.c;
         let t = x.size()[0];
@@ -5322,18 +5506,26 @@ impl Model {
                 let parts: Vec<Tensor> = (0..t).step_by(ch as usize).map(|r| super::kern::bf16_gemv(&x.narrow(0, r, ch.min(t - r)), &m.gate)).collect();
                 if parts.len() == 1 { parts.into_iter().next().unwrap() } else { Tensor::cat(&parts, 0) }
             } else if let Some(y) = super::kern::bf16_gemm_f32(x, &m.gate) { y } else { x.to_kind(Kind::Float).matmul(&m.gate.to_kind(Kind::Float).tr()) };
+            let tp_use = if t > 32 { m.topp_prefill } else { m.topp_decode };
             let pick = |bias: &Tensor| {
-                if ops_fused() { return super::kern::route(&logits, bias, m.topk, c.route_scale); }
+                if ops_fused() {
+                    return super::kern::route_topp(&logits, bias, m.topk, c.route_scale, tp_use, m.topp_min_k, m.hot_mask.as_ref());
+                }
                 let scores = logits.softplus().sqrt();
                 let (_, top) = (&scores + bias.unsqueeze(0)).topk(m.topk, -1, true, true);
                 let mut wts = scores.gather(1, &top, false);
                 if m.topk > 1 { wts = &wts / (wts.sum_dim_intlist([-1].as_slice(), true, Kind::Float) + 1e-20); }
                 (top, wts * c.route_scale)
             };
-            let (top, wts) = pick(&m.bias);
+            let (b_use, b_vl_use) = if t > 32 {
+                (m.bias_prefill.as_ref().unwrap_or(&m.bias), m.bias_vl_prefill.as_ref().or(m.bias_vl.as_ref()))
+            } else {
+                (&m.bias, m.bias_vl.as_ref())
+            };
+            let (top, wts) = pick(b_use);
             // image rows: routed with the VL bias (each row's routing is its own, so routing all rows twice and taking
             // the image rows from the second is the per-row choice)
-            match (vl_rows(0, t, true), &m.bias_vl) {
+            match (vl_rows(0, t, true), b_vl_use) {
                 (Some(mk), Some(bv)) => {
                     let (tv, wv) = pick(bv);
                     let mk = mk.unsqueeze(-1);
