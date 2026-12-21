@@ -12,7 +12,7 @@ Reuses openai_server.py (HTTP, SSE, metrics, stop strings, reasoning split) and 
   mode samples at temperature 1.0, the default max_tokens is 8K / 64K thinking / 256K at max effort (1017: 128K), tool_choice
   none / required / a named function, response_format json_object / json_schema, tool schemas normalized to
   {name, description, parameters};
-- control tokens come only from the template: 1214 preserves assistant grounding tags and rejects text image placeholders; other added-token strings (content, reasoning,
+- control tokens come only from the template: 1214 preserves assistant grounding tags and encodes text image placeholders as text (_text_image_placeholders_as_text); other added-token strings (content, reasoning,
   tool arguments and schemas) is encoded as ordinary text, so e.g. a file containing "</think>" or DSML read by an
   agent cannot open turns or tool blocks;
 - images (--vision on, the engine needs DS41_VISION=1): content image parts go to encode_messages as image blocks (one
@@ -36,11 +36,38 @@ o.VERSION = "spark-engine deepseek-v4.1-flash (openai-compatible front end)"
 _ENC = None
 
 
+def _text_image_placeholders_as_text(enc):
+    """1214: <｜deepseek_image｜> written in message text is encoded as ordinary text instead of failing the request.
+
+    encode_messages rejects the string in content, reasoning_content and text blocks. That protects callers that
+    tokenize the rendered prompt as a plain str, where the text would become image id 129264 and misalign the images.
+    tokenize_prompt gives the image id only to the template's spans for real image parts, so on this path the check
+    only refuses safe requests, e.g. an agent reading a source file that contains the string."""
+    if not hasattr(enc, "tokenize_prompt"):
+        return
+    process = enc._process_image_blocks
+
+    def keep_text_blocks(blocks, image_placeholder=enc.IMAGE_PLACEHOLDER):
+        out, images = [], []
+        for b in blocks:
+            if isinstance(b, dict) and b.get("type") == "text":
+                out.append(b)
+            else:
+                new, found = process([b], image_placeholder)
+                out.extend(new)
+                images.extend(found)
+        return out, images
+
+    enc._validate_no_image_sp_tokens = lambda msg: None
+    enc._process_image_blocks = keep_text_blocks
+
+
 def encoding_module(model_dir):
     global _ENC
     if _ENC is None:
         sys.path.insert(0, os.path.join(model_dir, "encoding"))
         import encoding as enc
+        _text_image_placeholders_as_text(enc)
         _ENC = enc
     return _ENC
 
