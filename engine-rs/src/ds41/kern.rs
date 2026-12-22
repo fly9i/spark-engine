@@ -2553,7 +2553,40 @@ pub fn attn_bench() {
             line += &format!("  v{v} {:8.1} us", t0.elapsed().as_secs_f64() * 1e6 / 20.0);
         }
         let same = outs.windows(2).all(|p| p[0].view_dtype(Kind::Int16).equal(&p[1].view_dtype(Kind::Int16)));
-        eprintln!("[ds41-attn-bench] rows {t} at {start}:{line}  {}", if versions.len() > 1 { if same { "bitwise equal" } else { "DIFFERENT" } } else { "" });
+        let max_diff = if outs.len() > 1 { f64::try_from((outs[0].to_kind(Kind::Float) - outs[1].to_kind(Kind::Float)).abs().max()).unwrap_or(0.0) } else { 0.0 };
+        eprintln!("[ds41-attn-bench] rows {t} at {start}:{line}  {}", if versions.len() > 1 { if same { "bitwise equal".to_string() } else { format!("max_diff={max_diff:.2e}") } } else { String::new() });
+    }
+    if std::env::var("DS41_ATTN_BENCH_64K").is_ok_and(|v| v == "1") {
+        // Real TP=3 64K prefill shape: H=24, T=4096, W=512, topk=2048 (K=2560), packed-FP4 ckv, RAQ+Q8!
+        let (t, start, w64, topk) = (4096i64, 60000i64, 512i64, 2048i64);
+        let q = (Tensor::randn([t, h, 512], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+        let ring = Tensor::randn([w64, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let kv = Tensor::randn([t, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let clen = 16000i64;
+        let ckv_raw = Tensor::randn([clen, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let ckv_pack = fp4_pack(&ckv_raw, 16, true, CKV_PACKED_BYTES);
+        let pos = Tensor::arange_start(start, start + t, (Kind::Int64, dev));
+        let idx = Tensor::randint(clen, [t, topk], (Kind::Int64, dev)) + (w64 + t);
+        let sink = Tensor::zeros([h], (Kind::Float, dev));
+        let freqs = Tensor::randn([32], (Kind::Float, dev));
+        let oq = Tensor::empty([t, h * 512], (Kind::Uint8, dev));
+        let os = Tensor::empty([t, h * 16], (Kind::Uint8, dev));
+        let mut oqs = Vec::new();
+        let mut line = String::new();
+        for &v in &versions {
+            assert_eq!(unsafe { ds41_attn_version(v) }, 0);
+            let f = || { assert!(sparse_attn_into_raq_q8(&q, [Some(&ring), Some(&kv), Some(&ckv_pack)], Some((w64, start, &pos)), 0, &idx, &sink, 1.0 / (512f64).sqrt(), &oq, &os, &pos, &freqs)); };
+            f();
+            oqs.push(oq.copy());
+            for _ in 0..2 { f(); }
+            tch::Cuda::synchronize(0);
+            let t0 = std::time::Instant::now();
+            for _ in 0..10 { f(); }
+            tch::Cuda::synchronize(0);
+            line += &format!("  v{v} {:8.1} us", t0.elapsed().as_secs_f64() * 1e6 / 10.0);
+        }
+        let same = oqs.windows(2).all(|p| p[0].equal(&p[1]));
+        eprintln!("[ds41-attn-bench] 64K-packed T={t} H={h} W={w64} topk={topk}:{line}  {}", if versions.len() > 1 { if same { "bitwise equal" } else { "L1-online" } } else { "" });
     }
     unsafe { ds41_attn_version(0) };
 }
@@ -3883,8 +3916,27 @@ mod packed_kv_tests {
     use super::*;
     use tch::Device;
 
+    /// Serialize CUDA kernel tests that read or mutate process-global shim state (g_attn_version).
+    static GPU_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct AttnVerGuard;
+    impl AttnVerGuard {
+        fn set(v: i32) -> Self {
+            extern "C" { fn ds41_attn_version(v: i32) -> i32; }
+            unsafe { ds41_attn_version(v); }
+            Self
+        }
+    }
+    impl Drop for AttnVerGuard {
+        fn drop(&mut self) {
+            extern "C" { fn ds41_attn_version(v: i32) -> i32; }
+            unsafe { ds41_attn_version(0); }
+        }
+    }
+
     #[test]
     fn packed_kv_bitwise_exact() {
+        let _lock = GPU_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !tch::Cuda::is_available() { return; }
         let _g = tch::no_grad_guard();
         let dev = Device::Cuda(0);
@@ -4000,5 +4052,53 @@ mod packed_kv_tests {
             let eager = markov_fp4_gemv(&new_x, &wq, &ws);
             assert!(out_g.equal(&eager), "CUDA graph replay step {step} of markov_fp4_gemv must match eager bit-for-bit");
         }
+    }
+
+    #[test]
+    fn online_2cta_matches_online_reference() {
+        let _lock = GPU_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !tch::Cuda::is_available() { return; }
+        let dev = Device::Cuda(0);
+        let _g = tch::no_grad_guard();
+        tch::manual_seed(456);
+        let (t, h, w_win, clen, k_idx) = (512i64, 24i64, 128i64, 320i64, 256i64);
+        let q = (Tensor::randn([t, h, 512], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+        let ring = Tensor::randn([w_win, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let kv = Tensor::randn([t, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let ckv_raw = Tensor::randn([clen, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let ckv_bf16 = fp4_quant(&ckv_raw, 16, true);
+        let ckv_pack = fp4_pack(&ckv_raw, 16, true, CKV_PACKED_BYTES);
+        let pos = Tensor::arange_start(400, 400 + t, (Kind::Int64, dev));
+        let idx = Tensor::randint(clen, [t, k_idx], (Kind::Int64, dev)) + (w_win + t);
+        let sink = Tensor::randn([h], (Kind::Float, dev));
+        let freqs = Tensor::randn([32], (Kind::Float, dev));
+        let scale = (512.0f64).powf(-0.5);
+        for (tag, ckv) in [("bf16", &ckv_bf16), ("packed", &ckv_pack)] {
+            let o_ref = {
+                let _v = AttnVerGuard::set(2);
+                sparse_attn_into_raq(&q, [Some(&ring), Some(&kv), Some(ckv)], Some((w_win, 400, &pos)), 0, &idx, &sink, scale, None, Some((&pos, &freqs))).unwrap()
+            };
+            let o_2c = {
+                let _v = AttnVerGuard::set(3);
+                sparse_attn_into_raq(&q, [Some(&ring), Some(&kv), Some(ckv)], Some((w_win, 400, &pos)), 0, &idx, &sink, scale, None, Some((&pos, &freqs))).unwrap()
+            };
+            let diff = f64::try_from((o_ref.to_kind(Kind::Float) - o_2c.to_kind(Kind::Float)).abs().max()).unwrap();
+            assert!(diff < 0.05, "online_2cta ({tag}) max diff vs v2 too large: {diff:.4e}");
+        }
+        // Verify packed vs bf16 inside v3 is 100% bitwise exact (both implicit-window W>0 and explicit full_idx W=0!)
+        let _v = AttnVerGuard::set(3);
+        let o_b = sparse_attn_into(&q, [Some(&ring), Some(&kv), Some(&ckv_bf16)], Some((w_win, 400, &pos)), 0, &idx, &sink, scale, None).unwrap();
+        let o_p = sparse_attn_into(&q, [Some(&ring), Some(&kv), Some(&ckv_pack)], Some((w_win, 400, &pos)), 0, &idx, &sink, scale, None).unwrap();
+        assert!(o_b.equal(&o_p), "online_2cta packed != bf16 (W>0)");
+        // Explicit full_idx (W=0) mixing pool a (0..w_win), pool b (w_win..w_win+t), and pool c (w_win+t..), plus -1 masks
+        let full_idx = Tensor::randint(w_win + t + clen, [t, k_idx], (Kind::Int64, dev));
+        let full_idx = full_idx.where_self(&full_idx.ge(4), &Tensor::full([1], -1i64, (Kind::Int64, dev)));
+        let ob0 = sparse_attn_into(&q, [Some(&ring), Some(&kv), Some(&ckv_bf16)], None, 0, &full_idx, &sink, scale, None).unwrap();
+        let op0 = sparse_attn_into(&q, [Some(&ring), Some(&kv), Some(&ckv_pack)], None, 0, &full_idx, &sink, scale, None).unwrap();
+        assert!(ob0.equal(&op0), "online_2cta packed != bf16 (W=0 mixed pools)");
+        // Also W>0 where idx itself contains mixed pool a/b/c indices (exercising pbuf_armed fallback)
+        let obm = sparse_attn_into(&q, [Some(&ring), Some(&kv), Some(&ckv_bf16)], Some((w_win, 400, &pos)), 0, &full_idx, &sink, scale, None).unwrap();
+        let opm = sparse_attn_into(&q, [Some(&ring), Some(&kv), Some(&ckv_pack)], Some((w_win, 400, &pos)), 0, &full_idx, &sink, scale, None).unwrap();
+        assert!(obm.equal(&opm), "online_2cta packed != bf16 (W>0 mixed idx pools)");
     }
 }
