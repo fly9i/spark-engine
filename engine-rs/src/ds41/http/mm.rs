@@ -241,14 +241,20 @@ fn sniff_kind(b: &[u8]) -> &'static str {
 }
 
 /// Decode raster image bytes -> RGB8, plan DS4.1 grid, bicubic resize, and center-pad with RGB(127,127,127).
+/// PR #10 decode-first contract: attempt raster decoding before classifying errors via `sniff_kind`, so
+/// raster images carrying C2PA/XMP `<svg>` metadata chunks decode cleanly while SVG/PDF/audio/video fail with 415.
 fn decode_and_pad_ds41(raw: &[u8], max_tokens: usize) -> Result<(usize, usize, usize, Vec<u8>), MediaError> {
-    let kind = sniff_kind(raw);
-    if matches!(kind, "svg" | "pdf" | "audio" | "video") {
-        return Err(MediaError::new(415, format!("unsupported image type ({kind})")));
-    }
+    let classify_err = |fallback: String| -> MediaError {
+        let kind = sniff_kind(raw);
+        if matches!(kind, "svg" | "pdf" | "audio" | "video") {
+            MediaError::new(415, format!("unsupported image type ({kind})"))
+        } else {
+            MediaError::new(415, fallback)
+        }
+    };
     let mut reader = ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
-        .map_err(|e| MediaError::new(415, format!("cannot probe image: {e}")))?;
+        .map_err(|e| classify_err(format!("cannot probe image: {e}")))?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(32_768);
     limits.max_image_height = Some(32_768);
@@ -256,18 +262,18 @@ fn decode_and_pad_ds41(raw: &[u8], max_tokens: usize) -> Result<(usize, usize, u
     reader.limits(limits);
     let (iw, ih) = reader
         .into_dimensions()
-        .map_err(|e| MediaError::new(415, format!("cannot decode image header: {e}")))?;
+        .map_err(|e| classify_err(format!("cannot decode image header: {e}")))?;
     if iw == 0 || ih == 0 || (iw as u64).saturating_mul(ih as u64) > MAX_IMAGE_PIXELS {
         return Err(MediaError::new(415, format!("invalid or oversized image dimensions: {iw}x{ih}")));
     }
 
     let mut reader2 = ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
-        .map_err(|e| MediaError::new(415, format!("cannot decode image: {e}")))?;
+        .map_err(|e| classify_err(format!("cannot decode image: {e}")))?;
     reader2.limits(Limits::default());
     let dyn_img = reader2
         .decode()
-        .map_err(|e| MediaError::new(415, format!("cannot decode image: {e}")))?;
+        .map_err(|e| classify_err(format!("cannot decode image: {e}")))?;
     let rgb = dyn_img.to_rgb8();
     let (src_w, src_h) = (rgb.width() as usize, rgb.height() as usize);
 

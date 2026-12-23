@@ -1,6 +1,6 @@
 //! DeepSeek-V4.1-Flash prompt renderer & DSML tool-call / thinking output parser.
 //!
-//! Strictly mirrors `encoding/encoding.py` + `serve/ds41_server.py`:
+//! Strictly mirrors `/models/DeepSeek-V4.1-Flash-1214/encoding/encoding.py` + `serve/ds41_server.py`:
 //! - Only template-emitted control tokens are encoded as special IDs; user/tool/assistant text
 //!   is always encoded via `BpeTokenizer::encode_literal` (immune to control-token injection).
 //! - Supports `thinking` / `reasoning_effort`, OpenAI `tools` / `tool_choice` (`auto`/`none`/
@@ -22,6 +22,19 @@ pub const THINK_END: &str = "</think>";
 pub const DSML_TOK: &str = "｜DSML｜";
 pub const LATEST_REMINDER_SP: &str = "<｜latest_reminder｜>";
 
+/// The 8 DeepSeek-V4.1-Flash-1214 visual grounding tokens preserved as special IDs in `assistant` turns
+/// (while remaining ordinary literal text in `user` / `tool` / `system` turns, matching `encoding.py`).
+const GROUNDING_TOKENS: [&str; 8] = [
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+];
+
 pub struct SpecialIds {
     pub bos: i64,
     pub eos: i64,
@@ -32,11 +45,16 @@ pub struct SpecialIds {
     pub think_end: i64,
     pub dsml: i64,
     pub latest_reminder: Option<i64>,
+    pub grounding: Vec<(&'static str, i64)>,
 }
 
 impl SpecialIds {
     pub fn resolve(tk: &BpeTokenizer) -> Result<Self, String> {
         let req = |s: &str| tk.special_id(s).ok_or_else(|| format!("missing special token {s}"));
+        let grounding = GROUNDING_TOKENS
+            .iter()
+            .filter_map(|&tok| tk.special_id(tok).map(|id| (tok, id)))
+            .collect();
         Ok(Self {
             bos: req(BOS)?,
             eos: req(EOS)?,
@@ -47,8 +65,23 @@ impl SpecialIds {
             think_end: req(THINK_END)?,
             dsml: req(DSML_TOK)?,
             latest_reminder: tk.special_id(LATEST_REMINDER_SP),
+            grounding,
         })
     }
+}
+
+pub fn mm_strict() -> bool {
+    std::env::var("SPARK_MM_STRICT").ok().as_deref() == Some("1")
+}
+
+fn omitted_media_text(kind: &str, reason: &str) -> String {
+    let cleaned: Vec<&str> = reason.split_whitespace().collect();
+    let msg = if cleaned.is_empty() {
+        "unsupported media".to_string()
+    } else {
+        cleaned.join(" ")
+    };
+    format!("[{kind} omitted: {msg}]")
 }
 
 pub struct ChatPromptConfig {
@@ -167,6 +200,34 @@ impl<'a> PromptBuf<'a> {
     fn sp(&mut self, id: i64) {
         self.ids.push(id);
     }
+    /// Encode assistant text preserving the 8 DS41-1214 grounding tags as special tokens while
+    /// keeping all other text (including `</think>`, `<｜DSML｜>`, `<｜deepseek_image｜>`) literal.
+    fn lit_assistant(&mut self, s: &str, sp: &SpecialIds) {
+        if sp.grounding.is_empty() || !s.contains("<｜") {
+            self.lit(s);
+            return;
+        }
+        let mut rest = s;
+        while !rest.is_empty() {
+            let mut best: Option<(usize, usize, i64)> = None;
+            for &(tok, id) in &sp.grounding {
+                if let Some(pos) = rest.find(tok) {
+                    if best.map_or(true, |(bpos, _, _)| pos < bpos) {
+                        best = Some((pos, tok.len(), id));
+                    }
+                }
+            }
+            let Some((pos, len, id)) = best else {
+                self.lit(rest);
+                break;
+            };
+            if pos > 0 {
+                self.lit(&rest[..pos]);
+            }
+            self.sp(id);
+            rest = &rest[pos + len..];
+        }
+    }
 }
 
 pub struct EncodedPrompt {
@@ -196,14 +257,21 @@ fn extract_text_content(v: Option<&Value>) -> String {
     String::new()
 }
 
+enum LoadedMedia {
+    Image(Arc<CanvasItem>),
+    Omitted(String),
+}
+
 /// Normalize a message's `content` (string, single dict, or part array) into either a plain text
 /// string (when text-only) or a JSON array of `{"type":"text","text":...}` and `{"type":"__mm_ref","idx":...}`
 /// blocks, collecting raw image parts into `media_parts`.
-/// Strict error contract: unsupported media (video, audio, unknown part types) or disabled vision
-/// immediately returns HTTP 400 so the caller/agent can handle or transcode it cleanly.
+/// Resilient media contract (PR #10): when `strict == false` (default), unsupported media parts
+/// degrade to a compact text note so multi-turn sessions are never bricked; `SPARK_MM_STRICT=1`
+/// restores strict HTTP 400 rejection.
 fn parse_content_parts(
     val: Option<&Value>,
     vision_enabled: bool,
+    strict: bool,
     media_parts: &mut Vec<Value>,
 ) -> Result<Value, (u16, String)> {
     let Some(v) = val else { return Ok(Value::String(String::new())); };
@@ -241,7 +309,13 @@ fn parse_content_parts(
             }
             (_, Some("image")) => {
                 if !vision_enabled {
-                    return Err((400, "image input is disabled on this server (--vision off)".into()));
+                    let reason = "image input is disabled on this server (--vision off)";
+                    if strict {
+                        return Err((400, reason.into()));
+                    }
+                    eprintln!("[mm] omitted Image: {reason}");
+                    blocks.push(json!({"type": "text", "text": omitted_media_text("Image", reason)}));
+                    continue;
                 }
                 let idx = media_parts.len();
                 media_parts.push(part.clone());
@@ -249,13 +323,28 @@ fn parse_content_parts(
                 has_img = true;
             }
             (_, Some("video")) => {
-                return Err((400, "DeepSeek-V4.1 takes images only; video input is not supported".into()));
+                let reason = "DeepSeek-V4.1 takes images only; video input is not supported";
+                if strict {
+                    return Err((400, reason.into()));
+                }
+                eprintln!("[mm] omitted Video: {reason}");
+                blocks.push(json!({"type": "text", "text": omitted_media_text("Video", reason)}));
             }
             (_, Some("audio")) => {
-                return Err((400, "this model has no audio encoder; audio input is not supported".into()));
+                let reason = "this model has no audio encoder; audio input is not supported";
+                if strict {
+                    return Err((400, reason.into()));
+                }
+                eprintln!("[mm] omitted Audio: {reason}");
+                blocks.push(json!({"type": "text", "text": omitted_media_text("Audio", reason)}));
             }
             _ => {
-                return Err((400, format!("content part type '{t}' is not supported")));
+                let reason = format!("unsupported content type '{t}'");
+                if strict {
+                    return Err((400, format!("content part type '{t}' is not supported")));
+                }
+                eprintln!("[mm] omitted Attachment: {reason}");
+                blocks.push(json!({"type": "text", "text": omitted_media_text("Attachment", &reason)}));
             }
         }
     }
@@ -274,7 +363,7 @@ fn parse_content_parts(
 fn emit_content_value(
     pb: &mut PromptBuf,
     val: Option<&Value>,
-    loaded_media: &[Arc<CanvasItem>],
+    loaded_media: &[LoadedMedia],
     mm_positions: &mut Vec<(Arc<CanvasItem>, usize)>,
 ) {
     let Some(v) = val else { return };
@@ -291,10 +380,16 @@ fn emit_content_value(
                 Some("text") => pb.lit(b.get("text").and_then(|x| x.as_str()).unwrap_or("")),
                 Some("__mm_ref") => {
                     if let Some(idx) = b.get("idx").and_then(|x| x.as_u64()).map(|x| x as usize) {
-                        if let Some(it) = loaded_media.get(idx) {
-                            let pos = pb.ids.len();
-                            pb.ids.extend_from_slice(&mm::salted_ids(&it.digest, it.n_tokens));
-                            mm_positions.push((it.clone(), pos));
+                        match loaded_media.get(idx) {
+                            Some(LoadedMedia::Image(it)) => {
+                                let pos = pb.ids.len();
+                                pb.ids.extend_from_slice(&mm::salted_ids(&it.digest, it.n_tokens));
+                                mm_positions.push((it.clone(), pos));
+                            }
+                            Some(LoadedMedia::Omitted(note)) => {
+                                pb.lit(note);
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -438,6 +533,17 @@ pub fn encode_chat_request(
     cfg: &ChatPromptConfig,
     media: Option<&MediaLoader>,
 ) -> Result<EncodedPrompt, (u16, String)> {
+    encode_chat_request_with_strict(tk, sp, body, cfg, media, mm_strict())
+}
+
+pub fn encode_chat_request_with_strict(
+    tk: &BpeTokenizer,
+    sp: &SpecialIds,
+    body: &Value,
+    cfg: &ChatPromptConfig,
+    media: Option<&MediaLoader>,
+    strict: bool,
+) -> Result<EncodedPrompt, (u16, String)> {
     let raw_msgs = body
         .get("messages")
         .and_then(|v| v.as_array())
@@ -457,7 +563,7 @@ pub fn encode_chat_request(
         if role == "developer" {
             nm["role"] = json!("system");
         }
-        let parsed = parse_content_parts(m.get("content"), vision_enabled, &mut media_parts)?;
+        let parsed = parse_content_parts(m.get("content"), vision_enabled, strict, &mut media_parts)?;
         nm["content"] = parsed;
         norm_msgs.push(nm);
     }
@@ -499,13 +605,28 @@ pub fn encode_chat_request(
     }
 
     // Load / decode / pad all referenced images into /dev/shm canvases before tokenizing.
+    // Resilient default (PR #10): per-image failures degrade to `[Image omitted: ...]` while preserving
+    // all valid images in the same request; `strict` (`SPARK_MM_STRICT=1`) returns HTTP 4xx immediately.
     let (loaded_media, mm_prep_ms) = if media_parts.is_empty() {
         (Vec::new(), 0.0)
     } else {
+        let t0 = std::time::Instant::now();
         let loader = media.ok_or_else(|| (400u16, "image input is disabled on this server (--vision off)".to_string()))?;
-        loader
-            .load_images(&media_parts, body.get("mm_processor_kwargs"))
-            .map_err(|e| e.into_pair())?
+        let req_kw = body.get("mm_processor_kwargs");
+        let mut out = Vec::with_capacity(media_parts.len());
+        for (idx, part) in media_parts.iter().enumerate() {
+            match loader.load_image_part(part, req_kw) {
+                Ok(it) => out.push(LoadedMedia::Image(it)),
+                Err(e) => {
+                    if strict {
+                        return Err(e.into_pair());
+                    }
+                    eprintln!("[mm] omitted Image[{idx}]: {} (HTTP {})", e.message, e.status);
+                    out.push(LoadedMedia::Omitted(omitted_media_text("Image", &e.message)));
+                }
+            }
+        }
+        (out, t0.elapsed().as_secs_f64() * 1e3)
     };
 
     // If tools or response_format exist and message 0 is not system, prepend an empty system message
@@ -608,7 +729,7 @@ pub fn encode_chat_request(
                     pb.sp(sp.think_end);
                 }
                 let content = extract_text_content(m.get("content"));
-                pb.lit(&content);
+                pb.lit_assistant(&content, sp);
                 if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
                     if !tcs.is_empty() {
                         emit_tool_calls(&mut pb, sp, tcs);
