@@ -412,9 +412,10 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
         if let Some(dids) = msg.get("delta").and_then(|v| v.as_array()) {
             let ids: Vec<i64> = dids.iter().filter_map(|x| x.as_i64()).collect();
             completion_tokens += ids.len();
+            let was_in_dsml = splitter.in_dsml;
             let (rd, _cd) = splitter.push(&st.tk, &ids);
             let mut safe_cd = String::new();
-            if !splitter.in_dsml {
+            if !was_in_dsml {
                 if let Some(cut) = find_earliest_stop(&splitter.content_full, &stops) {
                     splitter.content_full.truncate(cut);
                     if cut > emitted_content_len {
@@ -425,9 +426,10 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
                     finish_reason = "stop".into();
                     st.eng.cancel(eng_id);
                 } else {
-                    let hold = if max_stop_len > 1 { max_stop_len - 1 } else { 0 };
-                    // Keep valid UTF-8 char boundary when holding back potential stop-string prefix
-                    let mut target = splitter.content_full.len().saturating_sub(hold);
+                    let stop_hold = if !splitter.in_dsml && max_stop_len > 1 { max_stop_len - 1 } else { 0 };
+                    let dsml_safe = splitter.safe_content_len();
+                    let stop_safe = splitter.content_full.len().saturating_sub(stop_hold);
+                    let mut target = dsml_safe.min(stop_safe);
                     while target > emitted_content_len && !splitter.content_full.is_char_boundary(target) {
                         target -= 1;
                     }

@@ -224,4 +224,100 @@ mod http_tests {
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn dsml_leading_angle_bracket_never_leaks_across_stream_chunks() {
+        let p = Path::new("/data/llm/ds41f-1214/tokenizer.json");
+        if !p.exists() {
+            return;
+        }
+        let tk = BpeTokenizer::from_file(p).unwrap();
+        let sp = super::encoding::SpecialIds::resolve(&tk).unwrap();
+        let enc = |t: &str| { let mut v = Vec::new(); tk.encode_literal(t, &mut v); v };
+
+        // Simulate realistic streaming emission like server.rs (same safe_content_len + finalize flush).
+        let run_stream = |chunks: &[&[i64]], thinking: bool| -> (String, String, Vec<super::encoding::ParsedToolCall>) {
+            let mut splitter = super::encoding::OutputSplitter::new(thinking, &sp, "");
+            let mut streamed_r = String::new();
+            let mut streamed_c = String::new();
+            let mut emitted_c = 0usize;
+            for &ch in chunks {
+                let was_in_dsml = splitter.in_dsml;
+                let (rd, cd) = splitter.push(&tk, ch);
+                streamed_r.push_str(&rd);
+                if !was_in_dsml {
+                    let target = splitter.safe_content_len();
+                    if target > emitted_c {
+                        let slice = &splitter.content_full[emitted_c..target];
+                        assert_eq!(slice, cd.as_str(), "OutputSplitter c_delta must match safe_content_len slice");
+                        streamed_c.push_str(slice);
+                        emitted_c = target;
+                    } else {
+                        assert!(cd.is_empty(), "expected empty c_delta when held back, got {cd:?}");
+                    }
+                }
+            }
+            let (_rf, cf, tcs) = splitter.finalize();
+            if tcs.is_empty() && cf.len() > emitted_c {
+                streamed_c.push_str(&cf[emitted_c..]);
+            }
+            (streamed_r, streamed_c, tcs)
+        };
+
+        // 1. Build realistic token sequence: </think> + newlines + < + DSML calls block
+        let mut seq = vec![sp.think_end];
+        seq.extend(enc("\n\n<"));
+        seq.push(sp.dsml);
+        seq.extend(enc(" calls>\n<"));
+        seq.push(sp.dsml);
+        seq.extend(enc(" invoke name=\"web_search\">\n<"));
+        seq.push(sp.dsml);
+        seq.extend(enc(" parameter name=\"q\" string=\"true\">test</"));
+        seq.push(sp.dsml);
+        seq.extend(enc(" parameter>\n</"));
+        seq.push(sp.dsml);
+        seq.extend(enc(" invoke>\n</"));
+        seq.push(sp.dsml);
+        seq.extend(enc(" calls>"));
+
+        // Every single 2-chunk cut AND 1-token-at-a-time streaming must NEVER leak `<`
+        for cut in 1..seq.len() {
+            let (_r, c, tcs) = run_stream(&[&seq[..cut], &seq[cut..]], true);
+            assert!(!c.contains('<'), "cut {cut} leaked `<` in streamed content: {c:?}");
+            assert_eq!(tcs.len(), 1, "cut {cut} should parse 1 tool call");
+            assert_eq!(tcs[0].name, "web_search");
+        }
+        let singles: Vec<&[i64]> = seq.chunks(1).collect();
+        let (_r, c1, tcs1) = run_stream(&singles, true);
+        assert!(!c1.contains('<'), "1-token streaming leaked `<`: {c1:?}");
+        assert_eq!(tcs1.len(), 1);
+
+        // 2. Prose immediately followed by tool call in the SAME batch keeps prose and drops `<`
+        let mut prose_seq = enc("Checking now\n\n<");
+        prose_seq.push(sp.dsml);
+        prose_seq.extend(enc(" calls>\n<"));
+        prose_seq.push(sp.dsml);
+        prose_seq.extend(enc(" invoke name=\"ping\"></"));
+        prose_seq.push(sp.dsml);
+        prose_seq.extend(enc(" invoke>\n</"));
+        prose_seq.push(sp.dsml);
+        prose_seq.extend(enc(" calls>"));
+        let (_r, cp, tcsp) = run_stream(&[&prose_seq], false);
+        assert_eq!(cp, "Checking now");
+        assert_eq!(tcsp.len(), 1);
+        assert_eq!(tcsp[0].name, "ping");
+
+        // 3. Literal comparison `a < b` split right after `<` must preserve `<`
+        let cmp_a = enc("a <");
+        let cmp_b = enc(" b");
+        let (_r, cc, tcsc) = run_stream(&[&cmp_a, &cmp_b], false);
+        assert_eq!(cc, "a < b");
+        assert!(tcsc.is_empty());
+
+        // 4. Literal trailing `<` at EOF must flush cleanly at finalize
+        let eof_lt = enc("x <");
+        let (_r, ce, tcse) = run_stream(&[&eof_lt], false);
+        assert_eq!(ce, "x <");
+        assert!(tcse.is_empty());
+    }
 }

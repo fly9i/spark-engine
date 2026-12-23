@@ -893,6 +893,7 @@ pub struct OutputSplitter {
     pub raw_content: String,
     pub reasoning_full: String,
     pub content_full: String,
+    c_delta_emitted: usize,
 }
 
 impl OutputSplitter {
@@ -909,13 +910,27 @@ impl OutputSplitter {
             raw_content: prefilled_dsml.to_string(),
             reasoning_full: String::new(),
             content_full: String::new(),
+            c_delta_emitted: 0,
         }
     }
 
-    /// Feed generated token IDs; returns `(reasoning_delta, content_delta)`.
+    /// Byte length of `content_full` safe to stream right now: holds back a trailing `<` while
+    /// `!in_dsml` in case the next batch begins with `｜DSML｜`, and trims trailing whitespace
+    /// right before `<｜DSML｜` once `in_dsml` is entered.
+    pub fn safe_content_len(&self) -> usize {
+        if self.in_dsml {
+            self.content_full.trim_end().len()
+        } else if self.content_full.ends_with('<') {
+            self.content_full.len() - 1
+        } else {
+            self.content_full.len()
+        }
+    }
+
+    /// Feed generated token IDs; returns `(reasoning_delta, content_delta)` with trailing `<`
+    /// held back across batch boundaries when it could start `<｜DSML｜`.
     pub fn push(&mut self, tk: &BpeTokenizer, ids: &[i64]) -> (String, String) {
         let mut r_delta = String::new();
-        let mut c_delta = String::new();
         for &id in ids {
             if id == self.eos_id {
                 continue;
@@ -928,7 +943,10 @@ impl OutputSplitter {
                 continue;
             }
             if !self.in_thinking && id == self.dsml_id {
-                // `<` was the previous byte before `｜DSML｜`: enter DSML capture mode
+                // `<` was the previous byte before `｜DSML｜`: enter DSML capture mode and strip it.
+                if !self.in_dsml && self.content_full.ends_with('<') {
+                    self.content_full.pop();
+                }
                 self.in_dsml = true;
                 self.raw_content.push_str(DSML_TOK);
                 continue;
@@ -943,16 +961,18 @@ impl OutputSplitter {
                 self.raw_content.push_str(&raw_piece);
                 if !self.in_dsml {
                     let piece = self.dec_c.push(bytes);
-                    // Hold back trailing `<` if next token might be `｜DSML｜`
-                    c_delta.push_str(&piece);
                     self.content_full.push_str(&piece);
                 }
             }
         }
-        // Trim any stray `<` if DSML started right after `<`
-        if self.in_dsml && self.content_full.ends_with('<') {
-            self.content_full.pop();
-        }
+        let safe = self.safe_content_len();
+        let c_delta = if safe > self.c_delta_emitted {
+            let out = self.content_full[self.c_delta_emitted..safe].to_string();
+            self.c_delta_emitted = safe;
+            out
+        } else {
+            String::new()
+        };
         (r_delta, c_delta)
     }
 
