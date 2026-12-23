@@ -643,16 +643,20 @@ pub fn woa_bx32_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::
 pub fn grouped_max_rows() -> i64 { if gemv_bx_on() { if woa_bx32_on() { 32 } else { 16 } } else { 8 } }
 /// DS41_WOA_DIRECT_Q8=1: emit direct MXFP8 (oq, os) from sparse_attn/rope_act_quant into native SM121 mma_mx wo_a (0 extra launches).
 pub fn woa_direct_q8_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_WOA_DIRECT_Q8").map_or(false, |v| v != "0")) }
+/// DS41_GEMV64=0: fall back to 32-row chunked fp8_gemv_mx / wo_a calls for m > 32 (default on: single-pass MT=4/8, L0 bitwise exact).
+pub fn gemv64_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_GEMV64").map_or(true, |v| v != "0")) }
+fn gemv_chunk_rows() -> i64 { if gemv64_on() { 128 } else { 32 } }
 pub fn fp8_gemv_mx_grouped_from_q8(aq: &Tensor, as_: &Tensor, w: &Tensor, ws: &Tensor, rpg: i64) -> Option<(Tensor, Tensor)> {
     let (m, xs) = (aq.size()[0], aq.size()[1]);
     let (n, k) = (w.size()[0], w.size()[1]);
-    if m < 1 || m > 64 || (k & 63) != 0 || (n & 7) != 0 || rpg <= 0 || (rpg & 7) != 0 || (xs & 31) != 0 || xs != (n / rpg) * k {
+    if m < 1 || m > 128 || (k & 63) != 0 || (n & 7) != 0 || rpg <= 0 || (rpg & 7) != 0 || (xs & 31) != 0 || xs != (n / rpg) * k {
         return None;
     }
     let y = Tensor::empty([m, n], (Kind::Float, aq.device()));
+    let max_c = gemv_chunk_rows();
     let mut r = 0;
     while r < m {
-        let c = 32.min(m - r);
+        let c = max_c.min(m - r);
         let (aqr, asr, yr) = (aq.narrow(0, r, c), as_.narrow(0, r, c), y.narrow(0, r, c));
         let rc = unsafe {
             ds41_fp8_gemv_mx_grouped_f32(
@@ -2135,14 +2139,13 @@ fn gemv_mx(x: &Tensor, w: &Tensor, ws: &Tensor, ob16: bool) -> Tensor {
     let n = w.size()[0];
     let y = Tensor::empty([m, n], (if ob16 { Kind::BFloat16 } else { Kind::Float }, x.device()));
     if m > 32 {
-        // DS41_INV_ROWS=64 (wide_rows): 33..64 rows as calls of 32 + the rest (the kernel takes <= 32; every row's bits
-        // are its <= 16-row call's in either) into row ranges of y, the input quantized once for all rows (act_quant
-        // is per row: the bytes each call would make). A queued mix job goes to the calls in order, as to separate
-        // GEMVs (hc_mix_jobs queues none above 32 rows; a <= 32-row pair goes to the first two calls).
+        // DS41_INV_ROWS >= 64 (wide_rows): single-pass MT=4 (33..64) / MT=8 (65..128) reads weights once (DS41_GEMV64=0
+        // falls back to 32-row chunks; also keep 32-row chunks while side hc_mix_jobs are queued since jobs require m <= 32).
         let (q, s) = act_quant_fp8(&x);
         let mut r = 0;
         while r < m {
-            let c = 32.min(m - r);
+            let has_job = GEMV_JOBS.with(|q| !q.borrow().is_empty());
+            let c = if has_job { 32 } else { gemv_chunk_rows() }.min(m - r);
             let job = GEMV_JOBS.with(|q| q.borrow_mut().pop_front());
             let (xr, qr, sr, yr) = (x.narrow(0, r, c), q.narrow(0, r, c), s.narrow(0, r, c), y.narrow(0, r, c));
             let jp = job.as_ref().map(|(j, _)| j);
@@ -2178,7 +2181,8 @@ pub fn fp8_gemv_mx_q(xq: &Tensor, xs: &Tensor, w: &Tensor, ws: &Tensor, ob16: bo
     let y = Tensor::empty([m, n], (if ob16 { Kind::BFloat16 } else { Kind::Float }, xq.device()));
     let mut r = 0;
     while r < m {
-        let c = 32.min(m - r);
+        let has_job = GEMV_JOBS.with(|q| !q.borrow().is_empty());
+        let c = if has_job { 32 } else { gemv_chunk_rows() }.min(m - r);
         let job = GEMV_JOBS.with(|q| q.borrow_mut().pop_front());
         let (qr, sr, yr) = (xq.narrow(0, r, c), xs.narrow(0, r, c), y.narrow(0, r, c));
         let rc = match &job {
@@ -3002,6 +3006,42 @@ pub fn gemv_bench() {
         eprintln!("[ds41-gemv-bench] fp8 {name:14} [{n:5}x{k:5}] {:6.1} MB: {us:7.1} us, {:5.0} GB/s, x{per_token} per token;{by_m} us", (n * k) as f64 / 1e6, (n * k) as f64 / us / 1e3);
     }
     eprintln!("[ds41-gemv-bench] fp8 total per token {:.2} ms", total / 1e3);
+    if std::env::var("DS41_GEMV_BENCH_WIDE").is_ok_and(|v| v == "1") {
+        // Cold rotating (>=256 MB) total ms across all 40-layer TP=3 Dense FP8 projections for m = 32, 33, 48, 64, 96, 128
+        let wide_shapes: [(&str, i64, i64, i64); 8] = [
+            ("qakv/3", 608, 5120, 40), ("wq_b", 12288, 1280, 40), ("wo_b", 5120, 3072, 40),
+            ("shared w13", 1536, 5120, 40), ("shared w2", 5120, 768, 40), ("idx wq_b", 4096, 1280, 8),
+            ("wq_a", 1280, 5120, 0), ("wo_a(grp)", 3072, 4096, 40),
+        ];
+        let mut tot_ms = [0.0f64; 6];
+        let ms = [32i64, 33, 48, 64, 96, 128];
+        for (name, n, k, per_tok) in wide_shapes {
+            if per_tok == 0 { continue; }
+            let copies = ((256 << 20) / (n * k) + 1) as usize;
+            let ws: Vec<Tensor> = (0..copies).map(|_| Tensor::randint(120, [n, k], (Kind::Uint8, dev))).collect();
+            let s = Tensor::full([(n + 31) / 32, k / 32], 120, (Kind::Uint8, dev));
+            let it = std::cell::Cell::new(0usize);
+            let w = || { it.set(it.get() + 1); &ws[it.get() % copies] };
+            let mut line = format!("[ds41-gemv-wide] {name:12} [{n:5}x{k:5}] x{per_tok:2}:");
+            for (mi, &m) in ms.iter().enumerate() {
+                let us = if name == "wo_a(grp)" {
+                    let x = Tensor::randn([m, 3 * k], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+                    let (aq, as_) = act_quant_fp8(&x);
+                    time(&|| fp8_gemv_mx_grouped_from_q8(&aq, &as_, w(), &s, 1024).unwrap().0)
+                } else {
+                    let x = Tensor::randn([m, k], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+                    time(&|| fp8_gemv_mx_bf16(&x, w(), &s))
+                };
+                tot_ms[mi] += us * per_tok as f64 / 1e3;
+                line += &format!(" m{m}={us:6.1}us");
+            }
+            eprintln!("{line}");
+        }
+        let mut sum_line = "[ds41-gemv-wide] TOTAL 40L cold Dense FP8:".to_string();
+        for (mi, &m) in ms.iter().enumerate() { sum_line += &format!(" m{m}={:.2}ms", tot_ms[mi]); }
+        eprintln!("{sum_line}");
+        return;
+    }
     {
         // index_score: the tiled kernel (T >= 8) against the per-row one (T = 1 per call), bit for bit; prefill timing
         let (t, tc, ratio) = (64i64, 5000i64, 2i64);
@@ -4190,8 +4230,12 @@ mod packed_kv_tests {
     use super::*;
     use crate::rtorch::Device;
 
+    /// Serialize CUDA kernel tests that read or mutate process-global shim state (g_attn_version / g_hc_narrow_max).
+    static GPU_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn packed_kv_bitwise_exact() {
+        let _lock = GPU_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !crate::rtorch::Cuda::is_available() { return; }
         let _g = crate::rtorch::no_grad_guard();
         let dev = Device::Cuda(0);
@@ -4306,6 +4350,73 @@ mod packed_kv_tests {
             crate::rtorch::Cuda::synchronize(0);
             let eager = markov_fp4_gemv(&new_x, &wq, &ws);
             assert!(out_g.equal(&eager), "CUDA graph replay step {step} of markov_fp4_gemv must match eager bit-for-bit");
+        }
+    }
+
+    #[test]
+    fn gemv_wide_bitwise_exact() {
+        let _lock = GPU_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !crate::rtorch::Cuda::is_available() { return; }
+        let dev = Device::Cuda(0);
+        let _g = crate::rtorch::no_grad_guard();
+        crate::rtorch::manual_seed(789);
+        // 1. fp8_gemv_mx (FP32 + BF16 out) at m = 17..128 across n%32==0, n%16==0, n%8==0 vs 16-row single-tile ref
+        for (n, k) in [(608i64, 5120i64), (1024, 1280), (512, 3072), (512, 768), (528, 1024), (520, 1024)] {
+            let w = (Tensor::randn([n, k], (Kind::Float, dev)) * 0.05).to_kind(Kind::Float8e4m3fn).view_dtype(Kind::Uint8);
+            let ws = Tensor::randint_low(118, 126, [(n + 31) / 32, k / 32], (Kind::Uint8, dev));
+            for m in [17i64, 32, 33, 48, 64, 65, 96, 128] {
+                let x = (Tensor::randn([m, k], (Kind::Float, dev)) * 2.0).to_kind(Kind::BFloat16);
+                let got_f = fp8_gemv_mx(&x, &w, &ws);
+                let got_b = fp8_gemv_mx_bf16(&x, &w, &ws);
+                let ref_f = Tensor::cat(&(0..m).step_by(16).map(|r| fp8_gemv_mx(&x.narrow(0, r, 16.min(m - r)), &w, &ws)).collect::<Vec<_>>(), 0);
+                let ref_b = Tensor::cat(&(0..m).step_by(16).map(|r| fp8_gemv_mx_bf16(&x.narrow(0, r, 16.min(m - r)), &w, &ws)).collect::<Vec<_>>(), 0);
+                assert!(got_f.equal(&ref_f), "fp8_gemv_mx f32 mismatch n={n} k={k} m={m}");
+                assert!(got_b.equal(&ref_b), "fp8_gemv_mx bf16 mismatch n={n} k={k} m={m}");
+            }
+        }
+        // 2. fp8_gemv_mx_grouped_from_q8 (wo_a shape) at m = 17..128 vs 16-row reference
+        for (groups, rpg, k) in [(3i64, 256i64, 1024i64), (2, 144, 1024)] {
+            let w = (Tensor::randn([groups * rpg, k], (Kind::Float, dev)) * 0.05).to_kind(Kind::Float8e4m3fn).view_dtype(Kind::Uint8);
+            let ws = Tensor::randint_low(118, 126, [(groups * rpg + 31) / 32, k / 32], (Kind::Uint8, dev));
+            for m in [17i64, 32, 33, 48, 64, 96, 128] {
+                let x = (Tensor::randn([m, groups * k], (Kind::Float, dev)) * 2.0).to_kind(Kind::BFloat16);
+                let (aq, as_) = act_quant_fp8(&x);
+                let (gq, gs) = fp8_gemv_mx_grouped_from_q8(&aq, &as_, &w, &ws, rpg).expect("grouped q8");
+                let parts: Vec<_> = (0..m).step_by(16).map(|r| {
+                    let c = 16.min(m - r);
+                    fp8_gemv_mx_grouped_from_q8(&aq.narrow(0, r, c), &as_.narrow(0, r, c), &w, &ws, rpg).unwrap()
+                }).collect();
+                let rq = Tensor::cat(&parts.iter().map(|p| p.0.shallow_clone()).collect::<Vec<_>>(), 0);
+                let rs = Tensor::cat(&parts.iter().map(|p| p.1.shallow_clone()).collect::<Vec<_>>(), 0);
+                assert!(gq.equal(&rq) && gs.equal(&rs), "fp8_gemv_mx_grouped_from_q8 mismatch rpg={rpg} m={m}");
+            }
+        }
+        // 3. Regression: 1 remaining queued hc_mix_job followed by m > 32 gemv_mx / fp8_gemv_mx_q must chunk cleanly (no m > 32 job error)
+        let d = 5120i64;
+        let h = (Tensor::randn([8, 4, d], (Kind::Float, dev)) * 1.5).to_kind(Kind::BFloat16);
+        let f = Tensor::randn([24, 4 * d], (Kind::Float, dev)) * 0.05;
+        let sc = Tensor::from_slice(&[0.5f32, 0.5, 0.5]).to_device(dev);
+        let bs = Tensor::randn([24], (Kind::Float, dev)) * 0.1;
+        let w = (Tensor::randn([512, 1024], (Kind::Float, dev)) * 0.05).to_kind(Kind::Float8e4m3fn).view_dtype(Kind::Uint8);
+        let ws = Tensor::randint_low(118, 126, [512 / 32, 1024 / 32], (Kind::Uint8, dev));
+        let x1 = (Tensor::randn([8, 1024], (Kind::Float, dev)) * 2.0).to_kind(Kind::BFloat16);
+        let x64 = (Tensor::randn([64, 1024], (Kind::Float, dev)) * 2.0).to_kind(Kind::BFloat16);
+        let y64_ref = fp8_gemv_mx_bf16(&x64, &w, &ws);
+        let mhc_ref = hc_mix(&h, &f, &sc, &bs, 1e-6, 1e-6, 20);
+        if let Some(mhc_j) = hc_mix_jobs(&h, &f, &sc, &bs, 1e-6, 1e-6, 20) {
+            let _ = fp8_gemv_mx_bf16(&x1, &w, &ws); // consumes job 1 of 2; 1 job remains
+            let y64_got = fp8_gemv_mx_bf16(&x64, &w, &ws); // consumes job 2 on first 32 rows, wide on remaining 32
+            assert!(hc_jobs_done(), "remaining hc_mix_job not consumed");
+            assert!(y64_got.equal(&y64_ref), "gemv_mx with 1 queued job mismatch");
+            assert!(mhc_j.0.equal(&mhc_ref.0) && mhc_j.1.equal(&mhc_ref.1) && mhc_j.2.equal(&mhc_ref.2));
+        }
+        if let Some(mhc_j) = hc_mix_jobs(&h, &f, &sc, &bs, 1e-6, 1e-6, 20) {
+            let _ = fp8_gemv_mx_bf16(&x1, &w, &ws); // 1 job remains
+            let (aq64, as64) = act_quant_fp8(&x64);
+            let y64_got = fp8_gemv_mx_q(&aq64, &as64, &w, &ws, true);
+            assert!(hc_jobs_done(), "remaining hc_mix_job not consumed in fp8_gemv_mx_q");
+            assert!(y64_got.equal(&y64_ref), "fp8_gemv_mx_q with 1 queued job mismatch");
+            assert!(mhc_j.0.equal(&mhc_ref.0) && mhc_j.1.equal(&mhc_ref.1) && mhc_j.2.equal(&mhc_ref.2));
         }
     }
 }

@@ -42,7 +42,7 @@ pub const TP3_SERVE_DEFAULTS: &[(&str, &str)] = &[
     ("DS41_SERVE_STORES", "8"),
     ("DS41_SPEC_MAX_BATCH", "8"),
     ("DS41_INV_ROWS", "64"),
-    ("DS41_SPEC_ROW_STEP_MS", "12"),
+    ("DS41_SPEC_ROW_STEP_MS", "0"),
     ("DS41_SPEC_TREE", "0"),
     ("DS41_SPEC_COST", "28.0,1.0,2.8"),
     ("DS41_CHAIN2_MIN_P", "0.82"),
@@ -124,6 +124,11 @@ pub fn apply_serve_defaults() {
         .unwrap_or(0);
     for &(k, v) in SHARED_SERVE_DEFAULTS.iter().chain(topology_defaults(world).iter()) {
         if !is_env_set(k) {
+            let v = if world == 3 && k == "DS41_SPEC_ROW_STEP_MS" && std::env::var("DS41_GEMV64").is_ok_and(|g| g == "0") {
+                "12"
+            } else {
+                v
+            };
             std::env::set_var(k, v);
         }
     }

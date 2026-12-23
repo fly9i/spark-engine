@@ -2790,6 +2790,251 @@ __global__ __launch_bounds__(256) void fp8_gemv_mx_grouped_f32(
   }
 }
 
+// Wide-batch (17..128 rows) L0-bitwise-exact MXFP8 GEMV: each warp covers NT (1, 2, or 4) N-tiles (8, 16, or 32 cols)
+// x MT M-tiles (16*MT rows starting at blockIdx.x * 16 * MT) over the exact same S-slice K partition [s_lo, s_hi)
+// and reduction order as fp8_gemv_mx<4,S,1>.
+// - m = 17..32: MT=2, NT=4, MIN_CTA=2, L2_W=false (__ldcs) reuses A 4x across 32 output cols
+// - m = 33..64: MT=4, NT=4, MIN_CTA=1, L2_W=false (__ldcs) reads weights once for all 64 rows, eliminating the m>32 cliff
+// - m = 65..128: MT=4, NT=4, MIN_CTA=1, L2_W=true (__ldg), grid=(2, n_tiles) launches both 64-row CTAs per N-tile concurrently
+template <bool B16, int S, int MT, int NT, int MIN_CTA, bool L2_W = false>
+__global__ __launch_bounds__(256, MIN_CTA) void fp8_gemv_mx_wide(const uint8_t* __restrict__ aq, const uint8_t* __restrict__ as_,
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws, void* __restrict__ yv, int m, int n, int k) {
+  pdl_trigger();
+  const int m_off = blockIdx.x * (16 * MT);
+  const int lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3;
+  const int wid = threadIdx.x >> 5, slice = wid % S;
+  const int n0 = (blockIdx.y * (8 / S) + wid / S) * (8 * NT);
+  const int kb = k >> 5, ns = kb >> 1;
+  const int s_lo = slice * ns / S, s_hi = (slice + 1) * ns / S;
+  float acc[MT][NT][4];
+#pragma unroll
+  for (int t = 0; t < MT; ++t)
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) acc[t][nt][0] = acc[t][nt][1] = acc[t][nt][2] = acc[t][nt][3] = 0.f;
+  const uint8_t* wr[NT]; const uint8_t* wsr[NT];
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) {
+    const int nb = n0 + 8 * nt;
+    wr[nt] = w + (long long)min(nb + g, n - 1) * k + 16 * q;
+    wsr[nt] = ws + (long long)(min(nb, n - 8) >> 5) * kb;
+  }
+  auto ldw = [&](uint4* wv, uint32_t (*sb)[2], int sp) {
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+      if constexpr (L2_W) wv[nt] = __ldg(reinterpret_cast<const uint4*>(wr[nt] + sp * 64));
+      else wv[nt] = __ldcs(reinterpret_cast<const uint4*>(wr[nt] + sp * 64));
+      sb[nt][0] = __ldg(wsr[nt] + 2 * sp);
+      sb[nt][1] = __ldg(wsr[nt] + 2 * sp + 1);
+    }
+  };
+  uint4 wv[NT]; uint32_t sb[NT][2];
+  if (n0 < n && s_lo < s_hi) ldw(wv, sb, s_lo);
+  pdl_wait();
+  if (n0 < n) {
+    const uint8_t* const aq_q = aq + 8 * q;
+    const int rs0 = m_off + (lane >> 2) + 8 * (lane & 1);
+    const int src_hi = q >> 1, half = q & 1;
+    for (int sp = s_lo; sp < s_hi; ++sp) {
+      uint4 nw[NT]; uint32_t nsb[NT][2];
+      if (sp + 1 < s_hi) ldw(nw, nsb, sp + 1);
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        const int b = 2 * sp + c;
+        uint32_t a0[MT], a1[MT], a2[MT], a3[MT], sa[MT];
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+          const int r0 = m_off + g + 16 * t, r1 = r0 + 8, rs = rs0 + 16 * t;
+          const uint2 x0 = r0 < m ? __ldg(reinterpret_cast<const uint2*>(aq_q + (long long)r0 * k + b * 32)) : make_uint2(0, 0);
+          const uint2 x1 = r1 < m ? __ldg(reinterpret_cast<const uint2*>(aq_q + (long long)r1 * k + b * 32)) : make_uint2(0, 0);
+          sa[t] = __ldg(as_ + (long long)(rs < m ? rs : 0) * kb + b);
+          a_split(x0, a0[t], a2[t]);
+          a_split(x1, a1[t], a3[t]);
+        }
+        const int src = (lane & ~3) + 2 * c + src_hi;
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+          const uint32_t vx = __shfl_sync(0xffffffffu, wv[nt].x, src), vy = __shfl_sync(0xffffffffu, wv[nt].y, src);
+          const uint32_t vz = __shfl_sync(0xffffffffu, wv[nt].z, src), vw = __shfl_sync(0xffffffffu, wv[nt].w, src);
+          const uint32_t lo = half ? vz : vx, hi = half ? vw : vy;
+          uint32_t bb0, bb1;
+          a_split(make_uint2(lo, hi), bb0, bb1);
+          const uint32_t sfb = sb[nt][c];
+#pragma unroll
+          for (int t = 0; t < MT; ++t) {
+            mma_e4(acc[t][nt], a0[t], a1[t], a2[t], a3[t], bb0, bb1, sa[t], sfb);
+          }
+        }
+      }
+      if (sp + 1 < s_hi) {
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) { wv[nt] = nw[nt]; sb[nt][0] = nsb[nt][0]; sb[nt][1] = nsb[nt][1]; }
+      }
+    }
+  }
+  if (S > 1) {
+    __shared__ float4 red[MT][8][32];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+      if (nt > 0) __syncthreads();
+#pragma unroll
+      for (int t = 0; t < MT; ++t) red[t][wid][lane] = make_float4(acc[t][nt][0], acc[t][nt][1], acc[t][nt][2], acc[t][nt][3]);
+      __syncthreads();
+      if (!slice) {
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+          float4 s0 = red[t][wid][lane];
+#pragma unroll
+          for (int j = 1; j < S; ++j) {
+            const float4 o = red[t][wid + j][lane];
+            s0.x += o.x; s0.y += o.y; s0.z += o.z; s0.w += o.w;
+          }
+          acc[t][nt][0] = s0.x; acc[t][nt][1] = s0.y; acc[t][nt][2] = s0.z; acc[t][nt][3] = s0.w;
+        }
+      }
+    }
+    if (slice) return;
+  }
+  if (n0 >= n) return;
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) {
+    const int c = n0 + 8 * nt + 2 * q;
+    if (c < n) {
+#pragma unroll
+      for (int t = 0; t < MT; ++t) {
+        const int r0 = m_off + g + 16 * t, r1 = r0 + 8;
+        if constexpr (B16) {
+          __nv_bfloat16* yb = reinterpret_cast<__nv_bfloat16*>(yv);
+          if (r0 < m) *reinterpret_cast<__nv_bfloat162*>(yb + (long long)r0 * n + c) = __floats2bfloat162_rn(acc[t][nt][0], acc[t][nt][1]);
+          if (r1 < m) *reinterpret_cast<__nv_bfloat162*>(yb + (long long)r1 * n + c) = __floats2bfloat162_rn(acc[t][nt][2], acc[t][nt][3]);
+        } else {
+          float* y = reinterpret_cast<float*>(yv);
+          if (r0 < m) *reinterpret_cast<float2*>(y + (long long)r0 * n + c) = make_float2(acc[t][nt][0], acc[t][nt][1]);
+          if (r1 < m) *reinterpret_cast<float2*>(y + (long long)r1 * n + c) = make_float2(acc[t][nt][2], acc[t][nt][3]);
+        }
+      }
+    }
+  }
+}
+
+// Wide-batch (33..128 rows) grouped MXFP8 GEMV for wo_a (L0 bitwise identical to fp8_gemv_mx_grouped_f32<4,S,1>).
+template <int S, int MT, int NT, int MIN_CTA, bool L2_W = false>
+__global__ __launch_bounds__(256, MIN_CTA) void fp8_gemv_mx_grouped_wide(
+    const uint8_t* __restrict__ aq, const uint8_t* __restrict__ as_,
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws,
+    float* __restrict__ y, int m, int n, int k, int xs, int rpg) {
+  pdl_trigger();
+  const int m_off = blockIdx.x * (16 * MT);
+  const int lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3;
+  const int wid = threadIdx.x >> 5, slice = wid % S;
+  const int n0 = (blockIdx.y * (8 / S) + wid / S) * (8 * NT);
+  const int grp = n0 / rpg;
+  const int kb = k >> 5, ns = kb >> 1;
+  const int s_lo = slice * ns / S, s_hi = (slice + 1) * ns / S;
+  float acc[MT][NT][4];
+#pragma unroll
+  for (int t = 0; t < MT; ++t)
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) acc[t][nt][0] = acc[t][nt][1] = acc[t][nt][2] = acc[t][nt][3] = 0.f;
+  const uint8_t* wr[NT]; const uint8_t* wsr[NT];
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) {
+    const int nb = n0 + 8 * nt;
+    wr[nt] = w + (long long)min(nb + g, n - 1) * k + 16 * q;
+    wsr[nt] = ws + (long long)(min(nb, n - 8) >> 5) * kb;
+  }
+  auto ldw = [&](uint4* wv, uint32_t (*sb)[2], int sp) {
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+      if constexpr (L2_W) wv[nt] = __ldg(reinterpret_cast<const uint4*>(wr[nt] + sp * 64));
+      else wv[nt] = __ldcs(reinterpret_cast<const uint4*>(wr[nt] + sp * 64));
+      sb[nt][0] = __ldg(wsr[nt] + 2 * sp);
+      sb[nt][1] = __ldg(wsr[nt] + 2 * sp + 1);
+    }
+  };
+  uint4 wv[NT]; uint32_t sb[NT][2];
+  if (n0 < n && s_lo < s_hi) ldw(wv, sb, s_lo);
+  pdl_wait();
+  if (n0 < n) {
+    const int xs_b = xs >> 5;
+    const uint8_t* const aq_g = aq + (long long)grp * k + 8 * q;
+    const uint8_t* const as_g = as_ + (long long)grp * kb;
+    const int rs0 = m_off + (lane >> 2) + 8 * (lane & 1);
+    const int src_hi = q >> 1, half = q & 1;
+    for (int sp = s_lo; sp < s_hi; ++sp) {
+      uint4 nw[NT]; uint32_t nsb[NT][2];
+      if (sp + 1 < s_hi) ldw(nw, nsb, sp + 1);
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        const int b = 2 * sp + c;
+        uint32_t a0[MT], a1[MT], a2[MT], a3[MT], sa[MT];
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+          const int r0 = m_off + g + 16 * t, r1 = r0 + 8, rs = rs0 + 16 * t;
+          const uint2 x0 = r0 < m ? __ldg(reinterpret_cast<const uint2*>(aq_g + (long long)r0 * xs + b * 32)) : make_uint2(0, 0);
+          const uint2 x1 = r1 < m ? __ldg(reinterpret_cast<const uint2*>(aq_g + (long long)r1 * xs + b * 32)) : make_uint2(0, 0);
+          sa[t] = __ldg(as_g + (long long)(rs < m ? rs : 0) * xs_b + b);
+          a_split(x0, a0[t], a2[t]);
+          a_split(x1, a1[t], a3[t]);
+        }
+        const int src = (lane & ~3) + 2 * c + src_hi;
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+          const uint32_t vx = __shfl_sync(0xffffffffu, wv[nt].x, src), vy = __shfl_sync(0xffffffffu, wv[nt].y, src);
+          const uint32_t vz = __shfl_sync(0xffffffffu, wv[nt].z, src), vw = __shfl_sync(0xffffffffu, wv[nt].w, src);
+          const uint32_t lo = half ? vz : vx, hi = half ? vw : vy;
+          uint32_t bb0, bb1;
+          a_split(make_uint2(lo, hi), bb0, bb1);
+          const uint32_t sfb = sb[nt][c];
+#pragma unroll
+          for (int t = 0; t < MT; ++t) {
+            mma_e4(acc[t][nt], a0[t], a1[t], a2[t], a3[t], bb0, bb1, sa[t], sfb);
+          }
+        }
+      }
+      if (sp + 1 < s_hi) {
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) { wv[nt] = nw[nt]; sb[nt][0] = nsb[nt][0]; sb[nt][1] = nsb[nt][1]; }
+      }
+    }
+  }
+  if (S > 1) {
+    __shared__ float4 red[MT][8][32];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+      if (nt > 0) __syncthreads();
+#pragma unroll
+      for (int t = 0; t < MT; ++t) red[t][wid][lane] = make_float4(acc[t][nt][0], acc[t][nt][1], acc[t][nt][2], acc[t][nt][3]);
+      __syncthreads();
+      if (!slice) {
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+          float4 s0 = red[t][wid][lane];
+#pragma unroll
+          for (int j = 1; j < S; ++j) {
+            const float4 o = red[t][wid + j][lane];
+            s0.x += o.x; s0.y += o.y; s0.z += o.z; s0.w += o.w;
+          }
+          acc[t][nt][0] = s0.x; acc[t][nt][1] = s0.y; acc[t][nt][2] = s0.z; acc[t][nt][3] = s0.w;
+        }
+      }
+    }
+    if (slice) return;
+  }
+  if (n0 >= n) return;
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) {
+    const int c = n0 + 8 * nt + 2 * q;
+    if (c < n) {
+#pragma unroll
+      for (int t = 0; t < MT; ++t) {
+        const int r0 = m_off + g + 16 * t, r1 = r0 + 8;
+        if (r0 < m) *reinterpret_cast<float2*>(y + (long long)r0 * n + c) = make_float2(acc[t][nt][0], acc[t][nt][1]);
+        if (r1 < m) *reinterpret_cast<float2*>(y + (long long)r1 * n + c) = make_float2(acc[t][nt][2], acc[t][nt][3]);
+      }
+    }
+  }
+}
+
 // prefill (R > 64): 64-row items for the grouped GEMM (up_gemm; DS41_MOE_GEMM=0 the earlier 32-row up_mx items)
 inline bool moe_gemm(int R) { static const bool on = !(std::getenv("DS41_MOE_GEMM") && std::getenv("DS41_MOE_GEMM")[0] == '0'); return on && R > 64; }
 // DS41_MOE_ROWS (prefill items, 64 default, or 128: an expert's rows up to 128 share one read of its weights; measured no faster)
@@ -3141,22 +3386,43 @@ int ds41_fp8_gemv_mx_q(const void* x, const void* aq, const void* as_, const voi
 }
 // ds41_fp8_gemv_mx_q with an mHC mix job (ds41_hc_job.cuh; job->kind 0: none) in the grid's first CTAs
 int ds41_fp8_gemv_mx_job(const void* x, const void* aq, const void* as_, const void* w, const void* ws, void* y, int m, int n, int k, int ob16, const HcJob* jp, cudaStream_t st) {
-  if (m < 1 || m > 32 || k % 64 || n % 8) return 1;
+  if (m < 1 || m > 128 || k % 64 || n % 8) return 1;
   HcJob job = *jp;
   job.ctas = hcj::ctas(job.kind, job.T);
-  if (job.kind && (job.T < 1 || job.T > 32 || (4 * job.D) % (hcj::SLICES * 2 * hcj::PTH))) return 1;
-  if (m > 16 && !aq) return 1;   // (17..32 rows: always the quantized input from global memory)
+  if (job.kind && (m > 32 || job.T < 1 || job.T > 32 || (4 * job.D) % (hcj::SLICES * 2 * hcj::PTH))) return 1;
+  if (m > 16 && !aq) return 1;   // (17..128 rows: always the quantized input from global memory)
   // split K 8 ways while every warp keeps >= 2 spans (cold weights, m = 1: wq_b 69.6 -> 67.2 us, wo_b 70.5 -> 67.7,
   // wq_a [1280 x 5120] 38.6 -> 32.3; DS41_GEMV_SPLIT forces S)
   static const int force = std::getenv("DS41_GEMV_SPLIT") ? std::atoi(std::getenv("DS41_GEMV_SPLIT")) : 0;
+  static const bool wide_on = !(std::getenv("DS41_GEMV64") && std::getenv("DS41_GEMV64")[0] == '0');
   int S = 8;
   if (force > 0) S = force;
   else while (S > 1 && k / 64 / S < 2) S /= 2;
   const int sm = aq ? 0 : m * k + m * k / 32;
   if (sm > 48 * 1024 && ds41_fp8_gemv_mx_init()) return 4;
 #define GEMV_MX(SS, T) pdl_launch((fp8_gemv_mx<4, SS, T>), dim3((n / 8 + 8 / SS - 1) / (8 / SS) + job.ctas), dim3(256), (size_t)sm, st, (const __nv_bfloat16*)x, (const uint8_t*)aq, (const uint8_t*)as_, (const uint8_t*)w, (const uint8_t*)ws, y, m, n, k, ob16, job)
+#define GEMV_WIDE(SS, T, NT, MC, L2W) do { \
+  const dim3 gr((m + 16 * T - 1) / (16 * T), (n / (8 * NT) + 8 / SS - 1) / (8 / SS)); \
+  if (ob16) pdl_launch((fp8_gemv_mx_wide<true, SS, T, NT, MC, L2W>), gr, dim3(256), 0, st, (const uint8_t*)aq, (const uint8_t*)as_, (const uint8_t*)w, (const uint8_t*)ws, y, m, n, k); \
+  else pdl_launch((fp8_gemv_mx_wide<false, SS, T, NT, MC, L2W>), gr, dim3(256), 0, st, (const uint8_t*)aq, (const uint8_t*)as_, (const uint8_t*)w, (const uint8_t*)ws, y, m, n, k); \
+} while (0)
   if (m <= 16) { switch (S) { case 1: GEMV_MX(1, 1); break; case 2: GEMV_MX(2, 1); break; case 4: GEMV_MX(4, 1); break; default: GEMV_MX(8, 1); } }
-  else { switch (S) { case 1: GEMV_MX(1, 2); break; case 2: GEMV_MX(2, 2); break; case 4: GEMV_MX(4, 2); break; default: GEMV_MX(8, 2); } }
+  else if (m <= 32) {
+    if (wide_on && !job.kind && (n % 32) == 0) {
+      switch (S) { case 1: GEMV_WIDE(1, 2, 4, 2, false); break; case 2: GEMV_WIDE(2, 2, 4, 2, false); break; case 4: GEMV_WIDE(4, 2, 4, 2, false); break; default: GEMV_WIDE(8, 2, 4, 2, false); }
+    } else {
+      switch (S) { case 1: GEMV_MX(1, 2); break; case 2: GEMV_MX(2, 2); break; case 4: GEMV_MX(4, 2); break; default: GEMV_MX(8, 2); }
+    }
+  } else if ((n % 32) == 0) {
+    if (m <= 64) { switch (S) { case 1: GEMV_WIDE(1, 4, 4, 1, false); break; case 2: GEMV_WIDE(2, 4, 4, 1, false); break; case 4: GEMV_WIDE(4, 4, 4, 1, false); break; default: GEMV_WIDE(8, 4, 4, 1, false); } }
+    else { switch (S) { case 1: GEMV_WIDE(1, 4, 4, 1, true); break; case 2: GEMV_WIDE(2, 4, 4, 1, true); break; case 4: GEMV_WIDE(4, 4, 4, 1, true); break; default: GEMV_WIDE(8, 4, 4, 1, true); } }
+  } else if ((n % 16) == 0) {
+    if (m <= 64) { switch (S) { case 1: GEMV_WIDE(1, 4, 2, 2, false); break; case 2: GEMV_WIDE(2, 4, 2, 2, false); break; case 4: GEMV_WIDE(4, 4, 2, 2, false); break; default: GEMV_WIDE(8, 4, 2, 2, false); } }
+    else { switch (S) { case 1: GEMV_WIDE(1, 4, 2, 2, true); break; case 2: GEMV_WIDE(2, 4, 2, 2, true); break; case 4: GEMV_WIDE(4, 4, 2, 2, true); break; default: GEMV_WIDE(8, 4, 2, 2, true); } }
+  } else {
+    switch (S) { case 1: GEMV_WIDE(1, 2, 1, 2, true); break; case 2: GEMV_WIDE(2, 2, 1, 2, true); break; case 4: GEMV_WIDE(4, 2, 1, 2, true); break; default: GEMV_WIDE(8, 2, 1, 2, true); }
+  }
+#undef GEMV_WIDE
 #undef GEMV_MX
   return (int)cudaGetLastError();
 }
@@ -3179,15 +3445,25 @@ int ds41_fp8_gemv_mx_grouped_q8(const void* aq, const void* as_, const void* w, 
 }
 int ds41_fp8_gemv_mx_grouped_f32(const void* aq, const void* as_, const void* w, const void* ws,
                                  float* y, int m, int n, int k, int xs, int rpg, cudaStream_t st) {
-  if (m < 1 || m > 32 || (k & 63) || (n & 7) || rpg <= 0 || (rpg & 7) || (xs & 31)) return 1;
+  if (m < 1 || m > 128 || (k & 63) || (n & 7) || rpg <= 0 || (rpg & 7) || (xs & 31)) return 1;
   int S = 8;
   while (S > 1 && k / 64 / S < 2) S /= 2;
 #define GEMV_MXG(UU, SS, TT) pdl_launch((fp8_gemv_mx_grouped_f32<UU, SS, TT>), dim3((n / 8 + 8 / SS - 1) / (8 / SS)), dim3(256), 0, st, (const uint8_t*)aq, (const uint8_t*)as_, (const uint8_t*)w, (const uint8_t*)ws, y, m, n, k, xs, rpg)
+#define GEMV_MXGW(SS, TT, NT, MC, L2W) pdl_launch((fp8_gemv_mx_grouped_wide<SS, TT, NT, MC, L2W>), dim3((m + 16 * TT - 1) / (16 * TT), (n / (8 * NT) + 8 / SS - 1) / (8 / SS)), dim3(256), 0, st, (const uint8_t*)aq, (const uint8_t*)as_, (const uint8_t*)w, (const uint8_t*)ws, y, m, n, k, xs, rpg)
   if (m <= 16) { switch (S) { case 1: GEMV_MXG(4, 1, 1); break; case 2: GEMV_MXG(4, 2, 1); break; case 4: GEMV_MXG(4, 4, 1); break; default: GEMV_MXG(4, 8, 1); } }
-  else {
+  else if (m <= 32) {
     // MT=2 (17..32 rows, c4/c8 verify): U=2 cuts regs 168 -> 106 (2 CTAs/SM vs 1), 100% L0 bit-exact.
     switch (S) { case 1: GEMV_MXG(2, 1, 2); break; case 2: GEMV_MXG(2, 2, 2); break; case 4: GEMV_MXG(2, 4, 2); break; default: GEMV_MXG(2, 8, 2); }
+  } else if ((rpg % 32) == 0 && (n % 32) == 0) {
+    if (m <= 64) { switch (S) { case 1: GEMV_MXGW(1, 4, 4, 1, false); break; case 2: GEMV_MXGW(2, 4, 4, 1, false); break; case 4: GEMV_MXGW(4, 4, 4, 1, false); break; default: GEMV_MXGW(8, 4, 4, 1, false); } }
+    else { switch (S) { case 1: GEMV_MXGW(1, 4, 4, 1, true); break; case 2: GEMV_MXGW(2, 4, 4, 1, true); break; case 4: GEMV_MXGW(4, 4, 4, 1, true); break; default: GEMV_MXGW(8, 4, 4, 1, true); } }
+  } else if ((rpg % 16) == 0 && (n % 16) == 0) {
+    if (m <= 64) { switch (S) { case 1: GEMV_MXGW(1, 4, 2, 2, false); break; case 2: GEMV_MXGW(2, 4, 2, 2, false); break; case 4: GEMV_MXGW(4, 4, 2, 2, false); break; default: GEMV_MXGW(8, 4, 2, 2, false); } }
+    else { switch (S) { case 1: GEMV_MXGW(1, 4, 2, 2, true); break; case 2: GEMV_MXGW(2, 4, 2, 2, true); break; case 4: GEMV_MXGW(4, 4, 2, 2, true); break; default: GEMV_MXGW(8, 4, 2, 2, true); } }
+  } else {
+    switch (S) { case 1: GEMV_MXGW(1, 2, 1, 2, true); break; case 2: GEMV_MXGW(2, 2, 1, 2, true); break; case 4: GEMV_MXGW(4, 2, 1, 2, true); break; default: GEMV_MXGW(8, 2, 1, 2, true); }
   }
+#undef GEMV_MXGW
 #undef GEMV_MXG
   return (int)cudaGetLastError();
 }
