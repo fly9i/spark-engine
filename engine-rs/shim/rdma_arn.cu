@@ -465,17 +465,41 @@ __device__ __forceinline__ uint4 comb8_bf16(const Comb& cb,long long g){
   return q;
 }
 // T = __nv_bfloat16: the partial is already BF16 (its FP32 rounding is the value itself: the same bytes on the wire)
+static int arn_vec8(){static const int on=[]{const char* e=spark_env("SPARK_RDMA_ARN_VEC8","GLM53_RDMA_ARN_VEC8");return e&&e[0]=='0'?0:1;}();return on;}
 template<class T>
 __global__ void arn_rows_send_bf16v_kernel(typename std::conditional<std::is_same<T,Comb>::value,Comb,const T*>::type data,long long blk_f,long long off_f,long long m_f,long long n_valid,int world,
-                                           unsigned long long flags,Host* h,DevState* st){
+                                           unsigned long long flags,Host* h,DevState* st,int vec8){
   const unsigned long long s=st->seq+1;const int slot=(int)(s%NSLOT);
   __nv_bfloat16* snd=reinterpret_cast<__nv_bfloat16*>(h->send[slot]);
   const long long stride=(long long)gridDim.x*blockDim.x,first=(long long)blockIdx.x*blockDim.x+threadIdx.x;
   for(int j=0;j<world;++j){const long long base=(long long)j*blk_f+off_f;__nv_bfloat16* d=snd+(long long)j*m_f;
-    if constexpr(std::is_same<T,Comb>::value)if(data.vec8&&(data.hcols%8)==0&&(m_f%8)==0&&(n_valid%8)==0){
-      for(long long i=first;i<m_f/8;i+=stride){const long long g=base+8*i;
-        reinterpret_cast<uint4*>(d)[i]=g<n_valid?comb8_bf16(data,g):make_uint4(0u,0u,0u,0u);}
-      continue;
+    if constexpr(std::is_same<T,Comb>::value){
+      if(data.vec8&&(data.hcols%8)==0&&(m_f%8)==0&&(n_valid%8)==0){
+        for(long long i=first;i<m_f/8;i+=stride){const long long g=base+8*i;
+          reinterpret_cast<uint4*>(d)[i]=g<n_valid?comb8_bf16(data,g):make_uint4(0u,0u,0u,0u);}
+        continue;
+      }
+    } else if constexpr(std::is_same<T,float>::value){
+      if(vec8&&(((size_t)data&15)==0)&&(blk_f%8)==0&&(off_f%8)==0&&(m_f%8)==0&&(n_valid%8)==0){
+        for(long long i=first;i<m_f/8;i+=stride){const long long g=base+8*i;
+          uint4 q;
+          if(g<n_valid){
+            const float4 a=*reinterpret_cast<const float4*>(data+g),b=*reinterpret_cast<const float4*>(data+g+4);
+            const __nv_bfloat162 h0=__floats2bfloat162_rn(a.x,a.y),h1=__floats2bfloat162_rn(a.z,a.w),
+                                 h2=__floats2bfloat162_rn(b.x,b.y),h3=__floats2bfloat162_rn(b.z,b.w);
+            q.x=*reinterpret_cast<const unsigned*>(&h0);q.y=*reinterpret_cast<const unsigned*>(&h1);
+            q.z=*reinterpret_cast<const unsigned*>(&h2);q.w=*reinterpret_cast<const unsigned*>(&h3);
+          } else q=make_uint4(0u,0u,0u,0u);
+          reinterpret_cast<uint4*>(d)[i]=q;
+        }
+        continue;
+      }
+    } else {
+      if(vec8&&(((size_t)data&15)==0)&&(blk_f%8)==0&&(off_f%8)==0&&(m_f%8)==0&&(n_valid%8)==0){
+        for(long long i=first;i<m_f/8;i+=stride){const long long g=base+8*i;
+          reinterpret_cast<uint4*>(d)[i]=g<n_valid?*reinterpret_cast<const uint4*>(data+g):make_uint4(0u,0u,0u,0u);}
+        continue;
+      }
     }
     for(long long i=first;i<m_f/2;i+=stride){
       if constexpr(std::is_same<T,Comb>::value){const long long g=base+2*i;
@@ -494,7 +518,7 @@ __global__ void arn_rows_send_bf16v_kernel(typename std::conditional<std::is_sam
 // out (BF16, this rank's block) chunk = BF16(sum in rank order of the BF16 partials of block `rank`); this rank's own is
 // read back from its send slot (the rounded values it sent)
 __global__ void arn_rows_finish_bf16r_kernel(__nv_bfloat16* out,long long m_f,long long off_f,int rank,int world,
-                                             const Host* h,DevState* st,unsigned long long split,int wait=1){
+                                             const Host* h,DevState* st,unsigned long long split,int wait=1,int vec8=1){
   const unsigned long long s=st->fseq+1;const int slot=(int)(s%NSLOT);
   if(wait&&threadIdx.x==0){
     const bool big=split&&(unsigned long long)m_f*2>=split;
@@ -507,15 +531,36 @@ __global__ void arn_rows_finish_bf16r_kernel(__nv_bfloat16* out,long long m_f,lo
   }
   __syncthreads();
   const long long stride=(long long)gridDim.x*blockDim.x,first=(long long)blockIdx.x*blockDim.x+threadIdx.x;
-  const __nv_bfloat162* mine=reinterpret_cast<const __nv_bfloat162*>(reinterpret_cast<const __nv_bfloat16*>(h->send[slot])+(long long)rank*m_f);
-  for(long long i=first;i<m_f/2;i+=stride){
-    float2 acc=make_float2(0.f,0.f);
-    for(int r=0;r<world;++r){
-      const __nv_bfloat162 b=r==rank?mine[i]:__ldcv(reinterpret_cast<const __nv_bfloat162*>(reinterpret_cast<const __nv_bfloat16*>(h->recv[r][slot])+(long long)rank*m_f)+i);
-      const float2 x=__bfloat1622float2(b);
-      if(r==0)acc=x;else{acc.x=__fadd_rn(acc.x,x.x);acc.y=__fadd_rn(acc.y,x.y);}
+  if(vec8&&(((size_t)out&15)==0)&&(off_f%8)==0&&(m_f%8)==0){
+    const uint4* mine=reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(h->send[slot])+(long long)rank*m_f);
+    for(long long i=first;i<m_f/8;i+=stride){
+      uint4 x[MAXW];
+#pragma unroll
+      for(int r=0;r<MAXW;++r)if(r<world)x[r]=r==rank?mine[i]:__ldcv(reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(h->recv[r][slot])+(long long)rank*m_f)+i);
+      float acc[8];
+#pragma unroll
+      for(int r=0;r<MAXW;++r)if(r<world){
+        const unsigned* w=reinterpret_cast<const unsigned*>(&x[r]);
+#pragma unroll
+        for(int e=0;e<4;++e){const float2 f=__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[e]));
+          if(r==0){acc[2*e]=f.x;acc[2*e+1]=f.y;}else{acc[2*e]=__fadd_rn(acc[2*e],f.x);acc[2*e+1]=__fadd_rn(acc[2*e+1],f.y);}}
+      }
+      uint4 o;unsigned* ow=reinterpret_cast<unsigned*>(&o);
+#pragma unroll
+      for(int e=0;e<4;++e){const __nv_bfloat162 b=__floats2bfloat162_rn(acc[2*e],acc[2*e+1]);ow[e]=*reinterpret_cast<const unsigned*>(&b);}
+      reinterpret_cast<uint4*>(out+off_f)[i]=o;
     }
-    reinterpret_cast<__nv_bfloat162*>(out+off_f)[i]=__floats2bfloat162_rn(acc.x,acc.y);
+  } else {
+    const __nv_bfloat162* mine=reinterpret_cast<const __nv_bfloat162*>(reinterpret_cast<const __nv_bfloat16*>(h->send[slot])+(long long)rank*m_f);
+    for(long long i=first;i<m_f/2;i+=stride){
+      float2 acc=make_float2(0.f,0.f);
+      for(int r=0;r<world;++r){
+        const __nv_bfloat162 b=r==rank?mine[i]:__ldcv(reinterpret_cast<const __nv_bfloat162*>(reinterpret_cast<const __nv_bfloat16*>(h->recv[r][slot])+(long long)rank*m_f)+i);
+        const float2 x=__bfloat1622float2(b);
+        if(r==0)acc=x;else{acc.x=__fadd_rn(acc.x,x.x);acc.y=__fadd_rn(acc.y,x.y);}
+      }
+      reinterpret_cast<__nv_bfloat162*>(out+off_f)[i]=__floats2bfloat162_rn(acc.x,acc.y);
+    }
   }
   __threadfence();__syncthreads();
   if(threadIdx.x==0&&atomicAdd(&st->fdone,1u)==gridDim.x-1){st->fdone=0;st->fseq=s;}
@@ -640,23 +685,31 @@ bool qp_to_rts(Link& L,int peer,int l){
   return rdma_modify_qp(L.qp,&t,IBV_QP_STATE|IBV_QP_TIMEOUT|IBV_QP_RETRY_CNT|IBV_QP_RNR_RETRY|IBV_QP_SQ_PSN|IBV_QP_MAX_QP_RD_ATOMIC,"rdma_arn",l,"RTS",mtu,peer);
 }
 
-void post_write(Link& L,const void* local,size_t bytes,uint64_t remote,bool signaled){
-  ibv_sge sge{};sge.addr=(uintptr_t)local;sge.length=(uint32_t)bytes;sge.lkey=L.dev->mr->lkey;
-  ibv_send_wr wr{},*bad=nullptr;wr.opcode=IBV_WR_RDMA_WRITE;wr.sg_list=&sge;wr.num_sge=1;
-  wr.send_flags=(signaled?IBV_SEND_SIGNALED:0)|(bytes<=64?IBV_SEND_INLINE:0);
-  wr.wr.rdma.remote_addr=remote;wr.wr.rdma.rkey=L.remote.rkey;
-  if(ibv_post_send(L.qp,&wr,&bad)){fprintf(stderr,"[rdma_arn] post_send failed\n");std::abort();}
+void post_write_and_flag(Link& L,const void* local,size_t bytes,uint64_t remote,const void* flag_local,uint64_t flag_remote){
+  ibv_sge sge[2]{};
+  sge[0].addr=(uintptr_t)local;sge[0].length=(uint32_t)bytes;sge[0].lkey=L.dev->mr->lkey;
+  sge[1].addr=(uintptr_t)flag_local;sge[1].length=8u;sge[1].lkey=L.dev->mr->lkey;
+  ibv_send_wr wr[2]{},*bad=nullptr;
+  wr[0].next=&wr[1];
+  wr[0].opcode=IBV_WR_RDMA_WRITE;wr[0].sg_list=&sge[0];wr[0].num_sge=1;
+  wr[0].send_flags=(bytes<=64?IBV_SEND_INLINE:0);
+  wr[0].wr.rdma.remote_addr=remote;wr[0].wr.rdma.rkey=L.remote.rkey;
+  wr[1].next=nullptr;
+  wr[1].opcode=IBV_WR_RDMA_WRITE;wr[1].sg_list=&sge[1];wr[1].num_sge=1;
+  wr[1].send_flags=IBV_SEND_SIGNALED|IBV_SEND_INLINE;
+  wr[1].wr.rdma.remote_addr=flag_remote;wr[1].wr.rdma.rkey=L.remote.rkey;
+  if(ibv_post_send(L.qp,&wr[0],&bad)){fprintf(stderr,"[rdma_arn] post_send failed\n");std::abort();}
 }
 
 void proxy_loop(int j){
   Peer& P=g_peers[j];unsigned long long s=1;
   const uint64_t recv_dst=P.addr+offsetof(Host,recv)+(uint64_t)g_rank*NSLOT*SLOT_BYTES;
   // signaled writes (one flag per call and link) not yet reaped: up to MAXOUT calls stay on the wire per link, so a
-  // pipelined large allreduce keeps the links busy (the old loop waited for every call's completion before the next)
-  constexpr int MAXOUT=8;int out[MAXL]={0,0};
+  // pipelined large allreduce (ROWS_PIPE up to 12) keeps the links busy without stalling the proxy.
+  constexpr int MAXOUT=16;int out[MAXL]={0,0};
   auto reap=[&](int l,bool block){
-    ibv_wc wc[8];int got;
-    do{got=ibv_poll_cq(P.link[l].cq,8,wc);}while(block&&got==0);
+    ibv_wc wc[16];int got;
+    do{got=ibv_poll_cq(P.link[l].cq,16,wc);}while(block&&got==0);
     if(got<0){fprintf(stderr,"[rdma_arn] poll error peer %d link %d\n",j,l);std::abort();}
     for(int i=0;i<got;++i)if(wc[i].status!=IBV_WC_SUCCESS){fprintf(stderr,"[rdma_arn] completion error peer %d link %d: %d\n",j,l,(int)wc[i].status);std::abort();}
     out[l]-=got;
@@ -691,9 +744,9 @@ void proxy_loop(int j){
     for(int l=0;l<nl;++l){
       while(out[l]>=MAXOUT)reap(l,true);
       const size_t off=l==0?0:part[0],len=l==0?part[0]:bytes-part[0];
-      post_write(P.link[l],g_host->send[slot]+r0+off,len,dst+off,false);
       g_host->flag_src[j][l][slot]=s;
-      post_write(P.link[l],&g_host->flag_src[j][l][slot],8,P.addr+offsetof(Host,recv_flag)+(((uint64_t)g_rank*MAXL+l)*NSLOT+slot)*8,true);
+      const uint64_t flag_dst=P.addr+offsetof(Host,recv_flag)+(((uint64_t)g_rank*MAXL+l)*NSLOT+slot)*8;
+      post_write_and_flag(P.link[l],g_host->send[slot]+r0+off,len,dst+off,&g_host->flag_src[j][l][slot],flag_dst);
       ++out[l];
     }
     for(int l=0;l<nl;++l)if(out[l])reap(l,false);
@@ -739,8 +792,8 @@ extern "C" int glm53_rdma_arn_init(int rank,int world,KvSet kv_set,KvGet kv_get)
     for(int l=0;l<P.nlink;++l){
       const DevInfo& local=rank==lo?*pairs[l].first:*pairs[l].second;
       Link& L=P.link[l];L.dev=open_dev(local);if(!L.dev)return 8;
-      L.cq=ibv_create_cq(L.dev->ctx,64,nullptr,nullptr,0);if(!L.cq)return 9;
-      ibv_qp_init_attr qa{};qa.send_cq=L.cq;qa.recv_cq=L.cq;qa.qp_type=IBV_QPT_RC;qa.cap.max_send_wr=64;qa.cap.max_recv_wr=1;
+      L.cq=ibv_create_cq(L.dev->ctx,128,nullptr,nullptr,0);if(!L.cq)return 9;
+      ibv_qp_init_attr qa{};qa.send_cq=L.cq;qa.recv_cq=L.cq;qa.qp_type=IBV_QPT_RC;qa.cap.max_send_wr=128;qa.cap.max_recv_wr=1;
       qa.cap.max_send_sge=1;qa.cap.max_recv_sge=1;qa.cap.max_inline_data=64;
       L.qp=ibv_create_qp(L.dev->pd,&qa);if(!L.qp)return 10;
     }
@@ -785,7 +838,7 @@ extern "C" int glm53_rdma_arn_init(int rank,int world,KvSet kv_set,KvGet kv_get)
     for(int l=0;l<P.nlink;++l)fprintf(stderr," %s(gid %d, mtu %d)",P.link[l].dev->name.c_str(),P.link[l].dev->gid_index,rdma_mtu_bytes(P.link[l].mtu));
     fprintf(stderr,"\n");
   }
-  fprintf(stderr,"[rdma_arn] rank%d/%d ready: slots=%d x %zu KiB split>=%llu B\n",rank,world,NSLOT,SLOT_BYTES/1024,g_split);
+  fprintf(stderr,"[rdma_arn] rank%d/%d ready: slots=%d x %zu KiB split>=%llu B vec8=%d wait_split=%d\n",rank,world,NSLOT,SLOT_BYTES/1024,g_split,arn_vec8(),(int)arn_wait_split());
   return 0;
 }
 extern "C" size_t glm53_rdma_arn_max_bytes(){return SLOT_BYTES;}
@@ -918,11 +971,12 @@ template<class T> static int rows_bf16r(typename std::conditional<std::is_same<T
   auto len=[&](long long i){return std::min(mmax,blk_f-i*mmax);};
   auto blocks=[&](long long m){long long b=(m/2+255)/256;return (int)std::max(1ll,std::min<long long>(nb,b));};
   const unsigned long long flags=MODE_RS|MODE_BF16;
+  const int v8=arn_vec8();
   for(long long t=0;t<nch+K;++t){
-    if(t<nch)arn_rows_send_bf16v_kernel<T><<<blocks(len(t)),256,0,s>>>(in,blk_f,t*mmax,len(t),n_valid,g_world,flags,g_host_dev,g_state);
+    if(t<nch)arn_rows_send_bf16v_kernel<T><<<blocks(len(t)),256,0,s>>>(in,blk_f,t*mmax,len(t),n_valid,g_world,flags,g_host_dev,g_state,v8);
     const long long a=t-K;
     if(a>=0){const int w=!arn_wait_split();if(!w)arn_rows_wait_kernel<<<1,32,0,s>>>(g_rank,g_world,(unsigned long long)len(a)*2,g_host_dev,g_state,g_split);
-      arn_rows_finish_bf16r_kernel<<<blocks(len(a)),256,0,s>>>((__nv_bfloat16*)out,len(a),a*mmax,g_rank,g_world,g_host_dev,g_state,g_split,w);}
+      arn_rows_finish_bf16r_kernel<<<blocks(len(a)),256,0,s>>>((__nv_bfloat16*)out,len(a),a*mmax,g_rank,g_world,g_host_dev,g_state,g_split,w,v8);}
   }
   return (int)cudaGetLastError();
 }
