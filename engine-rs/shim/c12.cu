@@ -171,28 +171,83 @@ __global__ void __launch_bounds__(256) c12_gemv_f32_ks4(const __nv_bfloat16* __r
     }
   }
 }
+// L2-broadcast M-grid C12 GEMV for m = 33..128 (grid = (m_tiles, n_tiles)): concurrent 32-row CTAs share the same
+// 8 weight rows hot in L2 (__ldg), with identical per-row FMA sequence & warp reduction to c12_gemv_f32<1..32, U>.
+template<int M,int U>
+__global__ void __launch_bounds__(256) c12_gemv_f32_mgrid(const __nv_bfloat16* __restrict__ x,const C12View w,float* __restrict__ y,int m){
+  pdl_trigger();
+  const int m_off=blockIdx.x*M;
+  const int lane=threadIdx.x&31,row=blockIdx.y*(blockDim.x>>5)+(threadIdx.x>>5);
+  if(row>=w.n)return;
+  const int K=w.k,t=lane&3,iters=K>>8;
+  const uint8_t* mr=w.m8+(size_t)row*K;const uint8_t* er=w.e4+(size_t)row*(K>>1);
+  const uint32_t eb=w.eb[row];
+  float acc[M];
+#pragma unroll
+  for(int r=0;r<M;++r)acc[r]=0.f;
+  bool waited=false;
+  for(int i0=0;i0<iters;i0+=U){
+    uint2 mm[U];uint32_t ee[U];
+#pragma unroll
+    for(int v=0;v<U;v++){
+      const int c=(i0+v)*256+lane*8;
+      if(i0+v<iters){mm[v]=__ldg(reinterpret_cast<const uint2*>(mr+((c>>6)*4+t)*16+((c>>5)&1)*8));
+                     ee[v]=__ldg(reinterpret_cast<const uint32_t*>(er+((c>>7)*4+t)*16+((c>>5)&3)*4));}
+    }
+    if(!waited){pdl_wait();waited=true;}
+#pragma unroll
+    for(int v=0;v<U;v++){
+      if(i0+v>=iters)break;
+      const int c=(i0+v)*256+lane*8;
+      float wv[8];c12_dec8_f32(mm[v],ee[v],eb,w,row,c,wv);
+#pragma unroll
+      for(int r=0;r<M;++r){
+        const int gr=m_off+r;
+        if(gr<m){
+          const uint4 xp=*reinterpret_cast<const uint4*>(x+(long long)gr*K+c);
+          const __nv_bfloat162* xb=reinterpret_cast<const __nv_bfloat162*>(&xp);
+#pragma unroll
+          for(int j=0;j<4;++j){const float2 f=__bfloat1622float2(xb[j]);acc[r]=__fmaf_rn(f.x,wv[2*j],acc[r]);acc[r]=__fmaf_rn(f.y,wv[2*j+1],acc[r]);}
+        }
+      }
+    }
+  }
+#pragma unroll
+  for(int r=0;r<M;++r){
+    float v=acc[r];
+    for(int o=16;o;o>>=1)v+=__shfl_down_sync(0xffffffffu,v,o);
+    if(lane==0&&m_off+r<m)y[(long long)(m_off+r)*w.n+row]=v;
+  }
+}
 extern "C" int glm53_c12_gemv_f32_cuda(const void* x,const void* m8,const void* e4,const void* eb,const int* ptr,const int* col,const void* val,
                                        float* y,int m,int n,int k,int pdl,cudaStream_t st){
-  if(m<1||m>32||k%256!=0||n%16!=0)return int(cudaErrorInvalidValue);
+  if(m<1||m>128||k%256!=0||n%16!=0)return int(cudaErrorInvalidValue);
   const C12View w{(const uint8_t*)m8,(const uint8_t*)e4,(const uint8_t*)eb,ptr,col,(const uint16_t*)val,n,k};
   const __nv_bfloat16* xx=(const __nv_bfloat16*)x;const dim3 g((n+7)/8),b(256);const bool p=pdl!=0;
+  static const int deep_rows=std::getenv("DS41_C12_DEEP_ROWS")?std::atoi(std::getenv("DS41_C12_DEEP_ROWS")):4096;
+  // 33..128 rows (DS41_INV_ROWS=64/128 wide verify rounds): single launch covering all rows via L2-broadcast M-grid, L0 bitwise exact to m=1.
+  if(m>32){
+    const dim3 gm((m+31)/32,(n+7)/8);
+    if(n<=deep_rows&&k==5120)pdl_launch_if(p,c12_gemv_f32_mgrid<32,10>,gm,b,0,st,xx,w,y,m);
+    else pdl_launch_if(p,c12_gemv_f32_mgrid<32,4>,gm,b,0,st,xx,w,y,m);
+    return int(cudaGetLastError());
+  }
   // 17..32 rows (DS41_GEMV32 verify rounds; DS41 is the only caller of this entry with m > 16): one read of the weight,
   // each row's FMA sequence and reduction its own (bitwise the <= 16-row calls). The M <= 16 instantiations are unchanged.
   if(m>16){
-    if(n<=(std::getenv("DS41_C12_DEEP_ROWS")?std::atoi(std::getenv("DS41_C12_DEEP_ROWS")):4096)&&k==5120)pdl_launch_if(p,c12_gemv_f32<32,10>,g,b,0,st,xx,w,y,m);
+    if(n<=deep_rows&&k==5120)pdl_launch_if(p,c12_gemv_f32<32,10>,g,b,0,st,xx,w,y,m);
     else pdl_launch_if(p,c12_gemv_f32<32,4>,g,b,0,st,xx,w,y,m);
     return int(cudaGetLastError());
   }
   // 9..16 rows (multi-sequence verify): one read of the weight for all of them; each row's FMA sequence and reduction
   // are M's and m's own (bitwise the 8-row calls)
   if(m>8){
-    if(n<=(std::getenv("DS41_C12_DEEP_ROWS")?std::atoi(std::getenv("DS41_C12_DEEP_ROWS")):4096)&&k==5120)pdl_launch_if(p,c12_gemv_f32<16,10>,g,b,0,st,xx,w,y,m);
+    if(n<=deep_rows&&k==5120)pdl_launch_if(p,c12_gemv_f32<16,10>,g,b,0,st,xx,w,y,m);
     else pdl_launch_if(p,c12_gemv_f32<16,4>,g,b,0,st,xx,w,y,m);
     return int(cudaGetLastError());
   }
   // few rows (routers [384 or 128, 5120]): one warp per row leaves too few loads in flight (3.9 MB in 33 us), so
   // every lane loads all 20 of its steps up front (U = 20; the FMA sequence is the same)
-  static const int deep_rows=std::getenv("DS41_C12_DEEP_ROWS")?std::atoi(std::getenv("DS41_C12_DEEP_ROWS")):4096;
   static const bool c12_ks=std::getenv("DS41_C12_KS")&&std::getenv("DS41_C12_KS")[0]=='1';
   if(c12_ks&&n<=1024&&k==5120){
     const dim3 gk((n+1)/2);

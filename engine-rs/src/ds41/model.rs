@@ -435,6 +435,15 @@ fn ar_prefill(y: &Tensor) {
     }
     prof("allreduce", || crate::tp::allreduce(y));
 }
+/// DS41_ENGRAM_ASYNC_MAX (default wide_rows(), 32 rolls back): max decode/verify rows that kick off background
+/// host Engram gathers before layer 0 so layer 1/15 reads overlap earlier layers (L0 bitwise identical).
+fn engram_async_max() -> i64 {
+    static LIM: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
+    match *LIM.get_or_init(|| std::env::var("DS41_ENGRAM_ASYNC_MAX").ok().and_then(|v| v.parse().ok())) {
+        Some(v) => v,
+        None => super::kern::wide_rows(),
+    }
+}
 /// DS41_ENGRAM_JIT (default on; 0 off): decode graphs upload an engram layer's rows right before its first segment.
 /// DS41_MID_GRAPH (L0, default on; 0 off): the decode / verify graphs include the attention middle of the layers that are
 /// neither KV nor index sources (MidGraph), up to DS41_MID_GRAPH_MAX rows (default 11: covers c1 including 2-block
@@ -2194,7 +2203,7 @@ impl Model {
         // one by one on this thread (service ABBA: some runs -15..-25%), so the default stays the background gather.
         static EA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let eng_async = *EA.get_or_init(|| std::env::var("DS41_ENGRAM_ASYNC").map_or(true, |v| v != "0"));
-        if let (Some(hs), true) = (&self.hash, engram_jit_on() && total <= 32 && eng_async) {
+        if let (Some(hs), true) = (&self.hash, engram_jit_on() && total <= engram_async_max() && eng_async) {
             for (li, &l) in engram_layers.iter().enumerate() {
                 let all: Vec<i64> = hashes.iter().flat_map(|h| h[li].iter().copied()).collect();
                 let hd = engram::rows_async(&self.tables, l, all, hs.head_dim);
@@ -3154,7 +3163,7 @@ impl Model {
         let engram_layers: Vec<usize> = self.hash.as_ref().map_or(vec![], |h| h.layer_ids.iter().copied().filter(|l| self.layers.iter().any(|x| x.id == *l)).collect());
         static EA_TREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let eng_async = *EA_TREE.get_or_init(|| std::env::var("DS41_ENGRAM_ASYNC").map_or(true, |v| v != "0"));
-        if let (Some(hs), true) = (&self.hash, engram_jit_on() && total <= 32 && eng_async) {
+        if let (Some(hs), true) = (&self.hash, engram_jit_on() && total <= engram_async_max() && eng_async) {
             for (li, &l) in engram_layers.iter().enumerate() {
                 let all: Vec<i64> = hashes.iter().flat_map(|h| h[li].iter().copied()).collect();
                 let hd = engram::rows_async(&self.tables, l, all, hs.head_dim);
@@ -5884,8 +5893,8 @@ impl Model {
 
     fn moe_route_logits(&self, m: &Moe, x: &Tensor) -> Tensor {
         let t = x.size()[0];
-        if gemv_on() && t <= 64 {
-            let ch = super::kern::few_rows();
+        if gemv_on() && t <= super::kern::wide_rows().max(64) {
+            let ch = if super::kern::router_wide_on() { 128 } else { super::kern::few_rows() };
             let parts: Vec<Tensor> = (0..t).step_by(ch as usize).map(|r| super::kern::bf16_gemv(&x.narrow(0, r, ch.min(t - r)), &m.gate)).collect();
             if parts.len() == 1 { parts.into_iter().next().unwrap() } else { Tensor::cat(&parts, 0) }
         } else if let Some(y) = super::kern::bf16_gemm_f32(x, &m.gate) { y } else { x.to_kind(Kind::Float).matmul(&m.gate.to_kind(Kind::Float).tr()) }

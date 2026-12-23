@@ -643,6 +643,8 @@ pub fn woa_bx32_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::
 pub fn grouped_max_rows() -> i64 { if gemv_bx_on() { if woa_bx32_on() { 32 } else { 16 } } else { 8 } }
 /// DS41_WOA_DIRECT_Q8=1: emit direct MXFP8 (oq, os) from sparse_attn/rope_act_quant into native SM121 mma_mx wo_a (0 extra launches).
 pub fn woa_direct_q8_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_WOA_DIRECT_Q8").map_or(false, |v| v != "0")) }
+/// DS41_ROUTER_WIDE=0: fall back to few_rows() (32-row) chunked C12 router calls for m > 32 (default on: single-launch 33..128 rows, L0 bitwise exact).
+pub fn router_wide_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_ROUTER_WIDE").map_or(true, |v| v != "0")) }
 pub fn fp8_gemv_mx_grouped_from_q8(aq: &Tensor, as_: &Tensor, w: &Tensor, ws: &Tensor, rpg: i64) -> Option<(Tensor, Tensor)> {
     let (m, xs) = (aq.size()[0], aq.size()[1]);
     let (n, k) = (w.size()[0], w.size()[1]);
@@ -4190,8 +4192,25 @@ mod packed_kv_tests {
     use super::*;
     use crate::rtorch::Device;
 
+    /// Serialize CUDA kernel tests that read or mutate process-global shim state (g_hc_narrow_max).
+    static GPU_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct HcNarrowGuard;
+    impl HcNarrowGuard {
+        fn set(v: i32) -> Self {
+            unsafe { ds41_hc_narrow_max(v); }
+            Self
+        }
+    }
+    impl Drop for HcNarrowGuard {
+        fn drop(&mut self) {
+            unsafe { ds41_hc_narrow_max(16); }
+        }
+    }
+
     #[test]
     fn packed_kv_bitwise_exact() {
+        let _lock = GPU_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !crate::rtorch::Cuda::is_available() { return; }
         let _g = crate::rtorch::no_grad_guard();
         let dev = Device::Cuda(0);
@@ -4306,6 +4325,47 @@ mod packed_kv_tests {
             crate::rtorch::Cuda::synchronize(0);
             let eager = markov_fp4_gemv(&new_x, &wq, &ws);
             assert!(out_g.equal(&eager), "CUDA graph replay step {step} of markov_fp4_gemv must match eager bit-for-bit");
+        }
+    }
+
+    #[test]
+    fn hc_narrow_and_c12_wide_bitwise_exact() {
+        let _lock = GPU_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !crate::rtorch::Cuda::is_available() { return; }
+        let dev = Device::Cuda(0);
+        let _g = crate::rtorch::no_grad_guard();
+        crate::rtorch::manual_seed(901);
+        // 1. hc_mix narrow 160-slice multi-token (T=2..128) vs T=1 single-token reference (100% L0 bitwise exact)
+        {
+            let _hc = HcNarrowGuard::set(128);
+            let d = 5120i64;
+            let f = Tensor::randn([24, 4 * d], (Kind::Float, dev)) * 0.1;
+            let sc = Tensor::from_slice(&[0.5f32, 0.5, 0.5]).to_device(dev);
+            let bs = Tensor::randn([24], (Kind::Float, dev)) * 0.1;
+            for m in [2i64, 4, 7, 16, 33, 48, 64, 96, 128] {
+                let h = (Tensor::randn([m, 4, d], (Kind::Float, dev)) * 1.5).to_kind(Kind::BFloat16);
+                let (pre, post, comb) = hc_mix(&h, &f, &sc, &bs, 1e-6, 1e-6, 20);
+                let refs: Vec<_> = (0..m).map(|r| hc_mix(&h.narrow(0, r, 1), &f, &sc, &bs, 1e-6, 1e-6, 20)).collect();
+                let r_pre = Tensor::cat(&refs.iter().map(|x| x.0.shallow_clone()).collect::<Vec<_>>(), 0);
+                let r_post = Tensor::cat(&refs.iter().map(|x| x.1.shallow_clone()).collect::<Vec<_>>(), 0);
+                let r_comb = Tensor::cat(&refs.iter().map(|x| x.2.shallow_clone()).collect::<Vec<_>>(), 0);
+                assert!(pre.equal(&r_pre) && post.equal(&r_post) && comb.equal(&r_comb), "hc_mix narrow mismatch m={m}");
+            }
+        }
+        // 2. wide C12 router GEMV (m=33..128) via both bf16_gemv_c12 and bf16_gemv (registered C12 + unregistered BF16)
+        let w = (Tensor::randn([512, 5120], (Kind::Float, dev)) * 0.05).to_kind(Kind::BFloat16);
+        let w_raw = w.copy();
+        let (cw, _) = c12_encode_owned(&w).expect("c12 encode");
+        assert!(c12_register(&w) > 0);
+        for m in [33i64, 48, 64, 65, 96, 128] {
+            let x = (Tensor::randn([m, 5120], (Kind::Float, dev)) * 2.0).to_kind(Kind::BFloat16);
+            let got = bf16_gemv_c12(&x, &cw);
+            let got_reg = bf16_gemv(&x, &w);
+            let got_raw = bf16_gemv(&x, &w_raw);
+            let ref_y = Tensor::cat(&(0..m).step_by(16).map(|r| bf16_gemv_c12(&x.narrow(0, r, 16.min(m - r)), &cw)).collect::<Vec<_>>(), 0);
+            assert!(got.equal(&ref_y), "bf16_gemv_c12 wide mismatch m={m}");
+            assert!(got_reg.equal(&ref_y), "bf16_gemv (C12) wide mismatch m={m}");
+            assert!(got_raw.equal(&ref_y), "bf16_gemv (unregistered BF16) wide mismatch m={m}");
         }
     }
 }

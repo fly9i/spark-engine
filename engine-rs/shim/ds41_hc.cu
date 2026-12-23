@@ -71,6 +71,76 @@ __global__ __launch_bounds__(TH) void hc_part_kernel(const __nv_bfloat16* __rest
   }
 }
 
+// Single-iteration 160-slice multi-token hc_part kernel (when ks == K / S == 128 == 64 * 2, e.g. D = 5120):
+// streams b = 0..MIX one output at a time so zero acc[TOK][25] register array or stack frame is needed (~27 regs,
+// 0 spill even at TOK = 8 or 16!), reusing each fn load TOK x while keeping 100% L0 bitwise parity with <1, 64>.
+template <int TOK>
+__global__ __launch_bounds__(64) void hc_part_narrow_1iter(const __nv_bfloat16* __restrict__ h, const float* __restrict__ fn,
+    float* __restrict__ part, int T, int D) {
+  pdl_entry();
+  const int K = HC * D, k = blockIdx.y * 128 + threadIdx.x * 2;
+  const int t0 = blockIdx.x * TOK;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  __shared__ float red[2][TOK][MIX + 1];
+  float2 xv[TOK];
+#pragma unroll
+  for (int a = 0; a < TOK; ++a) {
+    const int t = t0 + a;
+    xv[a] = t < T ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(h + (long long)t * K + k)) : make_float2(0.f, 0.f);
+    float v = 0.f;
+    v += xv[a].x * xv[a].x + xv[a].y * xv[a].y;
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if (lane == 0) red[warp][a][MIX] = v;
+  }
+  for (int b = 0; b < MIX; ++b) {
+    const float2 f = __ldg(reinterpret_cast<const float2*>(fn + (long long)b * K + k));
+#pragma unroll
+    for (int a = 0; a < TOK; ++a) {
+      float v = 0.f;
+      v += xv[a].x * f.x + xv[a].y * f.y;
+      for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+      if (lane == 0) red[warp][a][b] = v;
+    }
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < TOK * (MIX + 1); i += 64) {
+    const int a = i / (MIX + 1), b = i % (MIX + 1), t = t0 + a;
+    if (t >= T) continue;
+    float v = 0.f;
+    v += red[0][a][b];
+    v += red[1][a][b];
+    // Transposed layout [T][25][S] so hc_fin_narrow_kernel reads 32 contiguous slices per warp (100% coalesced).
+    part[((long long)t * (MIX + 1) + b) * gridDim.y + blockIdx.y] = v;
+  }
+}
+
+// Coalesced 256-thread finalize for transposed part[T][25][S] (100% L0 bitwise identical to hc_fin_kernel<true>).
+__global__ __launch_bounds__(256) void hc_fin_narrow_kernel(const float* __restrict__ part, int S, const float* __restrict__ scale,
+    const float* __restrict__ base, float* __restrict__ pre, float* __restrict__ post, float* __restrict__ comb,
+    int T, int D, float norm_eps, float eps, int iters) {
+  pdl_entry();
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, t = blockIdx.x;
+  const int K = HC * D;
+  __shared__ float ms[32];
+  for (int b = warp; b <= MIX; b += 8) {
+    const float* row = part + ((long long)t * (MIX + 1) + b) * S;
+    float v = 0.f;
+    for (int s = lane; s < S; s += 32) v += row[s];
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if (lane == 0) ms[b] = v;
+  }
+  __syncthreads();
+  if (warp) return;
+  const float val = lane <= MIX ? ms[lane] : 0.f;
+  const float rs = rsqrtf(__shfl_sync(0xffffffffu, val, MIX) / K + norm_eps);
+  if (lane < HC) pre[t * HC + lane] = mhc_sigmoid(val * rs * scale[0] + base[lane]) + eps;
+  else if (lane < 2 * HC) post[t * HC + lane - HC] = 2.f * mhc_sigmoid(val * rs * scale[1] + base[lane]);
+  const int e = lane & 15;
+  const float c = __shfl_sync(0xffffffffu, val, 2 * HC + e) * rs * scale[2] + base[2 * HC + e];
+  const float v = mhc_sinkhorn16(mhc_row_softmax16(c, eps), iters > 0 ? 2 * iters - 1 : 0, eps);
+  if (lane < 16) comb[t * HC * HC + e] = v;
+}
+
 // Many tokens (prefill): a tiled GEMM over K. CTA = 32 tokens x the 25 outputs (24 mixes + the square sum), K in
 // chunks of 128 through shared memory (x BF16 32 x 128, fn FP32 24 x 128); 256 threads, each up to 4 (token, output)
 // pairs (800 pairs per CTA). Writes part[0][t][25] (S = 1).
@@ -736,14 +806,30 @@ int ds41_hc_mix(const void* h, const float* fn, const float* scale, const float*
                 float* part, int T, int D, float norm_eps, float eps, int iters, cudaStream_t st) {
   if (T < 1 || D % 2) return 1;
   const int S = ds41_hc_slices(T, D);
-  if (hc_narrow(T, D)) pdl_launch((hc_part_kernel<1, 64>), dim3(dim3(T, S)), dim3(64), 0, st, (const __nv_bfloat16*)h, fn, part, T, D);
+  bool narrow_tr = false;
+  if (hc_narrow(T, D)) {
+    // DS41_HC_NARROW_TOK (default 2; 1 rolls back to per-token hc_part_kernel<1, 64> + hc_fin_kernel<true>):
+    // when ks == 128 (D=5120), hc_part_narrow_1iter<2> streams b=0..23 with 0 stack frame / 27 regs into transposed
+    // part[T][25][160], followed by coalesced 256-thread hc_fin_narrow_kernel (100% L0 bitwise exact).
+    static const int ntok = []() {
+      const char* v = std::getenv("DS41_HC_NARROW_TOK");
+      return v ? std::atoi(v) : 2;
+    }();
+    if (HC * D == S * 128 && ntok >= 2 && T >= 2) {
+      pdl_launch((hc_part_narrow_1iter<2>), dim3(dim3((T + 1) / 2, S)), dim3(64), 0, st, (const __nv_bfloat16*)h, fn, part, T, D);
+      narrow_tr = true;
+    } else {
+      pdl_launch((hc_part_kernel<1, 64>), dim3(dim3(T, S)), dim3(64), 0, st, (const __nv_bfloat16*)h, fn, part, T, D);
+    }
+  }
   else if (T <= 16) pdl_launch((hc_part_kernel<1>), dim3(dim3(T, S)), dim3(THREADS), 0, st, (const __nv_bfloat16*)h, fn, part, T, D);
   else if (hc_reg(T, D))   // many tokens: register-blocked, K split in S slices
     hc_part_launch(h, fn, part, T, D, S, st);
   else if (T <= 256) pdl_launch((hc_part_kernel<4>), dim3(dim3((T + 3) / 4, S)), dim3(THREADS), 0, st, (const __nv_bfloat16*)h, fn, part, T, D);
   else if (std::getenv("DS41_HC_TILED")) hc_part_tiled<<<(T + TT - 1) / TT, 256, 0, st>>>((const __nv_bfloat16*)h, fn, part, T, D);
   else pdl_launch((hc_part_kernel<4>), dim3(dim3((T + 3) / 4, S)), dim3(THREADS), 0, st, (const __nv_bfloat16*)h, fn, part, T, D);
-  if (S > 8) pdl_launch((hc_fin_kernel<true>), dim3(T), dim3(1024), 0, st, part, S, scale, base, pre, post, comb, T, D, norm_eps, eps, iters);
+  if (narrow_tr) pdl_launch(hc_fin_narrow_kernel, dim3(T), dim3(256), 0, st, part, S, scale, base, pre, post, comb, T, D, norm_eps, eps, iters);
+  else if (S > 8) pdl_launch((hc_fin_kernel<true>), dim3(T), dim3(1024), 0, st, part, S, scale, base, pre, post, comb, T, D, norm_eps, eps, iters);
   else pdl_launch((hc_fin_kernel<false>), dim3((T + 3) / 4), dim3(128), 0, st, part, S, scale, base, pre, post, comb, T, D, norm_eps, eps, iters);
   return (int)cudaGetLastError();
 }
