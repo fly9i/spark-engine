@@ -101,6 +101,12 @@ extern "C" {
     fn ds41_index_score_cand(q: *const std::ffi::c_void, k: *const std::ffi::c_void, k_packed: i32, w: *const std::ffi::c_void, pos: *const i64, ratio: i32, cand: *const bool, out: *mut std::ffi::c_void, t: i32, tc: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_index_score(q: *const std::ffi::c_void, k: *const std::ffi::c_void, k_packed: i32, w: *const std::ffi::c_void, pos: *const i64, ratio: i32, out: *mut std::ffi::c_void,
                         t: i32, tc: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_mxf4_indexer_supported() -> i32;
+    fn ds41_index_score_mxf4(q_pack: *const std::ffi::c_void, k_pack: *const std::ffi::c_void, w: *const std::ffi::c_void, pos: *const i64, ratio: i32, out: *mut std::ffi::c_void, t: i32, tc: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_index_score_cand_blocks_mxf4(q_pack: *const std::ffi::c_void, k_pack: *const std::ffi::c_void, w: *const std::ffi::c_void, pos: *const i64, ratio: i32, cand_blocks: *const i32, m: i32, blk_sz: i32, out_compact: *mut std::ffi::c_void, t: i32, tc: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_block_max_bf16(score: *const std::ffi::c_void, t: i32, tc: i32, blk: i32, out: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_mark_last_block_bf16(bs: *mut std::ffi::c_void, lens: *const i64, t: i32, nb: i32, blk: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_cand_map_idx(sel: *const i64, cand_blocks: *const i32, pos: *const i64, ratio: i32, t: i32, m: i32, blk_sz: i32, tc: i32, k: i32, offset: i64, out: *mut i64, st: *mut std::ffi::c_void) -> i32;
     fn ds41_sparse_attn(q: *const std::ffi::c_void, a: *const std::ffi::c_void, na: i32, b: *const std::ffi::c_void, nb: i32, c: *const std::ffi::c_void, c_packed: i32,
                         w: i32, start: i64, lo: i64, pos: *const i64, idx: *const i64, sink: *const f32, out: *mut std::ffi::c_void,
                         t: i32, h: i32, k: i32, scale: f32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
@@ -1629,10 +1635,28 @@ pub fn topk_idx(score: &Tensor, pos: &Tensor, ratio: i64, k: i64, offset: i64) -
     out
 }
 
-/// Indexer scores [T, Tc] BF16 (q [T, 32, 128] BF16, k [Tc, 128] BF16 or [Tc, 72] packed FP4 Uint8, w [T, 32] BF16).
+/// True iff both the compiled kernel binary and the active CUDA device support SM120+ `mma.kind::mxf4`.
+pub fn mxf4_indexer_supported() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| unsafe { ds41_mxf4_indexer_supported() != 0 })
+}
+
+/// Indexer scores [T, Tc] BF16 (q [T, 32, 128] BF16 or [T, 32, 80] packed FP4 Uint8, k [Tc, 128] BF16 or [Tc, 80] packed FP4 Uint8, w [T, 32] BF16).
 pub fn index_score(q: &Tensor, k: &Tensor, w: &Tensor, pos: &Tensor, ratio: i64) -> Tensor {
     let (t, tc) = (q.size()[0], k.size()[0]);
+    let q_packed = q.kind() == Kind::Uint8;
     let k_packed = k.kind() == Kind::Uint8;
+    if q_packed {
+        assert!(k_packed, "index_score: packed q requires packed k");
+        assert_eq!((q.size()[1], q.size()[2], k.size()[1]), (32, IKV_PACKED_BYTES, IKV_PACKED_BYTES), "index_score_mxf4: shapes");
+        let q = q.contiguous();
+        let k = k.contiguous();
+        let w = w.to_kind(Kind::BFloat16).contiguous();
+        let pos = pos.to_kind(Kind::Int64).contiguous();
+        let out = Tensor::empty([t, tc], (Kind::BFloat16, q.device()));
+        assert_eq!(unsafe { ds41_index_score_mxf4(q.data_ptr(), k.data_ptr(), w.data_ptr(), pos.data_ptr() as *const i64, ratio as i32, out.data_ptr(), t as i32, tc as i32, rs_current_stream()) }, 0, "ds41_index_score_mxf4");
+        return out;
+    }
     assert_eq!((q.size()[1], q.size()[2], k.size()[1]), (32, 128, if k_packed { IKV_PACKED_BYTES } else { 128 }), "index_score: shapes");
     let q = q.to_kind(Kind::BFloat16).contiguous();
     let k = if k_packed { k.contiguous() } else { k.to_kind(Kind::BFloat16).contiguous() };
@@ -1640,6 +1664,48 @@ pub fn index_score(q: &Tensor, k: &Tensor, w: &Tensor, pos: &Tensor, ratio: i64)
     let pos = pos.to_kind(Kind::Int64).contiguous();
     let out = Tensor::empty([t, tc], (Kind::BFloat16, q.device()));
     assert_eq!(unsafe { ds41_index_score(q.data_ptr(), k.data_ptr(), i32::from(k_packed), w.data_ptr(), pos.data_ptr() as *const i64, ratio as i32, out.data_ptr(), t as i32, tc as i32, rs_current_stream()) }, 0, "ds41_index_score");
+    out
+}
+
+/// Fused BF16 block-max over `blk`-wide blocks -> [T, ceil(Tc / blk)] BF16 (zero FP32 cast/pad).
+pub fn block_max_bf16(score: &Tensor, blk: i64) -> Tensor {
+    let (t, tc) = (score.size()[0], score.size()[1]);
+    let nb = (tc + blk - 1) / blk;
+    let score = score.to_kind(Kind::BFloat16).contiguous();
+    let out = Tensor::empty([t, nb], (Kind::BFloat16, score.device()));
+    assert_eq!(unsafe { ds41_block_max_bf16(score.data_ptr(), t as i32, tc as i32, blk as i32, out.data_ptr(), rs_current_stream()) }, 0, "ds41_block_max_bf16");
+    out
+}
+
+/// Select top `topk_blocks` candidate block IDs per row in strictly ascending order -> [T, M] Int32 (-1 = invalid).
+pub fn select_cand_blocks(bs: &Tensor, lens: &Tensor, topk_blocks: i64, blk: i64) -> Tensor {
+    let (t, nb) = (bs.size()[0], bs.size()[1]);
+    let m = topk_blocks.min(nb);
+    let bs_w = bs.to_kind(Kind::BFloat16).copy();
+    let lens = lens.to_kind(Kind::Int64).contiguous();
+    assert_eq!(unsafe { ds41_mark_last_block_bf16(bs_w.data_ptr(), lens.data_ptr() as *const i64, t as i32, nb as i32, blk as i32, rs_current_stream()) }, 0, "ds41_mark_last_block_bf16");
+    let pos_blk = (lens + (blk - 1)).floor_divide_scalar(blk) - 1;
+    topk_idx(&bs_w, &pos_blk, 1, m, 0).to_kind(Kind::Int)
+}
+
+/// Compact candidate scoring + Top-K selection for packed MXFP4 Q/K and Int32 `cand_blocks [T, M]` -> [T, k_top] Int64.
+#[allow(clippy::too_many_arguments)]
+pub fn index_cand_compact_topk(q_pack: &Tensor, k_pack: &Tensor, w: &Tensor, pos: &Tensor, ratio: i64, cand_blocks: &Tensor, blk_sz: i64, k_top: i64, offset: i64) -> Tensor {
+    let (t, tc) = (q_pack.size()[0], k_pack.size()[0]);
+    let m = cand_blocks.size()[1];
+    let nc = m * blk_sz;
+    assert!(k_top <= nc, "index_cand_compact_topk: k_top ({k_top}) > compact width ({nc})");
+    let q_pack = q_pack.contiguous();
+    let k_pack = k_pack.contiguous();
+    let w = w.to_kind(Kind::BFloat16).contiguous();
+    let pos = pos.to_kind(Kind::Int64).contiguous();
+    let cand_blocks = cand_blocks.to_kind(Kind::Int).contiguous();
+    let score_c = Tensor::empty([t, nc], (Kind::BFloat16, q_pack.device()));
+    assert_eq!(unsafe { ds41_index_score_cand_blocks_mxf4(q_pack.data_ptr(), k_pack.data_ptr(), w.data_ptr(), pos.data_ptr() as *const i64, ratio as i32, cand_blocks.data_ptr() as *const i32, m as i32, blk_sz as i32, score_c.data_ptr(), t as i32, tc as i32, rs_current_stream()) }, 0, "ds41_index_score_cand_blocks_mxf4");
+    let pos_all = Tensor::full([t], nc - 1, (Kind::Int64, q_pack.device()));
+    let sel = topk_idx(&score_c, &pos_all, 1, k_top, 0);
+    let out = Tensor::empty([t, k_top], (Kind::Int64, q_pack.device()));
+    assert_eq!(unsafe { ds41_cand_map_idx(sel.data_ptr() as *const i64, cand_blocks.data_ptr() as *const i32, pos.data_ptr() as *const i64, ratio as i32, t as i32, m as i32, blk_sz as i32, tc as i32, k_top as i32, offset, out.data_ptr() as *mut i64, rs_current_stream()) }, 0, "ds41_cand_map_idx");
     out
 }
 
@@ -1675,6 +1741,7 @@ pub fn ks_final(sel: &Tensor, idx: &Tensor, offset: i64) -> Tensor {
 /// `index_score` with the non-candidate keys -inf (cand Bool [T, Tc]: score.masked_fill(!cand, -inf) bit for bit; tiles
 /// with no candidate are not scored). None: the kernel takes no candidates for these rows (the caller masks).
 pub fn index_score_cand(q: &Tensor, k: &Tensor, w: &Tensor, pos: &Tensor, ratio: i64, cand: &Tensor) -> Option<Tensor> {
+    if q.kind() == Kind::Uint8 { return None; }
     let (t, tc) = (q.size()[0], k.size()[0]);
     let k_packed = k.kind() == Kind::Uint8;
     assert_eq!((q.size()[1], q.size()[2], k.size()[1]), (32, 128, if k_packed { IKV_PACKED_BYTES } else { 128 }), "index_score: shapes");
@@ -4253,6 +4320,52 @@ mod packed_kv_tests {
                 assert!(sparse_attn_multi(&q, &[(&ring, &kv, Some(&ckv_bf16), &idx, 300, 0)], w_win, &pos, &sink, scale, &om_ref));
                 assert!(sparse_attn_multi(&q, &[(&ring, &kv, Some(&ckv_pack), &idx, 300, 0)], w_win, &pos, &sink, scale, &om_pak));
                 assert!(om_ref.equal(&om_pak), "sparse_attn_multi packed != bf16 for T={t}");
+            }
+        }
+    }
+
+    #[test]
+    fn mxf4_indexer_and_compact_cand_bitwise_exact() {
+        if !crate::rtorch::Cuda::is_available() || !mxf4_indexer_supported() { return; }
+        let _g = crate::rtorch::no_grad_guard();
+        let dev = Device::Cuda(0);
+        crate::rtorch::manual_seed(123);
+        for (tc, ratio, topk_blk, k_top) in [(259i64, 1i64, 16i64, 32i64), (4096, 2, 64, 128)] {
+            let k_raw = (Tensor::randn([tc, 128], (Kind::Float, dev)) * 1.5).to_kind(Kind::BFloat16);
+            let k_bf16 = fp4_quant(&k_raw, 32, false);
+            let k_pack = fp4_pack(&k_raw, 32, false, IKV_PACKED_BYTES);
+            for t in [1i64, 2, 4, 6, 16] {
+                let q_raw = (Tensor::randn([t, 32, 128], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+                let q_bf16 = fp4_quant(&q_raw, 32, false);
+                let q_pack = fp4_pack(&q_raw.view([t * 32, 128]), 32, false, IKV_PACKED_BYTES).view([t, 32, IKV_PACKED_BYTES]);
+                let w = Tensor::rand([t, 32], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+                let pos = Tensor::arange_start(tc * ratio - t, tc * ratio, (Kind::Int64, dev));
+                let s_ref = index_score(&q_bf16, &k_bf16, &w, &pos, ratio);
+                let s_mxf4 = index_score(&q_pack, &k_pack, &w, &pos, ratio);
+                assert!(s_ref.equal(&s_mxf4), "mxf4 index_score != bf16 for T={t} Tc={tc}");
+
+                // Compact candidate selection & scoring vs reference Bool mask + full topk
+                let blk = 8i64;
+                let lens = (&pos + 1).floor_divide_scalar(ratio);
+                let bs = block_max_bf16(&s_mxf4, blk);
+                let cand_ids = select_cand_blocks(&bs, &lens, topk_blk, blk);
+                let ids_compact = index_cand_compact_topk(&q_pack, &k_pack, &w, &pos, ratio, &cand_ids, blk, k_top, 100);
+
+                // Reference Bool candidate mask
+                let nb = (tc + blk - 1) / blk;
+                let pad = nb * blk - tc;
+                let sf = s_ref.to_kind(Kind::Float);
+                let sf = if pad > 0 { Tensor::cat(&[sf, Tensor::full([t, pad], f64::NEG_INFINITY, (Kind::Float, dev))], 1) } else { sf };
+                let bm_ref = sf.view([t, nb, blk]).amax([-1].as_slice(), false);
+                let last = (&lens - 1).floor_divide_scalar(blk);
+                let blks = Tensor::arange(nb, (Kind::Int64, dev));
+                let bm_ref = bm_ref.masked_fill(&blks.unsqueeze(0).eq_tensor(&last.unsqueeze(-1)), f64::INFINITY);
+                let (vals, ids) = bm_ref.topk(topk_blk.min(nb), -1, true, false);
+                let keep = Tensor::zeros([t, nb], (Kind::Bool, dev)).scatter(1, &ids, &vals.gt(f64::NEG_INFINITY));
+                let cand_bool = keep.repeat_interleave_self_int(blk, 1, None).narrow(1, 0, tc);
+                let s_masked = s_ref.masked_fill(&cand_bool.logical_not(), f64::NEG_INFINITY);
+                let ids_ref = topk_idx(&s_masked, &pos, ratio, k_top, 100);
+                assert!(ids_compact.equal(&ids_ref), "compact cand topk != bool ref for T={t} Tc={tc}");
             }
         }
     }

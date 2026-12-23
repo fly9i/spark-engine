@@ -3743,7 +3743,7 @@ impl Model {
                 (&ids_true + offset).masked_fill(&ids_true.lt(0), -1)
             };
         }
-        let (q, wts) = self.index_q(layer, x, qr, pos);
+        let (q, wts) = self.index_q_mode(layer, x, qr, pos, !(use_cand && !cand_all && index_cand_on()));
         let k_pool = seq.ikv[&src].narrow(0, 0, clen_tmp.max(1));
         let cand_tmp = if use_cand {
             if cand_all && sh.candidates.is_none() {
@@ -3765,8 +3765,7 @@ impl Model {
         let pos_all = Tensor::full([n], clen_tmp * ratio - 1, (Kind::Int64, self.dev));
         let (nh, id) = (c.index_heads, c.index_dim);
         let fused = attn_fused() && nh == 32 && id == 128;
-        static CAND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let cand_k = *CAND.get_or_init(|| std::env::var("DS41_INDEX_CAND").map_or(true, |v| v != "0"));
+        let cand_k = index_cand_on();
         let pre = match (&cand_tmp, fused && cand_k && !is_cand) {
             (Some(cd), true) => prof("idx.score_cand", || super::kern::index_score_cand(&q, &k_pool, &wts, &pos_all, ratio, cd)),
             _ => None,
@@ -4752,7 +4751,7 @@ impl Model {
                     drop(qakv_loc);
                     let q_idx_opt = if need_idx {
                         let ix = a_mod.idx.as_ref().unwrap();
-                        Some(prof("attn.indexer", || fp4q(&rot_mut(ix.wq_b.mm(&qr_loc).view([nr, c.index_heads, c.index_dim]), &a_mod.rope, &pos_loc, c.rope_dim, false), 32, false)))
+                        Some(prof("attn.indexer", || self.pack_index_q(rot_mut(ix.wq_b.mm(&qr_loc).view([nr, c.index_heads, c.index_dim]), &a_mod.rope, &pos_loc, c.rope_dim, false))))
                     } else { None };
                     let kv_all = pg_kv.finish();
                     if need_comp {
@@ -5643,14 +5642,24 @@ impl Model {
         y
     }
 
-    /// The indexer's per-row inputs: (queries [T, nh, id] (rotated, FP4-rounded), head weights [T, nh] BF16); row by
-    /// row, so a batch computes them once for all its sequences.
-    pub(super) fn index_q(&self, layer: &Layer, x: &Tensor, qr: &Tensor, pos: &Tensor) -> (Tensor, Tensor) {
+    /// Quantize rotated indexer queries [T, nh, id] to physically packed MXFP4 [T, nh, 80] when native SM121 MXFP4
+    /// indexer MMA is supported and active, else BF16 fake-quantized FP4.
+    fn pack_index_q(&self, q_rot: Tensor) -> Tensor {
+        let (t, nh, id) = (q_rot.size()[0], q_rot.size()[1], q_rot.size()[2]);
+        if self.dev.is_cuda() && self.kv_packed() && attn_fused() && ops_fused() && nh == 32 && id == 128 && super::kern::mxf4_indexer_supported() {
+            super::kern::fp4_pack(&q_rot.view([t * nh, id]), 32, false, super::kern::IKV_PACKED_BYTES).view([t, nh, super::kern::IKV_PACKED_BYTES])
+        } else {
+            fp4q(&q_rot, 32, false)
+        }
+    }
+
+    fn index_q_mode(&self, layer: &Layer, x: &Tensor, qr: &Tensor, pos: &Tensor, allow_pack: bool) -> (Tensor, Tensor) {
         let c = &self.c;
         let ix = layer.attn.idx.as_ref().unwrap();
         let t = x.size()[0];
         let (nh, id, rd) = (c.index_heads, c.index_dim, c.rope_dim);
-        let q = fp4q(&rot_mut(ix.wq_b.mm(qr).view([t, nh, id]), &layer.attn.rope, pos, rd, false), 32, false);   // [T, nh, id]
+        let q_rot = rot_mut(ix.wq_b.mm(qr).view([t, nh, id]), &layer.attn.rope, pos, rd, false);
+        let q = if allow_pack { self.pack_index_q(q_rot) } else { fp4q(&q_rot, 32, false) };
         let wp = if gemv_on() && t <= 8 { bf16(super::kern::bf16_gemv(x, &ix.weights_proj)) }
                  else if gemv_on() && t <= 64 && super::kern::inv_proj_on() && super::kern::wide() {
                      // (DS41_INV_PROJ8: <= 8-row GEMV chunks, the c=1 path's rows)
@@ -5660,6 +5669,12 @@ impl Model {
                  else { x.matmul(&ix.weights_proj.tr()) };
         let wts = wp * ((id as f64).powf(-0.5) * (nh as f64).powf(-0.5));                                         // [T, nh] BF16
         (q, wts)
+    }
+
+    /// The indexer's per-row inputs: (queries [T, nh, id] (rotated, FP4-rounded or packed MXFP4), head weights [T, nh] BF16);
+    /// row by row, so a batch computes them once for all its sequences.
+    pub(super) fn index_q(&self, layer: &Layer, x: &Tensor, qr: &Tensor, pos: &Tensor) -> (Tensor, Tensor) {
+        self.index_q_mode(layer, x, qr, pos, true)
     }
 
     /// Index source: top-k compressed positions per query, as indices into the attention pool (offset by `offset`;
@@ -5758,7 +5773,14 @@ impl Model {
     #[allow(clippy::too_many_arguments)]
     fn index_blocks(&self, q: &Tensor, wts: &Tensor, k: &Tensor, pos: &Tensor, ratio: i64, clen: i64, k_top: i64, offset: i64, is_cand: bool, cand: Option<&Tensor>) -> (Tensor, Option<Tensor>) {
         let t = q.size()[0];
-        let per_row = clen.max(1) * if is_cand { 14 } else { 3 };
+        let compact_cand = cand.is_some_and(|cd| cd.kind() == Kind::Int) && q.kind() == Kind::Uint8 && k.kind() == Kind::Uint8;
+        let per_row = if compact_cand {
+            (cand.unwrap().size()[1] * self.c.candidate_block * 2).max(1)
+        } else if is_cand && ops_fused() && topk_fused() && q.kind() == Kind::Uint8 {
+            clen.max(1) * 3
+        } else {
+            clen.max(1) * if is_cand { 14 } else { 3 }
+        };
         static MB: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
         let budget = *MB.get_or_init(|| std::env::var("DS41_INDEX_MB").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(512)) << 20;
         let rb = (budget / per_row).max(1);
@@ -5804,15 +5826,26 @@ impl Model {
         let cand = is_cand.then(|| {
             // the candidate blocks: every rank's block scores (padded to the widest rank's count), in rank order
             let nbs: Vec<i64> = (0..world).map(|r| (edge(r + 1) - edge(r) + blk - 1) / blk).collect();
-            let nbm = (*nbs.iter().max().unwrap() + 3) / 4 * 4;   // (the all-gather moves whole 16 bytes)
-            let bm = block_max(&s, blk);                                                               // [T, nb_r]
-            let bm = if nbm > nbs[rank as usize] { Tensor::cat(&[bm, Tensor::full([t, nbm - nbs[rank as usize]], f64::NEG_INFINITY, (Kind::Float, self.dev))], 1) } else { bm }.contiguous();
-            let allb = Tensor::empty([world, t, nbm], (Kind::Float, self.dev));
-            assert_eq!(unsafe { rs_sp_all_gather(bm.data_ptr(), allb.data_ptr(), bm.numel() as i64 * 4, 0) }, 0, "rs_sp_all_gather (block scores)");
-            let parts: Vec<Tensor> = (0..world).map(|r| allb.get(r).narrow(1, 0, nbs[r as usize])).collect();
-            let bs = Tensor::cat(&parts, 1);
             let lens = (pos + 1).floor_divide_scalar(ratio);
-            select_candidate_from_max(&bs, &lens, c.candidate_topk_blocks, blk, clen)
+            if q.kind() == Kind::Uint8 && k.kind() == Kind::Uint8 && index_cand_on() {
+                let nbm = (*nbs.iter().max().unwrap() + 7) / 8 * 8;   // (16-byte aligned BF16 for RDMA all-gather)
+                let bm = super::kern::block_max_bf16(&s, blk);
+                let bm = if nbm > nbs[rank as usize] { Tensor::cat(&[bm, Tensor::full([t, nbm - nbs[rank as usize]], f64::NEG_INFINITY, (Kind::BFloat16, self.dev))], 1) } else { bm }.contiguous();
+                let allb = Tensor::empty([world, t, nbm], (Kind::BFloat16, self.dev));
+                assert_eq!(unsafe { rs_sp_all_gather(bm.data_ptr(), allb.data_ptr(), bm.numel() as i64 * 2, 0) }, 0, "rs_sp_all_gather (block scores)");
+                let parts: Vec<Tensor> = (0..world).map(|r| allb.get(r).narrow(1, 0, nbs[r as usize])).collect();
+                let bs = Tensor::cat(&parts, 1);
+                super::kern::select_cand_blocks(&bs, &lens, c.candidate_topk_blocks, blk)
+            } else {
+                let nbm = (*nbs.iter().max().unwrap() + 3) / 4 * 4;   // (the all-gather moves whole 16 bytes)
+                let bm = block_max(&s, blk);                                                               // [T, nb_r]
+                let bm = if nbm > nbs[rank as usize] { Tensor::cat(&[bm, Tensor::full([t, nbm - nbs[rank as usize]], f64::NEG_INFINITY, (Kind::Float, self.dev))], 1) } else { bm }.contiguous();
+                let allb = Tensor::empty([world, t, nbm], (Kind::Float, self.dev));
+                assert_eq!(unsafe { rs_sp_all_gather(bm.data_ptr(), allb.data_ptr(), bm.numel() as i64 * 4, 0) }, 0, "rs_sp_all_gather (block scores)");
+                let parts: Vec<Tensor> = (0..world).map(|r| allb.get(r).narrow(1, 0, nbs[r as usize])).collect();
+                let bs = Tensor::cat(&parts, 1);
+                select_candidate_from_max(&bs, &lens, c.candidate_topk_blocks, blk, clen)
+            }
         });
         (ids, cand)
     }
@@ -5827,10 +5860,15 @@ impl Model {
         let (nh, id) = (c.index_heads, c.index_dim);
         // score[t, c] = sum_h relu(q[t,h] . k[c]) w[t,h]   (BF16 like the official einsum); -inf where not reachable
         let lens = (pos + 1).floor_divide_scalar(ratio);                                                          // [T]
-        // DS41_INDEX_CAND (default on; 0: score every key, then mask): later index layers score their candidate keys only
-        static CAND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let cand_k = *CAND.get_or_init(|| std::env::var("DS41_INDEX_CAND").map_or(true, |v| v != "0"));
+        let cand_k = index_cand_on();
         let fused = attn_fused() && nh == 32 && id == 128;
+        if let Some(cd) = cand {
+            if cd.kind() == Kind::Int && fused && cand_k && !is_cand && q.kind() == Kind::Uint8 && k.kind() == Kind::Uint8 && ops_fused() && topk_fused() {
+                if k_top == 0 { return (Tensor::full([t, 0], -1, (Kind::Int64, self.dev)), None); }
+                let ids = prof("idx.cand_compact", || super::kern::index_cand_compact_topk(q, k, wts, pos, ratio, cd, c.candidate_block, k_top, offset));
+                return (ids, None);
+            }
+        }
         let pre = match (cand, fused && cand_k && !is_cand) { (Some(cd), true) => prof("idx.score_cand", || super::kern::index_score_cand(q, k, wts, pos, ratio, cd)), _ => None };
         let masked = pre.is_some();
         let mut score = if let Some(s) = pre { s } else if fused { prof("idx.score", || super::kern::index_score(q, k, wts, pos, ratio)) } else {
@@ -5842,7 +5880,14 @@ impl Model {
         };
         let mut cand_out = None;
         if is_cand {
-            cand_out = Some(prof("idx.cand_sel", || select_candidate_blocks(&score, &lens, c.candidate_topk_blocks, c.candidate_block)));
+            cand_out = Some(prof("idx.cand_sel", || {
+                if fused && cand_k && q.kind() == Kind::Uint8 && k.kind() == Kind::Uint8 && ops_fused() && topk_fused() {
+                    let bs = super::kern::block_max_bf16(&score, c.candidate_block);
+                    super::kern::select_cand_blocks(&bs, &lens, c.candidate_topk_blocks, c.candidate_block)
+                } else {
+                    select_candidate_blocks(&score, &lens, c.candidate_topk_blocks, c.candidate_block)
+                }
+            }));
         } else if let (Some(cand), false) = (cand, masked) {
             score = score.masked_fill(&cand.logical_not(), f64::NEG_INFINITY);
         }
@@ -6231,6 +6276,12 @@ pub struct TreeState {
     pub tail_map: HashMap<usize, Vec<Vec<usize>>>,
     pub tail_cnt: HashMap<usize, i64>,
     pub idx_maps: HashMap<usize, (Tensor, Tensor, Tensor)>,
+}
+
+/// DS41_INDEX_CAND (default on; 0: score every key, then mask): later index layers score their candidate keys only.
+fn index_cand_on() -> bool {
+    static CAND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CAND.get_or_init(|| std::env::var("DS41_INDEX_CAND").map_or(true, |v| v != "0"))
 }
 
 /// Level one of the hierarchical indexer (model.py select_candidate_blocks): keep the `topk_blocks` best blocks of
