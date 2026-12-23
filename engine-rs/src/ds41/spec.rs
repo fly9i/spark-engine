@@ -974,6 +974,7 @@ impl Model {
     /// `copy_out` false: the graph's own output tensors (valid until its next replay).
     fn mtp_body_graph(&self, seqs: &[&mut Seq], e: &Tensor, pos_now: &Tensor, copy_out: bool) -> (Tensor, Tensor) {
         use crate::tp::graph::{begin_pool, end, Owned};
+        let _wide = super::kern::WideScope::new();
         let mt = self.mtp.as_ref().unwrap();
         let c = &self.c;
         let bsz = seqs.len();
@@ -1143,12 +1144,13 @@ impl Model {
     ) -> (Vec<Vec<i64>>, Vec<Vec<f32>>) {
         use crate::tp::graph::{begin_pool, end, Owned};
         let _g = crate::rtorch::no_grad_guard();
+        let _wide = super::kern::WideScope::new();
         let mt = self.mtp.as_ref().unwrap();
         let c = &self.c;
         let dev = self.dev;
         let (bsz, blk) = (seqs.len(), c.dspark_block as usize);
         let blk2 = 2 * blk;
-        if bsz == 0 || bsz > 3 || blk == 0 || !graph_on() || !draft_graph_on() || !mtp_single_graph_on() || !attn_fused()
+        if bsz == 0 || bsz > 4 || blk == 0 || !graph_on() || !draft_graph_on() || !mtp_single_graph_on() || !attn_fused()
             || (c.window + blk2 as i64 + 63) / 64 > 10 || mt.layers.is_empty() || mt.layers[0].attn.sink.size()[0] > 32
         {
             return (vec![Vec::new(); bsz], vec![Vec::new(); bsz]);

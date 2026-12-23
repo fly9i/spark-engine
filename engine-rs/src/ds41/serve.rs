@@ -388,7 +388,7 @@ fn chain2_conf_bias() -> &'static [f32] {
             }
             if p_surv >= min_p { qidx.push(b); }
         }
-        for chunk in qidx.chunks(2) {
+        for chunk in qidx.chunks(4) {
             let sub_sidx: Vec<usize> = chunk.iter().map(|&b| sidx[b]).collect();
             let sub_toks: Vec<i64> = chunk.iter().map(|&b| toks[b]).collect();
             let sub_d1: Vec<Vec<i64>> = chunk.iter().map(|&b| drafts[b].clone()).collect();
@@ -424,7 +424,8 @@ fn plan_verify_trees(
         let lcap = match sidx.len() {
             1 => super::lookup::lookup_max().min(spec_max_rows().saturating_sub(1)),
             2 => 10,
-            3 => 7,
+            3 => if spec_max_rows() >= 32 { 9 } else { 7 },
+            4 => if spec_max_rows() >= 32 { 7 } else { 5 },
             _ => 5,
         };
         for b in 0..sidx.len() {
@@ -1272,7 +1273,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 if spec_b && dspark_chain2_on() { v.push(Warm::Chain2(1)); }
                 for k in 2..=top { v.push(Warm::Rows(vec![k])); }
             } else if spec_b {
-                if dspark_chain2_on() && b == 2 && chain2_max_batch() >= 2 { v.push(Warm::Chain2(2)); }
+                if dspark_chain2_on() && b >= 2 && b <= chain2_max_batch() { v.push(Warm::Chain2(b)); }
                 // totals b + 1 ..= b (nd + 1), at most max_rows: spread extra rows over the stores.
                 // Above 32 rows (DS41_INV_ROWS=64), pre-warm only the widest batch (b >= 8, even totals like 34..48)
                 // to save ~2 GiB of graph memory while keeping c8's hot 33..48-row paths pre-captured.
