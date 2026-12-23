@@ -646,7 +646,7 @@ pub fn woa_direct_q8_on() -> bool { static E: std::sync::OnceLock<bool> = std::s
 pub fn fp8_gemv_mx_grouped_from_q8(aq: &Tensor, as_: &Tensor, w: &Tensor, ws: &Tensor, rpg: i64) -> Option<(Tensor, Tensor)> {
     let (m, xs) = (aq.size()[0], aq.size()[1]);
     let (n, k) = (w.size()[0], w.size()[1]);
-    if m < 1 || m > 64 || (k & 63) != 0 || (n & 7) != 0 || rpg <= 0 || (rpg & 7) != 0 || (xs & 31) != 0 || xs != (n / rpg) * k {
+    if m < 1 || m > 128 || (k & 63) != 0 || (n & 7) != 0 || rpg <= 0 || (rpg & 7) != 0 || (xs & 31) != 0 || xs != (n / rpg) * k {
         return None;
     }
     let y = Tensor::empty([m, n], (Kind::Float, aq.device()));
@@ -1206,19 +1206,30 @@ pub struct AttnSeq { a: *const std::ffi::c_void, b: *const std::ffi::c_void, c: 
 pub fn sparse_attn_multi(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&Tensor>, &Tensor, i64, i64)], w: i64, pos: &Tensor, sink: &Tensor, scale: f64, out: &Tensor) -> bool {
     sparse_attn_multi_raq(q, seqs, w, pos, sink, scale, out, None)
 }
+/// DS41_ATTN_MULTI_MAX (default 128, 1..=128): max total rows accepted by eager batched `sparse_attn_multi*`
+/// (16 reproduces the earlier cap; > 16 uses chunked 3-launch over the same <= 16-row workspace).
+pub fn attn_multi_max() -> i64 {
+    static N: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS41_ATTN_MULTI_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(128).clamp(1, 128))
+}
+
+fn attn_multi_ws(t: i64, h: i64, dev: crate::rtorch::Device) -> Tensor {
+    let wsb = unsafe { ds41_sparse_attn_ws_bytes(t.min(16) as i32, h as i32) } as i64;
+    Tensor::empty([wsb], (Kind::Uint8, dev))
+}
+
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn sparse_attn_multi_raq(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&Tensor>, &Tensor, i64, i64)], w: i64, pos: &Tensor, sink: &Tensor, scale: f64, out: &Tensor, freqs: Option<&Tensor>) -> bool {
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
     let bf = |x: &Tensor| x.kind() == Kind::BFloat16 && x.is_contiguous();
     let c_ok = |x: &Tensor| x.is_contiguous() && (x.kind() == Kind::BFloat16 || (x.kind() == Kind::Uint8 && x.size()[1] == CKV_PACKED_BYTES));
-    if d != 512 || h > 32 || t > 16 || !bf(q) || !bf(out) || out.size() != q.size() || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
+    if d != 512 || h > 32 || t > attn_multi_max() || !bf(q) || !bf(out) || out.size() != q.size() || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
     if seqs.iter().any(|(a, b, c, i, _, _)| !bf(a) || !bf(b) || c.is_some_and(|c| !c_ok(c)) || i.kind() != Kind::Int64 || !i.is_contiguous()) { return false; }
     if seqs.iter().map(|s| s.1.size()[0]).sum::<i64>() != t { return false; }
     let desc = attn_descs(seqs, w);
     let sink = sink.to_kind(Kind::Float).contiguous();
     let freqs = freqs.map(|f| f.to_kind(Kind::Float).contiguous());
-    let wsb = unsafe { ds41_sparse_attn_ws_bytes(t as i32, h as i32) } as i64;
-    let ws = Tensor::empty([wsb], (Kind::Uint8, q.device()));
+    let ws = attn_multi_ws(t, h, q.device());
     let rc = if let Some(fr) = freqs.as_ref() {
         unsafe { ds41_sparse_attn_multi_raq(q.data_ptr(), desc.as_ptr(), desc.len() as i32, w as i32, pos.data_ptr() as *const i64, sink.data_ptr() as *const f32,
             fr.data_ptr() as *const f32, out.data_ptr(), h as i32, scale as f32, ws.data_ptr(), rs_current_stream()) }
@@ -1248,14 +1259,13 @@ pub fn sparse_attn_multi_tree_raq(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
     let bf = |x: &Tensor| x.kind() == Kind::BFloat16 && x.is_contiguous();
     let c_ok = |x: &Tensor| x.is_contiguous() && (x.kind() == Kind::BFloat16 || (x.kind() == Kind::Uint8 && x.size()[1] == CKV_PACKED_BYTES));
-    if d != 512 || h > 32 || t > 16 || !bf(q) || !bf(out) || out.size() != q.size() || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
+    if d != 512 || h > 32 || t > attn_multi_max() || !bf(q) || !bf(out) || out.size() != q.size() || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
     if seqs.iter().any(|(a, b, c, i, _, _, _)| !bf(a) || !bf(b) || c.is_some_and(|c| !c_ok(c)) || i.kind() != Kind::Int64 || !i.is_contiguous()) { return false; }
     if seqs.iter().map(|s| s.1.size()[0]).sum::<i64>() != t { return false; }
     let desc = attn_descs_tree(seqs, w);
     let sink = sink.to_kind(Kind::Float).contiguous();
     let freqs = freqs.map(|f| f.to_kind(Kind::Float).contiguous());
-    let wsb = unsafe { ds41_sparse_attn_ws_bytes(t as i32, h as i32) } as i64;
-    let ws = Tensor::empty([wsb], (Kind::Uint8, q.device()));
+    let ws = attn_multi_ws(t, h, q.device());
     let rc = if let Some(fr) = freqs.as_ref() {
         unsafe { ds41_sparse_attn_multi_raq(q.data_ptr(), desc.as_ptr(), desc.len() as i32, w as i32, pos.data_ptr() as *const i64, sink.data_ptr() as *const f32,
             fr.data_ptr() as *const f32, out.data_ptr(), h as i32, scale as f32, ws.data_ptr(), rs_current_stream()) }
@@ -1302,6 +1312,7 @@ extern "C" {
     fn ds41_host_alloc(n: usize) -> *mut std::ffi::c_void;
     fn ds41_host_free(p: *mut std::ffi::c_void) -> i32;
     fn ds41_win_commit_rows(rings: *const std::ffi::c_void, kv: *const std::ffi::c_void, pos: *const i64, t: i32, w: i32, d: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_win_commit_rows_val(rings: *const *mut std::ffi::c_void, kv: *const std::ffi::c_void, pos: *const i64, t: i32, w: i32, d: i32, st: *mut std::ffi::c_void) -> i32;
 }
 /// DS41_MID_GRAPH: bytes of the device descriptor (shim Multi) of one captured sparse_attn_multi_dev launch.
 pub fn attn_multi_bytes() -> usize { unsafe { ds41_attn_multi_bytes() } }
@@ -1425,14 +1436,13 @@ pub fn sparse_attn_multi_raq_q8(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&T
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
     let bf = |x: &Tensor| x.kind() == Kind::BFloat16 && x.is_contiguous();
     let c_ok = |x: &Tensor| x.is_contiguous() && (x.kind() == Kind::BFloat16 || (x.kind() == Kind::Uint8 && x.size()[1] == CKV_PACKED_BYTES));
-    if d != 512 || h > 32 || t > 16 || !bf(q) || !oq.is_contiguous() || !os.is_contiguous() || oq.kind() != Kind::Uint8 || os.kind() != Kind::Uint8 || oq.size() != [t, h * d] || os.size() != [t, h * d / 32] || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
+    if d != 512 || h > 32 || t > attn_multi_max() || !bf(q) || !oq.is_contiguous() || !os.is_contiguous() || oq.kind() != Kind::Uint8 || os.kind() != Kind::Uint8 || oq.size() != [t, h * d] || os.size() != [t, h * d / 32] || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
     if seqs.iter().any(|(a, b, c, i, _, _)| !bf(a) || !bf(b) || c.is_some_and(|c| !c_ok(c)) || i.kind() != Kind::Int64 || !i.is_contiguous()) { return false; }
     if seqs.iter().map(|s| s.1.size()[0]).sum::<i64>() != t { return false; }
     let desc = attn_descs(seqs, w);
     let sink = sink.to_kind(Kind::Float).contiguous();
     let freqs = freqs.to_kind(Kind::Float).contiguous();
-    let wsb = unsafe { ds41_sparse_attn_ws_bytes(t as i32, h as i32) } as i64;
-    let ws = Tensor::empty([wsb], (Kind::Uint8, q.device()));
+    let ws = attn_multi_ws(t, h, q.device());
     let rc = unsafe {
         ds41_sparse_attn_multi_raq_q8(q.data_ptr(), desc.as_ptr(), desc.len() as i32, w as i32, pos.data_ptr() as *const i64, sink.data_ptr() as *const f32,
             freqs.data_ptr() as *const f32, oq.data_ptr(), os.data_ptr(), h as i32, scale as f32, ws.data_ptr(), rs_current_stream())
@@ -1444,14 +1454,13 @@ pub fn sparse_attn_multi_tree_raq_q8(q: &Tensor, seqs: &[(&Tensor, &Tensor, Opti
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
     let bf = |x: &Tensor| x.kind() == Kind::BFloat16 && x.is_contiguous();
     let c_ok = |x: &Tensor| x.is_contiguous() && (x.kind() == Kind::BFloat16 || (x.kind() == Kind::Uint8 && x.size()[1] == CKV_PACKED_BYTES));
-    if d != 512 || h > 32 || t > 16 || !bf(q) || !oq.is_contiguous() || !os.is_contiguous() || oq.kind() != Kind::Uint8 || os.kind() != Kind::Uint8 || oq.size() != [t, h * d] || os.size() != [t, h * d / 32] || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
+    if d != 512 || h > 32 || t > attn_multi_max() || !bf(q) || !oq.is_contiguous() || !os.is_contiguous() || oq.kind() != Kind::Uint8 || os.kind() != Kind::Uint8 || oq.size() != [t, h * d] || os.size() != [t, h * d / 32] || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
     if seqs.iter().any(|(a, b, c, i, _, _, _)| !bf(a) || !bf(b) || c.is_some_and(|c| !c_ok(c)) || i.kind() != Kind::Int64 || !i.is_contiguous()) { return false; }
     if seqs.iter().map(|s| s.1.size()[0]).sum::<i64>() != t { return false; }
     let desc = attn_descs_tree(seqs, w);
     let sink = sink.to_kind(Kind::Float).contiguous();
     let freqs = freqs.to_kind(Kind::Float).contiguous();
-    let wsb = unsafe { ds41_sparse_attn_ws_bytes(t as i32, h as i32) } as i64;
-    let ws = Tensor::empty([wsb], (Kind::Uint8, q.device()));
+    let ws = attn_multi_ws(t, h, q.device());
     let rc = unsafe {
         ds41_sparse_attn_multi_raq_q8(q.data_ptr(), desc.as_ptr(), desc.len() as i32, w as i32, pos.data_ptr() as *const i64, sink.data_ptr() as *const f32,
             freqs.data_ptr() as *const f32, oq.data_ptr(), os.data_ptr(), h as i32, scale as f32, ws.data_ptr(), rs_current_stream())
@@ -1499,6 +1508,12 @@ pub fn win_commit_rows(rings: *const std::ffi::c_void, kv: &Tensor, pos: &Tensor
     let (t, d) = (kv.size()[0], kv.size()[1]);
     assert!(kv.is_contiguous() && kv.kind() == Kind::BFloat16 && pos.is_contiguous());
     assert_eq!(unsafe { ds41_win_commit_rows(rings, kv.data_ptr(), pos.data_ptr() as *const i64, t as i32, w as i32, d as i32, rs_current_stream()) }, 0, "ds41_win_commit_rows");
+}
+pub fn win_commit_rows_val(rings: &[*mut std::ffi::c_void], kv: &Tensor, pos: &Tensor, w: i64) {
+    let (t, d) = (kv.size()[0], kv.size()[1]);
+    assert_eq!(rings.len() as i64, t);
+    assert!(kv.is_contiguous() && kv.kind() == Kind::BFloat16 && pos.is_contiguous());
+    assert_eq!(unsafe { ds41_win_commit_rows_val(rings.as_ptr(), kv.data_ptr(), pos.data_ptr() as *const i64, t as i32, w as i32, d as i32, rs_current_stream()) }, 0, "ds41_win_commit_rows_val");
 }
 /// The current CUDA stream (raw handle).
 pub fn current_stream() -> *mut std::ffi::c_void { unsafe { rs_current_stream() } }
@@ -2083,8 +2098,9 @@ pub fn inv_rows() -> i64 {
     *E.get_or_init(|| match std::env::var("DS41_INV_ROWS").ok().as_deref() {
         None | Some("") | Some("32") => 32,
         Some("64") if batch_inv_on() => 64,
-        Some("64") => 32,
-        Some(v) => { eprintln!("[ds41] DS41_INV_ROWS={v} not supported (32 or 64): 32"); 32 }
+        Some("128") if batch_inv_on() => 128,
+        Some("64") | Some("128") => 32,
+        Some(v) => { eprintln!("[ds41] DS41_INV_ROWS={v} not supported (32, 64, or 128): 32"); 32 }
     })
 }
 /// Rows the few-row decode paths take inside a WideScope: inv_rows() when the 32-row paths are open (few_rows() 32),
@@ -4190,8 +4206,11 @@ mod packed_kv_tests {
     use super::*;
     use crate::rtorch::Device;
 
+    static GPU_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn packed_kv_bitwise_exact() {
+        let _lock = GPU_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !crate::rtorch::Cuda::is_available() { return; }
         let _g = crate::rtorch::no_grad_guard();
         let dev = Device::Cuda(0);
@@ -4306,6 +4325,74 @@ mod packed_kv_tests {
             crate::rtorch::Cuda::synchronize(0);
             let eager = markov_fp4_gemv(&new_x, &wq, &ws);
             assert!(out_g.equal(&eager), "CUDA graph replay step {step} of markov_fp4_gemv must match eager bit-for-bit");
+        }
+    }
+
+    #[test]
+    fn batched_multi_attn_and_win_commit_bitwise_exact() {
+        let _lock = GPU_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !crate::rtorch::Cuda::is_available() { return; }
+        let dev = Device::Cuda(0);
+        let _g = crate::rtorch::no_grad_guard();
+        crate::rtorch::manual_seed(123);
+        let (w_win, h, scale) = (128i64, 22i64, (512.0f64).powf(-0.5));
+        let sink = Tensor::randn([h], (Kind::Float, dev));
+        let freqs = Tensor::randn([32], (Kind::Float, dev));
+        // 8 sequences with varying row counts (total = 16, 24, 32, 48, 64) and varying compressed lengths (K = 640..1152)
+        for rows_per_seq in [2i64, 3, 4, 6, 8] {
+            let nseq = 8usize;
+            let total = nseq as i64 * rows_per_seq;
+            let q = (Tensor::randn([total, h, 512], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+            let kv = (Tensor::randn([total, 512], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+            let mut rings_ref = Vec::new();
+            let mut rings_bat = Vec::new();
+            let mut ckv_list = Vec::new();
+            let mut idx_list = Vec::new();
+            let mut starts = Vec::new();
+            let mut pos_v = Vec::new();
+            for b in 0..nseq {
+                let r = Tensor::randn([w_win, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+                rings_bat.push(r.copy());
+                rings_ref.push(r);
+                let clen = 256i64 + (b as i64) * 64;
+                let k_idx = 512i64 + (b as i64 % 3) * 256; // K = 640, 896, 1152 -> varying S (10, 14, 16)
+                let ckv_raw = Tensor::randn([clen, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+                let ckv = if b % 2 == 0 { fp4_pack(&ckv_raw, 16, true, CKV_PACKED_BYTES) } else { fp4_quant(&ckv_raw, 16, true) };
+                ckv_list.push(ckv);
+                idx_list.push(Tensor::randint(clen, [rows_per_seq, k_idx], (Kind::Int64, dev)) + (w_win + rows_per_seq));
+                let st = 400i64 + (b as i64) * 137;
+                starts.push(st);
+                for j in 0..rows_per_seq { pos_v.push(st + j); }
+            }
+            let pos = Tensor::from_slice(&pos_v).to_device(dev);
+            // 1. Batched sparse_attn_multi_raq_q8 vs per-sequence sparse_attn_into_raq_q8: 100% bitwise exact
+            let oq_bat = Tensor::empty([total, h * 512], (Kind::Uint8, dev));
+            let os_bat = Tensor::empty([total, h * 16], (Kind::Uint8, dev));
+            let kvs: Vec<Tensor> = (0..nseq).map(|b| kv.narrow(0, b as i64 * rows_per_seq, rows_per_seq)).collect();
+            let descs: Vec<_> = (0..nseq).map(|b| (&rings_ref[b], &kvs[b], Some(&ckv_list[b]), &idx_list[b], starts[b], 0i64)).collect();
+            assert!(sparse_attn_multi_raq_q8(&q, &descs, w_win, &pos, &sink, scale, &oq_bat, &os_bat, &freqs));
+            let oq_ref = Tensor::empty([total, h * 512], (Kind::Uint8, dev));
+            let os_ref = Tensor::empty([total, h * 16], (Kind::Uint8, dev));
+            for b in 0..nseq {
+                let off = b as i64 * rows_per_seq;
+                let pb = pos.narrow(0, off, rows_per_seq);
+                assert!(sparse_attn_into_raq_q8(&q.narrow(0, off, rows_per_seq), [Some(&rings_ref[b]), Some(&kvs[b]), Some(&ckv_list[b])],
+                    Some((w_win, starts[b], &pb)), 0, &idx_list[b], &sink, scale,
+                    &oq_ref.narrow(0, off, rows_per_seq), &os_ref.narrow(0, off, rows_per_seq), &pb, &freqs));
+            }
+            assert!(oq_bat.equal(&oq_ref), "sparse_attn_multi_raq_q8 oq != per-seq for total={total}");
+            assert!(os_bat.equal(&os_ref), "sparse_attn_multi_raq_q8 os != per-seq for total={total}");
+            // 2. Batched win_commit_rows_val vs per-sequence win_commit: 100% bitwise exact
+            let mut rptrs = Vec::with_capacity(total as usize);
+            for b in 0..nseq {
+                let off = b as i64 * rows_per_seq;
+                win_commit(&rings_ref[b], &kvs[b], &pos.narrow(0, off, rows_per_seq));
+                for _ in 0..rows_per_seq { rptrs.push(rings_bat[b].data_ptr()); }
+            }
+            win_commit_rows_val(&rptrs, &kv, &pos, w_win);
+            for b in 0..nseq {
+                assert!(rings_bat[b].equal(&rings_ref[b]), "win_commit_rows_val != win_commit seq {b} total={total}");
+            }
         }
     }
 }

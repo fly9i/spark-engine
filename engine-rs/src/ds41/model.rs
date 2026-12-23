@@ -94,7 +94,7 @@ fn ordered_moe<'a>(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, pool: su
             super::kern::moe_mx_q_slot(xq, xs, idx, rw, pool, full, il, ne, Some(shared))
         };
     };
-    let b16 = world.is_some() && moe_ar_b16_on() && !DEFER_AR.with(|d| d.get()) && r <= 64;
+    let b16 = world.is_some() && moe_ar_b16_on() && !DEFER_AR.with(|d| d.get()) && r <= super::kern::wide_rows().max(64);
     let y = rows.combine_all(shared, b16);
     let Some(w) = world else { return y };
     if b16 {
@@ -107,7 +107,7 @@ fn ordered_moe<'a>(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, pool: su
 
 fn moe_slot_ar(&self_world: &usize, xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, pool: super::kern::CachePoolPtrs, slot_of_e: &Tensor, il: i64, ne: i64, add: Option<&Tensor>) -> Tensor {
     let r = xq.size()[0];
-    if moe_ar_b16_on() && !DEFER_AR.with(|d| d.get()) && r <= 64 {
+    if moe_ar_b16_on() && !DEFER_AR.with(|d| d.get()) && r <= super::kern::wide_rows().max(64) {
         if let Some(yb) = super::kern::moe_mx_q_slot_b16(xq, xs, idx, rw, pool, slot_of_e, il, ne, add) {
             if self_world <= 1 { return yb; }
             if let Some(out) = ar_b16_wire(&yb) { return out; }
@@ -120,11 +120,29 @@ fn ar_b16_wire(y: &Tensor) -> Option<Tensor> {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     extern "C" { fn rs_allreduce_b16(i: *const std::ffi::c_void, o: *mut std::ffi::c_void, numel: i64) -> i32; }
     if !*E.get_or_init(|| std::env::var("DS41_AR_B16_WIRE").map_or(true, |v| v != "0")) || !crate::tp::is_tp() { return None; }
-    if y.kind() != Kind::BFloat16 || y.size()[0] > 64 || DEFER_AR.with(|d| d.get()) || y.numel() % 8 != 0 || y.numel() * 2 > (1 << 20) { return None; }
+    let max_r = super::kern::wide_rows().max(64);
+    if y.kind() != Kind::BFloat16 || y.size()[0] > max_r || DEFER_AR.with(|d| d.get()) || y.numel() % 8 != 0 { return None; }
     let y = y.contiguous();
     let out = Tensor::empty_like(&y);
     if y.data_ptr() as usize % 16 != 0 { return None; }
-    (prof("allreduce", || unsafe { rs_allreduce_b16(y.data_ptr(), out.data_ptr(), y.numel() as i64) }) == 0).then_some(out)
+    if y.numel() * 2 <= (1 << 20) {
+        return (prof("allreduce", || unsafe { rs_allreduce_b16(y.data_ptr(), out.data_ptr(), y.numel() as i64) }) == 0).then_some(out);
+    }
+    // >1 MiB (e.g. 103..128 rows of dim 5120 under DS41_INV_ROWS=128): chunk into <=64-row BF16-wire slices (exact same bits)
+    let rows = y.size()[0];
+    let cols = (y.numel() as i64) / rows;
+    if (cols * 2) > (1i64 << 20) { return None; }
+    let chunk = ((1i64 << 20) / (cols * 2)).min(64).max(1);
+    let mut r = 0;
+    while r < rows {
+        let c = chunk.min(rows - r);
+        let yi = y.narrow(0, r, c);
+        let oi = out.narrow(0, r, c);
+        if yi.numel() % 8 != 0 || (yi.data_ptr() as usize) % 16 != 0 { return None; }
+        if prof("allreduce", || unsafe { rs_allreduce_b16(yi.data_ptr(), oi.data_ptr(), yi.numel() as i64) }) != 0 { return None; }
+        r += c;
+    }
+    Some(out)
 }
 /// DS41_SP (default on; 0 off): prefill chunks of at least DS41_SP_ROWS (256: the last rank keeps > 64 real rows, the row GEMMs their many-row path) rows run the encoder sequence-parallel
 /// (Model::encoder_sp2 / encoder_sp; bitwise the TP paths encoder_two_batch / layer_forward; 8k prefill -8%).
@@ -961,6 +979,8 @@ fn skip_head() -> bool { SKIP_HEAD.with(|f| f.get()) }
 fn topk_fused() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_TOPK").map_or(true, |v| v != "0")) }
 /// DS41_ATTN_MULTI=0: decode / verify batches run the sparse attention sequence by sequence (else one launch for all).
 fn attn_multi_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_ATTN_MULTI").map_or(true, |v| v != "0")) }
+/// DS41_BATCH_WIN_COMMIT=0: eager multi-sequence decode / verify runs win_commit sequence by sequence (else batched in one launch).
+fn batch_win_commit_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_BATCH_WIN_COMMIT").map_or(true, |v| v != "0")) }
 pub(super) fn graph_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_GRAPH").map_or(true, |v| v != "0")) }
 
 /// Per-sequence state.
@@ -2233,15 +2253,14 @@ impl Model {
                 if !done {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| eprintln!("[ds41] batched sparse attention not applicable here (rows {total}); per sequence"));
-                }
-                for (b, seq) in seqs.iter_mut().enumerate() {
-                    let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
-                    if !done {
+                    for (b, seq) in seqs.iter_mut().enumerate() {
+                        let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
                         let (ring, ckv, ci) = &preps[b];
                         let _ = self.attn_core(layer, &r(q), &r(kv), ring, ckv.as_ref(), ci, &r(pos), starts[b], sh[b].win_lo, Some(&r(ob)));
+                        let _ = seq;
                     }
-                    self.attn_commit(layer, seq, &r(kv), &r(pos), starts[b]);
                 }
+                self.attn_commit_batch(layer, seqs, kv, pos, &offs, &key, &starts);
                 return None;
             }
             let mut outs = Vec::new();
@@ -2311,10 +2330,7 @@ impl Model {
                         g0 = g1;
                     }
                 }
-                for (b, seq) in seqs.iter_mut().enumerate() {
-                    let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
-                    self.attn_commit(layer, seq, &r(kv), &r(pos), starts[b]);
-                }
+                self.attn_commit_batch(layer, seqs, kv, pos, &offs, &key, &starts);
                 return obuf.is_none().then_some((oq, os));
             }
             for (b, seq) in seqs.iter_mut().enumerate() {
@@ -3193,6 +3209,47 @@ impl Model {
         let run_mid_tree = |layer: &Layer, mid: &[Tensor; 4], pos: &Tensor, obuf: Option<&Tensor>,
                             sh: &mut Vec<Shared>, seqs: &mut [&mut Seq], tstates: &mut [Option<TreeState>]| -> Option<Tensor> {
             let [x, qr, q, kv] = mid;
+            if let (Some(ob), true) = (obuf, seqs.len() > 1 && attn_fused() && attn_multi_on()) {
+                let mut preps = Vec::with_capacity(seqs.len());
+                let need_iq = c.is_index_source(layer.id) && (!index_bypass_on() || parity() || {
+                    let ratio = c.compress[layer.id];
+                    ratio <= 0 || starts.iter().zip(trees).any(|(&st, t)| (st + t.max_depth() as i64 + 1) / ratio > c.index_topk)
+                });
+                let iq = need_iq.then(|| self.index_q(layer, x, qr, pos));
+                let cp = (c.is_kv_source(layer.id) && c.compress[layer.id] > 0 && !sh.iter().any(|s| s.skip_compress)).then(|| self.comp_proj(layer, x));
+                for (b, seq) in seqs.iter_mut().enumerate() {
+                    let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
+                    if let Some((iq_q, iq_w)) = &iq { sh[b].index_q = Some((r(iq_q), r(iq_w))); }
+                    if let Some(p) = &cp { sh[b].comp_in = Some(r(p)); }
+                    let p = if let Some(ts) = tstates[b].as_mut() {
+                        self.attn_prep_tree(layer, &r(x), &r(qr), seq, &r(pos), starts[b], &mut sh[b], ts)
+                    } else {
+                        self.attn_prep(layer, &r(x), &r(qr), seq, &r(pos), starts[b], &mut sh[b])
+                    };
+                    preps.push(p);
+                }
+                let kvs: Vec<Tensor> = (0..seqs.len()).map(|b| kv.narrow(0, offs[b], key[b] as i64)).collect();
+                let descs: Vec<_> = preps.iter().zip(&kvs).enumerate().map(|(b, ((ring, ckv, ci), kb))| {
+                    let anc = (!trees[b].is_chain()).then_some(anc_tabs[b].as_slice());
+                    (ring, kb, ckv.as_ref(), ci, starts[b], sh[b].win_lo, anc)
+                }).collect();
+                let scale = (c.head_dim as f64).powf(-0.5);
+                let raq = self.attn_raq_on();
+                let done = prof("attn.sparse", || super::kern::sparse_attn_multi_tree_raq(q, &descs, c.window, pos, &layer.attn.sink, scale, ob, raq.then(|| layer.attn.rope.freqs())));
+                if !done {
+                    for b in 0..seqs.len() {
+                        let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
+                        let (ring, ckv, ci) = &preps[b];
+                        if tstates[b].is_some() {
+                            let _ = self.attn_core_tree(layer, &r(q), &r(kv), ring, ckv.as_ref(), ci, &r(pos), starts[b], sh[b].win_lo, &anc_tabs[b], anc_tensors[b].as_ref().unwrap(), Some(&r(ob)));
+                        } else {
+                            let _ = self.attn_core(layer, &r(q), &r(kv), ring, ckv.as_ref(), ci, &r(pos), starts[b], sh[b].win_lo, Some(&r(ob)));
+                        }
+                    }
+                }
+                self.attn_commit_batch_trees(layer, seqs, kv, pos, trees, &main_masks, &offs, &key, &starts);
+                return None;
+            }
             let mut outs = Vec::new();
             for (b, seq) in seqs.iter_mut().enumerate() {
                 let n = key[b] as i64;
@@ -3212,6 +3269,46 @@ impl Model {
                                sh: &mut Vec<Shared>, seqs: &mut [&mut Seq], tstates: &mut [Option<TreeState>]| {
             let [x, qr, q, kv] = mid;
             let (oq, os) = obuf;
+            if seqs.len() > 1 && attn_fused() && attn_multi_on() {
+                let mut preps = Vec::with_capacity(seqs.len());
+                let need_iq = c.is_index_source(layer.id) && (!index_bypass_on() || parity() || {
+                    let ratio = c.compress[layer.id];
+                    ratio <= 0 || starts.iter().zip(trees).any(|(&st, t)| (st + t.max_depth() as i64 + 1) / ratio > c.index_topk)
+                });
+                let iq = need_iq.then(|| self.index_q(layer, x, qr, pos));
+                let cp = (c.is_kv_source(layer.id) && c.compress[layer.id] > 0 && !sh.iter().any(|s| s.skip_compress)).then(|| self.comp_proj(layer, x));
+                for (b, seq) in seqs.iter_mut().enumerate() {
+                    let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
+                    if let Some((iq_q, iq_w)) = &iq { sh[b].index_q = Some((r(iq_q), r(iq_w))); }
+                    if let Some(p) = &cp { sh[b].comp_in = Some(r(p)); }
+                    let p = if let Some(ts) = tstates[b].as_mut() {
+                        self.attn_prep_tree(layer, &r(x), &r(qr), seq, &r(pos), starts[b], &mut sh[b], ts)
+                    } else {
+                        self.attn_prep(layer, &r(x), &r(qr), seq, &r(pos), starts[b], &mut sh[b])
+                    };
+                    preps.push(p);
+                }
+                let kvs: Vec<Tensor> = (0..seqs.len()).map(|b| kv.narrow(0, offs[b], key[b] as i64)).collect();
+                let descs: Vec<_> = preps.iter().zip(&kvs).enumerate().map(|(b, ((ring, ckv, ci), kb))| {
+                    let anc = (!trees[b].is_chain()).then_some(anc_tabs[b].as_slice());
+                    (ring, kb, ckv.as_ref(), ci, starts[b], sh[b].win_lo, anc)
+                }).collect();
+                let scale = (c.head_dim as f64).powf(-0.5);
+                let done = prof("attn.sparse", || super::kern::sparse_attn_multi_tree_raq_q8(q, &descs, c.window, pos, &layer.attn.sink, scale, oq, os, layer.attn.rope.freqs()));
+                if !done {
+                    for b in 0..seqs.len() {
+                        let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
+                        let (ring, ckv, ci) = &preps[b];
+                        if tstates[b].is_some() {
+                            self.attn_core_tree_q8(layer, &r(q), &r(kv), ring, ckv.as_ref(), ci, &r(pos), starts[b], sh[b].win_lo, &anc_tabs[b], anc_tensors[b].as_ref().unwrap(), (&r(oq), &r(os)));
+                        } else {
+                            self.attn_core_q8(layer, &r(q), &r(kv), ring, ckv.as_ref(), ci, &r(pos), starts[b], sh[b].win_lo, (&r(oq), &r(os)));
+                        }
+                    }
+                }
+                self.attn_commit_batch_trees(layer, seqs, kv, pos, trees, &main_masks, &offs, &key, &starts);
+                return;
+            }
             for (b, seq) in seqs.iter_mut().enumerate() {
                 let n = key[b] as i64;
                 let r = |t: &Tensor| t.narrow(0, offs[b], n);
@@ -3446,13 +3543,11 @@ impl Model {
         true
     }
 
-    /// Exact tree middle for one sequence: tree compression, true-position tree indexing, ancestor-masked window attention,
-    /// and main-chain-only window ring commit (branch nodes committed later only if accepted).
     #[allow(clippy::too_many_arguments)]
-    fn attn_mid_tree(
-        &self, layer: &Layer, x: &Tensor, qr: &Tensor, q: &Tensor, kv: &Tensor, seq: &mut Seq,
-        pos: &Tensor, start: i64, anc_tab: &[[u8; 16]], anc_t: &Tensor, sh: &mut Shared, ts: &mut TreeState, into: Option<&Tensor>,
-    ) -> Tensor {
+    fn attn_prep_tree(
+        &self, layer: &Layer, x: &Tensor, qr: &Tensor, seq: &mut Seq,
+        pos: &Tensor, start: i64, sh: &mut Shared, ts: &mut TreeState,
+    ) -> (Tensor, Option<Tensor>, Tensor) {
         let c = &self.c;
         let l = layer.id;
         let n = x.size()[0];
@@ -3464,7 +3559,7 @@ impl Model {
         if ratio > 0 {
             let src = c.kv_source_of(l).expect("compressed layer without KV source");
             if c.is_kv_source(l) && !sh.skip_compress {
-                prof("attn.compress", || self.compress_tree(layer, x, seq, pos, start, ts));
+                prof("attn.compress", || self.compress_tree(layer, x, seq, pos, start, ts, sh));
             }
             let clen_tmp = start / ratio + ts.tail_cnt[&src];
             if c.is_index_source(l) {
@@ -3473,62 +3568,96 @@ impl Model {
             ci = sh.topk.as_ref().expect("no index source before reuse layer").shallow_clone();
             ckv = Some(seq.ckv[&src].narrow(0, 0, clen_tmp.max(1)));
         }
+        (ring, ckv, ci)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_core_tree(
+        &self, layer: &Layer, q: &Tensor, kv: &Tensor, ring: &Tensor, ckv: Option<&Tensor>, ci: &Tensor,
+        pos: &Tensor, start: i64, win_lo: i64, anc_tab: &[[u8; 16]], anc_t: &Tensor, into: Option<&Tensor>,
+    ) -> Tensor {
+        let c = &self.c;
+        let n = q.size()[0];
+        let w = c.window;
         let scale = (c.head_dim as f64).powf(-0.5);
-        // Fast single-launch path (no arange/kpos/gather/where/cat): sparse_attn_multi_tree reads anc_tab directly.
         let raq = self.attn_raq_on();
-        let o = if attn_fused() && n <= 16 {
+        if attn_fused() && n <= 16 {
             let ob = match into {
                 Some(b) if b.is_contiguous() && b.kind() == Kind::BFloat16 && b.size() == q.size() => b.shallow_clone(),
                 _ => Tensor::empty_like(q),
             };
-            let ok = prof("attn.sparse", || super::kern::sparse_attn_multi_tree_raq(q, &[(&ring, kv, ckv.as_ref(), &ci, start, sh.win_lo, Some(anc_tab))], w, pos, &layer.attn.sink, scale, &ob, raq.then(|| layer.attn.rope.freqs())));
+            let ok = prof("attn.sparse", || super::kern::sparse_attn_multi_tree_raq(q, &[(ring, kv, ckv, ci, start, win_lo, Some(anc_tab))], w, pos, &layer.attn.sink, scale, &ob, raq.then(|| layer.attn.rope.freqs())));
             if ok {
-                match into {
+                return match into {
                     Some(b) if !b.is_set_to(&ob) => { let mut b = b.shallow_clone(); let _ = b.copy_(&ob); b }
                     _ => ob,
-                }
-            } else {
-                let off = Tensor::arange(w, (Kind::Int64, self.dev));
-                let kpos = pos.unsqueeze(-1) - (w - 1) + off.unsqueeze(0);
-                let d = (&kpos - start).clamp(0, 15);
-                let anc_slot = anc_t.gather(1, &d, false) + w;
-                let widx = anc_slot.where_self(&kpos.ge(start), &kpos.remainder(w)).masked_fill(&kpos.lt(sh.win_lo.max(0)), -1);
-                let full_idx = Tensor::cat(&[widx, ci], 1);
-                let o2 = prof("attn.sparse", || {
-                    super::kern::sparse_attn_into_raq(q, [Some(&ring), Some(kv), ckv.as_ref()], None, sh.win_lo, &full_idx, &layer.attn.sink, scale, into, raq.then(|| (pos, layer.attn.rope.freqs())))
-                        .unwrap_or_else(|| {
-                            let mut full = vec![ring.shallow_clone(), kv.shallow_clone()];
-                            if let Some(k) = &ckv { full.push(if k.kind() == Kind::Uint8 { super::kern::fp4_unpack(k, c.head_dim, 16, true) } else { k.shallow_clone() }); }
-                            let o = ops::sparse_attn(q, &Tensor::cat(&full, 0), &full_idx, &layer.attn.sink, scale, 256);
-                            if raq && o.kind() == Kind::BFloat16 { super::kern::rope_act_quant(&o, pos, layer.attn.rope.freqs(), c.rope_dim, true) } else { o }
-                        })
-                });
-                match into {
-                    Some(b) if !b.is_set_to(&o2) => { let mut b = b.shallow_clone(); let _ = b.copy_(&o2); b }
-                    _ => o2,
-                }
+                };
             }
-        } else {
+        }
+        let off = Tensor::arange(w, (Kind::Int64, self.dev));
+        let kpos = pos.unsqueeze(-1) - (w - 1) + off.unsqueeze(0);
+        let d = (&kpos - start).clamp(0, 15);
+        let anc_slot = anc_t.gather(1, &d, false) + w;
+        let widx = anc_slot.where_self(&kpos.ge(start), &kpos.remainder(w)).masked_fill(&kpos.lt(win_lo.max(0)), -1);
+        let full_idx = Tensor::cat(&[widx, ci.shallow_clone()], 1);
+        let o2 = prof("attn.sparse", || {
+            attn_fused().then(|| super::kern::sparse_attn_into_raq(q, [Some(ring), Some(kv), ckv], None, win_lo, &full_idx, &layer.attn.sink, scale, into, raq.then(|| (pos, layer.attn.rope.freqs())))).flatten()
+                .unwrap_or_else(|| {
+                    let mut full = vec![ring.shallow_clone(), kv.shallow_clone()];
+                    if let Some(k) = ckv { full.push(if k.kind() == Kind::Uint8 { super::kern::fp4_unpack(k, c.head_dim, 16, true) } else { k.shallow_clone() }); }
+                    let o = ops::sparse_attn(q, &Tensor::cat(&full, 0), &full_idx, &layer.attn.sink, scale, 256);
+                    if raq && o.kind() == Kind::BFloat16 { super::kern::rope_act_quant(&o, pos, layer.attn.rope.freqs(), c.rope_dim, true) } else { o }
+                })
+        });
+        match into {
+            Some(b) if !b.is_set_to(&o2) => { let mut b = b.shallow_clone(); let _ = b.copy_(&o2); b }
+            _ => o2,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_core_tree_q8(
+        &self, layer: &Layer, q: &Tensor, kv: &Tensor, ring: &Tensor, ckv: Option<&Tensor>, ci: &Tensor,
+        pos: &Tensor, start: i64, win_lo: i64, anc_tab: &[[u8; 16]], anc_t: &Tensor, out_q8: (&Tensor, &Tensor),
+    ) {
+        let c = &self.c;
+        let n = q.size()[0];
+        let w = c.window;
+        let scale = (c.head_dim as f64).powf(-0.5);
+        let ok = attn_fused() && n <= 16 && prof("attn.sparse", || {
+            super::kern::sparse_attn_multi_tree_raq_q8(q, &[(ring, kv, ckv, ci, start, win_lo, Some(anc_tab))], w, pos, &layer.attn.sink, scale, out_q8.0, out_q8.1, layer.attn.rope.freqs())
+        });
+        if !ok {
             let off = Tensor::arange(w, (Kind::Int64, self.dev));
             let kpos = pos.unsqueeze(-1) - (w - 1) + off.unsqueeze(0);
             let d = (&kpos - start).clamp(0, 15);
             let anc_slot = anc_t.gather(1, &d, false) + w;
-            let widx = anc_slot.where_self(&kpos.ge(start), &kpos.remainder(w)).masked_fill(&kpos.lt(sh.win_lo.max(0)), -1);
-            let full_idx = Tensor::cat(&[widx, ci], 1);
-            let o2 = prof("attn.sparse", || {
-                attn_fused().then(|| super::kern::sparse_attn_into_raq(q, [Some(&ring), Some(kv), ckv.as_ref()], None, sh.win_lo, &full_idx, &layer.attn.sink, scale, into, raq.then(|| (pos, layer.attn.rope.freqs())))).flatten()
-                    .unwrap_or_else(|| {
-                        let mut full = vec![ring.shallow_clone(), kv.shallow_clone()];
-                        if let Some(k) = &ckv { full.push(if k.kind() == Kind::Uint8 { super::kern::fp4_unpack(k, c.head_dim, 16, true) } else { k.shallow_clone() }); }
-                        let o = ops::sparse_attn(q, &Tensor::cat(&full, 0), &full_idx, &layer.attn.sink, scale, 256);
-                        if raq && o.kind() == Kind::BFloat16 { super::kern::rope_act_quant(&o, pos, layer.attn.rope.freqs(), c.rope_dim, true) } else { o }
-                    })
+            let widx = anc_slot.where_self(&kpos.ge(start), &kpos.remainder(w)).masked_fill(&kpos.lt(win_lo.max(0)), -1);
+            let full_idx = Tensor::cat(&[widx, ci.shallow_clone()], 1);
+            let ok2 = attn_fused() && prof("attn.sparse", || {
+                super::kern::sparse_attn_into_raq_q8(q, [Some(ring), Some(kv), ckv], None, win_lo, &full_idx, &layer.attn.sink, scale, out_q8.0, out_q8.1, pos, layer.attn.rope.freqs())
             });
-            match into {
-                Some(b) if !b.is_set_to(&o2) => { let mut b = b.shallow_clone(); let _ = b.copy_(&o2); b }
-                _ => o2,
+            if !ok2 {
+                let mut full = vec![ring.shallow_clone(), kv.shallow_clone()];
+                if let Some(k) = ckv { full.push(if k.kind() == Kind::Uint8 { super::kern::fp4_unpack(k, c.head_dim, 16, true) } else { k.shallow_clone() }); }
+                let o = ops::sparse_attn(q, &Tensor::cat(&full, 0), &full_idx, &layer.attn.sink, scale, 256);
+                let o = if o.kind() == Kind::BFloat16 { super::kern::rope_act_quant(&o, pos, layer.attn.rope.freqs(), c.rope_dim, true) } else { o };
+                let (oq, os) = super::kern::act_quant_fp8(&o.reshape([q.size()[0], -1]));
+                let _ = out_q8.0.shallow_clone().copy_(&oq);
+                let _ = out_q8.1.shallow_clone().copy_(&os);
             }
-        };
+        }
+    }
+
+    /// Exact tree middle for one sequence: tree compression, true-position tree indexing, ancestor-masked window attention,
+    /// and main-chain-only window ring commit (branch nodes committed later only if accepted).
+    #[allow(clippy::too_many_arguments)]
+    fn attn_mid_tree(
+        &self, layer: &Layer, x: &Tensor, qr: &Tensor, q: &Tensor, kv: &Tensor, seq: &mut Seq,
+        pos: &Tensor, start: i64, anc_tab: &[[u8; 16]], anc_t: &Tensor, sh: &mut Shared, ts: &mut TreeState, into: Option<&Tensor>,
+    ) -> Tensor {
+        let (ring, ckv, ci) = self.attn_prep_tree(layer, x, qr, seq, pos, start, sh, ts);
+        let o = self.attn_core_tree(layer, q, kv, &ring, ckv.as_ref(), &ci, pos, start, sh.win_lo, anc_tab, anc_t, into);
         // Commit only the main chain rows into seq.win[l] (unique positions, zero sibling race).
         let main_len = ts.tree.main_chain_len() as i64;
         self.attn_commit(layer, seq, &kv.narrow(0, 0, main_len), &pos.narrow(0, 0, main_len), start);
@@ -3540,62 +3669,20 @@ impl Model {
         &self, layer: &Layer, x: &Tensor, qr: &Tensor, q: &Tensor, kv: &Tensor, seq: &mut Seq,
         pos: &Tensor, start: i64, anc_tab: &[[u8; 16]], anc_t: &Tensor, sh: &mut Shared, ts: &mut TreeState, out_q8: (&Tensor, &Tensor),
     ) {
-        let c = &self.c;
-        let l = layer.id;
-        let n = x.size()[0];
-        let w = c.window;
-        let ring = seq.win[l].shallow_clone();
-        let mut ckv = None;
-        let mut ci = Tensor::empty([n, 0], (Kind::Int64, self.dev));
-        let ratio = c.compress[l];
-        if ratio > 0 {
-            let src = c.kv_source_of(l).expect("compressed layer without KV source");
-            if c.is_kv_source(l) && !sh.skip_compress {
-                prof("attn.compress", || self.compress_tree(layer, x, seq, pos, start, ts));
-            }
-            let clen_tmp = start / ratio + ts.tail_cnt[&src];
-            if c.is_index_source(l) {
-                sh.topk = Some(prof("attn.indexer", || self.indexer_tree(layer, x, qr, seq, pos, start, src, ratio, w + n, sh, ts)));
-            }
-            ci = sh.topk.as_ref().expect("no index source before reuse layer").shallow_clone();
-            ckv = Some(seq.ckv[&src].narrow(0, 0, clen_tmp.max(1)));
-        }
-        let scale = (c.head_dim as f64).powf(-0.5);
-        let ok = attn_fused() && n <= 16 && prof("attn.sparse", || {
-            super::kern::sparse_attn_multi_tree_raq_q8(q, &[(&ring, kv, ckv.as_ref(), &ci, start, sh.win_lo, Some(anc_tab))], w, pos, &layer.attn.sink, scale, out_q8.0, out_q8.1, layer.attn.rope.freqs())
-        });
-        if !ok {
-            let off = Tensor::arange(w, (Kind::Int64, self.dev));
-            let kpos = pos.unsqueeze(-1) - (w - 1) + off.unsqueeze(0);
-            let d = (&kpos - start).clamp(0, 15);
-            let anc_slot = anc_t.gather(1, &d, false) + w;
-            let widx = anc_slot.where_self(&kpos.ge(start), &kpos.remainder(w)).masked_fill(&kpos.lt(sh.win_lo.max(0)), -1);
-            let full_idx = Tensor::cat(&[widx, ci], 1);
-            let ok2 = attn_fused() && prof("attn.sparse", || {
-                super::kern::sparse_attn_into_raq_q8(q, [Some(&ring), Some(kv), ckv.as_ref()], None, sh.win_lo, &full_idx, &layer.attn.sink, scale, out_q8.0, out_q8.1, pos, layer.attn.rope.freqs())
-            });
-            if !ok2 {
-                let mut full = vec![ring.shallow_clone(), kv.shallow_clone()];
-                if let Some(k) = &ckv { full.push(if k.kind() == Kind::Uint8 { super::kern::fp4_unpack(k, c.head_dim, 16, true) } else { k.shallow_clone() }); }
-                let o = ops::sparse_attn(q, &Tensor::cat(&full, 0), &full_idx, &layer.attn.sink, scale, 256);
-                let o = if o.kind() == Kind::BFloat16 { super::kern::rope_act_quant(&o, pos, layer.attn.rope.freqs(), c.rope_dim, true) } else { o };
-                let (oq, os) = super::kern::act_quant_fp8(&o.reshape([q.size()[0], -1]));
-                let _ = out_q8.0.shallow_clone().copy_(&oq);
-                let _ = out_q8.1.shallow_clone().copy_(&os);
-            }
-        }
+        let (ring, ckv, ci) = self.attn_prep_tree(layer, x, qr, seq, pos, start, sh, ts);
+        self.attn_core_tree_q8(layer, q, kv, &ring, ckv.as_ref(), &ci, pos, start, sh.win_lo, anc_tab, anc_t, out_q8);
         let main_len = ts.tree.main_chain_len() as i64;
         self.attn_commit(layer, seq, &kv.narrow(0, 0, main_len), &pos.narrow(0, 0, main_len), start);
     }
 
-    fn compress_tree(&self, layer: &Layer, x: &Tensor, seq: &mut Seq, pos: &Tensor, start: i64, ts: &mut TreeState) {
+    fn compress_tree(&self, layer: &Layer, x: &Tensor, seq: &mut Seq, pos: &Tensor, start: i64, ts: &mut TreeState, sh: &mut Shared) {
         let c = &self.c;
         let l = layer.id;
         let a = &layer.attn;
         let cm = a.comp.as_ref().unwrap();
         let ratio = c.compress[l];
         let n = ts.tree.len();
-        let proj = self.comp_proj(layer, x);
+        let proj = sh.comp_in.take().unwrap_or_else(|| self.comp_proj(layer, x));
         let packed = self.kv_packed();
         if ratio == 1 {
             let latent = rmsn(&proj, &cm.norm, c.norm_eps);
@@ -3743,7 +3830,7 @@ impl Model {
                 (&ids_true + offset).masked_fill(&ids_true.lt(0), -1)
             };
         }
-        let (q, wts) = self.index_q(layer, x, qr, pos);
+        let (q, wts) = sh.index_q.take().unwrap_or_else(|| self.index_q(layer, x, qr, pos));
         let k_pool = seq.ikv[&src].narrow(0, 0, clen_tmp.max(1));
         let cand_tmp = if use_cand {
             if cand_all && sh.candidates.is_none() {
@@ -5447,6 +5534,86 @@ impl Model {
         }
     }
 
+    /// Commit several sequences' window keys into their rings in one batched launch (DS41_BATCH_WIN_COMMIT).
+    fn attn_commit_batch(&self, layer: &Layer, seqs: &mut [&mut Seq], kv: &Tensor, pos: &Tensor, offs: &[i64], key: &[usize], starts: &[i64]) {
+        let l = layer.id;
+        let w = self.c.window;
+        if batch_win_commit_on() && ops_fused() && seqs.len() > 1 && kv.is_contiguous() && pos.is_contiguous()
+            && key.iter().all(|&n| (n as i64) <= w) && seqs.iter().all(|s| s.win[l].is_contiguous())
+        {
+            for (b, seq) in seqs.iter_mut().enumerate() {
+                if !seq.ck_req.is_empty() {
+                    let t = key[b] as i64;
+                    let start = starts[b];
+                    let kvb = kv.narrow(0, offs[b], t);
+                    let posb = pos.narrow(0, offs[b], t);
+                    for p in seq.ck_req.clone() {
+                        if p > start && p <= start + t {
+                            let ring = seq.win[l].copy();
+                            super::kern::win_commit(&ring, &kvb.narrow(0, 0, p - start), &posb.narrow(0, 0, p - start));
+                            seq.ck_cap.entry(p).or_default().win.insert(l, ring);
+                        }
+                    }
+                }
+            }
+            let total = kv.size()[0] as usize;
+            let mut rptrs = Vec::with_capacity(total);
+            for (b, seq) in seqs.iter().enumerate() {
+                let ptr = seq.win[l].data_ptr();
+                for _ in 0..key[b] { rptrs.push(ptr); }
+            }
+            super::kern::win_commit_rows_val(&rptrs, kv, pos, w);
+            return;
+        }
+        for (b, seq) in seqs.iter_mut().enumerate() {
+            let n = key[b] as i64;
+            self.attn_commit(layer, seq, &kv.narrow(0, offs[b], n), &pos.narrow(0, offs[b], n), starts[b]);
+        }
+    }
+
+    /// Commit several chain/tree sequences' main-chain window keys into their rings in one batched launch (DS41_BATCH_WIN_COMMIT).
+    #[allow(clippy::too_many_arguments)]
+    fn attn_commit_batch_trees(
+        &self, layer: &Layer, seqs: &mut [&mut Seq], kv: &Tensor, pos: &Tensor,
+        trees: &[super::tree::VerifyTree], main_masks: &[Vec<bool>], offs: &[i64], key: &[usize], starts: &[i64],
+    ) {
+        let l = layer.id;
+        let w = self.c.window;
+        if batch_win_commit_on() && ops_fused() && seqs.len() > 1 && kv.is_contiguous() && pos.is_contiguous()
+            && key.iter().all(|&n| (n as i64) <= w) && seqs.iter().all(|s| s.win[l].is_contiguous())
+        {
+            for (b, seq) in seqs.iter_mut().enumerate() {
+                if !seq.ck_req.is_empty() {
+                    let t = if trees[b].is_chain() { key[b] as i64 } else { trees[b].main_chain_len() as i64 };
+                    let start = starts[b];
+                    let kvb = kv.narrow(0, offs[b], t);
+                    let posb = pos.narrow(0, offs[b], t);
+                    for p in seq.ck_req.clone() {
+                        if p > start && p <= start + t {
+                            let ring = seq.win[l].copy();
+                            super::kern::win_commit(&ring, &kvb.narrow(0, 0, p - start), &posb.narrow(0, 0, p - start));
+                            seq.ck_cap.entry(p).or_default().win.insert(l, ring);
+                        }
+                    }
+                }
+            }
+            let total = kv.size()[0] as usize;
+            let mut rptrs = Vec::with_capacity(total);
+            for (b, seq) in seqs.iter().enumerate() {
+                let ptr = seq.win[l].data_ptr();
+                for u in 0..key[b] {
+                    rptrs.push(if trees[b].is_chain() || main_masks[b][u] { ptr } else { std::ptr::null_mut() });
+                }
+            }
+            super::kern::win_commit_rows_val(&rptrs, kv, pos, w);
+            return;
+        }
+        for (b, seq) in seqs.iter_mut().enumerate() {
+            let n = if trees[b].is_chain() { key[b] as i64 } else { trees[b].main_chain_len() as i64 };
+            self.attn_commit(layer, seq, &kv.narrow(0, offs[b], n), &pos.narrow(0, offs[b], n), starts[b]);
+        }
+    }
+
     #[inline]
     pub(super) fn woa_direct_q8_ok(&self, t: i64) -> bool {
         let c = &self.c;
@@ -5884,7 +6051,7 @@ impl Model {
 
     fn moe_route_logits(&self, m: &Moe, x: &Tensor) -> Tensor {
         let t = x.size()[0];
-        if gemv_on() && t <= 64 {
+        if gemv_on() && t <= super::kern::wide_rows().max(64) {
             let ch = super::kern::few_rows();
             let parts: Vec<Tensor> = (0..t).step_by(ch as usize).map(|r| super::kern::bf16_gemv(&x.narrow(0, r, ch.min(t - r)), &m.gate)).collect();
             if parts.len() == 1 { parts.into_iter().next().unwrap() } else { Tensor::cat(&parts, 0) }
@@ -6078,7 +6245,7 @@ impl Model {
                 let next_pred = predv.as_ref().map(|(pv, pw)| (lid + 1, pv.as_slice(), Some(pw.as_slice()), t));
                 let wtsv: Vec<f32> = Vec::<f32>::try_from(wts.to_kind(Kind::Float).to_device(Device::Cpu).view(-1)).unwrap();
                 let slot_dev = prof("moe.excache", || cache.ensure_layer(lid, &topv, Some(&wtsv), next_pred, None));
-                if moe_ar_b16_on() && !DEFER_AR.with(|d| d.get()) && t <= 64 {
+                if moe_ar_b16_on() && !DEFER_AR.with(|d| d.get()) && t <= super::kern::wide_rows().max(64) {
                     return prof("moe.experts", || moe_slot_ar(&self.sp.world, &xq, &xs, &top, &wts, cache.pool_ptrs(), slot_dev, il, c.n_experts, Some(&ys)));
                 }
                 prof("moe.experts", || super::kern::moe_mx_q_slot(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_dev, il, c.n_experts, Some(&ys)))
@@ -6105,7 +6272,7 @@ impl Model {
             };
             static B16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let use_b16 = *B16.get_or_init(|| std::env::var("DS41_MOE_AR_B16").map_or(true, |v| v != "0"));
-            if use_b16 && !DEFER_AR.with(|d| d.get()) && t <= 64 {
+            if use_b16 && !DEFER_AR.with(|d| d.get()) && t <= super::kern::wide_rows().max(64) {
                 let yb = prof("moe.experts", || super::kern::moe_mx_par_q_b16(xq, xs, route, w, shared_fused));
                 if self.sp.world <= 1 { return yb; }
                 if let Some(out) = ar_b16_wire(&yb) { return out; }

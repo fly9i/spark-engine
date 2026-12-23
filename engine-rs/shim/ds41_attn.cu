@@ -169,7 +169,7 @@ constexpr int MAXT = 10;
 // MODE 3 (few tokens): the S CTAs of a token in one launch, synchronized twice through a per-token counter and
 // generation (sense-reversing barrier; the launcher only uses it when every CTA can be resident at once): maxima, then
 // partial PV and denominators, then each CTA finalizes heads s, s + S, ... exactly like attn_fin_kernel.
-constexpr int MAXTOK = 16, MAXSPLIT = 16;
+constexpr int MAXTOK = 16, MAXSPLIT = 16, MAXTOK_BATCH = 128;
 // Several sequences in one launch (MODE 3 only; decode / verify of a batch): every token its own pools, row of
 // indices, key count and split count (the ones its sequence would get alone, so the result is the same bits);
 // workspace slots per token MAXSPLIT apart.
@@ -2022,75 +2022,126 @@ static int sparse_attn_multi_impl(const void* q, const Ds41AttnSeq* seqs, int ns
                                   void* oq = nullptr, void* os = nullptr) {
   static int sms = 0; if (!sms) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0);
   static const bool fused_on = !(std::getenv("DS41_ATTN_FUSED") && std::getenv("DS41_ATTN_FUSED")[0] == '0');
+  static const bool force3 = std::getenv("DS41_ATTN_MULTI") && std::getenv("DS41_ATTN_MULTI")[0] == '2';
+  static const int multi_max = []() {
+    const char* v = std::getenv("DS41_ATTN_MULTI_MAX");
+    const int n = v ? std::atoi(v) : MAXTOK_BATCH;
+    return n < 1 ? 1 : (n > MAXTOK_BATCH ? MAXTOK_BATCH : n);
+  }();
   if (!fused_on || (!ws && !host_out) || H < 1 || H > 32 || nseq < 1) return 2;
-  Multi mt{};
+  const int row_lim = (md_dev || host_out) ? MAXTOK : multi_max;
+  Pools f_pl[MAXTOK_BATCH];
+  const int64_t* f_idx[MAXTOK_BATCH];
+  int f_K[MAXTOK_BATCH], f_S[MAXTOK_BATCH];
+  uint8_t f_anc[MAXTOK_BATCH][16];
+  uint8_t f_tree[MAXTOK_BATCH];
   int T = 0, ctas = 0, smax = 1;
+  bool all_cacheable = true;
   for (int i = 0; i < nseq; ++i) {
     const Ds41AttnSeq& d = seqs[i];
     const int tiles = (d.K + TILE - 1) / TILE, S = tiles < 16 ? tiles : 16;
-    if (d.n < 1 || d.K < 1 || T + d.n > MAXTOK || S < 2) return 2;
+    if (d.n < 1 || d.K < 1 || T + d.n > row_lim || S < 2) return 2;
+    if ((tiles + S - 1) / S > MAXT) all_cacheable = false;
     Pools pl{(const __nv_bfloat16*)d.a, (const __nv_bfloat16*)d.b, (const __nv_bfloat16*)d.c, d.na, d.b ? d.n : 0, W, d.start, pos, d.lo, 0, d.c_packed};
     if (!d.c && !d.b) pl.na = 0x7fffffff;
     for (int r = 0; r < d.n; ++r, ++T) {
-      mt.pl[T] = pl; mt.idx[T] = d.idx + (long long)r * (d.K - W); mt.K[T] = d.K; mt.S[T] = S;
-      mt.is_tree[T] = d.anc != nullptr ? 1 : 0;
-      if (d.anc) std::memcpy(mt.anc[T], d.anc + (size_t)r * 16, 16);
+      f_pl[T] = pl; f_idx[T] = d.idx + (long long)r * (d.K - W); f_K[T] = d.K; f_S[T] = S;
+      f_tree[T] = d.anc != nullptr ? 1 : 0;
+      if (d.anc) std::memcpy(f_anc[T], d.anc + (size_t)r * 16, 16);
     }
     ctas += d.n * S;
     smax = S > smax ? S : smax;
   }
-  // all CTAs resident at once: the fused split path (as each sequence alone when its own CTAs fit, and its tiles per
-  // split stay within the score cache); else partial maxima / partial PV / finalize (the same sums in the same order)
-  static const bool force3 = std::getenv("DS41_ATTN_MULTI") && std::getenv("DS41_ATTN_MULTI")[0] == '2';
-  bool fused = ctas <= sms && !force3;
-  for (int i = 0; i < T; ++i) { const int tiles = (mt.K[i] + TILE - 1) / TILE; fused = fused && (tiles + mt.S[i] - 1) / mt.S[i] <= MAXT; }
+  auto fill_multi = [&](Multi& dst, int t0, int wt) {
+    dst = Multi{};
+    for (int r = 0; r < wt; ++r) {
+      dst.pl[r] = f_pl[t0 + r];
+      dst.pl[r].pos = pos ? (pos + t0) : nullptr;
+      dst.idx[r] = f_idx[t0 + r];
+      dst.K[r] = f_K[t0 + r];
+      dst.S[r] = f_S[t0 + r];
+      dst.is_tree[r] = f_tree[t0 + r];
+      if (dst.is_tree[r]) std::memcpy(dst.anc[r], f_anc[t0 + r], 16);
+    }
+  };
   // host_out: 0, or 1 when some row's tiles per split exceed MAXT (a graph captured with the fused launch no longer applies)
-  if (host_out) { memcpy(host_out, &mt, sizeof(Multi)); for (int i = 0; i < T; ++i) if ((((mt.K[i] + TILE - 1) / TILE) + mt.S[i] - 1) / mt.S[i] > MAXT) return 1; return 0; }
+  if (host_out) {
+    Multi mt{};
+    fill_multi(mt, 0, T);
+    memcpy(host_out, &mt, sizeof(Multi));
+    return all_cacheable ? 0 : 1;
+  }
   const size_t sm = smem_bytes(H > 24 ? 16 : H);
-  float* pmx = (float*)ws; float* pden = pmx + (size_t)T * MAXSPLIT * 32; float* po = pden + (size_t)T * MAXSPLIT * 32;
   const __nv_bfloat16* Q = (const __nv_bfloat16*)q; __nv_bfloat16* O = (__nv_bfloat16*)out;
   uint8_t* OQ = (uint8_t*)oq; uint8_t* OS = (uint8_t*)os;
   const Pools none{};
+  auto launch_chunk = [&](int t0, int wt, int csmax, bool use_fused) -> int {
+    Multi mt{};
+    fill_multi(mt, t0, wt);
+    float* pmx = (float*)ws; float* pden = pmx + (size_t)wt * MAXSPLIT * 32; float* po = pden + (size_t)wt * MAXSPLIT * 32;
+    const __nv_bfloat16* Qt = Q + (long long)t0 * H * D;
+    __nv_bfloat16* Ot = O ? O + (long long)t0 * H * D : nullptr;
+    uint8_t* OQt = OQ ? OQ + (long long)t0 * H * D : nullptr;
+    uint8_t* OSt = OS ? OS + (long long)t0 * H * (D >> 5) : nullptr;
+    const int64_t* pt = pos ? (pos + t0) : nullptr;
 #define DS41_ATTN_MULTI(MT, Qq, sk, Oo, Oqq, Oss, Hh, Hs) do { \
-    static size_t set = 0; \
-    if (sm > set) { \
-      if (cudaFuncSetAttribute(sparse_attn_kernel<MT, 3, true, true, false, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) || \
-          cudaFuncSetAttribute(sparse_attn_kernel<MT, 3, true, true, false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) || \
-          cudaFuncSetAttribute(sparse_attn_kernel<MT, 1, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) || \
-          cudaFuncSetAttribute(sparse_attn_kernel<MT, 2, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm)) { cudaGetLastError(); return 2; } \
-      set = sm; } \
-    if (md_dev) { \
-      static size_t setd = 0; \
-      if (sm > setd) { \
-        if (cudaFuncSetAttribute(sparse_attn_kernel<MT, 3, true, true, true, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) || \
-            cudaFuncSetAttribute(sparse_attn_kernel<MT, 3, true, true, true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) || \
-            cudaFuncSetAttribute(sparse_attn_kernel<MT, 1, false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) || \
-            cudaFuncSetAttribute(sparse_attn_kernel<MT, 2, false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm)) { cudaGetLastError(); return 2; } \
-        setd = sm; } \
-      const int64_t* MD = (const int64_t*)md_dev; \
-      const bool fd = T * MAXSPLIT <= sms && fused && !force3; \
-      if (fused_out) *fused_out = fd; \
-      if (fd) { \
-        if (freqs) pdl_launch((sparse_attn_kernel<MT, 3, true, true, true, false, true>), dim3(dim3(MAXSPLIT, T)), dim3(WARPS * 32), sm, st, Qq, none, MD, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs, freqs, Oqq, Oss); \
-        else pdl_launch((sparse_attn_kernel<MT, 3, true, true, true, false, false>), dim3(dim3(MAXSPLIT, T)), dim3(WARPS * 32), sm, st, Qq, none, MD, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs, (const float*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr); \
-      } else { pdl_launch((sparse_attn_kernel<MT, 1, false, true, true>), dim3(dim3(T, MAXSPLIT)), dim3(WARPS * 32), sm, st, Qq, none, MD, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs, (const float*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr); \
-               pdl_launch((sparse_attn_kernel<MT, 2, false, true, true>), dim3(dim3(T, MAXSPLIT)), dim3(WARPS * 32), sm, st, Qq, none, MD, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs, (const float*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr); \
-               pdl_launch((attn_fin_kernel<true, true>), dim3(dim3(T, Hh)), dim3(128), 0, st, pmx, pden, po, sk, Oo, Hh, 0, mt, (const Multi*)md_dev, Hs, pos, freqs, Oqq, Oss); } \
-      break; } \
-    if (fused) { \
-      if (freqs) pdl_launch((sparse_attn_kernel<MT, 3, true, true, false, false, true>), dim3(dim3(smax, T)), dim3(WARPS * 32), sm, st, Qq, none, (const int64_t*)nullptr, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs, freqs, Oqq, Oss); \
-      else pdl_launch((sparse_attn_kernel<MT, 3, true, true, false, false, false>), dim3(dim3(smax, T)), dim3(WARPS * 32), sm, st, Qq, none, (const int64_t*)nullptr, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs, (const float*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr); \
-    } else { pdl_launch((sparse_attn_kernel<MT, 1, false, true>), dim3(dim3(T, smax)), dim3(WARPS * 32), sm, st, Qq, none, (const int64_t*)nullptr, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs, (const float*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr); \
-             pdl_launch((sparse_attn_kernel<MT, 2, false, true>), dim3(dim3(T, smax)), dim3(WARPS * 32), sm, st, Qq, none, (const int64_t*)nullptr, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs, (const float*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr); \
-             pdl_launch(attn_fin_kernel<true>, dim3(dim3(T, Hh)), dim3(128), 0, st, pmx, pden, po, sk, Oo, Hh, 0, mt, (const Multi*)nullptr, Hs, pos, freqs, Oqq, Oss); } } while (0)
-  if (H > 24) {
-    for (int h0 = 0; h0 < H; h0 += 16) {
-      const int hs = (H - h0 < 16) ? (H - h0) : 16;
-      DS41_ATTN_MULTI(1, Q + (long long)h0 * D, sink + h0, O ? O + (long long)h0 * D : nullptr, OQ ? OQ + (long long)h0 * D : nullptr, OS ? OS + (long long)h0 * (D >> 5) : nullptr, hs, H);
-    }
-  } else if (H <= 16) DS41_ATTN_MULTI(1, Q, sink, O, OQ, OS, H, H);
-  else DS41_ATTN_MULTI(2, Q, sink, O, OQ, OS, H, H);
+      static size_t set = 0; \
+      if (sm > set) { \
+        if (cudaFuncSetAttribute(sparse_attn_kernel<MT, 3, true, true, false, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) || \
+            cudaFuncSetAttribute(sparse_attn_kernel<MT, 3, true, true, false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) || \
+            cudaFuncSetAttribute(sparse_attn_kernel<MT, 1, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) || \
+            cudaFuncSetAttribute(sparse_attn_kernel<MT, 2, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm)) { cudaGetLastError(); return 2; } \
+        set = sm; } \
+      if (md_dev) { \
+        static size_t setd = 0; \
+        if (sm > setd) { \
+          if (cudaFuncSetAttribute(sparse_attn_kernel<MT, 3, true, true, true, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) || \
+              cudaFuncSetAttribute(sparse_attn_kernel<MT, 3, true, true, true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) || \
+              cudaFuncSetAttribute(sparse_attn_kernel<MT, 1, false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) || \
+              cudaFuncSetAttribute(sparse_attn_kernel<MT, 2, false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm)) { cudaGetLastError(); return 2; } \
+          setd = sm; } \
+        const int64_t* MD = (const int64_t*)md_dev; \
+        const bool fd = wt * MAXSPLIT <= sms && use_fused && !force3; \
+        if (fused_out) *fused_out = fd; \
+        if (fd) { \
+          if (freqs) pdl_launch((sparse_attn_kernel<MT, 3, true, true, true, false, true>), dim3(dim3(MAXSPLIT, wt)), dim3(WARPS * 32), sm, st, Qq, none, MD, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs, freqs, Oqq, Oss); \
+          else pdl_launch((sparse_attn_kernel<MT, 3, true, true, true, false, false>), dim3(dim3(MAXSPLIT, wt)), dim3(WARPS * 32), sm, st, Qq, none, MD, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs, (const float*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr); \
+        } else { pdl_launch((sparse_attn_kernel<MT, 1, false, true, true>), dim3(dim3(wt, MAXSPLIT)), dim3(WARPS * 32), sm, st, Qq, none, MD, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs, (const float*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr); \
+                 pdl_launch((sparse_attn_kernel<MT, 2, false, true, true>), dim3(dim3(wt, MAXSPLIT)), dim3(WARPS * 32), sm, st, Qq, none, MD, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs, (const float*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr); \
+                 pdl_launch((attn_fin_kernel<true, true>), dim3(dim3(wt, Hh)), dim3(128), 0, st, pmx, pden, po, sk, Oo, Hh, 0, mt, (const Multi*)md_dev, Hs, pt, freqs, Oqq, Oss); } \
+        break; } \
+      if (use_fused) { \
+        if (freqs) pdl_launch((sparse_attn_kernel<MT, 3, true, true, false, false, true>), dim3(dim3(csmax, wt)), dim3(WARPS * 32), sm, st, Qq, none, (const int64_t*)nullptr, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs, freqs, Oqq, Oss); \
+        else pdl_launch((sparse_attn_kernel<MT, 3, true, true, false, false, false>), dim3(dim3(csmax, wt)), dim3(WARPS * 32), sm, st, Qq, none, (const int64_t*)nullptr, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs, (const float*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr); \
+      } else { pdl_launch((sparse_attn_kernel<MT, 1, false, true>), dim3(dim3(wt, csmax)), dim3(WARPS * 32), sm, st, Qq, none, (const int64_t*)nullptr, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs, (const float*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr); \
+               pdl_launch((sparse_attn_kernel<MT, 2, false, true>), dim3(dim3(wt, csmax)), dim3(WARPS * 32), sm, st, Qq, none, (const int64_t*)nullptr, sk, Oo, Hh, 0, scale, pmx, pden, po, mt, Hs, (const float*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr); \
+               pdl_launch(attn_fin_kernel<true>, dim3(dim3(wt, Hh)), dim3(128), 0, st, pmx, pden, po, sk, Oo, Hh, 0, mt, (const Multi*)nullptr, Hs, pt, freqs, Oqq, Oss); } } while (0)
+    if (H > 24) {
+      for (int h0 = 0; h0 < H; h0 += 16) {
+        const int hs = (H - h0 < 16) ? (H - h0) : 16;
+        DS41_ATTN_MULTI(1, Qt + (long long)h0 * D, sink + h0, Ot ? Ot + (long long)h0 * D : nullptr, OQt ? OQt + (long long)h0 * D : nullptr, OSt ? OSt + (long long)h0 * (D >> 5) : nullptr, hs, H);
+      }
+    } else if (H <= 16) DS41_ATTN_MULTI(1, Qt, sink, Ot, OQt, OSt, H, H);
+    else DS41_ATTN_MULTI(2, Qt, sink, Ot, OQt, OSt, H, H);
 #undef DS41_ATTN_MULTI
+    return 0;
+  };
+  // Graph capture (md_dev) or single-launch fit (T <= MAXTOK && ctas <= sms): exact existing single launch.
+  const bool single_fused = ctas <= sms && all_cacheable && !force3;
+  if (md_dev || (T <= MAXTOK && single_fused)) {
+    const int rc = launch_chunk(0, T, smax, single_fused);
+    if (rc) return rc;
+  } else {
+    // 3-launch path (MODE 1 + MODE 2 + attn_fin_kernel<true>) in chunks of <= MAXTOK tokens:
+    // saturates all SMs with ldmatrix.x4 QK^T, reuses the <= 16-row workspace, and is bitwise identical to single-seq MODE 3.
+    for (int t0 = 0; t0 < T; t0 += MAXTOK) {
+      const int wt = (T - t0 < MAXTOK) ? (T - t0) : MAXTOK;
+      int wsmax = 1;
+      for (int r = 0; r < wt; ++r) if (f_S[t0 + r] > wsmax) wsmax = f_S[t0 + r];
+      const int rc = launch_chunk(t0, wt, wsmax, false);
+      if (rc) return rc;
+    }
+  }
   return (int)cudaGetLastError();
 }
 

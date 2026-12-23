@@ -1131,6 +1131,18 @@ __global__ void win_commit_rows_kernel(const unsigned long long* __restrict__ ri
   for (int c = threadIdx.x * 8; c < d; c += blockDim.x * 8)
     *reinterpret_cast<uint4*>(ring + slot * d + c) = *reinterpret_cast<const uint4*>(kv + (long long)i * d + c);
 }
+// Eager multi-seq batched win_commit (DS41_BATCH_WIN_COMMIT): up to 64 rows per launch with ring pointers passed by value
+// (zero device staging buffer or H2D copy; same 16-byte writes as per-sequence win_commit_kernel).
+__global__ void win_commit_rows_val_kernel(RingPtrs rings, const __nv_bfloat16* __restrict__ kv,
+                                           const int64_t* __restrict__ pos, int w, int d) {
+  pdl_entry();
+  const int i = blockIdx.x;
+  __nv_bfloat16* ring = reinterpret_cast<__nv_bfloat16*>(rings.p[i]);
+  if (!ring) return;
+  const long long slot = pos[i] % w;
+  for (int c = threadIdx.x * 8; c < d; c += blockDim.x * 8)
+    *reinterpret_cast<uint4*>(ring + slot * d + c) = *reinterpret_cast<const uint4*>(kv + (long long)i * d + c);
+}
 } // namespace
 
 extern "C" {
@@ -1171,6 +1183,17 @@ int ds41_copy_bytes(void* dst, const void* src, long long n, cudaStream_t st) {
 int ds41_win_commit_rows(const void* rings, const void* kv, const int64_t* pos, int t, int w, int d, cudaStream_t st) {
   if (t < 1 || t > w || d % 8) return 1;
   pdl_launch(win_commit_rows_kernel, dim3(t), dim3(64), 0, st, (const unsigned long long*)rings, (const __nv_bfloat16*)kv, pos, w, d);
+  return (int)cudaGetLastError();
+}
+int ds41_win_commit_rows_val(void* const* rings, const void* kv, const int64_t* pos, int t, int w, int d, cudaStream_t st) {
+  if (t < 1 || w < 1 || d % 8) return 1;
+  const __nv_bfloat16* kvb = (const __nv_bfloat16*)kv;
+  for (int o = 0; o < t; o += 64) {
+    const int n = (t - o < 64) ? (t - o) : 64;
+    RingPtrs r{};
+    for (int i = 0; i < n; ++i) r.p[i] = rings[o + i];
+    pdl_launch(win_commit_rows_val_kernel, dim3(n), dim3(64), 0, st, r, kvb + (long long)o * d, pos + o, w, d);
+  }
   return (int)cudaGetLastError();
 }
 int ds41_ring_save(void* const* rings, int L, void* out, long long pos0, int n, int w, long long row_bytes, cudaStream_t st) {

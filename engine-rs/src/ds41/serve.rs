@@ -1279,7 +1279,8 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 let hi = (b * nd).min(max_rows.saturating_sub(b));
                 for extra in 1..=hi {
                     let tot = b + extra;
-                    if tot > 32 && (b < 8 || (tot & 1) == 1) { continue; }
+                    if tot > 64 && (b < 12 || (tot & 3) != 0) { continue; }
+                    if tot > 32 && tot <= 64 && (b < 8 || (tot & 1) == 1) { continue; }
                     v.push(Warm::Rows((0..b).map(|i| 1 + extra / b + usize::from(i < extra % b)).collect()));
                 }
             }
