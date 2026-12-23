@@ -3154,9 +3154,9 @@ int ds41_fp8_gemv_mx_job(const void* x, const void* aq, const void* as_, const v
   else while (S > 1 && k / 64 / S < 2) S /= 2;
   const int sm = aq ? 0 : m * k + m * k / 32;
   if (sm > 48 * 1024 && ds41_fp8_gemv_mx_init()) return 4;
-#define GEMV_MX(SS, T) pdl_launch((fp8_gemv_mx<4, SS, T>), dim3((n / 8 + 8 / SS - 1) / (8 / SS) + job.ctas), dim3(256), (size_t)sm, st, (const __nv_bfloat16*)x, (const uint8_t*)aq, (const uint8_t*)as_, (const uint8_t*)w, (const uint8_t*)ws, y, m, n, k, ob16, job)
-  if (m <= 16) { switch (S) { case 1: GEMV_MX(1, 1); break; case 2: GEMV_MX(2, 1); break; case 4: GEMV_MX(4, 1); break; default: GEMV_MX(8, 1); } }
-  else { switch (S) { case 1: GEMV_MX(1, 2); break; case 2: GEMV_MX(2, 2); break; case 4: GEMV_MX(4, 2); break; default: GEMV_MX(8, 2); } }
+#define GEMV_MX(UU, SS, T) pdl_launch((fp8_gemv_mx<UU, SS, T>), dim3((n / 8 + 8 / SS - 1) / (8 / SS) + job.ctas), dim3(256), (size_t)sm, st, (const __nv_bfloat16*)x, (const uint8_t*)aq, (const uint8_t*)as_, (const uint8_t*)w, (const uint8_t*)ws, y, m, n, k, ob16, job)
+  if (m <= 16) { switch (S) { case 1: GEMV_MX(4, 1, 1); break; case 2: GEMV_MX(4, 2, 1); break; case 4: GEMV_MX(4, 4, 1); break; default: GEMV_MX(4, 8, 1); } }
+  else { switch (S) { case 1: GEMV_MX(2, 1, 2); break; case 2: GEMV_MX(2, 2, 2); break; case 4: GEMV_MX(2, 4, 2); break; default: GEMV_MX(2, 8, 2); } }
 #undef GEMV_MX
   return (int)cudaGetLastError();
 }
