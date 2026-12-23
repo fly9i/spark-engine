@@ -23,7 +23,7 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
-use tch::{Device, Kind, Tensor};
+use crate::rtorch::{Device, Kind, Tensor};
 
 /// Default staging slots: 80 x 9.4 MiB ≈ 716 MiB reusable PageBuf staging pool (DS41_EXPERT_STAGE_SLOTS overrides;
 /// compile-time maximum is no longer fixed so the pool size and in-flight capacity can be tuned without a rebuild).
@@ -2122,7 +2122,7 @@ impl ExpertCache {
         for l in 0..self.meta.n_layers {
             self.upload_layer_slots_locked(&mut g, l);
         }
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         use_hot
     }
 

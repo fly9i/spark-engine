@@ -1,4 +1,5 @@
 #pragma once
+#include "spark_env.cuh"
 // Routed EXL3 MoE experts shared by the Qwen3.8-Flash-Next and GLM-5.3-Flash engines: grouping by expert on the
 // device (fixed grids, graph-capturable), grouped EXL3 products for gate/up and down, SwiGLU, and a per-row weighted
 // sum in slot order (deterministic). Everything model-specific is a compile-time config C (see QwenMoe / GlmMoe):
@@ -32,6 +33,7 @@ struct QwenMoe
     static constexpr bool WIDE_FINISH = false;   // (the gate-fold finish only)
     static constexpr bool PREP_HAD = false;      // (M12) grouping + stage-1 transform in one decode launch
     static constexpr const char* GEMV_ENV = "QWEN_MOE_GEMV";
+    static constexpr const char* GEMV_ENV_LEGACY = nullptr;
     static GemvCfgT gemv_default(int S, int) { return {2, 4, 4, S, S, 0, 0, 0}; }
 };
 // GLM-5.3-Flash under TP2: 288 local experts, top-8, hidden 4096, expert intermediate 1024 per rank (2048 / 2), mcg
@@ -54,7 +56,8 @@ struct GlmMoe
     static constexpr bool HOLDERS = false, VARW = false;
     static constexpr int KU = 4;
     static constexpr bool WIDE_FINISH = false, PREP_HAD = false;
-    static constexpr const char* GEMV_ENV = "GLM53_MOE_GEMV";
+    static constexpr const char* GEMV_ENV = "SPARK_MOE_GEMV";
+    static constexpr const char* GEMV_ENV_LEGACY = "GLM53_MOE_GEMV";
     // glm-moe-ab (2026-10-08, layer 3, same process vs the cooperative library): up to 4 rows the fused kernel (stage 1,
     // mid and stage 2 in one persistent grid), above it the separate persistent GEMVs; 4 n-tiles per warp, 4 k-tiles ahead.
     static GemvCfgT gemv_default(int, int R)
@@ -95,6 +98,7 @@ struct Qwen4Moe : QwenMoe
     // finish + combine: a block of 8 warps per (row, 128-block); grouping + stage-1 transform in one launch
     static constexpr bool WIDE_FINISH = true, PREP_HAD = true;
     static constexpr const char* GEMV_ENV = "QWEN4_MOE_GEMV";
+    static constexpr const char* GEMV_ENV_LEGACY = nullptr;
     // Microbench (CUDA graph, 4 layers' real experts rotated, random routes; FP8 fp8_b128 R=1 122.8 us):
     // R = 1: fused 2-tile warps 99.4 us (separate launches 103.4..113.7); R = 2: fused 182.7; R >= 3 the separate persistent GEMVs with
     // 4 tiles per warp (R = 4 335 vs fused 347, R = 16 1057 vs 1138). s1 = 8 / s2 = 2 slices for all R (s2 = 1, s1 = 4 / 6 / 16: slower).
@@ -500,7 +504,7 @@ using GemvCfg = GemvCfgT;
 template <class C> GemvCfg gemv_cfg(int S, int R)
 {
     GemvCfg c = C::gemv_default(S, R);
-    if (const char* e = getenv(C::GEMV_ENV)) sscanf(e, "%d,%d,%d,%d,%d,%d,%d,%d", &c.tpw, &c.pf, &c.warps, &c.s1, &c.s2, &c.ctas, &c.apf, &c.fused);
+    if (const char* e = spark_env(C::GEMV_ENV, C::GEMV_ENV_LEGACY)) sscanf(e, "%d,%d,%d,%d,%d,%d,%d,%d", &c.tpw, &c.pf, &c.warps, &c.s1, &c.s2, &c.ctas, &c.apf, &c.fused);
     return c;
 }
 template <class C, int BITS, int TPW, int PF, int WARPS>
@@ -1790,19 +1794,19 @@ int experts(const void* x, int64_t ldx, int R, const void* idx, const void* w, c
             const int warps1 = R * (H / 128);
             qexl3::had_in_kernel<XT><<<(warps1 * 32 + 255) / 256, 256, 0, st>>>((const XT*) x, ldx, (const half*) suh0, xh1, R, H);
             // GLM53_MOE_GU_STAGES (2..4, default 2): pipeline depth of the gate/up GEMM
-            static const int stages = [] { const char* v = getenv("GLM53_MOE_GU_STAGES"); int n = v ? atoi(v) : 2; return n < 2 ? 2 : n > 4 ? 4 : n; }();
+            static const int stages = [] { const char* v = spark_env("SPARK_MOE_GU_STAGES","GLM53_MOE_GU_STAGES"); int n = v ? atoi(v) : 2; return n < 2 ? 2 : n > 4 ? 4 : n; }();
 #define GU(n) do { static bool a = cudaFuncSetAttribute(gu_gemm_kernel<C, 4, n>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) gu_smem_bytes<n>()) == cudaSuccess; (void) a; \
                    gu_gemm_kernel<C, 4, n><<<dim3(I / 128, Gmax), 512, gu_smem_bytes<n>(), st>>>(xh1, tab_, G, gexp, goff, gcnt, prow, xh2); } while (0)
             // GLM53_MOE_GU_PAIR=0: the 16-warp variant (gate and up tiles in different warps)
-            static const bool pair = [] { const char* v = getenv("GLM53_MOE_GU_PAIR"); return !(v && *v == '0'); }();
+            static const bool pair = [] { const char* v = spark_env("SPARK_MOE_GU_PAIR","GLM53_MOE_GU_PAIR"); return !(v && *v == '0'); }();
 #define GU2(n) do { static bool a = cudaFuncSetAttribute(gu2_gemm_kernel<C, 4, n>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) gu_smem_bytes<n>()) == cudaSuccess; (void) a; \
                     gu2_gemm_kernel<C, 4, n><<<dim3(I / 128, Gmax), 256, gu_smem_bytes<n>(), st>>>(xh1, tab_, G, gexp, goff, gcnt, prow, xh2); } while (0)
             // GLM53_MOE_GU_PAIR=2 (default): paired, k-chunks of 32, two CTAs per SM
-            static const int pmode = [] { const char* v = getenv("GLM53_MOE_GU_PAIR"); return v ? atoi(v) : 4; }();
+            static const int pmode = [] { const char* v = spark_env("SPARK_MOE_GU_PAIR","GLM53_MOE_GU_PAIR"); return v ? atoi(v) : 4; }();
 #define GU3(n) do { static bool a = cudaFuncSetAttribute(gu2_gemm_kernel<C, 4, n, 32, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) gu_smem_bytes<n, 32>()) == cudaSuccess; (void) a; \
                     gu2_gemm_kernel<C, 4, n, 32, 2><<<dim3(I / 128, Gmax), 256, gu_smem_bytes<n, 32>(), st>>>(xh1, tab_, G, gexp, goff, gcnt, prow, xh2); } while (0)
             // GLM53_MOE_GU_PAIR=4 (default): paired, 64 rows per CTA, k-chunks GLM53_MOE_GU_KC (32/64), two CTAs per SM
-            static const int kcg = [] { const char* v = getenv("GLM53_MOE_GU_KC"); return v ? atoi(v) : 64; }();
+            static const int kcg = [] { const char* v = spark_env("SPARK_MOE_GU_KC","GLM53_MOE_GU_KC"); return v ? atoi(v) : 64; }();
 #define GU4(n, kc) do { static bool a = cudaFuncSetAttribute(gu2_gemm_kernel<C, 4, n, kc, 2, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) gu_smem_bytes<n, kc, 64>()) == cudaSuccess; (void) a; \
                         gu2_gemm_kernel<C, 4, n, kc, 2, 4><<<dim3(I / 128, 2 * Gmax), 256, gu_smem_bytes<n, kc, 64>(), st>>>(xh1, tab_, G, gexp, goff, gcnt, prow, xh2); } while (0)
             if (mixed)

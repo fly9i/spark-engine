@@ -5,6 +5,7 @@
 // Each lane loads 16 contiguous FP8 bytes per weight row per k64 chunk; the identical K
 // permutation is applied to X, so MMA fragments are built in registers (no smem staging).
 #pragma once
+#include "spark_env.cuh"
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_bf16.h>
@@ -112,7 +113,7 @@ __global__ void __launch_bounds__(256) skinny_fp8(const void* __restrict__ Xv,co
     }
   }
 }
-inline bool skinny_pdl_enabled(){const char* e=std::getenv("GLM53_PDL");return e&&e[0]=='1';}
+inline bool skinny_pdl_enabled(){const char* e=spark_env("SPARK_PDL","GLM53_PDL");return e&&e[0]=='1';}
 template<typename... A>
 inline void skinny_launch_pdl(void(*kernel)(A...),int grid,cudaStream_t s,A... args){
   if(!skinny_pdl_enabled()){kernel<<<grid,256,0,s>>>(args...);return;}

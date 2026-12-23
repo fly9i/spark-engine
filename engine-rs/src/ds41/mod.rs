@@ -2,6 +2,7 @@
 pub mod cfg;
 pub mod engram;
 pub mod expert_cache;
+pub mod http;
 pub mod kern;
 pub mod load;
 pub mod lookup;
@@ -10,6 +11,7 @@ pub mod model;
 pub mod ops;
 pub mod probe;
 pub mod pcache;
+pub mod profile;
 pub mod serve;
 pub mod shard;
 pub mod spec;

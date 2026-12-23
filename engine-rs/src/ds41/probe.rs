@@ -9,7 +9,7 @@ use super::engram::Hash;
 use super::model::{Model, Seq};
 use serde_json::json;
 use std::path::Path;
-use tch::{Device, Kind, Tensor};
+use crate::rtorch::{Device, Kind, Tensor};
 
 fn compare(name: &str, golden: &Tensor, ours: &Tensor) -> serde_json::Value {
     let g = golden.to_kind(Kind::Float);
@@ -27,7 +27,7 @@ fn compare(name: &str, golden: &Tensor, ours: &Tensor) -> serde_json::Value {
 
 pub fn golden(ckpt: &Path, golden: &Path, hash: &str, out: &Path, decode_tail: i64) {
     super::expert_cache::suppress_hot_save();
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     let tp = crate::tp::init_from_env();
     crate::tp::set_tf32(false);
     let dev = Device::Cuda(0);
@@ -44,7 +44,7 @@ pub fn golden(ckpt: &Path, golden: &Path, hash: &str, out: &Path, decode_tail: i
     let t0 = std::time::Instant::now();
     let x = m.forward(&mut seq, &ids, None);
     let la = m.logits(&x);
-    tch::Cuda::synchronize(0);
+    crate::rtorch::Cuda::synchronize(0);
     let ta = t0.elapsed().as_secs_f64();
     // per-layer residual vs the golden hidden states (DS41_DUMP_LAYERS)
     let dumps = super::model::DUMP.with(|d| std::mem::take(&mut *d.borrow_mut()));
@@ -129,6 +129,55 @@ pub fn golden(ckpt: &Path, golden: &Path, hash: &str, out: &Path, decode_tail: i
     }
 }
 
+/// `ds41-prefill-kl <ckpt> <hash> <specs> <out.f32> [chunk]`: teacher-forced logits after long CED prefills, to compare two
+/// prefill settings offline (KL, top-1) at the production micro-batch (the 1300-token golden never has > 650 rows).
+/// DS41_BENCH_IDS: the token file. specs: comma-separated "offset:len[:tail]" (tail default 128): each prefills ids
+/// [offset, +len) in `chunk`s on a fresh sequence, then feeds the next `tail` ids one at a time. Rank 0 writes the FP32
+/// logits [tail, vocab] of every spec in order (row i predicts id offset + len + i) and <out>.json (specs, vocab, next ids, ms).
+pub fn prefill_kl(ckpt: &Path, hash: &str, specs: &str, out: &Path, chunk: usize) {
+    use std::io::Write;
+    super::expert_cache::suppress_hot_save();
+    let _g = crate::rtorch::no_grad_guard();
+    let tp = crate::tp::init_from_env();
+    crate::tp::set_tf32(false);
+    let m = Model::load(ckpt, tp.rank, tp.world, usize::MAX, (hash != "-").then(|| Path::new(hash)), Device::Cuda(0));
+    let all: Vec<i64> = std::fs::read_to_string(std::env::var("DS41_BENCH_IDS").expect("DS41_BENCH_IDS")).expect("DS41_BENCH_IDS")
+        .split_whitespace().map(|x| x.parse().expect("token id")).collect();
+    let mut f = (tp.rank == 0).then(|| std::io::BufWriter::new(std::fs::File::create(out).expect("out")));
+    let (mut meta, mut vocab) = (Vec::new(), 0);
+    for s in specs.split(',') {
+        let v: Vec<usize> = s.split(':').map(|x| x.parse().expect("offset:len[:tail]")).collect();
+        let (o, n, tail) = (v[0], v[1], v.get(2).copied().unwrap_or(128));
+        assert!(n > 0 && tail > 0 && o + n + tail < all.len(), "ds41-prefill-kl: {s} past the {} ids", all.len());
+        let ids = &all[o..o + n];
+        let mut seq = m.new_seq(((n + tail) as i64 + 255) / 256 * 256);
+        let t0 = std::time::Instant::now();
+        let chunks: Vec<&[i64]> = ids.chunks(chunk).collect();
+        let mut x = None;
+        for (i, c) in chunks.iter().enumerate() {
+            if let Some(nx) = chunks.get(i + 1) { m.engram_prefetch(c, nx); }
+            if let Some(v) = m.prefill_ced(&mut seq, c, i + 1 == chunks.len()) { x = Some(v); }
+        }
+        let mut rows = vec![m.logits(&x.unwrap()).to_kind(Kind::Float)];
+        crate::rtorch::Cuda::synchronize(0);
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        for i in 0..tail - 1 { rows.push(m.step_logits(&mut seq, &all[o + n + i..o + n + i + 1]).to_kind(Kind::Float).copy()); }
+        let lg = Tensor::cat(&rows, 0).to_device(Device::Cpu).contiguous();
+        vocab = lg.size()[1];
+        if let Some(f) = f.as_mut() {
+            assert_eq!(lg.size()[0], tail as i64);
+            // SAFETY: a contiguous FP32 host tensor of tail x vocab elements, alive through the write
+            f.write_all(unsafe { std::slice::from_raw_parts(lg.data_ptr() as *const u8, lg.numel() * 4) }).expect("write logits");
+            eprintln!("[ds41-prefill-kl] {s}: prefill {ms:.0} ms");
+        }
+        meta.push(json!({"offset": o, "len": n, "tail": tail, "prefill_ms": ms, "next": &all[o + n..o + n + tail]}));
+    }
+    if let Some(mut f) = f {
+        f.flush().unwrap();
+        std::fs::write(format!("{}.json", out.display()), json!({"vocab": vocab, "chunk": chunk, "specs": meta}).to_string()).unwrap();
+    }
+}
+
 pub fn hash_check(path: &Path) {
     let h = Hash::load(path);
     let v: serde_json::Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
@@ -153,7 +202,7 @@ pub fn hash_check(path: &Path) {
 /// per-section breakdown (synchronizing around every section, so the totals are slower than the plain run).
 pub fn bench(ckpt: &Path, hash: &str, prompt_len: usize, decode_n: usize, chunk: usize) {
     use super::model::{profiling, take_prof};
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     let tp = crate::tp::init_from_env();
     crate::tp::set_tf32(false);
     let dev = Device::Cuda(0);
@@ -196,7 +245,7 @@ pub fn bench(ckpt: &Path, hash: &str, prompt_len: usize, decode_n: usize, chunk:
             else { x = Some(m.forward(&mut seq, c, Some(&[n - 1]))); }
         }
         let lg = m.logits(&x.unwrap());
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         let pre_ms = t0.elapsed().as_secs_f64() * 1e3;
         report("prefill", pre_ms);
         let mut tok = lg.argmax(-1, false).int64_value(&[0]);
@@ -303,7 +352,7 @@ fn dbg_diffs(wide: &[(String, Tensor)], refs: &[Vec<(String, Tensor)>], split: &
 /// bit for bit, counted per row in meta.json) to wide_x.f32 / ref_x.f32. DS41_VPROBE_NOWIDE=1: only (2).
 fn vprobe(m: &Model, plan: &Path, out: &Path, rank: usize) {
     use std::io::Write;
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     let v: serde_json::Value = serde_json::from_reader(std::fs::File::open(plan).expect("plan")).expect("plan json");
     let ids = |x: &serde_json::Value| -> Vec<Vec<i64>> {
         x.as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|t| t.as_i64().unwrap()).collect()).collect()
@@ -360,10 +409,10 @@ fn vprobe(m: &Model, plan: &Path, out: &Path, rank: usize) {
                     let mut ms = Vec::new();
                     for _ in 0..reps {
                         let rbs: Vec<_> = (0..b).map(|s| m.spec_checkpoint(&seqs[s], r[s] as i64)).collect();
-                        tch::Cuda::synchronize(0);
+                        crate::rtorch::Cuda::synchronize(0);
                         let t = std::time::Instant::now();
                         let _ = { let mut v: Vec<&mut Seq> = seqs.iter_mut().collect(); m.forward_rows_local(&mut v, &rows) };
-                        tch::Cuda::synchronize(0);
+                        crate::rtorch::Cuda::synchronize(0);
                         ms.push(t.elapsed().as_secs_f64() * 1e3);
                         for (s, rb) in rbs.into_iter().enumerate() { m.spec_rollback(&mut seqs[s], rb, 0); }
                     }
@@ -418,7 +467,7 @@ fn vprobe(m: &Model, plan: &Path, out: &Path, rank: usize) {
 /// many tokens agree (exact for the method up to the verify chunk's own summation order), the accepted drafts per
 /// round and the speed of both.
 pub fn spec(ckpt: &Path, hash: &str, golden: &Path, n_new: usize, temp: f32) {
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     let tp = crate::tp::init_from_env();
     crate::tp::set_tf32(false);
     let dev = Device::Cuda(0);
@@ -453,14 +502,14 @@ pub fn spec(ckpt: &Path, hash: &str, golden: &Path, n_new: usize, temp: f32) {
         let lg = prefill(&mut seq);
         let mut tok = super::serve::sample(&lg, temp, seed, seq.pos);
         let mut plain = vec![tok];
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         let t0 = std::time::Instant::now();
         while plain.len() < n_new {
             let p = seq.pos + 1;
             tok = super::serve::sample(&m.step_logits(&mut seq, &[tok]), temp, seed, p);
             plain.push(tok);
         }
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         let t_plain = t0.elapsed().as_secs_f64();
         // speculative
         let mut seq = m.new_seq(cap);
@@ -470,7 +519,7 @@ pub fn spec(ckpt: &Path, hash: &str, golden: &Path, n_new: usize, temp: f32) {
         let mut hist = vec![0usize; 8];
         let mut rounds = 0;
         let mut drafted = 0;
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         let t0 = std::time::Instant::now();
         while spec.len() < n_new {
             let (out, nd) = m.spec_round(&mut seq, tok, temp, seed);
@@ -480,7 +529,7 @@ pub fn spec(ckpt: &Path, hash: &str, golden: &Path, n_new: usize, temp: f32) {
             tok = *out.last().unwrap();
             spec.extend(out);
         }
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         let t_spec = t0.elapsed().as_secs_f64();
         let pr = super::model::take_prof();
         if tp.rank == 0 && super::model::profiling() { eprintln!("[ds41-spec] round {round} profile (ms over {rounds} rounds): {pr:?}"); }
@@ -512,7 +561,7 @@ pub fn spec(ckpt: &Path, hash: &str, golden: &Path, n_new: usize, temp: f32) {
 /// ref_dspark.py (official DSparkBlock) against the engine's: prefill the prompt, seed the stages, draft from the
 /// golden's token; reports draft ids, confidences and the per-step draft logits (top-1 agreement, KL).
 pub fn dspark_golden(ckpt: &Path, hash: &str, golden: &Path) {
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     let tp = crate::tp::init_from_env();
     crate::tp::set_tf32(false);
     let dev = Device::Cuda(0);
@@ -546,7 +595,7 @@ pub fn dspark_golden(ckpt: &Path, hash: &str, golden: &Path) {
 /// `ds41-ar-bench`: the TP allreduce at prefill sizes (FP32 [rows, 5120]), time per call and effective rate, plus a
 /// bitwise check against the rank-ordered sum computed locally from every rank's known input.
 pub fn ar_bench() {
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     let tp = crate::tp::init_from_env();
     let dev = Device::Cuda(0);
     // decode-size latency: 100 back-to-back all-reduces of 1..4 rows inside one CUDA graph (as in the decode graphs)
@@ -554,16 +603,16 @@ pub fn ar_bench() {
         use crate::tp::graph::{begin_pool, end, Owned};
         let x = Tensor::ones([1, n], (Kind::Float, dev));
         crate::tp::allreduce(&x);
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         begin_pool(0xa11 + i as i64).expect("capture begin");
         for _ in 0..100 { crate::tp::allreduce(&x); }
         end().expect("capture end");
         let g = Owned::take();
         g.replay();
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         let t = std::time::Instant::now();
         for _ in 0..10 { g.replay(); }
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         let us = t.elapsed().as_secs_f64() * 1e6 / 1000.0;
         if tp.rank == 0 { eprintln!("[ds41-ar-bench] graph: {n} floats ({:.1} KB): {us:.1} us per all-reduce", n as f64 * 4.0 / 1024.0); }
     }
@@ -576,7 +625,7 @@ pub fn ar_bench() {
         let out = Tensor::zeros([tp.world as i64 * t * 608], (Kind::BFloat16, dev));
         let ag = || assert_eq!(unsafe { rs_sp_all_gather(x.data_ptr(), out.data_ptr(), t * 608 * 2, 0) }, 0, "rs_sp_all_gather");
         ag();
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         let want = Tensor::cat(&(0..tp.world).map(|r| (Tensor::arange(t * 608, (Kind::Float, dev)) + 1000.0 * r as f64).to_kind(Kind::BFloat16)).collect::<Vec<_>>(), 0);
         let same = out.equal(&want);
         begin_pool(0xa21 + i as i64).expect("capture begin");
@@ -584,10 +633,10 @@ pub fn ar_bench() {
         end().expect("capture end");
         let g = Owned::take();
         g.replay();
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         let t0 = std::time::Instant::now();
         for _ in 0..10 { g.replay(); }
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         let us = t0.elapsed().as_secs_f64() * 1e6 / 1000.0;
         if tp.rank == 0 { eprintln!("[ds41-ar-bench] graph: all-gather [{t} x 608] BF16 per rank: {us:.1} us, correct: {same}"); }
     }
@@ -599,10 +648,10 @@ pub fn ar_bench() {
         crate::tp::allreduce(&x);
         let same = x.equal(&want);
         let iters = if rows >= 2048 { 10 } else { 50 };
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         let t = std::time::Instant::now();
         for _ in 0..iters { let y = mk(tp.rank); crate::tp::allreduce(&y); }
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
         if tp.rank == 0 {
             eprintln!("[ds41-ar-bench] rows {rows:5} ({:6.1} MB): {us:9.1} us/call (incl. input), {:5.1} GB/s of buffer, bitwise rank-ordered: {same}",
@@ -615,7 +664,7 @@ pub fn ar_bench() {
 /// one prefill chunk of `len` (4096) tokens against the state of a prefill cut at p (window rings, compressor open
 /// groups, CED tail, compressed rows, n-gram history), then both continued with the same 300 tokens: last-row logits.
 pub fn ckpt_test(ckpt: &Path, hash: &str, p: i64, len: i64) {
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     let tp = crate::tp::init_from_env();
     crate::tp::set_tf32(false);
     let dev = Device::Cuda(0);
@@ -707,7 +756,7 @@ fn prefill_prompt(m: &Model, ids: &[i64]) {
     for (i, c) in ids.chunks(chunk).enumerate() {
         let _ = m.prefill_ced(&mut seq, c, (i + 1) * chunk >= n);
     }
-    tch::Cuda::synchronize(0);
+    crate::rtorch::Cuda::synchronize(0);
 }
 
 /// `ds41-refusal-dir <ckpt> <harmful_ids.json> <harmless_ids.json> <engram_hash.json> <out.safetensors>` (all TP3
@@ -717,7 +766,7 @@ fn prefill_prompt(m: &Model, ids: &[i64]) {
 /// position gives `directions_pos` / `directions` / `scores` / `direction`. Run with SPARK_ABLATE_CLAMP unset and
 /// DS41_OVERLAP_ROWS=0 (the two-micro-batch path bypasses layer_forward, where the capture hook sits).
 pub fn refusal_dir(ckpt: &Path, harmful: &Path, harmless: &Path, hash: &Path, out: &Path) {
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     let tp = crate::tp::init_from_env();
     crate::tp::set_tf32(false);
     let m = Model::load(ckpt, tp.rank, tp.world, usize::MAX, Some(hash), Device::Cuda(0));
@@ -743,7 +792,7 @@ pub fn refusal_dir(ckpt: &Path, harmful: &Path, harmless: &Path, hash: &Path, ou
 /// +-inf threshold skeleton file so nothing is edited while recording, and keep the feed order (normal corpus first,
 /// then the 256 harmless prompts) that clamp_fit.py expects.
 pub fn feed(ckpt: &Path, hash: &Path, ids_json: &Path) {
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     let tp = crate::tp::init_from_env();
     crate::tp::set_tf32(false);
     let m = Model::load(ckpt, tp.rank, tp.world, usize::MAX, Some(hash), Device::Cuda(0));
@@ -760,10 +809,10 @@ pub fn feed(ckpt: &Path, hash: &Path, ids_json: &Path) {
 /// epilogue (shim/ds41_ops.cu, docs/abliteration.md §3) against the ATen reference -- fp32 z = w * x * rstd from the same
 /// BF16 inputs, per-site clamp with the count gate and the reset at site (0, 0), two chained sites like one layer.
 pub fn clamp_norm_test() {
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     let c = crate::ablate::clamp().expect("SPARK_ABLATE_CLAMP");
     let dev = Device::Cuda(0);
-    tch::manual_seed(42);
+    crate::rtorch::manual_seed(42);
     let (rows, n) = (512i64, 5120i64);
     let (w0, w1) = (Tensor::randn([n], (Kind::BFloat16, dev)) * 0.5, Tensor::randn([n], (Kind::BFloat16, dev)) * 0.5);
     c.register(&w0, 0, 0);

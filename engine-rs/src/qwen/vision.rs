@@ -19,7 +19,7 @@ use super::load::Checkpoint;
 use super::model::Exl3;
 use crate::mm_canvas;
 use std::path::PathBuf;
-use tch::{Device, Kind, Tensor};
+use crate::rtorch::{Device, Kind, Tensor};
 
 pub const MM_BASE: i64 = mm_canvas::MM_BASE;
 pub const IMAGE_PAD: i64 = 248056;
@@ -284,7 +284,7 @@ impl Vision {
 
     /// `g` segments (an image, or the groups of a video) of grid gh x gw: patch rows -> merged tokens [g*gh*gw/4, out] fp32.
     pub fn forward(&self, px: &Tensor, g: i64, gh: i64, gw: i64) -> Tensor {
-        let _ng = tch::no_grad_guard();
+        let _ng = crate::rtorch::no_grad_guard();
         let n = gh * gw;
         let rows = g * n;
         let (heads, hd) = (self.heads, self.hidden / self.heads);
@@ -483,7 +483,7 @@ impl MmState {
         // out of MemAvailable, 8.5 GiB after a 16K-token image)
         if self.0.encoded_tokens > enc0 + 4096 {
             extern "C" { fn rs_empty_cache(); }
-            tch::Cuda::synchronize(0);
+            crate::rtorch::Cuda::synchronize(0);
             unsafe { rs_empty_cache(); }
         }
         r
@@ -496,12 +496,12 @@ impl MmState {
 /// `<canvas>` = @<list file>: one job per line, `[VAR=value ...] <canvas> <frames> <height> <width> <out>` (the variables, e.g.
 /// QWEN_VIS_TERMS / QWEN_VIS_ATT, are set for that job only; the other arguments are then ignored), one tower load.
 pub fn probe(dir: &std::path::Path, canvas: &str, frames: i64, h: i64, w: i64, out: &str) {
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
     let t0 = std::time::Instant::now();
     let ck = Checkpoint::open(dir, &extra_files(dir), Device::Cuda(0));
     let v = Vision::load(&ck, &cfg);
-    tch::Cuda::synchronize(0);
+    crate::rtorch::Cuda::synchronize(0);
     eprintln!("[qwen-vision-probe] tower loaded in {:.2} s ({})", t0.elapsed().as_secs_f64(), v.describe());
     if let Some(list) = canvas.strip_prefix('@') {
         for line in std::fs::read_to_string(list).unwrap().lines().filter(|l| !l.trim().is_empty()) {
@@ -538,12 +538,12 @@ fn probe_one(v: &Vision, canvas: &str, frames: i64, h: i64, w: i64, out: &str) {
         v.pixels(&c)
     };
     let _ = v.forward(&px, g, gh, gw);
-    tch::Cuda::synchronize(0);
+    crate::rtorch::Cuda::synchronize(0);
     let reps: usize = std::env::var("QWEN_VIS_PROBE_REPS").ok().and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
     let t0 = std::time::Instant::now();
     let mut y = None;
     for _ in 0..reps { y = Some(v.forward(&px, g, gh, gw)); }
-    tch::Cuda::synchronize(0);
+    crate::rtorch::Cuda::synchronize(0);
     let y = y.unwrap();
     eprintln!("[qwen-vision-probe] grid {g}x{gh}x{gw}: forward {:.1} ms -> {:?}", t0.elapsed().as_secs_f64() * 1e3 / reps as f64, y.size());
     let dump = |t: &Tensor, s: &str| {
@@ -559,7 +559,7 @@ fn probe_one(v: &Vision, canvas: &str, frames: i64, h: i64, w: i64, out: &str) {
 /// into the embedding, QWEN_PREFILL_MACRO passes) and write the logits of its last n rows (float32 [n, vocab]) for the tail
 /// KL against the reference.
 pub fn mm_tail(dir: &std::path::Path, req: &str, n: usize, out: &str) {
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     assert!(enabled(), "qwen-mm-tail needs QWEN_VISION=1");
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(req).unwrap()).unwrap();
     let ids: Vec<i64> = v["prompt_ids"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect();
@@ -591,7 +591,7 @@ pub fn mm_tail(dir: &std::path::Path, req: &str, n: usize, out: &str) {
     assert!(n as i64 <= x.size()[0], "tail longer than the last prefill pass");
     let lg = m.rows_logits(&x, n as i64);
     super::ldump::flush();      // QWEN_LAYER_DUMP=<dir>: the per-layer rows of the whole prompt (diagnostic)
-    tch::Cuda::synchronize(0);
+    crate::rtorch::Cuda::synchronize(0);
     eprintln!("[qwen-mm-tail] {} ids ({} encoded) in {:.0} ms -> logits {:?}", ids.len(), mm.encoded_tokens, t0.elapsed().as_secs_f64() * 1e3, lg.size());
     let v = Vec::<f32>::try_from(lg.to_kind(Kind::Float).to_device(Device::Cpu).reshape([-1])).unwrap();
     std::fs::write(out, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();

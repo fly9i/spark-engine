@@ -1,33 +1,29 @@
 # Third-party software and models
 
-This repository contains only original code (MIT). The following are used at build or run time and are fetched or
-installed separately; none of their source is stored here.
+This repository contains only original code (MIT). As of `v0.4.0`, the engine binary has **zero PyTorch, zero LibTorch, and zero ExLlamaV3 C++ dependencies**. The following components are used at build or run time and are fetched or installed separately; none of their source is stored here.
 
 | Component | Use | License | How it is obtained |
 | --- | --- | --- | --- |
-| [exllamav3](https://github.com/turboderp-org/exllamav3) v1.4.9 | EXL3 GEMM / MGEMM, weight reconstruction and Hadamard kernels for the GLM path (`libexllamav3_ext.so`); the EXL3 weight format | MIT | `scripts/build-exllamav3.sh` clones the tag and builds only its CUDA parts (`scripts/exllamav3_min_setup.py`); release archives ship the compiled library with its license in `lib/LICENSE.exllamav3` |
-| [PyTorch](https://pytorch.org) 2.13 (CUDA 13.0) | libtorch (tensors, CUDA streams and graphs, c10d/NCCL process groups, cuBLAS) | BSD-3-Clause | `pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cu130` |
-| [tch-rs](https://github.com/LaurentMazare/tch-rs) 0.20 (`tch`, `torch-sys`) | Rust bindings to libtorch | MIT / Apache-2.0 | crates.io; `torch-sys` 0.20.0 is fetched by `scripts/fetch-deps.sh` and patched for libtorch 2.13 (`patches/`) |
-| [NCCL](https://github.com/NVIDIA/nccl) 2.29.7 header | `nccl.h` matching libtorch's build ABI | BSD-3-Clause | downloaded by `scripts/fetch-deps.sh`; the NCCL library itself comes with PyTorch |
-| CUDA 13.0 toolkit, cuBLAS, cuBLASLt | compiler and runtime libraries | NVIDIA CUDA EULA | NVIDIA packages |
-| rdma-core (`libibverbs`) | RDMA all-reduce over the ConnectX-7 ports | BSD-2-Clause / GPL-2.0 (dual) | distribution package |
-| Rust crates (`serde_json`, `memmap2`, `half`, `sha2`, `rayon`, `cc`) | engine | MIT / Apache-2.0 | crates.io |
-| Python packages (`jinja2`, `tokenizers`, `numpy`, `pillow`, `av`) | OpenAI-compatible front end, image/video decoding | BSD / Apache-2.0 / HPND / BSD | pip |
-| `tiktoken` | Qwen4 front end: the official tokenizer's BPE core | MIT | pip |
-| `sympy` | DeepSeek Engram hash export (`reference/ds41/export_engram.py`, run by the checkpoint's own `inference/engram.py`) | BSD-3-Clause | pip |
-| DeepSeek-V4.1-Flash `encoding/encoding.py`, `inference/*.py` | prompt encoding of the DeepSeek front end; Engram hash export | MIT (part of the checkpoint) | loaded from the downloaded checkpoint at run time, not copied |
+| [NCCL](https://github.com/NVIDIA/nccl) 2.29.7 header | `nccl.h` header only (for optional shim type declarations; DS41 uses the engine's own RDMA transport) | BSD-3-Clause | downloaded by `scripts/fetch-deps.sh` |
+| CUDA 13.5 toolkit, cuBLAS, cuBLASLt | compiler (`nvcc` `sm_121` / `sm_121a`) and runtime libraries | NVIDIA CUDA EULA | NVIDIA packages (`cuda-toolkit-13-5`) |
+| rdma-core (`libibverbs`) | N-way RDMA all-reduce over ConnectX-7 ports | BSD-2-Clause / GPL-2.0 (dual) | distribution package (`libibverbs-dev`) |
+| Rust crates (`serde`, `serde_json`, `memmap2`, `half`, `sha2`, `rayon`, `cc`, `image`, `base64`, `minijinja`, `fancy-regex`, `libc`, etc.) | core engine, `rtorch` tensor/allocator layer, and pure-Rust `ds41-http` OpenAI front end | MIT / Apache-2.0 | crates.io (pinned in `engine-rs/Cargo.lock`) |
+| Python packages (`jinja2`, `tokenizers`, `numpy`, `pillow`, `av`, `tiktoken`) | optional: Qwen4 / Qwen3.8 OpenAI front end and image/video decoding (not required for DeepSeek-V4.1-Flash) | BSD / Apache-2.0 / HPND / MIT | pip |
+| `sympy` | optional: DeepSeek Engram hash export (`reference/ds41/export_engram.py`, one-time setup) | BSD-3-Clause | pip |
+| DeepSeek-V4.1-Flash `tokenizer.json` / `tokenizer_config.json` | read directly by the pure-Rust `ds41-http` tokenizer & chat template engine | MIT (part of the checkpoint) | loaded from the downloaded checkpoint at run time, not copied |
 | Qwen4-35B-A3B `encoding_qwen4.py`, `tiktoken.model`, `tokenizer_config.json` | prompt encoding and tokenization of the Qwen4 front end | Apache-2.0 (part of the checkpoint) | loaded from the downloaded checkpoint at run time, not copied |
 
 ## Models
 
 | Model | Source | License |
 | --- | --- | --- |
-| GLM-5.3-Flash EXL3 4 bpw | [brandonmusic/GLM-5.3-Flash-tr3-4bpw](https://huggingface.co/brandonmusic/GLM-5.3-Flash-tr3-4bpw) | see the model card (base model by Z.ai) |
-| GLM-5.3-Flash DFlash2 drafter | [incoai/GLM-5.3-Flash-DFlash2](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2) | **CC BY-NC-ND 4.0**: non-commercial use, no derivatives |
+| DeepSeek-V4.1-Flash-1214 | [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | MIT (see the model card) |
 | DeepSeek-V4.1-Flash-1017 | [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), revision `1bae0e1088993b9b82de08f59de5be5a34e42170` | MIT (see the model card) |
 | Qwen3.8-Flash-Next EXL3 | [turboderp/Qwen3.8-Flash-Next-exl3](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3), revision `4.05bpw_h6_ng6` | Qwen license (see the model card) |
 | Qwen4-35B-A3B FP8 | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | Apache-2.0 |
 | Qwen4-35B-A3B EXL3 overlays (`E6AH/`, `E4AH/`, `X6/`, recipe folders; this project's quantization) | [fly9i/Qwen4-35B-A3B-FP8-EXL3-6bit-trunk](https://huggingface.co/fly9i/Qwen4-35B-A3B-FP8-EXL3-6bit-trunk), [fly9i/Qwen4-35B-A3B-FP8-EXL3-4bit-trunk](https://huggingface.co/fly9i/Qwen4-35B-A3B-FP8-EXL3-4bit-trunk) | Apache-2.0 |
+
+*(Legacy GLM-5.3-Flash support and its `exllamav3` / `libtorch` dependencies were retired in `v0.4.0`; see the `v0.3.32` tag.)*
 
 `assets/qwen38/draft_vocab_65536.json` (token ids of the MTP draft head's sub-vocabulary) was generated by this project from
 token frequencies (`reference/qwen38/draft_vocab.py`). `assets/qwen4/draft_vocab_65536.json` is the same for Qwen4-35B-A3B,

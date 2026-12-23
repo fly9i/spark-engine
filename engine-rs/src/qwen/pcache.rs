@@ -12,7 +12,7 @@ use std::sync::{mpsc, Arc};
 use std::cell::RefCell;
 use std::time::Instant;
 use serde_json::{json, Value};
-use tch::{Device, Kind, Tensor};
+use crate::rtorch::{Device, Kind, Tensor};
 
 const FORMAT: u64 = 2;
 const ALIGN: usize = 4096;

@@ -1,5 +1,10 @@
 # 配置
 
+> **v0.4.0 配置变更要点**：
+> - **内置 TP2/TP3 拓扑画像（`engine-rs/src/ds41/profile.rs`）**：DeepSeek-V4.1-Flash 所有按拓扑区分的默认参数已直接编译进二进制，启动时按 `SPARK_TP_WORLD=3|2` 自动生效。`ds41-tp3.env.example` 与 `ds41-tp2.env.example` 仅需填写路径、节点与网络地址。
+> - **通用环境变量统一为 `SPARK_*`**：原通用 `GLM53_*` 变量已统一更名为 `SPARK_*`（如 `SPARK_TP_WORLD`、`SPARK_TP_RANK`、`SPARK_MASTER_ADDR`、`SPARK_MASTER_PORT`、`SPARK_RDMA_AR_*`、`SPARK_HOST_REGISTER`、`SPARK_MEM_DEBUG`、`SPARK_PCACHE` 等），旧 `GLM53_*` 名称在代码中保留完整回退兼容。
+> - **纯 Rust `ds41-http` 前端**：DeepSeek-V4.1-Flash 直接由 `spark-engine ds41-http` 提供服务，零 Python / 零 PyTorch 运行时依赖；`SPARK_PYTHON` 仅 Qwen4 / Qwen3.8 前端需要（同样无需 PyTorch）。GLM-5.3-Flash 已于 `v0.4.0` 退役（历史支持见 `v0.3.32` 标签）。
+
 设置分为三层：
 
 1. **`spark.env`** – 部署相关：路径、节点、网络、端口（本页）。

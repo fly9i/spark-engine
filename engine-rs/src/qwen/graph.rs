@@ -10,7 +10,7 @@
 use super::cfg;
 use super::model::{Model, Pending, Pick, Seq, H};
 use crate::tp::graph;
-use tch::{Device, Kind, Tensor};
+use crate::rtorch::{Device, Kind, Tensor};
 
 /// Copy into a fixed (graph input) buffer: tch's copy_ wants &mut, the buffer handle is shared.
 fn put(dst: &Tensor, src: &Tensor) { let mut d = dst.shallow_clone(); d.copy_(src); }
@@ -27,13 +27,13 @@ pub struct Decoder { pub k: usize, verify: Verify, commits: Vec<graph::Owned>, m
 pub(crate) fn capture_shared<T>(f: impl FnOnce() -> T) -> (graph::Owned, T) {
     extern "C" { fn rs_graph_begin_pool(key: i64) -> i32; }
     fn cap<T>(f: impl FnOnce() -> T) -> (graph::Owned, T) {
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         assert_eq!(unsafe { rs_graph_begin_pool(1) }, 0, "graph begin");
         let out = f();
         graph::end().expect("graph end");
         (graph::Owned::take(), out)
     }
-    std::env::set_var("GLM53_GRAPH_SHARED_WS", "1");
+    std::env::set_var("SPARK_GRAPH_SHARED_WS", "1");
     // a pool whose graphs are all gone cannot be captured into again: one small graph keeps it for the process
     static KEEPER: std::sync::Once = std::sync::Once::new();
     KEEPER.call_once(|| {
@@ -54,7 +54,7 @@ pub fn cuda_mem() -> (i64, i64) {
 }
 
 fn capture<T>(f: impl FnOnce() -> T) -> (graph::Owned, T) {
-    tch::Cuda::synchronize(0);
+    crate::rtorch::Cuda::synchronize(0);
     graph::begin().expect("graph begin");
     let out = f();
     graph::end().expect("graph end");

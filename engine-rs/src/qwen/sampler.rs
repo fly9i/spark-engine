@@ -10,7 +10,7 @@
 //! advance it, so a rejected draft needs no rollback.
 //! Requests that set none of the new fields (`SampParams::plain`) never reach this module: their rows take the old paths.
 use serde_json::Value;
-use tch::{Device, Kind, Tensor};
+use crate::rtorch::{Device, Kind, Tensor};
 
 /// Request fields the engine applies (the stats reply's "sampling" list).
 pub const APPLIED: [&str; 8] = ["temperature", "seed", "top_k", "top_p", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty"];

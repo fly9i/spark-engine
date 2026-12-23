@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use tch::{Device, Kind, Tensor};
+use crate::rtorch::{Device, Kind, Tensor};
 
 pub struct TensorRef { file: usize, offset: usize, len: usize, pub dtype: String, pub shape: Vec<i64> }
 
@@ -318,7 +318,7 @@ impl Drop for Prefetch {
     fn drop(&mut self) {
         eprintln!("[ds41] shard read-ahead: the loader waited {:.1}s of {:.1}s for reads", self.waited.as_secs_f64(), self.t0.elapsed().as_secs_f64());
         // every copy out of the pinned buffers ran before the reader frees them
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         self.release.take();
         if let Some(t) = self.thread.take() { let _ = t.join(); }

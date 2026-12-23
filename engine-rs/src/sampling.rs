@@ -7,7 +7,7 @@
 //! global vocabulary id), so a given seed yields the same text for any draft depth/acceptance.
 //! Temperature-0 rows add exact zeros (argmax unchanged).
 use std::cell::RefCell;
-use tch::{Device,Kind,Tensor};
+use crate::rtorch::{Device,Kind,Tensor};
 
 pub const MAX_ROWS:usize=64;
 struct Noise {buf:Tensor,dirty:Vec<bool>,start:i64,width:i64,early:Option<Vec<(f32,u64)>>,
@@ -24,7 +24,7 @@ pub fn enable(start:i64,width:i64,device:Device) {
     let buf=Tensor::zeros([MAX_ROWS as i64,width],(Kind::Float,device));
     NOISE.with(|n|*n.borrow_mut()=Some(Noise{buf,dirty:vec![false;MAX_ROWS],start,width,early:None,params}));
 }
-pub fn fused_enabled()->bool {std::env::var("GLM53_GUMBEL_FUSED").as_deref()==Ok("1")}
+pub fn fused_enabled()->bool {crate::tp::spark_env("GUMBEL_FUSED").as_deref()==Some("1")}
 /// Fused mode: (temps, keys, start, width) for the verifier top-1 kernel; None when sampling is off or not fused.
 pub(crate) fn fused_params()->Option<(Tensor,Tensor,i64,i64)> {
     if !fused_enabled() {return None;}
@@ -42,7 +42,7 @@ fn fill(out:&Tensor,col_offset:i64,temps:&[f32],keys:&[u64]) {
 /// GLM53_NOISE_EARLY=1: the next round's noise (a pure function of seed, output position and vocabulary id) is filled on
 /// a side stream while the drafter runs on the main stream; set_rows then only joins when its rows are a prefix of the
 /// early rows (same values, same buffer).
-pub fn early_enabled()->bool {std::env::var("GLM53_NOISE_EARLY").as_deref()==Ok("1")}
+pub fn early_enabled()->bool {crate::tp::spark_env("NOISE_EARLY").as_deref()==Some("1")}
 extern "C"{fn rs_side_begin()->i32;fn rs_side_end()->i32;fn rs_side_join()->i32;}
 /// Fill `rows` (a superset: the maximum draft depth + 1) on a dedicated side stream (independent of rs_stream_fork used
 /// by GLM53_COMMIT_SIDE). The begin orders it after every earlier main-stream reader of the buffer.
@@ -104,8 +104,8 @@ pub fn sample_full(logits:&Tensor,temp:f32,key:u64)->i64 {
 /// vocabulary (logits with a heavy tail), plus finiteness of the noise. Sharded columns (two halves
 /// perturbed separately, then argmax of the maxima) must pick the same ids as the full row.
 pub fn probe() {
-    let dev=Device::Cuda(0);let _g=tch::no_grad_guard();let v=154880i64;let n=20000u64;
-    tch::manual_seed(7);
+    let dev=Device::Cuda(0);let _g=crate::rtorch::no_grad_guard();let v=154880i64;let n=20000u64;
+    crate::rtorch::manual_seed(7);
     // realistic head: a handful of strong candidates above a wide random tail
     let l=Tensor::randn([v],(Kind::Float,dev))*1.5;
     for (i,b) in [(71855i64,9.0),(3,8.6),(120000,8.2),(77440,7.9),(5,7.5),(154000,7.0),(40000,6.0)] {let _=l.get(i).fill_(b);}
@@ -143,7 +143,7 @@ pub fn probe() {
 /// to the target logits, so draft and target take the Gumbel-max of the same noise (maximal-coupling style
 /// agreement at T>0). The target sample depends only on (seed, position, id): outputs are identical with the flag
 /// on or off; only acceptance changes. Temperature 0 adds exact zeros.
-pub fn coupled()->bool {std::env::var("GLM53_DRAFT_COUPLED").as_deref()==Ok("1")}
+pub fn coupled()->bool {crate::tp::spark_env("DRAFT_COUPLED").as_deref()==Some("1")}
 thread_local!{static DRAFT_ROWS:RefCell<Vec<(f32,[i64;7])>>=const{RefCell::new(Vec::new())};}
 /// Per proposal (in call order: single propose uses entry 0, propose_many entry i): temperature and the 7 keys.
 pub fn set_draft_rows(rows:Vec<(f32,[i64;7])>) {DRAFT_ROWS.with(|r|*r.borrow_mut()=rows);}
@@ -169,12 +169,12 @@ pub fn candidate_noise_row(ids:&Tensor,i:usize)->Tensor {
 /// (width 77440, column offset of rank 1), bitwise on the chosen id; heavy ties, NaN/Inf fixtures, T in {0, 0.7, 1, 1.5};
 /// then timing of both.
 pub fn fused_probe() {
-    let dev=Device::Cuda(0);let _g=tch::no_grad_guard();let width=77440i64;let start=77440i64;
+    let dev=Device::Cuda(0);let _g=crate::rtorch::no_grad_guard();let width=77440i64;let start=77440i64;
     let t_buf=Tensor::zeros([MAX_ROWS as i64],(Kind::Float,dev));let k_buf=Tensor::zeros([MAX_ROWS as i64],(Kind::Int64,dev));
     let old=|l:&Tensor,temps:&[f32],keys:&[u64]|{let noise=Tensor::empty_like(l);fill(&noise,start,temps,keys);(l+noise).argmax(-1,false)};
     let mut cases=0;let mut bad=0;
     for trial in 0..400u64 {
-        let rows=1+(trial%8) as i64;tch::manual_seed(trial as i64);
+        let rows=1+(trial%8) as i64;crate::rtorch::manual_seed(trial as i64);
         let mut l=Tensor::randn([rows,width],(Kind::Float,dev))*(1.+(trial%5) as f64);
         if trial%7==3 {l=l.round();}                                      // many exact ties
         if trial%11==5 {let _=l.narrow(1,0,1000).fill_(f64::from(9.5f32));} // a wide flat top
@@ -191,7 +191,7 @@ pub fn fused_probe() {
     eprintln!("[gumbel-fused] {cases} cases, {bad} mismatching");
     for rows in [1i64,2,4,8] {
         let l=Tensor::randn([rows,width],(Kind::Float,dev))*3.;let temps=vec![1f32;rows as usize];let keys:Vec<u64>=(0..rows as u64).collect();
-        let time=|f:&dyn Fn()|{for _ in 0..20{f();}tch::Cuda::synchronize(0);let t=std::time::Instant::now();for _ in 0..300{f();}tch::Cuda::synchronize(0);t.elapsed().as_secs_f64()*1e6/300.};
+        let time=|f:&dyn Fn()|{for _ in 0..20{f();}crate::rtorch::Cuda::synchronize(0);let t=std::time::Instant::now();for _ in 0..300{f();}crate::rtorch::Cuda::synchronize(0);t.elapsed().as_secs_f64()*1e6/300.};
         let a=time(&||{let _=old(&l,&temps,&keys);});let b=time(&||{let _=fused_at(&l,start,&temps,&keys,&t_buf,&k_buf);});
         eprintln!("[gumbel-fused] rows {rows}: old fill+add+argmax {a:.1} us, fused {b:.1} us");
     }
@@ -207,4 +207,10 @@ fn fused_at(l:&Tensor,start:i64,temps:&[f32],keys:&[u64],t_buf:&Tensor,k_buf:&Te
     assert_eq!(unsafe{rs_gumbel_argmax_packet(l.data_ptr().cast(),rows as i32,l.size()[1] as i32,start,t_buf.data_ptr().cast(),k_buf.data_ptr().cast(),
         pv.data_ptr().cast(),pi.data_ptr().cast(),pk.data_ptr().cast(),1,0)},0);
     pk.select(2,1).get(0).to_kind(Kind::Int64)-start
+}
+
+/// Select winning token ID per row from per-rank (best_score, global_id) packets `[world, rows, 2]`.
+pub(crate) fn choose_rank_packet(packets: &Tensor) -> Tensor {
+    let rank = packets.select(2, 0).argmax(0, false);
+    packets.select(2, 1).gather(0, &rank.unsqueeze(0), false).squeeze_dim(0).to_kind(Kind::Int64)
 }

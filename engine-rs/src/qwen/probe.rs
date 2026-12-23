@@ -4,10 +4,10 @@ use super::model::Model;
 use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
-use tch::{Device, Kind, Tensor};
+use crate::rtorch::{Device, Kind, Tensor};
 
 pub fn gen(dir: &Path, ids_path: &Path, n_new: usize, dump: Option<&Path>) {
-    let _guard = tch::no_grad_guard();
+    let _guard = crate::rtorch::no_grad_guard();
     let t0 = Instant::now();
     // QWEN_TAIL_ARMS="A;B;.." (each a comma list of VAR=value) with QWEN_TAIL=n: in one process, for every arm and every prompt
     // of the comma list `ids_path`, prefill all but the last n tokens and run those n (QWEN_TAIL_STEP rows at a time),
@@ -123,7 +123,7 @@ pub fn gen(dir: &Path, ids_path: &Path, n_new: usize, dump: Option<&Path>) {
         let mut s = m.new_seq(seq.cap);
         let t = Instant::now();
         let _ = m.prefill(&mut s, &ids);
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         eprintln!("[qwen] warm-up prefill {} {:.2}s{}", i, t.elapsed().as_secs_f64(),
                   ab.as_ref().map_or(String::new(), |v| format!(" ({v}={})", if i % 2 == 1 { "1" } else { "unset" })));
     }
@@ -141,7 +141,7 @@ pub fn gen(dir: &Path, ids_path: &Path, n_new: usize, dump: Option<&Path>) {
         for c in ids[ids.len() - tail..].chunks(step.max(1)) { logits.push(m.run(&mut seq, c, true, false).0); }
     }
     else { logits.push(m.prefill(&mut seq, &ids)); }
-    tch::Cuda::synchronize(0);
+    crate::rtorch::Cuda::synchronize(0);
     let pf = t1.elapsed().as_secs_f64();
     eprintln!("[qwen] prefill {} tokens {:.2}s ({:.0} tok/s)", ids.len(), pf, ids.len() as f64 / pf);
     if let Some([h, c, t, ns]) = m.ngram_stats() {
@@ -183,19 +183,19 @@ pub fn gen(dir: &Path, ids_path: &Path, n_new: usize, dump: Option<&Path>) {
 /// prints both outputs' agreement, acceptance and decode speed.
 pub fn spec(dir: &Path, ids_path: &Path, n_new: usize, k: usize) {
     use super::spec::{generate, generate_graph, generate_plain, Stats};
-    let _guard = tch::no_grad_guard();
+    let _guard = crate::rtorch::no_grad_guard();
     let ids: Vec<i64> = serde_json::from_reader(std::fs::File::open(ids_path).expect("ids json")).expect("ids");
     let m = Model::load(dir);
     let cap = ids.len() as i64 + n_new as i64 + 64;
     let t = Instant::now();
     let plain = if std::env::var("QWEN_SKIP_PLAIN").is_ok() { vec![] } else { let mut s = m.new_seq(cap); generate_plain(&m, &mut s, &ids, n_new) };
-    tch::Cuda::synchronize(0);
+    crate::rtorch::Cuda::synchronize(0);
     let tp = t.elapsed().as_secs_f64();
     let mut st = Stats::default();
     let t = Instant::now();
     let graphs = std::env::var("QWEN_GRAPH").map_or(true, |v| v != "0");
     let fast = { let mut s = m.new_seq(cap); if graphs { generate_graph(&m, &mut s, &ids, n_new, k, &mut st) } else { generate(&m, &mut s, &ids, n_new, k, &mut st) } };
-    tch::Cuda::synchronize(0);
+    crate::rtorch::Cuda::synchronize(0);
     let ts = t.elapsed().as_secs_f64();
     let same = plain.iter().zip(fast.iter()).take_while(|(a, b)| a == b).count();
     eprintln!("[qwen-spec] plain {} tok {:.2}s | spec {} tok {:.2}s | identical prefix {}/{} | rounds {} accepted {}/{} ({:.2} tok/round)",
@@ -215,7 +215,7 @@ pub fn spec(dir: &Path, ids_path: &Path, n_new: usize, k: usize) {
 /// QWEN_BATCH_ARMS="A;B;.." (each a comma list of VAR=value): one run per arm in the same process (fresh sequences).
 /// QWEN_BATCH_LOG=file: one JSON line per sequence and round {"conf":[..],"acc":a,"w":verified drafts}.
 pub fn batch(dir: &Path, files: &str, rounds: usize, k: usize) {
-    let _guard = tch::no_grad_guard();
+    let _guard = crate::rtorch::no_grad_guard();
     // prompt groups separated by '|' run one after the other (each group is one batch)
     let groups: Vec<Vec<Vec<i64>>> = files.split('|').map(|grp| grp.split(',')
         .map(|f| serde_json::from_reader(std::fs::File::open(f).expect("ids json")).expect("ids")).collect()).collect();
@@ -251,7 +251,7 @@ fn batch_arm(m: &Model, prompts: &[Vec<i64>], rounds: usize, arm: &str, mut log:
     for (s, p) in seqs.iter_mut().zip(prompts) {
         let t_pf = Instant::now();
         let (next, h) = super::spec::prefill(m, s, p);
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         eprintln!("[qwen-batch] prefill {} tokens (+ MTP catch-up) {:.2}s", p.len(), t_pf.elapsed().as_secs_f64());
         let (lg, mut multi) = m.mtp_run(s, &h, &[next], s.pos - 1, true);
         let pick = |lg: &Tensor| { let (t, c) = m.draft_pick(lg); (t.int64_value(&[0]), super::graph::Policy::cal(c.double_value(&[0]))) };
@@ -279,7 +279,7 @@ fn batch_arm(m: &Model, prompts: &[Vec<i64>], rounds: usize, arm: &str, mut log:
     let mut look_used = vec![false; prompts.len()];
     let mut look_rounds = 0usize;
     let mut props: Vec<Option<(Vec<i64>, f64)>> = vec![None; prompts.len()];
-    let sync = || tch::Cuda::synchronize(0);
+    let sync = || crate::rtorch::Cuda::synchronize(0);
     sync();
     eprintln!("[qwen-batch] arm '{}' {:?}: capture {:.0} ms", arm, pol, t_cap.elapsed().as_secs_f64() * 1e3);
     let t_all = Instant::now();
@@ -374,7 +374,7 @@ fn batch_arm(m: &Model, prompts: &[Vec<i64>], rounds: usize, arm: &str, mut log:
 /// `scores` [layers] (|mean difference| / mean activation norm) and `direction` (the best-scoring layer in the middle
 /// half of the stack, or SPARK_ABLATE_FROM_LAYER).
 pub fn refusal_dir(dir: &Path, harmful: &Path, harmless: &Path, out: &Path) {
-    let _guard = tch::no_grad_guard();
+    let _guard = crate::rtorch::no_grad_guard();
     let m = Model::load(dir);
     let load = |p: &Path| -> Vec<Vec<i64>> { serde_json::from_reader(std::fs::File::open(p).expect("prompt ids json")).expect("prompt ids") };
     let run = |set: Vec<Vec<i64>>, name: &str| -> Vec<Vec<Tensor>> {
@@ -384,7 +384,7 @@ pub fn refusal_dir(dir: &Path, harmful: &Path, harmless: &Path, out: &Path) {
             let mut seq = m.new_seq(ids.len() as i64 + 64);
             crate::ablate::capture_start();
             let _ = m.prefill(&mut seq, ids);
-            tch::Cuda::synchronize(0);
+            crate::rtorch::Cuda::synchronize(0);
             crate::ablate::capture_take()
         }).collect();
         eprintln!("[refusal-dir] {name}: {n} prompts in {:.1}s", t0.elapsed().as_secs_f64());
@@ -398,7 +398,7 @@ pub fn refusal_dir(dir: &Path, harmful: &Path, harmless: &Path, out: &Path) {
 /// for SPARK_ABLATE_CLAMP_STATS (docs/abliteration.md §3). Run with a +-inf threshold skeleton so nothing is edited while
 /// recording, preserving prompt order in the recorded projection files.
 pub fn feed(dir: &Path, ids_json: &Path) {
-    let _guard = tch::no_grad_guard();
+    let _guard = crate::rtorch::no_grad_guard();
     let m = Model::load(dir);
     let set: Vec<Vec<i64>> = serde_json::from_reader(std::fs::File::open(ids_json).unwrap_or_else(|e| panic!("{ids_json:?}: {e}"))).unwrap();
     let t0 = Instant::now();
@@ -406,7 +406,7 @@ pub fn feed(dir: &Path, ids_json: &Path) {
         let cap = ((ids.len() as i64 + 255) / 256) * 256;
         let mut seq = m.new_seq(cap.max(256));
         let _ = m.prefill(&mut seq, ids);
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         if i % 32 == 0 || i + 1 == set.len() {
             eprintln!("[qwen-feed] {}/{} ({:.1}s)", i + 1, set.len(), t0.elapsed().as_secs_f64());
         }
@@ -417,10 +417,10 @@ pub fn feed(dir: &Path, ids_json: &Path) {
 /// `qwen-clamp-test` (single GPU, SPARK_ABLATE_CLAMP=<file> [SPARK_ABLATE_CLAMP_MIN=m]): verify the row-kernel clamp
 /// (including count gate, layer-0 site-0 reset, and `set_row_base` prefill sub-chunking) against the ATen reference.
 pub fn clamp_test() {
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     let c = crate::ablate::clamp().expect("SPARK_ABLATE_CLAMP");
     let dev = Device::Cuda(0);
-    tch::manual_seed(42);
+    crate::rtorch::manual_seed(42);
     let (rows, dim) = (512i64, c.dirs().size()[1]);
     let w: Vec<Tensor> = (0..4).map(|_| Tensor::randn([dim], (Kind::Float, dev))).collect();
     c.register(&w[0], 0, 0); c.register(&w[1], 0, 1);
@@ -487,7 +487,7 @@ pub fn clamp_test() {
 /// private QWEN_PCACHE_DIR, so it never touches a serving cache.
 pub fn pcache_selftest(dir: &Path) {
     use super::model::Ckpt;
-    let _guard = tch::no_grad_guard();
+    let _guard = crate::rtorch::no_grad_guard();
     std::env::set_var("QWEN_PCACHE", "1");
     let tmp = std::env::var("QWEN_PCACHE_SELFTEST_DIR").unwrap_or_else(|_| format!("/tmp/qpc-selftest-{}", std::process::id()));
     std::env::set_var("QWEN_PCACHE_DIR", &tmp);
@@ -517,7 +517,7 @@ pub fn pcache_selftest(dir: &Path) {
     for (i, (a, b)) in mem.iter().chain(&qsa_mem).zip(t.iter().chain(&qsa)).enumerate() {
         assert_eq!(a.size(), b.size(), "selftest: tensor {i} shape {:?} vs {:?}", a.size(), b.size());
         if !a.equal(b) { bad += 1;
-            let d = (a.to_kind(tch::Kind::Float) - b.to_kind(tch::Kind::Float)).abs().max().double_value(&[]);
+            let d = (a.to_kind(crate::rtorch::Kind::Float) - b.to_kind(crate::rtorch::Kind::Float)).abs().max().double_value(&[]);
             eprintln!("[selftest] tensor {i} {:?} DIFFERS (max abs {d})", a.size()); }
     }
     assert_eq!(bad, 0, "selftest: {bad} of {} state tensors differ", mem.len() + qsa_mem.len());
@@ -536,7 +536,7 @@ pub fn pcache_selftest(dir: &Path) {
 /// mismatching logits against arm 0.
 pub fn step_bench(dir: &Path, ids_path: &Path, tail: usize, rows: &str) {
     use super::graph::StepGraphs;
-    let _guard = tch::no_grad_guard();
+    let _guard = crate::rtorch::no_grad_guard();
     let ids: Vec<i64> = serde_json::from_reader(std::fs::File::open(ids_path).expect("ids json")).expect("ids");
     assert!(tail < ids.len());
     let m = Model::load(dir);
@@ -572,7 +572,7 @@ pub fn step_bench(dir: &Path, ids_path: &Path, tail: usize, rows: &str) {
         // rows certified by the coarse output head (QWEN_STEP_TOPK > 0)
         let mut certs: Vec<Tensor> = arms.iter().map(|_| Tensor::zeros([1], (Kind::Int64, dev))).collect();
         let nb = steps.div_ceil(block);
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         for b in 0..nb {
             let order: Vec<usize> = if b % 2 == 0 { (0..arms.len()).collect() } else { (0..arms.len()).rev().collect() };
             for a in order {
@@ -596,7 +596,7 @@ pub fn step_bench(dir: &Path, ids_path: &Path, tail: usize, rows: &str) {
                         let _ = certs[a].g_add_(&c.narrow(0, 0, ri).sum(Kind::Int64));
                     }
                 }
-                tch::Cuda::synchronize(0);
+                crate::rtorch::Cuda::synchronize(0);
                 if b > 0 { ms[a].push(t.elapsed().as_secs_f64() * 1e3 / (i1 - i0) as f64); }
                 restore(s0);
             }
@@ -629,7 +629,7 @@ pub fn step_bench(dir: &Path, ids_path: &Path, tail: usize, rows: &str) {
 /// (one per prompt: the multi-sequence verify / decode shape), R rows of each per step, one graph per arm (`run_batch_dev` captured
 /// into the shared pool), inputs fed on the device. QWEN_STEP_ARMS / QWEN_STEP_BLOCK / QWEN_STEP_TOPK as in qwen-step.
 pub fn step_batch(dir: &Path, files: &str, tail: usize, rows: &str) {
-    let _guard = tch::no_grad_guard();
+    let _guard = crate::rtorch::no_grad_guard();
     let prompts: Vec<Vec<i64>> = files.split(',').map(|f| serde_json::from_reader(std::fs::File::open(f).expect("ids json")).expect("ids")).collect();
     assert!(prompts.iter().all(|p| p.len() > tail));
     let m = Model::load(dir);
@@ -693,7 +693,7 @@ pub fn step_batch(dir: &Path, files: &str, tail: usize, rows: &str) {
                     for (si, s) in arm.seqs.iter_mut().enumerate() { m.advance(s, &toks[si][i * r..(i + 1) * r], true); }
                     if let (true, Some(c)) = (tk > 0, m.head_cert()) { let _ = certs[a].g_add_(&c.narrow(0, 0, ns * ri).sum(Kind::Int64)); }
                 }
-                tch::Cuda::synchronize(0);
+                crate::rtorch::Cuda::synchronize(0);
                 if b > 0 { ms[a].push(t.elapsed().as_secs_f64() * 1e3 / (i1 - i0) as f64); }
                 restore(s0);
             }

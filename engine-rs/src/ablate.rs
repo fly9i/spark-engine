@@ -7,7 +7,7 @@
 //! (`apply`, graph-capturable). The capture helpers record each layer's mixed block input at the last prompt row for
 //! computing directions (`spark-engine qwen-refusal-dir` / `glm-refusal-dir`).
 use std::sync::OnceLock;
-use tch::{Device, Kind, Tensor};
+use crate::rtorch::{Device, Kind, Tensor};
 
 /// d: the direction(s): [hidden] (one for every layer), [k, hidden] orthonormal rows (a subspace, every layer), or with
 /// `per_layer` [layers, hidden] (layer i removes row i).
@@ -272,8 +272,8 @@ impl Clamp {
 pub fn clamp_test() {
     let c = clamp().expect("clamp-test needs SPARK_ABLATE_CLAMP");
     let dev = Device::Cuda(0);
-    let _g = tch::no_grad_guard();
-    tch::manual_seed(0);
+    let _g = crate::rtorch::no_grad_guard();
+    crate::rtorch::manual_seed(0);
     let (h, k) = (c.d.size()[1], c.d.size()[0]);
     let (l, s) = (c.tau.size()[0] / 2, 1i64);
     let (tau, lo) = (c.tau.get(l).get(s), c.tau_lo.get(l).get(s));
@@ -299,94 +299,28 @@ pub fn clamp_test() {
         let got = z.copy(); c.clamp_rows(&got, &tau, &lo, target.as_ref(), None);
         check("row kernel", rows, &z, &got, &want);
     }
-    // MHC: register a synthetic ln as site (l, s); residual streams carry the spread rows so z lands near the thresholds.
-    extern "C" {
-        fn rs_mhc_pre_fused(residual: *const f32, fn_: *const std::ffi::c_void, fn_bf16: i32, scale: *const f32, base: *const f32, ln: *const f32, partial: *mut f32,
-            z: *mut f32, post: *mut f32, comb: *mut f32, rows: i32, h: i32, rsign: *const std::ffi::c_void, rbk: i32, zr: *mut std::ffi::c_void, clamp: *const ClampArgs) -> i32;
-        fn rs_mhc_post_pre_fused(x: *const f32, residual: *const f32, comb: *const f32, post: *const f32, out: *mut f32, fn_: *const std::ffi::c_void, fn_bf16: i32,
-            scale: *const f32, base: *const f32, ln: *const f32, partial: *mut f32, z: *mut f32, post_next: *mut f32, comb_next: *mut f32, rows: i32, h: i32,
-            rsign: *const std::ffi::c_void, rbk: i32, zr: *mut std::ffi::c_void, clamp: *const ClampArgs) -> i32;
-    }
-    let ln = Tensor::ones([h], (Kind::Float, dev));
-    c.register(&ln, l as usize, s as usize);
-    let fn_t = Tensor::randn([24, 4 * h], (Kind::Float, dev)) * 0.01;
-    let (scale, base) = (Tensor::ones([3], (Kind::Float, dev)), Tensor::randn([24], (Kind::Float, dev)) * 0.1);
-    let p = |x: &Tensor| x.data_ptr() as *const f32;
-    let q = |x: &Tensor| x.data_ptr() as *mut f32;
-    let null = std::ptr::null_mut();
-    for &(reg, split) in &[("0", "0"), ("1", "0"), ("1", "1"), ("0", "1")] {
-        unsafe { std::env::set_var("GLM53_MHC_FINISH_REG", reg); std::env::set_var("GLM53_MHC_SINKHORN_SPLIT", split); }
-        for &rows in &[1i64, 4, 8, 16, 512] {
-            // ln = 1: z = RMS-normed collapse of the streams, ~ the spread row itself (its rms is ~1).
-            let zr = spread(rows, 1.0);
-            let residual = (zr.unsqueeze(1).repeat([1, 4, 1]) + Tensor::randn([rows, 4, h], (Kind::Float, dev)) * 0.01).contiguous();
-            let x = Tensor::randn([rows, h], (Kind::Float, dev)) * 0.01;
-            let comb_in = Tensor::rand([rows, 4, 4], (Kind::Float, dev)) * 0.5;
-            let post_in = Tensor::rand([rows, 4], (Kind::Float, dev));
-            let a = c.args(&tau, &lo, target.as_ref(), None, rows);
-            for post_pre in [false, true] {
-                let run = |cl: *const ClampArgs| -> Tensor {
-                    let partial = Tensor::empty([(4 * h / 128) * rows * 25], (Kind::Float, dev));
-                    let z = Tensor::empty([rows, h], (Kind::Float, dev));
-                    let (pm, cb) = (Tensor::empty([rows, 4], (Kind::Float, dev)), Tensor::empty([rows, 4, 4], (Kind::Float, dev)));
-                    let rc = if post_pre {
-                        let out = Tensor::empty([rows, 4, h], (Kind::Float, dev));
-                        unsafe { rs_mhc_post_pre_fused(p(&x), p(&residual), p(&comb_in), p(&post_in), q(&out), fn_t.data_ptr(), 0, p(&scale), p(&base), p(&ln), q(&partial), q(&z), q(&pm), q(&cb), rows as i32, h as i32, null, 0, null, cl) }
-                    } else {
-                        unsafe { rs_mhc_pre_fused(p(&residual), fn_t.data_ptr(), 0, p(&scale), p(&base), p(&ln), q(&partial), q(&z), q(&pm), q(&cb), rows as i32, h as i32, null, 0, null, cl) }
-                    };
-                    assert_eq!(rc, 0, "clamp-test mhc launch");
-                    z
-                };
-                let z = run(std::ptr::null());
-                let want = z.copy(); c.clamp_aten(&want, &want.matmul(&c.d.tr()), &tau, &lo, target.as_ref());
-                let got = run(&a);
-                check(&format!("{} r{reg}s{split}", if post_pre { "post+pre" } else { "pre" }), rows, &z, &got, &want);
-            }
-        }
-    }
-    // Count gate (SPARK_ABLATE_CLAMP_MIN > 1): sites (0,0) [reset] -> (0,1) -> (1,0) on independent rows; the reference
-    // edits site i's row iff it triggered and the running count of triggered sites reaches min. Site (0,1) runs both as
-    // the row kernel and inside the fused MHC pre finish.
+    // Count gate (SPARK_ABLATE_CLAMP_MIN > 1): row-kernel gate check.
     if c.min > 1 {
         let trig = |z: &Tensor, tau: &Tensor, lo: &Tensor| { let cz = z.matmul(&c.d.tr()); cz.gt_tensor(tau).logical_or(&cz.lt_tensor(lo)).any_dim(1, false).to_kind(Kind::Int) };
         for &rows in &[1i64, 8, 512] {
-            for mhc_mid in [false, true] {
-                let mut count = Tensor::zeros([rows], (Kind::Int, dev));
-                let mut edited = 0i64;
-                for (i, key) in [(0usize, 0usize), (0, 1), (1, 0)].into_iter().enumerate() {
-                    let (tl, ll) = (c.tau.get(key.0 as i64).get(key.1 as i64), c.tau_lo.get(key.0 as i64).get(key.1 as i64));
-                    let tg = c.target.as_ref().map(|t| t.get(key.0 as i64).get(key.1 as i64));
-                    let z = spread(rows, 1.0);
-                    let tr = trig(&z, &tl, &ll);
-                    count = &count + &tr;
-                    let mask = tr.gt(0).logical_and(&count.ge(c.min as i64)).unsqueeze(1);
-                    edited += i64::try_from(mask.sum(Kind::Int64)).unwrap();
-                    let full = z.copy(); c.clamp_aten(&full, &full.matmul(&c.d.tr()), &tl, &ll, tg.as_ref());
-                    let want = full.where_self(&mask, &z);
-                    let got = if mhc_mid && i == 1 {
-                        // ln = 1 and four equal streams: the finish's z is the RMS-normed row, so feed the normed row as the reference.
-                        let zn = &z / (z.square().mean_dim(&[-1i64][..], true, Kind::Float) + 1e-5).sqrt();
-                        let full = zn.copy(); c.clamp_aten(&full, &full.matmul(&c.d.tr()), &tl, &ll, tg.as_ref());
-                        let trn = trig(&zn, &tl, &ll); count = &count - &tr + &trn;
-                        let mask = trn.gt(0).logical_and(&count.ge(c.min as i64)).unsqueeze(1);
-                        let want = full.where_self(&mask, &zn);
-                        let residual = zn.unsqueeze(1).repeat([1, 4, 1]).contiguous();
-                        let a = c.args(&tl, &ll, tg.as_ref(), Some(key), rows);
-                        let partial = Tensor::empty([(4 * h / 128) * rows * 25], (Kind::Float, dev));
-                        let zo = Tensor::empty([rows, h], (Kind::Float, dev));
-                        let (pm, cb) = (Tensor::empty([rows, 4], (Kind::Float, dev)), Tensor::empty([rows, 4, 4], (Kind::Float, dev)));
-                        assert_eq!(unsafe { rs_mhc_pre_fused(p(&residual), fn_t.data_ptr(), 0, p(&scale), p(&base), p(&ln), q(&partial), q(&zo), q(&pm), q(&cb), rows as i32, h as i32, null, 0, null, &a) }, 0);
-                        // pre[] weights scale the collapse; RMS normalisation removes the scale, so zo ~ zn up to rounding.
-                        check(&format!("gate mhc s{i}"), rows, &zn, &zo, &want);
-                        continue;
-                    } else { let g = z.copy(); c.clamp_rows(&g, &tl, &ll, tg.as_ref(), Some(key)); g };
-                    check(&format!("gate rows s{i}"), rows, &z, &got, &want);
-                }
-                let dev_count = c.count.narrow(0, 0, rows).copy();
-                assert_eq!(i64::try_from((&dev_count - &count).abs().sum(Kind::Int64)).unwrap(), 0, "clamp-test: device count != reference count");
-                eprintln!("[clamp-test] gate min {} rows {rows}{}: {edited} row edits, counts equal", c.min, if mhc_mid { " (mhc mid)" } else { "" });
+            let mut count = Tensor::zeros([rows], (Kind::Int, dev));
+            let mut edited = 0i64;
+            for (i, key) in [(0usize, 0usize), (0, 1), (1, 0)].into_iter().enumerate() {
+                let (tl, ll) = (c.tau.get(key.0 as i64).get(key.1 as i64), c.tau_lo.get(key.0 as i64).get(key.1 as i64));
+                let tg = c.target.as_ref().map(|t| t.get(key.0 as i64).get(key.1 as i64));
+                let z = spread(rows, 1.0);
+                let tr = trig(&z, &tl, &ll);
+                count = &count + &tr;
+                let mask = tr.gt(0).logical_and(&count.ge(c.min as i64)).unsqueeze(1);
+                edited += i64::try_from(mask.sum(Kind::Int64)).unwrap();
+                let full = z.copy(); c.clamp_aten(&full, &full.matmul(&c.d.tr()), &tl, &ll, tg.as_ref());
+                let want = full.where_self(&mask, &z);
+                let got = { let g = z.copy(); c.clamp_rows(&g, &tl, &ll, tg.as_ref(), Some(key)); g };
+                check(&format!("gate rows s{i}"), rows, &z, &got, &want);
             }
+            let dev_count = c.count.narrow(0, 0, rows).copy();
+            assert_eq!(i64::try_from((&dev_count - &count).abs().sum(Kind::Int64)).unwrap(), 0, "clamp-test: device count != reference count");
+            eprintln!("[clamp-test] gate min {} rows {rows}: {edited} row edits, counts equal", c.min);
         }
     }
     eprintln!("[clamp-test] worst rel diff {worst:.2e} ({})", if worst < 1e-5 { "PASS" } else { "FAIL" });
@@ -489,35 +423,3 @@ pub fn save_directions(harmful: &[Vec<Tensor>], harmless: &[Vec<Tensor>], out: &
     eprintln!("[refusal-dir] wrote {} (direction from layer {pick})", out.display());
 }
 
-/// `glm-refusal-dir <model> <harmful.json> <harmless.json> <out.safetensors>` (both TP2 ranks, rank 0 writes): as
-/// qwen-refusal-dir for GLM-5.3-Flash. The replicated prefill path is used (sequence-parallel prefill off) so every rank
-/// sees the last prompt rows.
-pub fn glm_refusal_dir(model: &std::path::Path, harmful: &std::path::Path, harmless: &std::path::Path, out: &std::path::Path) {
-    tch::set_num_threads(4);
-    let _guard = tch::no_grad_guard();
-    let tp = crate::tp::init_from_env();
-    for flag in ["GLM53_MHC_FUSED", "GLM53_KDA_FUSED", "GLM53_MLA_LATENT"] { std::env::set_var(flag, "1"); }
-    std::env::set_var("GLM53_PREFILL_SP", "0");
-    let dev = Device::Cuda(0);
-    let cfg = crate::config::load(&model.join("config.json")).unwrap();
-    let w = crate::weights::ModelWeights::load(model, &cfg, cfg.num_hidden_layers, dev);
-    let mut fast = crate::moefast::MoeFast::new(model, cfg.num_hidden_layers, cfg.n_routed_experts, cfg.num_hidden_layers * cfg.n_routed_experts + 16, dev);
-    fast.preload_all(cfg.num_hidden_layers, cfg.n_routed_experts, dev);
-    fast.assume_hot = true;
-    let mut eng = crate::forward::Engine { w, fast: Some(fast), native: None, pool: crate::moe::ExpertPool::new(model, 4) };
-    let load = |p: &std::path::Path| -> Vec<Vec<i64>> { serde_json::from_reader(std::fs::File::open(p).expect("prompt ids json")).expect("prompt ids") };
-    let mut run = |set: Vec<Vec<i64>>, name: &str| -> Vec<Vec<Tensor>> {
-        let t0 = std::time::Instant::now();
-        let n = set.len();
-        let r = set.iter().map(|ids| {
-            capture_start();
-            let _ = eng.prefill(&Tensor::from_slice(ids).to_device(dev));
-            tch::Cuda::synchronize(0);
-            capture_take()
-        }).collect();
-        eprintln!("[refusal-dir] rank{} {name}: {n} prompts in {:.1}s", tp.rank, t0.elapsed().as_secs_f64());
-        r
-    };
-    let (h, n) = (run(load(harmful), "harmful"), run(load(harmless), "harmless"));
-    if tp.rank == 0 { save_directions(&h, &n, out); }
-}

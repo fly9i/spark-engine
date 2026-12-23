@@ -12,7 +12,7 @@ use super::cfg;
 use super::ldump;
 use super::load::Checkpoint;
 use std::path::Path;
-use tch::{Device, Kind, Tensor};
+use crate::rtorch::{Device, Kind, Tensor};
 
 /// HC streams (the hidden size is the loaded model's: cfg::d())
 pub const H: i64 = cfg::HC_STREAMS;
@@ -2195,7 +2195,7 @@ extern "C" {
 }
 impl DraftHead {
     fn build(lm: &Linear, mut keep: Vec<i64>, q4: bool, tiled: bool) -> Self {
-        let _g = tch::no_grad_guard();
+        let _g = crate::rtorch::no_grad_guard();
         // the encoders take multiples of 16 rows: pad with the lowest unused token ids
         if keep.len() % 16 != 0 {
             let have: std::collections::HashSet<i64> = keep.iter().copied().collect();
@@ -2474,7 +2474,7 @@ impl Model {
             ck.preload("model.visual.");
             let v = super::vision::Vision::load(&ck, &ck.cfg);
             ck.clear_cache();
-            tch::Cuda::synchronize(0);
+            crate::rtorch::Cuda::synchronize(0);
             let gib = v.bytes().map_or(String::new(), |b| format!(", {:.3} GiB resident", b as f64 / (1u64 << 30) as f64));
             eprintln!("[qwen-vision] {} in {:.2}s{gib}", v.describe(), t_vis.elapsed().as_secs_f64());
             v
@@ -2498,7 +2498,7 @@ impl Model {
             DraftHead::build(&lm_head, load_keep(&vocab_file(v)), kind.starts_with("q4"), kind == "q4")
         }).collect();
         if draft_head.is_some() { eprintln!("[qwen] draft heads built in {:.1}s", t_dh.elapsed().as_secs_f64()); }
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         eprintln!("[qwen] weights loaded in {:.1}s", t_load.elapsed().as_secs_f64());
         let (cw, cb, ce, ct) = c12_stats();
         if ct > 0 {
@@ -2519,7 +2519,7 @@ impl Model {
             (Linear::Bf16(l), "coarse" | "fp8") => Some(HeadFp8::build(l)),
             _ => None,
         };
-        if head_fp8.is_some() { tch::Cuda::synchronize(0); eprintln!("[qwen] output head FP8 copy built in {:.2}s", t_hf.elapsed().as_secs_f64()); }
+        if head_fp8.is_some() { crate::rtorch::Cuda::synchronize(0); eprintln!("[qwen] output head FP8 copy built in {:.2}s", t_hf.elapsed().as_secs_f64()); }
         Model { layers, embed, mixer, lm_head, vocab, mtp, draft_head, draft_alts, vision, head_fp8 }
     }
 
@@ -2735,7 +2735,7 @@ impl Model {
     /// path's own logits (tail KL against the golden arms, QWEN_TAIL_PREFILL in qwen-gen). With a layer dump on, n is all rows
     /// and the dump gets `mixed` / `logits` too.
     pub fn prefill_tail(&self, seq: &mut Seq, ids: &[i64], n: usize) -> Tensor {
-        let _g = tch::no_grad_guard();
+        let _g = crate::rtorch::no_grad_guard();
         assert!(!decode_prefill() && n >= 1 && n <= ids.len());
         let mc = prefill_macro() as usize;
         let mut pre: Option<PlePrefetch> = None;
@@ -2775,7 +2775,7 @@ impl Model {
 
     /// `prefill_lm_mm` with an optional pre-launched NVMe PLE prefetch for this macro-chunk.
     pub fn prefill_lm_mm_pre(&self, seq: &mut Seq, ids: &[i64], vrows: Option<(Vec<i64>, Tensor)>, mut prefetched: Option<PlePrefetch>) -> (Tensor, Tensor) {
-        let _g = tch::no_grad_guard();
+        let _g = crate::rtorch::no_grad_guard();
         if decode_prefill() {
             assert!(vrows.is_none(), "multimodal prompts: not with the decode-row prefill");
             let (mut last, mut xs) = (None, vec![]);

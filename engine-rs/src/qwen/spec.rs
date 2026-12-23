@@ -3,7 +3,7 @@
 //! accepts the agreeing prefix a, commits a + 1 rows, then the MTP catches up on the accepted rows
 //! (target stacks + next tokens at the target positions), which also yields the next round's d1.
 use super::model::{prefill_macro, Model, Seq};
-use tch::{Device, Tensor};
+use crate::rtorch::{Device, Tensor};
 
 pub const EOS: [i64; 2] = [248046, 248044];
 
@@ -20,7 +20,7 @@ impl Clock {
     fn new() -> Self { Clock { on: std::env::var("QWEN_TIMING").is_ok(), t: std::time::Instant::now() } }
     fn lap(&mut self, acc: &mut f64) {
         if !self.on { return; }
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         *acc += self.t.elapsed().as_secs_f64() * 1e3;
         self.t = std::time::Instant::now();
     }
@@ -48,7 +48,7 @@ pub fn prefill(m: &Model, seq: &mut Seq, prompt: &[i64]) -> (i64, Tensor) {
         last = Some(lg);
     }
     let next = argmax_rows(&last.unwrap())[0];
-    (next, pending.map(|(h, p)| { let _ = p; h }).unwrap_or_else(|| Tensor::zeros([1], (tch::Kind::Float, Device::Cuda(0)))))
+    (next, pending.map(|(h, p)| { let _ = p; h }).unwrap_or_else(|| Tensor::zeros([1], (crate::rtorch::Kind::Float, Device::Cuda(0)))))
 }
 
 /// MTP catch-up of prompt rows (hidden stacks hs, next tokens ids, from position start), skipping rows before `cut`

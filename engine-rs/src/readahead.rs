@@ -144,7 +144,7 @@ impl Drop for Readahead {
         eprintln!("[{}] read-ahead: {:.1} GB, the loader waited {:.1}s of {:.1}s for reads", self.tag, self.bytes as f64 / 1e9,
                   self.waited.as_secs_f64(), self.t0.elapsed().as_secs_f64());
         // every copy out of the buffers ran before the reader frees them
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         self.stop.store(true, Ordering::Relaxed);
         self.release.take();
         if let Some(t) = self.thread.take() { let _ = t.join(); }
@@ -153,7 +153,7 @@ impl Drop for Readahead {
 
 /// Copies segments (source offset from `src`, destination offset from `dst` (16-aligned), bytes) on the current stream
 /// in one launch. `src` must be readable 16 bytes past each segment (a Readahead region is).
-pub fn copy_segments(dst: *mut u8, src: *const u8, segs: &[(usize, usize, usize)], dev: tch::Device) {
+pub fn copy_segments(dst: *mut u8, src: *const u8, segs: &[(usize, usize, usize)], dev: crate::rtorch::Device) {
     if segs.is_empty() { return; }
     let mut t = Vec::with_capacity(4 * segs.len() + 4);
     let mut chunks = 0i64;
@@ -164,7 +164,7 @@ pub fn copy_segments(dst: *mut u8, src: *const u8, segs: &[(usize, usize, usize)
     }
     t.extend_from_slice(&[0, 0, 0, chunks]);
     // the table on the device; dropped after the launch, its memory reused only by later work on this stream
-    let table = tch::Tensor::from_slice(&t).to_device(dev);
+    let table = crate::rtorch::Tensor::from_slice(&t).to_device(dev);
     assert_eq!(unsafe { spark_copy_segments(dst.cast(), src.cast(), table.data_ptr() as *const i64, segs.len() as i32, chunks, rs_current_stream()) },
                0, "spark_copy_segments");
 }

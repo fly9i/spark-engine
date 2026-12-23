@@ -9,10 +9,10 @@ use super::model::Model;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;
-use tch::{Device, Kind};
+use crate::rtorch::{Device, Kind};
 
 pub fn shard(ckpt: &Path, out: &Path, rank: usize, world: usize) {
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     let c = Cfg::load(ckpt);
     let sp = Split::new(&c, rank, world);
     let ck = Checkpoint::open(ckpt, Device::Cpu);
@@ -20,12 +20,12 @@ pub fn shard(ckpt: &Path, out: &Path, rank: usize, world: usize) {
     std::fs::copy(ckpt.join("inference/config.json"), out.join("inference/config.json")).unwrap();
     let fp4 = fp4_table(Device::Cpu);
     let mut map: BTreeMap<String, String> = BTreeMap::new();
-    let mut write = |file: &str, recs: Vec<(String, tch::Tensor)>| {
+    let mut write = |file: &str, recs: Vec<(String, crate::rtorch::Tensor)>| {
         let mut seen = std::collections::HashSet::new();
-        let recs: Vec<(String, tch::Tensor)> = recs.into_iter().filter(|(k, _)| seen.insert(k.clone())).map(|(k, t)| (k, t.contiguous())).collect();
+        let recs: Vec<(String, crate::rtorch::Tensor)> = recs.into_iter().filter(|(k, _)| seen.insert(k.clone())).map(|(k, t)| (k, t.contiguous())).collect();
         for (k, _) in &recs { map.insert(k.clone(), file.to_string()); }
-        let refs: Vec<(&str, &tch::Tensor)> = recs.iter().map(|(k, t)| (k.as_str(), t)).collect();
-        tch::Tensor::write_safetensors(&refs, out.join(file)).expect("write shard file");
+        let refs: Vec<(&str, &crate::rtorch::Tensor)> = recs.iter().map(|(k, t)| (k.as_str(), t)).collect();
+        crate::rtorch::Tensor::write_safetensors(&refs, out.join(file)).expect("write shard file");
     };
     let t0 = std::time::Instant::now();
     ck.start_record();
@@ -48,7 +48,7 @@ pub fn shard(ckpt: &Path, out: &Path, rank: usize, world: usize) {
 /// `ds41-shard-mtp <ckpt> <shard_dir> <rank> <world>`: appends the DSpark stages (what `spec::Mtp::load` takes) to an
 /// existing shard directory as `mtp.safetensors` and adds them to its index.
 pub fn shard_mtp(ckpt: &Path, out: &Path, rank: usize, world: usize) {
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     let c = Cfg::load(ckpt);
     let sp = Split::new(&c, rank, world);
     let ck = Checkpoint::open(ckpt, Device::Cpu);
@@ -57,9 +57,9 @@ pub fn shard_mtp(ckpt: &Path, out: &Path, rank: usize, world: usize) {
     ck.start_record();
     let _ = super::spec::Mtp::load(&ck, &c, &sp, &fp4, Device::Cpu);
     let mut seen = std::collections::HashSet::new();
-    let recs: Vec<(String, tch::Tensor)> = ck.take_record().into_iter().filter(|(k, _)| seen.insert(k.clone())).map(|(k, t)| (k, t.contiguous())).collect();
-    let refs: Vec<(&str, &tch::Tensor)> = recs.iter().map(|(k, t)| (k.as_str(), t)).collect();
-    tch::Tensor::write_safetensors(&refs, out.join("mtp.safetensors")).expect("write mtp shard");
+    let recs: Vec<(String, crate::rtorch::Tensor)> = ck.take_record().into_iter().filter(|(k, _)| seen.insert(k.clone())).map(|(k, t)| (k, t.contiguous())).collect();
+    let refs: Vec<(&str, &crate::rtorch::Tensor)> = recs.iter().map(|(k, t)| (k.as_str(), t)).collect();
+    crate::rtorch::Tensor::write_safetensors(&refs, out.join("mtp.safetensors")).expect("write mtp shard");
     let ip = out.join("model.safetensors.index.json");
     let mut idx: serde_json::Value = serde_json::from_reader(std::fs::File::open(&ip).expect("shard index")).unwrap();
     for (k, _) in &recs { idx["weight_map"][k] = json!("mtp.safetensors"); }
@@ -73,7 +73,7 @@ pub fn shard_mtp(ckpt: &Path, out: &Path, rank: usize, world: usize) {
 /// ~2300 small ones and skips the stack + repack on the GPU. Other tensors are copied unchanged (byte types stored
 /// as U8, which the loader reads the same way).
 pub fn shard_pack(dir: &Path) {
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     let t0 = std::time::Instant::now();
     let ck = Checkpoint::open(dir, Device::Cpu);
     let ip = dir.join("model.safetensors.index.json");
@@ -86,7 +86,7 @@ pub fn shard_pack(dir: &Path) {
     for file in files {
         let names: Vec<&String> = wm.iter().filter(|(_, f)| **f == file).map(|(k, _)| k).collect();
         if !names.iter().any(|k| k.contains(".ffn.experts.") && !k.contains(".packed.")) { continue; }
-        let mut out: Vec<(String, tch::Tensor)> = Vec::new();
+        let mut out: Vec<(String, crate::rtorch::Tensor)> = Vec::new();
         let mut prefixes: Vec<String> = names.iter().filter_map(|k| k.split_once(".experts.").map(|(p, _)| p.to_string())).collect();
         prefixes.sort();
         prefixes.dedup();
@@ -96,7 +96,7 @@ pub fn shard_pack(dir: &Path) {
         }
         for p in &prefixes {
             let ne = names.iter().filter(|k| k.starts_with(&format!("{p}.experts.")) && k.ends_with(".w1.weight")).count();
-            let st = |m: &str, s: &str| tch::Tensor::stack(&(0..ne).map(|e| ck.get(&format!("{p}.experts.{e}.{m}.{s}"), Kind::Uint8)).collect::<Vec<_>>(), 0);
+            let st = |m: &str, s: &str| crate::rtorch::Tensor::stack(&(0..ne).map(|e| ck.get(&format!("{p}.experts.{e}.{m}.{s}"), Kind::Uint8)).collect::<Vec<_>>(), 0);
             for m in ["w1", "w3", "w2"] {
                 let (w, s) = super::kern::moe_pack(&st(m, "weight"), &st(m, "scale"));
                 out.push((format!("{p}.experts.packed.{m}"), w));
@@ -104,8 +104,8 @@ pub fn shard_pack(dir: &Path) {
             }
         }
         let tmp = dir.join(format!("{file}.tmp"));
-        let refs: Vec<(&str, &tch::Tensor)> = out.iter().map(|(k, t)| (k.as_str(), t)).collect();
-        tch::Tensor::write_safetensors(&refs, &tmp).expect("write packed shard file");
+        let refs: Vec<(&str, &crate::rtorch::Tensor)> = out.iter().map(|(k, t)| (k.as_str(), t)).collect();
+        crate::rtorch::Tensor::write_safetensors(&refs, &tmp).expect("write packed shard file");
         std::fs::rename(&tmp, dir.join(&file)).unwrap();
         let map = idx["weight_map"].as_object_mut().unwrap();
         for k in &names { if k.contains(".ffn.experts.") { map.remove(k.as_str()); } }
@@ -121,9 +121,9 @@ pub fn shard_pack(dir: &Path) {
 /// exact layout `shim/ds41_mx.cu` reads (`kern::moe_pack_mx` + raw tile-packed E8M0 scales), requiring zero runtime repack.
 pub fn shard_experts_mx(dir: &Path) {
     use std::io::{BufWriter, Write};
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     let t0 = std::time::Instant::now();
-    let dev = if tch::Cuda::is_available() { Device::Cuda(0) } else { Device::Cpu };
+    let dev = if crate::rtorch::Cuda::is_available() { Device::Cuda(0) } else { Device::Cpu };
     let c = Cfg::load(dir);
     let ip = dir.join("model.safetensors.index.json");
     let idx: serde_json::Value = serde_json::from_reader(std::fs::File::open(&ip).expect("shard index")).unwrap();

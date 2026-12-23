@@ -898,6 +898,26 @@ __global__ void swiglu_quant_kernel(const float* __restrict__ gu, __nv_bfloat16*
 }
 // Direct E4M3 + UE8M0 output of swiglu_quant (eliminates BF16 round-trip + redundant act_quant_fp8_kernel).
 // Bitwise identical to act_quant_fp8(swiglu_quant(gu, lim)).
+__global__ void swiglu_quant_fp8_b16_kernel(const __nv_bfloat16* __restrict__ gu, uint8_t* __restrict__ q, uint8_t* __restrict__ s_out, int T, int I, float lim) {
+  pdl_entry();
+  const long long blk = (long long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (blk >= (long long)T * (I / 32)) return;
+  const int row = (int)(blk / (I / 32)), j = (int)(blk % (I / 32)) * 32 + lane;
+  float g = __bfloat162float(gu[(long long)row * 2 * I + j]);
+  float u = __bfloat162float(gu[(long long)row * 2 * I + I + j]);
+  if (lim > 0.f) { g = fminf(g, lim); u = fminf(fmaxf(u, -lim), lim); }
+  const float v = __bfloat162float(__float2bfloat16(g / (1.f + expf(-g)) * u));
+  float a = fabsf(v);
+  for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+  a = fmaxf(a, 1e-4f);
+  const unsigned bits = __float_as_uint(a * (1.0f / 448.0f));
+  const unsigned eb = (unsigned)((int)((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0));
+  const float sc = __uint_as_float(eb << 23);
+  const __nv_fp8_e4m3 f8(fminf(fmaxf(v / sc, -448.f), 448.f));
+  q[(long long)row * I + j] = f8.__x;
+  if (lane == 0) s_out[blk] = (uint8_t)eb;
+}
 __global__ void swiglu_quant_fp8_kernel(const float* __restrict__ gu, uint8_t* __restrict__ q, uint8_t* __restrict__ s_out, int T, int I, float lim) {
   pdl_entry();
   const long long blk = (long long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -1219,6 +1239,12 @@ int ds41_embed_slice_f32(const void* emb, const int64_t* ids, float* out, int T,
   embed_slice_f32_kernel<<<T, 256, 0, st>>>((const __nv_bfloat16*)emb, ids, out, T, D / 4, v0, vlen);
   return (int)cudaGetLastError();
 }
+int ds41_swiglu_quant_fp8_b16(const void* gu, void* q, void* s_out, int T, int I, float lim, cudaStream_t st) {
+  if (T < 1 || I % 32) return 1;
+  const long long blks = (long long)T * (I / 32);
+  pdl_launch(swiglu_quant_fp8_b16_kernel, dim3((unsigned)((blks + 7) / 8)), dim3(256), 0, st, (const __nv_bfloat16*)gu, (uint8_t*)q, (uint8_t*)s_out, T, I, lim);
+  return (int)cudaGetLastError();
+}
 int ds41_swiglu_quant_fp8(const float* gu, void* q, void* s_out, int T, int I, float lim, cudaStream_t st) {
   if (T < 1 || I % 32) return 1;
   const long long blks = (long long)T * (I / 32);
@@ -1439,4 +1465,40 @@ extern "C" int ds41_rms_clp_selftest(int rows, int n, int k, int minc, long long
   out[4] = trig;
   cudaFree(x); cudaFree(w); cudaFree(d); cudaFree(t); cudaFree(l); for (int i = 0; i < 4; ++i) { cudaFree(y[i]); cudaFree(cnt[i]); }
   return 0;
+}
+
+// Fused DSpark Markov step finalize: picks winning token across TP ranks from packet [world, B, 2],
+// computes cf = cf_x[b * blk + j] + dot(emb[b], conf_m), writes next_out[b] (int64) and out_j[b, 0..2].
+// Replaces ~12 tiny kernels per Markov step (60 launches / draft round) with 1 warp/seq.
+__global__ __launch_bounds__(32) void markov_step_fin_kernel(
+    const float* __restrict__ packet, int world, int B,
+    const __nv_bfloat16* __restrict__ emb, const float* __restrict__ conf_m, int rank_dim,
+    const float* __restrict__ cf_x, int blk, int j,
+    int64_t* __restrict__ next_out, float* __restrict__ out_j) {
+  pdl_entry();
+  const int b = blockIdx.x, lane = threadIdx.x;
+  if (b >= B) return;
+  float sum = 0.f;
+  const __nv_bfloat16* erow = emb + (long long)b * rank_dim;
+  for (int i = lane; i < rank_dim; i += 32) sum += __bfloat162float(erow[i]) * conf_m[i];
+#pragma unroll
+  for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+  if (lane == 0) {
+    float best_v = packet[b * 2 + 0];
+    float best_t = packet[b * 2 + 1];
+    for (int r = 1; r < world; ++r) {
+      const float v = packet[(r * B + b) * 2 + 0];
+      if (v > best_v) { best_v = v; best_t = packet[(r * B + b) * 2 + 1]; }
+    }
+    next_out[b] = (int64_t)best_t;
+    out_j[b * 2 + 0] = best_t;
+    out_j[b * 2 + 1] = cf_x[b * blk + j] + sum;
+  }
+}
+
+extern "C" int ds41_markov_step_fin(const float* packet, int world, int B, const void* emb, const float* conf_m, int rank_dim,
+                                    const float* cf_x, int blk, int j, int64_t* next_out, float* out_j, cudaStream_t st) {
+  if (B < 1 || world < 1 || rank_dim < 1) return 1;
+  pdl_launch(markov_step_fin_kernel, dim3(B), dim3(32), 0, st, packet, world, B, (const __nv_bfloat16*)emb, conf_m, rank_dim, cf_x, blk, j, next_out, out_j);
+  return (int)cudaGetLastError();
 }

@@ -10,7 +10,7 @@
 //! model does with `token_types >= 0`.
 use super::load::Checkpoint;
 use crate::mm_canvas::{read_frames, MmItem};
-use tch::{Device, Kind, Tensor};
+use crate::rtorch::{Device, Kind, Tensor};
 
 pub fn enabled() -> bool { std::env::var("DS41_VISION").as_deref() == Ok("1") }
 
@@ -25,7 +25,7 @@ pub fn target_rank(world: usize, expert_cache: bool) -> usize {
             return r.min(world - 1);
         }
     }
-    if world == 2 && expert_cache { 1 } else { 0 }
+    if world == 3 { 2 } else if world == 2 && expert_cache { 1 } else { 0 }
 }
 
 /// Lightweight geometry metadata (0 GPU bytes) so rank 0 can validate image requests when another rank hosts `Vision`.
@@ -131,7 +131,7 @@ impl Vision {
 
     /// ViT + aligner: patches [nh * nw, 588] -> aligner rows [gh * gw, dim_llm] BF16 (row-major grid).
     pub fn encode(&self, px: &Tensor, nh: i64, nw: i64) -> Tensor {
-        let _g = tch::no_grad_guard();
+        let _g = crate::rtorch::no_grad_guard();
         let n = nh * nw;
         let (heads, hd) = (self.heads, self.dim / self.heads);
         let mut x = px.linear(&self.pe_w, Some(&self.pe_b));
@@ -200,7 +200,7 @@ impl Vision {
 /// raw little-endian FP32 in <out>.span.f32 (and the patches in <out>.pixels.f32), for the comparison with the official
 /// vision.py (bench/ds41/vision_ref.py).
 pub fn probe(args: &[String]) {
-    let _g = tch::no_grad_guard();
+    let _g = crate::rtorch::no_grad_guard();
     let dev = Device::Cuda(0);
     let ckpt = std::path::Path::new(&args[2]);
     let ck = Checkpoint::open(ckpt, dev);
@@ -210,10 +210,10 @@ pub fn probe(args: &[String]) {
     eprintln!("[ds41-vision-probe] span length {:?}", v.seg_len(&it));
     let canvas = read_frames(&it, &[0], 1, dev);
     let _ = v.span(&canvas);
-    tch::Cuda::synchronize(0);
+    crate::rtorch::Cuda::synchronize(0);
     let t0 = std::time::Instant::now();
     let y = v.span(&canvas);
-    tch::Cuda::synchronize(0);
+    crate::rtorch::Cuda::synchronize(0);
     eprintln!("[ds41-vision-probe] encode {:.1} ms -> {:?}", t0.elapsed().as_secs_f64() * 1e3, y.size());
     let dump = |t: &Tensor, suffix: &str| {
         let v = Vec::<f32>::try_from(t.to_kind(Kind::Float).to_device(Device::Cpu).reshape([-1])).unwrap();
@@ -231,7 +231,7 @@ mod vision_span_tests {
     fn assemble_span_matches_index_select_order() {
         let (gh, gw, dim) = (3i64, 4i64, 8i64);
         let rows = Tensor::arange(gh * gw * dim, (Kind::Float, Device::Cpu)).view([gh * gw, dim]);
-        let delims = (Tensor::arange(3 * dim, (Kind::Float, Device::Cpu)).view([3, dim]) + 1000.0);
+        let delims = Tensor::arange(3 * dim, (Kind::Float, Device::Cpu)).view([3, dim]) + 1000.0;
         let got = Vision::assemble_span(&rows, &delims, gh, gw);
         let l = gh * gw;
         let mut idx = Vec::with_capacity((gh * (gw + 1) + 2) as usize);

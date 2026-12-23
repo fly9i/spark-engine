@@ -20,10 +20,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use tch::{Device, Kind, Tensor};
+use crate::rtorch::{Device, Kind, Tensor};
 
-pub(crate) fn enabled() -> bool { std::env::var("GLM53_KV_POOL").as_deref() == Ok("1") }
-pub(crate) fn vmm_enabled() -> bool { std::env::var("GLM53_KV_VMM").as_deref() == Ok("1") }
+pub(crate) fn enabled() -> bool { crate::tp::spark_env("KV_POOL").as_deref() == Some("1") }
+pub(crate) fn vmm_enabled() -> bool { crate::tp::spark_env("KV_VMM").as_deref() == Some("1") }
 
 extern "C" {
     fn rs_vmm_init(dev: i32, min_chunk_bytes: u64, chunk_bytes: *mut u64) -> i32;
@@ -78,7 +78,7 @@ fn glm_arrs(layers: &[(i64, Kind, i64)]) -> Vec<Arr> {
 impl KvPool {
     /// GLM: `layers`: (latent width, latent kind, DSA dim) of each MLA layer in state order. `slots`: stores (VMM only).
     pub fn new(dev: Device, layers: &[(i64, Kind, i64)], rows: i64, granule: i64, slots: usize) -> Rc<Self> {
-        let min_chunk = std::env::var("GLM53_KV_VMM_CHUNK_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(2) << 20;
+        let min_chunk = crate::tp::spark_env("KV_VMM_CHUNK_MB").and_then(|v| v.parse::<u64>().ok()).unwrap_or(2) << 20;
         Self::with_arrays(dev, &glm_arrs(layers), rows, granule, slots, vmm_enabled(), min_chunk)
     }
     /// Any model: the per-token arrays, `rows` tokens of budget in granules of `granule` tokens (a multiple of every

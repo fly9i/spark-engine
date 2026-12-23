@@ -1,3 +1,4 @@
+#include "spark_env.cuh"
 // SPDX-License-Identifier: MIT
 // GLM53_DRAFT_Q4=1: DFlash2 drafter weights as affine 4-bit (one FP32 scale and minimum per row and 128 k), read by
 // a skinny BF16 GEMM. Draft side only (L2): drafts may change, verified output cannot.
@@ -89,7 +90,7 @@ static int q4_ks_ok(int k,int ks){const int chunks=k>>5;return chunks%ks==0&&(ch
 // Split-K per launch: GLM53_DRAFT_Q4_KS (2/4/8) when it divides, else the widest valid split (KS 8 measured fastest or
 // within 3% on every drafter shape).
 static int q4_ks(int k){
-  static const int env=[]{const char* e=std::getenv("GLM53_DRAFT_Q4_KS");return e?std::atoi(e):0;}();
+  static const int env=[]{const char* e=spark_env("SPARK_DRAFT_Q4_KS","GLM53_DRAFT_Q4_KS");return e?std::atoi(e):0;}();
   if(env&&q4_ks_ok(k,env))return env;
   for(int ks:{8,4,2})if(q4_ks_ok(k,ks))return ks;
   return 0;}

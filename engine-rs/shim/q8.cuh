@@ -8,6 +8,7 @@
 // skinny_q8 is skinny_c12 with the weight decode swapped: same lane k-permutation, chunk order, split-K ranges,
 // MMA sequence and reduction, so only the operand values differ.
 #pragma once
+#include "spark_env.cuh"
 #include "fp8_skinny.cuh"
 
 struct Q8View {const uint8_t* q; const float* s; int n,k;};
@@ -93,7 +94,7 @@ inline int skinny_q8_launch(const float* X,const Q8View& w,void* Y,int M,int out
   if(M<1||M>32||w.n<=0||w.k<=0||(ks!=2&&ks!=4&&ks!=8)||w.n%16||w.k%128||(chunks/ks)*ks!=chunks||(chunks/ks)%4)return int(cudaErrorInvalidValue);
   auto grid=[&](int KS){int rt=8/KS;return (w.n+16*rt-1)/(16*rt);};
   // GLM53_Q8_QU (read once, default 2): quads per iteration; 2 only when every split holds an even quad count.
-  static const int qu_env=[]{const char* e=std::getenv("GLM53_Q8_QU");return e?std::atoi(e):2;}();
+  static const int qu_env=[]{const char* e=spark_env("SPARK_Q8_QU","GLM53_Q8_QU");return e?std::atoi(e):2;}();
   const bool qu2=qu_env==2&&(chunks/ks/4)%2==0;
 #define L(KS,NT,O) do{if(xhalf){if(qu2)skinny_q8<KS,NT,O,2,true><<<grid(KS),256,0,s>>>(X,w,Y,M);else skinny_q8<KS,NT,O,1,true><<<grid(KS),256,0,s>>>(X,w,Y,M);}\
   else if(qu2)skinny_q8<KS,NT,O,2><<<grid(KS),256,0,s>>>(X,w,Y,M);else skinny_q8<KS,NT,O,1><<<grid(KS),256,0,s>>>(X,w,Y,M);}while(0)
@@ -182,7 +183,7 @@ inline int skinny_q8t_launch(const float* X,const Q8T& w,void* Y,int M,int out,i
   const int chunks=w.k>>5;
   if(M<1||M>32||w.n<=0||w.k<=0||(ks!=2&&ks!=4&&ks!=8)||w.n%16||w.k%128||(chunks/ks)*ks!=chunks||(chunks/ks)%4)return int(cudaErrorInvalidValue);
   auto grid=[&](int KS){int rt=8/KS;return (w.n+16*rt-1)/(16*rt);};
-  static const int qu_env=[]{const char* e=std::getenv("GLM53_Q8_QU");return e?std::atoi(e):2;}();
+  static const int qu_env=[]{const char* e=spark_env("SPARK_Q8_QU","GLM53_Q8_QU");return e?std::atoi(e):2;}();
   const bool qu2=qu_env==2&&(chunks/ks/4)%2==0;
 #define L(KS,NT,O) do{if(xhalf){if(qu2)skinny_q8t<KS,NT,O,2,true><<<grid(KS),256,0,s>>>(X,w,Y,M);else skinny_q8t<KS,NT,O,1,true><<<grid(KS),256,0,s>>>(X,w,Y,M);}\
   else if(qu2)skinny_q8t<KS,NT,O,2><<<grid(KS),256,0,s>>>(X,w,Y,M);else skinny_q8t<KS,NT,O,1><<<grid(KS),256,0,s>>>(X,w,Y,M);}while(0)

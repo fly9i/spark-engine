@@ -13,7 +13,7 @@
 //! encoder and mRoPE positions there). GLM (crate::vision) still carries its own copy of this plumbing (same request format);
 //! moving it here needs its regression runs (bench/mm).
 use std::path::PathBuf;
-use tch::{Device, Kind, Tensor};
+use crate::rtorch::{Device, Kind, Tensor};
 
 /// Salted placeholder ids live in [MM_BASE, MM_TOP) (serve/mm.py `salted`).
 pub const MM_BASE: i64 = 1 << 20;

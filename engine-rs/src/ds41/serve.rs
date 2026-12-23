@@ -29,12 +29,12 @@ use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Instant;
-use tch::{Device, Kind, Tensor};
+use crate::rtorch::{Device, Kind, Tensor};
 
 fn env_i64(k: &str, d: i64) -> i64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
 
 /// `segs`: the prefix cache segments holding exactly this store's rows (its lineage, crate::pcache_core).
-struct Store { seq: Seq, lease: Option<crate::kv_pool::Lease>, history: Vec<i64>, busy: bool, used: u64, segs: Vec<u64> }
+struct Store { seq: Seq, lease: Option<crate::kv_pool::Lease>, history: Vec<i64>, lookup_idx: super::lookup::HistoryIndex, busy: bool, used: u64, segs: Vec<u64> }
 
 /// Before a store's rows are reset, overwritten or unmapped: no background prefix cache write may still read them.
 fn pc_fence(pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], s: usize) {
@@ -59,6 +59,7 @@ fn kv_evict(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store]
     pc_fence(pc, stores, s);
     m.reset_seq(&mut stores[s].seq);
     stores[s].history.clear();
+    stores[s].lookup_idx.clear();
     let g = crate::kv_pool::installed().expect("KV pool").granule;
     let _ = kv_set(m, stores, s, g);
 }
@@ -302,19 +303,24 @@ fn chain2_conf_bias() -> &'static [f32] {
     /// L2 fast-path decision (computed once on rank 0 and carried in `sdraft` so all TP ranks stay 100% lockstep).
     /// Rejects continuations containing out-of-vocab multimodal image placeholder IDs so follower ranks never fail validation.
     fn try_lookup_fastpath(
-        stores: &[Store], sidx: &[usize], toks: &[i64], temps: &[f32], vocab: i64,
+        stores: &mut [Store], sidx: &[usize], toks: &[i64], temps: &[f32], vocab: i64, has_expert_cache: bool,
     ) -> Option<(Vec<Vec<i64>>, Vec<Vec<f32>>)> {
         let diag = super::spec::rs_on() || super::spec::stats_on() || super::spec::ranks_on();
         if diag || sidx.len() > 2 || !super::lookup::fastpath_on() {
             return None;
         }
-        let fast_cap = if sidx.len() == 1 { chain2_max_d().max(8) } else { 8 };
+        let max_single = if has_expert_cache { 23 } else { 31 };
+        let fast_cap = if sidx.len() == 1 {
+            super::lookup::lookup_fast_max().min(spec_max_rows().saturating_sub(1)).min(max_single)
+        } else {
+            8
+        };
         let mut fast_d: Vec<Vec<i64>> = Vec::with_capacity(sidx.len());
         let mut fast_c: Vec<Vec<f32>> = Vec::with_capacity(sidx.len());
         for b in 0..sidx.len() {
-            let st = &stores[sidx[b]];
+            let st = &mut stores[sidx[b]];
             let room = (st.seq.cap - st.seq.pos - 1).max(0) as usize;
-            let (d, c) = super::lookup::fastpath_draft(&st.history, toks[b], fast_cap.min(room), temps[b])?;
+            let (d, c) = super::lookup::fastpath_draft_indexed(&mut st.lookup_idx, &st.history, toks[b], fast_cap.min(room), temps[b])?;
             if d.is_empty() || d.iter().any(|&tok| tok < 0 || tok >= vocab) || c.iter().any(|cf| !cf.is_finite()) {
                 return None;
             }
@@ -326,11 +332,13 @@ fn chain2_conf_bias() -> &'static [f32] {
     fn spec_draft_branches(
         m: &Model, stores: &mut [Store], sidx: &[usize], toks: &[i64], temps: &[f32], seeds: &[u64],
         fastpath: Option<(Vec<Vec<i64>>, Vec<Vec<f32>>)>,
+        mut timing: Option<&mut SpecDraftTiming>,
     ) -> (Vec<Vec<i64>>, Vec<Vec<f32>>, Vec<Option<super::tree::DraftBranch>>) {
         let diag = super::spec::rs_on() || super::spec::stats_on() || super::spec::ranks_on();
         // L2 fast-path: rank 0 decided and broadcast the exact fast-path drafts in `sdraft`, so every rank skips
         // the 3-layer MTP draft step in lockstep (~5-8 ms saved/round, 100% bit-exact, zero collective divergence).
         if let Some((fast_d, fast_c)) = fastpath {
+            if let Some(timing) = timing { timing.lookup_fastpath = true; }
             let seqs = seqs_of(stores, sidx);
             m.engram_early(&seqs, toks);
             if m.expert_cache.is_some() {
@@ -343,12 +351,16 @@ fn chain2_conf_bias() -> &'static [f32] {
             }
             return (fast_d, fast_c, vec![None; sidx.len()]);
         }
+    let t_draft1 = timing.is_some().then(Instant::now);
     let (mut drafts, mut confs, branches) = {
         let seqs = seqs_of(stores, sidx);
         m.prefetch_layer0_early(toks);
         m.engram_early(&seqs, toks);
         m.mtp_draft_branches(&seqs, toks, temps, seeds)
     };
+    if let (Some(timing), Some(t)) = (timing.as_deref_mut(), t_draft1) {
+        timing.draft1_host_ms = Some(t.elapsed().as_secs_f64() * 1e3);
+    }
     if m.expert_cache.is_some() {
         let mut early: Vec<i64> = Vec::with_capacity(toks.len() * 4);
         for (b, &tk) in toks.iter().enumerate() {
@@ -383,7 +395,12 @@ fn chain2_conf_bias() -> &'static [f32] {
             let sub_temps: Vec<f32> = chunk.iter().map(|&b| temps[b]).collect();
             let sub_seeds: Vec<u64> = chunk.iter().map(|&b| seeds[b]).collect();
             let sub_seqs = seqs_of(stores, &sub_sidx);
-            let (d2, c2) = m.mtp_draft_chain2(&sub_seqs, &sub_toks, &sub_d1, &sub_temps, &sub_seeds);
+            let t_chain2 = timing.is_some().then(Instant::now);
+            let (d2, c2) = m.mtp_draft_chain2(&sub_seqs, &sub_toks, &sub_d1, &sub_temps, &sub_seeds, max_extra);
+            if let (Some(timing), Some(t)) = (timing.as_deref_mut(), t_chain2) {
+                timing.chain2_host_ms += t.elapsed().as_secs_f64() * 1e3;
+                timing.chain2_batch += chunk.len();
+            }
             for (ci, &b) in chunk.iter().enumerate() {
                 let take = max_extra.min(d2[ci].len()).min(c2[ci].len());
                 drafts[b].extend_from_slice(&d2[ci][..take]);
@@ -396,18 +413,25 @@ fn chain2_conf_bias() -> &'static [f32] {
 /// Apply deterministic Prompt Lookup extension/override (identical on every rank) and build verification trees.
 #[allow(clippy::too_many_arguments)]
 fn plan_verify_trees(
-    stores: &[Store], sidx: &[usize], toks: &[i64],
+    stores: &mut [Store], sidx: &[usize], toks: &[i64],
     drafts: &mut [Vec<i64>], confs: &mut [Vec<f32>], branches: &mut [Option<super::tree::DraftBranch>],
     rooms: &[usize], temps: &[f32], vocab: i64,
+    is_fastpath: bool, cost_override: Option<(f64, f64, f64)>,
 ) -> Vec<super::tree::VerifyTree> {
     let diag = super::spec::rs_on() || super::spec::stats_on() || super::spec::ranks_on();
-    if !diag {
-        // Keep total rows within pre-warmed row graphs (1..=24) to avoid mid-request CUDA graph capture stalls at c4.
-        let lcap = match sidx.len() { 1 => 12, 2 => 10, 3 => 7, _ => 5 };
+    if !diag && !is_fastpath {
+        // Keep total rows within pre-warmed row graphs to avoid mid-request CUDA graph capture stalls at c4.
+        let lcap = match sidx.len() {
+            1 => super::lookup::lookup_max().min(spec_max_rows().saturating_sub(1)),
+            2 => 10,
+            3 => 7,
+            _ => 5,
+        };
         for b in 0..sidx.len() {
             let orig_prefix = drafts[b].clone();
             let orig_confs = confs[b].clone();
-            super::lookup::apply_lookup_capped(&stores[sidx[b]].history, toks[b], &mut drafts[b], &mut confs[b], rooms[b], lcap, temps[b]);
+            let st = &mut stores[sidx[b]];
+            super::lookup::apply_lookup_indexed(&mut st.lookup_idx, &st.history, toks[b], &mut drafts[b], &mut confs[b], rooms[b], lcap, temps[b]);
             // Guard against multimodal image placeholder IDs in history leaking into lookup drafts/branches.
             if drafts[b].iter().any(|&tok| tok < 0 || tok >= vocab) {
                 drafts[b] = orig_prefix.clone();
@@ -417,7 +441,7 @@ fn plan_verify_trees(
             let kept_orig = drafts[b].len() >= orig_prefix.len() && drafts[b][..orig_prefix.len()] == orig_prefix[..];
             if !kept_orig { branches[b] = None; }
             else if sidx.len() <= super::tree::tree_max_batch() {
-                if let Some(lb) = super::lookup::find_lookup_branch(&stores[sidx[b]].history, toks[b], &drafts[b], &confs[b], rooms[b], temps[b]) {
+                if let Some(lb) = super::lookup::find_lookup_branch_indexed(&mut st.lookup_idx, &st.history, toks[b], &drafts[b], &confs[b], rooms[b], temps[b]) {
                     if lb.1.iter().all(|&tok| tok >= 0 && tok < vocab) {
                         if let Some(br) = branches[b].as_mut() {
                             br.lookup_branch = Some(lb);
@@ -425,7 +449,7 @@ fn plan_verify_trees(
                     }
                 }
             }
-            if stores[sidx[b]].seq.pos + 32 > stores[sidx[b]].seq.cap { branches[b] = None; }
+            if st.seq.pos + 32 > st.seq.cap { branches[b] = None; }
         }
     } else {
         for br in branches.iter_mut() { *br = None; }
@@ -437,7 +461,12 @@ fn plan_verify_trees(
         return rows.into_iter().map(super::tree::VerifyTree::chain).collect();
     }
     let step_at = if super::kern::inv_rows() > 32 { 32 } else { usize::MAX };
-    super::tree::build_trees(toks, drafts, confs, branches, rooms, temps, spec_max_rows(), spec_cost(), (step_at, spec_row_step_ms()), spec_calib)
+    let mut cost_use = cost_override.unwrap_or_else(|| if sidx.len() == 1 { spec_cost_b1().unwrap_or_else(spec_cost) } else { spec_cost() });
+    // Fast-path skips the 3-layer MTP draft step (~5 ms), lowering the fixed per-round cost.
+    if is_fastpath {
+        cost_use.0 = (cost_use.0 - 5.0).max(12.0);
+    }
+    super::tree::build_trees(toks, drafts, confs, branches, rooms, temps, spec_max_rows(), cost_use, (step_at, spec_row_step_ms()), spec_cost_steps(), spec_calib)
 }
 fn spec_verify(m: &Model, stores: &mut [Store], sidx: &[usize], rows: &[Vec<i64>]) -> (Tensor, SpecPending) {
     let trees: Vec<super::tree::VerifyTree> = rows.iter().cloned().map(super::tree::VerifyTree::chain).collect();
@@ -541,7 +570,7 @@ fn spec_commit_paths(m: &Model, stores: &mut [Store], sp: SpecPending, paths: &[
 fn step_stats(t_loop: Instant, t_dec: Instant, b: usize) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("DS41_STEP_STATS").is_ok_and(|v| v == "1")) { return; }
-    tch::Cuda::synchronize(0);
+    crate::rtorch::Cuda::synchronize(0);
     thread_local! { static ACC: std::cell::RefCell<(usize, f64, f64, f64, usize, Option<Instant>)> = const { std::cell::RefCell::new((0, 0.0, 0.0, 0.0, 0, None)) }; }
     ACC.with(|a| {
         let mut a = a.borrow_mut();
@@ -581,8 +610,41 @@ fn spec_cost() -> (f64, f64, f64) {
         if v.len() == 3 { (v[0], v[1], v[2]) } else { (25.0, 0.5, 3.5) }
     })
 }
+/// Optional B=1 verify cost override (`DS41_SPEC_COST_B1="base,seq,row"`, default unset = reuse `DS41_SPEC_COST`).
+fn spec_cost_b1() -> Option<(f64, f64, f64)> {
+    static C: std::sync::OnceLock<Option<(f64, f64, f64)>> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        let v: Vec<f64> = std::env::var("DS41_SPEC_COST_B1")
+            .ok()?
+            .split(',')
+            .filter_map(|x| x.trim().parse().ok())
+            .collect();
+        (v.len() == 3).then(|| (v[0], v[1], v[2]))
+    })
+}
+/// Optional piecewise step penalties (`DS41_SPEC_COST_STEPS="th:extra_ms,..."`, e.g. `"5:1.5,16:4.0,21:2.0"`).
+fn spec_cost_steps() -> &'static [(usize, f64)] {
+    static S: std::sync::OnceLock<Vec<(usize, f64)>> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let mut out: Vec<(usize, f64)> = std::env::var("DS41_SPEC_COST_STEPS")
+            .ok()
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|part| {
+                        let (a, b) = part.trim().split_once(':')?;
+                        let th = a.trim().parse::<usize>().ok()?;
+                        let ms = b.trim().parse::<f64>().ok()?;
+                        (ms.is_finite() && ms >= 0.0).then_some((th, ms))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by_key(|&(th, _)| th);
+        out
+    })
+}
 /// The acceptance model of choose_drafts: P(draft accepted | its predecessors accepted) = sigmoid(a conf + b), (a, b)
-/// per temperature class (greedy, sampled), DS41_SPEC_CALIB="a0,b0;a1,b1" (default 1.165,0.085;0.90,0.05: greedy fitted
+/// per temperature class (greedy, sampled), DS41_SPEC_CALIB="a0,b0;a1,b1" (default 1.165,0.085;1,0: greedy fitted
 /// with bench/ds41/spec_calib.py on DS41_SPEC_LOG rounds under DS41_DRAFT_HEAD_FP4=1). Only the number of verified drafts changes.
 fn spec_calib(temp: f32) -> (f64, f64) {
     static C: std::sync::OnceLock<[(f64, f64); 2]> = std::sync::OnceLock::new();
@@ -639,6 +701,63 @@ fn inv_rows_check(rows: usize) {
     }
 }
 /// One-off cost (ms) of crossing from <= 32 to > 32 verify rows when DS41_INV_ROWS=64 (0 = linear model).
+/// DS41_SPEC_COST_ONLINE (default on; 0 off): rank-0 sliding ridge-regularized fit of `ms(B, R) = base + seq*B + row*R`
+/// around the topology default, broadcast inside `sdraft` so all TP ranks stay 100% lockstep while adapting smoothly
+/// between short prompts (~40 ms/rd) and 100K–200K contexts (~52–58 ms/rd).
+fn spec_cost_online_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_SPEC_COST_ONLINE").map_or(true, |v| v != "0"))
+}
+
+struct OnlineCostModel {
+    prior: (f64, f64, f64),
+    cur: (f64, f64, f64),
+    win: VecDeque<(f64, f64, f64)>,
+}
+
+impl OnlineCostModel {
+    fn new(prior: (f64, f64, f64)) -> Self {
+        Self { prior, cur: prior, win: VecDeque::with_capacity(64) }
+    }
+    fn current(&self) -> (f64, f64, f64) {
+        let r2 = |x: f64| (x * 100.0).round() / 100.0;
+        (r2(self.cur.0), r2(self.cur.1), r2(self.cur.2))
+    }
+    fn observe(&mut self, b: usize, rows: usize, round_ms: f64) {
+        if !round_ms.is_finite() || round_ms < 10.0 || round_ms > 250.0 || b == 0 || rows == 0 || rows > 32 {
+            return;
+        }
+        if self.win.len() >= 64 { self.win.pop_front(); }
+        self.win.push_back((b as f64, rows as f64, round_ms));
+        if self.win.len() < 12 { return; }
+        let (base0, seq0, row0) = self.prior;
+        let n = self.win.len() as f64;
+        let (mut r_sum, mut dy_sum) = (0.0, 0.0);
+        for &(bi, ri, msi) in &self.win {
+            r_sum += ri;
+            dy_sum += (msi - seq0 * bi) - (base0 + row0 * ri);
+        }
+        let (r_mean, dy_mean) = (r_sum / n, dy_sum / n);
+        let (mut s_rr, mut s_ry) = (0.0, 0.0);
+        for &(bi, ri, msi) in &self.win {
+            let dy = (msi - seq0 * bi) - (base0 + row0 * ri);
+            let dr = ri - r_mean;
+            s_rr += dr * dr;
+            s_ry += dr * (dy - dy_mean);
+        }
+        // Centered ridge regression: zero cross-leakage between base shift and row slope,
+        // and gracefully assigns pure intercept shift to base when row variance is low.
+        let (lambda_b, lambda_r) = (6.0f64, 120.0f64);
+        let d_row = s_ry / (s_rr + lambda_r);
+        let d_base = (n / (n + lambda_b)) * (dy_mean - d_row * r_mean);
+        let target_base = (base0 + d_base).clamp(base0 * 0.70, base0 * 1.85);
+        let target_row = (row0 + d_row).clamp(row0 * 0.65, row0 * 1.60);
+        let alpha = 0.25;
+        self.cur.0 = self.cur.0 * (1.0 - alpha) + target_base * alpha;
+        self.cur.2 = self.cur.2 * (1.0 - alpha) + target_row * alpha;
+    }
+}
+
 fn spec_row_step_ms() -> f64 {
     static S: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *S.get_or_init(|| std::env::var("DS41_SPEC_ROW_STEP_MS").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0))
@@ -709,15 +828,14 @@ fn choose_drafts_with(p: &[Vec<f64>], base: f64, seq: f64, row: f64, max_rows: u
     d
 }
 
-/// DS41_SPEC_LOG=<file> (rank 0): one JSON line per sequence and round {t, conf (every draft's confidence), d (verified),
-/// k (accepted)}, for fitting the acceptance model of choose_drafts (bench/ds41/spec_calib.py)
-/// (also the round's batch b, total verified rows, and ms: the round on rank 0 from its sdraft to the verified tokens on
-/// the host, i.e. draft + verify; and ts, unix ms)
-fn spec_log(temp: f32, conf: &[f32], d: usize, k: usize, b: usize, rows: usize, ms: f64) {
-    static F: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
-    let f = F.get_or_init(|| std::env::var("DS41_SPEC_LOG").ok().map(|p| std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(p).expect("DS41_SPEC_LOG"))));
-    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |x| x.as_millis() as u64);
-    if let Some(f) = f { let _ = writeln!(f.lock().unwrap(), "{}", json!({"t": temp, "conf": conf, "d": d, "k": k, "b": b, "rows": rows, "ms": ms, "ts": ts})); }
+/// Host time in the first draft block (including early prefetch) and the dispatched chain2 calls.
+/// A lookup fast-path round skips both blocks, leaving `draft1_host_ms` unset and `chain2_batch` zero.
+#[derive(Default)]
+struct SpecDraftTiming {
+    draft1_host_ms: Option<f64>,
+    chain2_host_ms: f64,
+    chain2_batch: usize,
+    lookup_fastpath: bool,
 }
 fn spec_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_SPEC").map_or(true, |v| v != "0")) }
 
@@ -738,7 +856,7 @@ enum Ctrl { Lead(Vec<TcpStream>), Follow(BufReader<TcpStream>), Solo }
 impl Ctrl {
     fn open(rank: usize, world: usize) -> Ctrl {
         if world == 1 { return Ctrl::Solo; }
-        let port = env_i64("GLM53_MASTER_PORT", 29961) + 31;
+        let port = crate::tp::spark_env("MASTER_PORT").and_then(|v| v.parse::<i64>().ok()).unwrap_or(29961) + 31;
         if rank == 0 {
             let l = TcpListener::bind(("0.0.0.0", port as u16)).expect("ctrl bind");
             let mut peers: Vec<(usize, TcpStream)> = (1..world).map(|_| {
@@ -751,7 +869,7 @@ impl Ctrl {
             peers.sort_by_key(|p| p.0);
             Ctrl::Lead(peers.into_iter().map(|p| p.1).collect())
         } else {
-            let addr = std::env::var("GLM53_MASTER_ADDR").expect("GLM53_MASTER_ADDR");
+            let addr = crate::tp::spark_env("MASTER_ADDR").expect("SPARK_MASTER_ADDR / GLM53_MASTER_ADDR");
             let mut s = (0..600).find_map(|_| TcpStream::connect((addr.as_str(), port as u16)).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(200)); None }))
                 .expect("ctrl connect");
             s.set_nodelay(true).unwrap();
@@ -797,7 +915,8 @@ fn warm_run(m: &Model, stores: &mut [Store], w: &Warm, spec: bool) -> usize {
             let blk = m.c.dspark_block as usize;
             let d1: Vec<Vec<i64>> = (0..*b).map(|i| (0..blk as i64).map(|j| toks[i] + j + 1).collect()).collect();
             let seqs = seqs_of(stores, &sidx);
-            let _ = m.mtp_draft_chain2(&seqs, &toks[..*b], &d1, &vec![0.0; *b], &vec![0; *b]);
+            let max_extra = chain2_max_d().saturating_sub(blk).clamp(1, blk);
+            let _ = m.mtp_draft_chain2(&seqs, &toks[..*b], &d1, &vec![0.0; *b], &vec![0; *b], max_extra);
             0
         }
         Warm::Rows(lens) => {
@@ -818,7 +937,7 @@ fn warm_run(m: &Model, stores: &mut [Store], w: &Warm, spec: bool) -> usize {
 /// The private stores of the deferred warm-up items (small KV of their own, outside the pool), primed with 64 tokens
 /// like the warm-up's.
 fn warm_stores(m: &Model, n: usize) -> Vec<Store> {
-    let mut st: Vec<Store> = (0..n).map(|_| Store { seq: m.new_seq(1024), lease: None, history: vec![], busy: false, used: 0, segs: vec![] }).collect();
+    let mut st: Vec<Store> = (0..n).map(|_| Store { seq: m.new_seq(1024), lease: None, history: vec![], lookup_idx: super::lookup::HistoryIndex::default(), busy: false, used: 0, segs: vec![] }).collect();
     let ids: Vec<i64> = (0..64).map(|i| 1000 + (i * 7919) % 100000).collect();
     for s in 0..n { let _ = step(m, &mut st, s, &ids, true, true, &[], None); }
     st
@@ -838,7 +957,7 @@ fn warm_graph_bytes(_has_cache: bool) -> i64 {
 /// `vis`: the image rows of this chunk (rank 0; crate::mm_canvas::MmState::chunk_rows).
 #[allow(clippy::too_many_arguments)]
 fn step(m: &Model, stores: &mut [Store], s: usize, ids: &[i64], reset: bool, last: bool, ck: &[i64], vis: Option<(Vec<i64>, Tensor)>) -> Tensor {
-    if reset { m.reset_seq(&mut stores[s].seq); stores[s].history.clear(); }
+    if reset { m.reset_seq(&mut stores[s].seq); stores[s].history.clear(); stores[s].lookup_idx.clear(); }
     stores[s].seq.ck_req = ck.to_vec();
     stores[s].seq.vis = vis;
     // short pieces through the row graphs (decoder state complete), prefill chunks eagerly (last row's logits only);
@@ -850,7 +969,7 @@ fn step(m: &Model, stores: &mut [Store], s: usize, ids: &[i64], reset: bool, las
     let (lg, hid) = if ced {
         match m.prefill_ced(&mut stores[s].seq, ids, last) {
             Some(x) => (m.logits(&x), m.last_hidden.borrow_mut().take()),
-            None => (Tensor::zeros([1, 1], (tch::Kind::Float, m.dev)), None),
+            None => (Tensor::zeros([1, 1], (crate::rtorch::Kind::Float, m.dev)), None),
         }
     } else if ids.len() <= 8 && !img {
         let (lg, hid) = m.forward_rows(&mut [&mut stores[s].seq], &[ids.to_vec()]);
@@ -894,19 +1013,38 @@ fn step_batch(m: &Model, stores: &mut [Store], sidx: &[usize], ids: &[i64]) -> T
 /// them); the ranks agree (allreduce) and on any failure all reset the store and drop the entry.
 /// Begin an asynchronous disk restore into store `s` (readers stage chunks in the background; the serve loop polls
 /// [`pcache_core::Cache::poll`] and finishes with [`pc_restore_finish`] once all ranks' loads are ready).
+fn shared_seg_prefix(a: &[u64], b: &[u64]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
 fn pc_restore_begin(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], s: usize, id: u64) -> pcache_core::Loading {
+    let (keep_segs, keep_tokens) = match pc.as_ref() {
+        Some(p) => {
+            let seg = p.seg_tokens().max(1);
+            let entry_segs = p.entry_segs(id).unwrap_or(&[]);
+            let valid_toks = stores[s].seq.pos.min(stores[s].history.len() as i64);
+            let cap_segs = (valid_toks / seg).max(0) as usize;
+            let lease_segs = stores[s].lease.as_ref().map_or(0, |l| (l.len / seg).max(0) as usize);
+            let k = shared_seg_prefix(&stores[s].segs, entry_segs).min(cap_segs).min(lease_segs);
+            (k, k as i64 * seg)
+        }
+        None => (0, 0),
+    };
     pc_fence(pc, stores, s);
-    m.reset_seq(&mut stores[s].seq);
+    m.reset_seq_keeping_prefix(&mut stores[s].seq, keep_tokens);
     stores[s].history.clear();
+    stores[s].lookup_idx.clear();
     stores[s].segs.clear();
     let Some(p) = pc.as_mut() else { return pcache_core::Loading::failed("prefix cache off"); };
     let rows = m.pcache_rows(&stores[s].seq);
-    p.start(id, &rows, &std::collections::HashMap::new(), &pcache::HOST, m.dev, true)
+    p.start_skip(id, keep_segs, &rows, &std::collections::HashMap::new(), &pcache::HOST, m.dev, true)
 }
 
 /// Finish an async restore on this rank (all ranks call it at the same point): drain the remaining staged chunks,
 /// install the state, agree across ranks and keep/drop the store state. Returns true when every rank restored.
 fn pc_restore_finish(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], s: usize, ld: pcache_core::Loading, id: u64, ids: &[i64], t0: Instant) -> bool {
+    let skipped = ld.skipped_segs;
+    let read_mib = ld.read_bytes() as f64 / (1024.0 * 1024.0);
     let segs = if let Some(p) = pc.as_mut() {
         let seq = &mut stores[s].seq;
         ld.finish(ids, p, |l| { let segs = l.segs.clone(); m.pcache_install(seq, l).map(|_| segs) })
@@ -916,13 +1054,16 @@ fn pc_restore_finish(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mu
     };
     let all = pcache_core::agree(segs.is_some(), m.dev);
     if all {
+        let segs_v = segs.unwrap();
+        let total_segs = segs_v.len();
         stores[s].history = ids.to_vec();
-        stores[s].segs = segs.unwrap();
-        eprintln!("[ds41-serve] pcache restore of {} tokens into store {s} in {:.0} ms", ids.len(), t0.elapsed().as_secs_f64() * 1e3);
+        stores[s].segs = segs_v;
+        eprintln!("[ds41-serve] pcache restore of {} tokens into store {s} in {:.0} ms (reused {skipped}/{total_segs} segs, {read_mib:.1} MiB read)", ids.len(), t0.elapsed().as_secs_f64() * 1e3);
     } else {
         // (a rank whose restore succeeded resets too: the store must be the same everywhere)
         m.reset_seq(&mut stores[s].seq);
         stores[s].history.clear();
+        stores[s].lookup_idx.clear();
         stores[s].segs.clear();
         if let Some(p) = pc.as_mut() { p.drop_entry(id); }
     }
@@ -968,7 +1109,8 @@ fn pc_open(rank: usize, world: usize, ctrl: &mut Ctrl, ckpt: &Path, hash: &Path)
 }
 
 pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
-    let _g = tch::no_grad_guard();
+    super::profile::apply_serve_defaults();
+    let _g = crate::rtorch::no_grad_guard();
     let tp = crate::tp::init_from_env();
     crate::tp::set_tf32(false);
     let dev = Device::Cuda(0);
@@ -1008,7 +1150,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     let eos: Vec<i64> = std::env::var("DS41_EOS").unwrap_or_else(|_| "1".into()).split(',').map(|v| v.parse().unwrap()).collect();
     // warm-up stores: their own small KV (the pool is sized after the warm-up)
     let warm_cap = (chunk_idle as i64 + 1024 + granule - 1) / granule * granule;
-    let mut stores: Vec<Store> = (0..n_stores).map(|_| Store { seq: m.new_seq(warm_cap), lease: None, history: vec![], busy: false, used: 0, segs: vec![] }).collect();
+    let mut stores: Vec<Store> = (0..n_stores).map(|_| Store { seq: m.new_seq(warm_cap), lease: None, history: vec![], lookup_idx: super::lookup::HistoryIndex::default(), busy: false, used: 0, segs: vec![] }).collect();
     let mut ctrl = Ctrl::open(tp.rank, tp.world);
     let mut pc = if pcache::requested() { pc_open(tp.rank, tp.world, &mut ctrl, ckpt, hash) } else { None };
     let pc_min = pcache::min_tokens();
@@ -1066,7 +1208,21 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             "spec_stats": super::spec::stats_on(),
             "spec_ranks": super::spec::ranks_on(),
             "verify_split": verify_split_on(),
+            "pf_slice": super::model::pf_slice(),
+            "pf_pipe_opt": super::model::pf_pipe_opt(),
+            "pf_idx_async": super::model::pf_idx_async_on(),
+            "pf_woa_mx": super::model::pf_woa_mx(),
+            "pf_hc_s8": super::model::pf_hc_s8(),
+            "pf_hc_fuse": super::model::pf_hc_fuse(),
         });
+        let mut my_cfg = my_cfg;
+        if let Some(m) = my_cfg.as_object_mut() {
+            m.insert("pf_attn_stg".into(), json!(super::kern::pf_attn_stg_enabled()));
+            m.insert("pf_attn_hwdq".into(), json!(super::kern::pf_attn_hwdq_enabled()));
+            m.insert("pf_sh_q8".into(), json!(super::model::pf_sh_q8()));
+            m.insert("spec_cost_b1_bits".into(), json!(spec_cost_b1().map(|(a, b, c)| [a.to_bits(), b.to_bits(), c.to_bits()])));
+            m.insert("spec_cost_steps_bits".into(), json!(spec_cost_steps().iter().map(|&(th, ms)| (th, ms.to_bits())).collect::<Vec<_>>()));
+        }
         if tp.rank == 0 {
             ctrl.send(&json!({"op": "cfg_check", "cfg": my_cfg}));
         } else {
@@ -1143,7 +1299,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
         deferred_graphs = deferred.iter().filter(|w| match w { Warm::Draft(_) | Warm::Chain2(_) => true, Warm::Rows(l) => seen.insert(l.iter().sum()) }).count();
         let _ = step(&m, &mut stores, 0, &ids, true, true, &[], None);
         for st in stores.iter_mut() { st.seq = m.new_seq_fixed(); st.history.clear(); }
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         super::mem::warming(false);
         eprintln!("[ds41-serve] rank{} warm-up in {:.1}s", tp.rank, tw.elapsed().as_secs_f64());
     }
@@ -1325,14 +1481,18 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                             Some((d, c))
                         }
                     };
-                    let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds, fastpath);
+                    let is_fastpath = fastpath.is_some();
+                    let cost_override: Option<(f64, f64, f64)> = v.get("cost").and_then(|c| c.as_array()).and_then(|a| {
+                        (a.len() == 3).then(|| Some((a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?))).flatten()
+                    });
+                    let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds, fastpath, None);
                     if let Some(rooms) = v["rooms"].as_array() {
                         // DS41_CTRL_LOCAL: the rest of the round here, as rank 0 does it
                         let rooms: Vec<usize> = rooms.iter().map(|x| x.as_u64().unwrap() as usize).collect();
                         let stops: Vec<Vec<i64>> = v["stops"].as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect()).collect();
                         assert_eq!(rooms.len(), sidx.len(), "sdraft rooms batch mismatch");
                         assert_eq!(stops.len(), sidx.len(), "sdraft stops batch mismatch");
-                        let trees = plan_verify_trees(&stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps, m.c.vocab);
+                        let trees = plan_verify_trees(&mut stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps, m.c.vocab, is_fastpath, cost_override);
                         if ctrl_check_on() {
                             let w = ctrl.recv();
                             let theirs: Vec<Vec<i64>> = w["rows"].as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect()).collect();
@@ -1463,6 +1623,10 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     let mut last_restore_tick: Option<Instant> = None;
     let mut kv_pressure = false;
     let (mut kv_pressure_events, mut kv_preemptions, mut kv_aborts) = (0u64, 0u64, 0u64);
+    // One JSON line per sequence per round for bench/ds41/spec_calib.py and bench/ds41/spec_rounds.py.
+    let spec_log_path = std::env::var("DS41_SPEC_LOG").ok();
+    let mut spec_log_file = None;
+    let mut online_cost = OnlineCostModel::new(spec_cost());
     loop {
         let t_loop = Instant::now();
         if let Some(p) = pc.as_mut() { p.poll(); }
@@ -1560,11 +1724,25 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 let order = |qi: usize| -> Vec<usize> {
                     let prompt = &queue[qi].1;
                     let mut fs = free.clone();
-                    fs.sort_by_key(|&i| {
+                    let best_ram_hit = fs.iter().map(|&i| {
                         let h = &stores[i].history;
-                        let ok = !h.is_empty() && h.len() < prompt.len() && prompt.starts_with(h);
-                        (std::cmp::Reverse(if ok { h.len() } else { 0 }), stores[i].used, i)
-                    });
+                        if !h.is_empty() && h.len() < prompt.len() && prompt.starts_with(h) { h.len() } else { 0 }
+                    }).max().unwrap_or(0);
+                    let disk_segs: &[u64] = pc.as_ref()
+                        .and_then(|p| p.lookup(prompt, best_ram_hit, pc_min, |_| false))
+                        .and_then(|(pid, _)| pc.as_ref().and_then(|p| p.entry_segs(pid)))
+                        .unwrap_or(&[]);
+                    if !disk_segs.is_empty() {
+                        // A longer disk checkpoint will be restored: prefer the idle store already holding
+                        // the longest matching prefix of that checkpoint's KV segments (zero-read reuse).
+                        fs.sort_by_key(|&i| (std::cmp::Reverse(shared_seg_prefix(&stores[i].segs, disk_segs)), stores[i].used, i));
+                    } else {
+                        fs.sort_by_key(|&i| {
+                            let h = &stores[i].history;
+                            let ok = !h.is_empty() && h.len() < prompt.len() && prompt.starts_with(h);
+                            (std::cmp::Reverse(if ok { h.len() } else { 0 }), stores[i].used, i)
+                        });
+                    }
                     // While an NVMe restore is already in flight, hold back another queued request that also has a
                     // longer NVMe prefix hit rather than silently degrading it to a cold prefill; non-hitting requests
                     // in the queue can still be admitted immediately.
@@ -1867,7 +2045,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 a.out.push(sample(&lg, a.temp, a.seed, pos));
                 a.t_first = Some(Instant::now());
             }
-            tch::Cuda::synchronize(0);
+            crate::rtorch::Cuda::synchronize(0);
             a.prefill_ms += t.elapsed().as_secs_f64() * 1e3;
             (last_pf_ms, dec_since_pf_ms) = (t.elapsed().as_secs_f64() * 1e3, 0.0);
             if std::env::var("DS41_PREFILL_STATS").is_ok_and(|v| v == "1") {
@@ -1896,9 +2074,18 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 let a = &active[i];
                 (a.max_new - a.out.len()).saturating_sub(1).min((stores[st].seq.cap - stores[st].seq.pos - 1).max(0) as usize)
             }).collect();
-            let t_round = Instant::now();
+            let t_round_wall = Instant::now();
+            let t_round = spec_log_path.as_ref().map(|_| t_round_wall);
             let local = ctrl_local_on();
-            let fastpath = try_lookup_fastpath(&stores, &sidx, &toks, &temps, m.c.vocab);
+            let t_lookup = t_round.map(|_| Instant::now());
+            let fastpath = try_lookup_fastpath(&mut stores, &sidx, &toks, &temps, m.c.vocab, m.expert_cache.is_some());
+            let is_fastpath = fastpath.is_some();
+            let lookup_fastpath_host_ms = t_lookup.map(|t| t.elapsed().as_secs_f64() * 1e3);
+            let cost_override = if spec_cost_online_on() && !(sidx.len() == 1 && spec_cost_b1().is_some()) {
+                Some(online_cost.current())
+            } else {
+                None
+            };
             let mut msg = if local {
                 let stops: Vec<Vec<i64>> = dec.iter().map(|&(_, i)| eos.iter().chain(&active[i].stop_ids).copied().collect()).collect();
                 json!({"op": "sdraft", "stores": sidx, "toks": toks, "temps": temps, "seeds": seeds, "rooms": rooms, "stops": stops})
@@ -1908,21 +2095,29 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             if let Some((ref d, ref c)) = fastpath {
                 msg["fastpath"] = json!({"d": d, "c": c});
             }
+            if let Some((cb, cs, cr)) = cost_override {
+                msg["cost"] = json!([cb, cs, cr]);
+            }
             ctrl.send(&msg);
-            let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds, fastpath);
-            let trees = plan_verify_trees(&stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps, m.c.vocab);
+            let mut draft_timing = t_round.map(|_| SpecDraftTiming::default());
+            let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds, fastpath, draft_timing.as_mut());
+            let t_plan = t_round.map(|_| Instant::now());
+            let trees = plan_verify_trees(&mut stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps, m.c.vocab, is_fastpath, cost_override);
+            let plan_host_ms = t_plan.map(|t| t.elapsed().as_secs_f64() * 1e3);
             if !local || ctrl_check_on() {
                 let rows: Vec<&Vec<i64>> = trees.iter().map(|t| &t.ids).collect();
                 let parents: Vec<&Vec<i32>> = trees.iter().map(|t| &t.parents).collect();
                 let depths: Vec<&Vec<i32>> = trees.iter().map(|t| &t.depths).collect();
                 ctrl.send(&json!({"op": "sverify", "stores": sidx, "rows": rows, "parents": parents, "depths": depths}));
             }
+            let t_verify = t_round.map(|_| Instant::now());
             let (lg_loc, sp) = spec_verify_trees(&m, &mut stores, &sidx, &trees);
             // (lg: the full logits when needed, else the slice, which only verify_tokens reads)
             let lg = if verify_need_full() { m.logits_full(&lg_loc) } else { lg_loc.shallow_clone() };
             let nr: Vec<usize> = trees.iter().map(|t| t.len()).collect();
             let yv = verify_split_on().then(|| verify_tokens(&m, &lg_loc, &sp, &nr, &temps, &seeds));
-            let round_ms = t_round.elapsed().as_secs_f64() * 1e3;
+            // Preserve the legacy `ms` boundary used by bench/ds41/spec_rounds.py.
+            let round_ms = t_round.map(|t| t.elapsed().as_secs_f64() * 1e3);
             let nrows: usize = nr.iter().sum();
             inv_rows_check(nrows);
             let mut keep = Vec::new();
@@ -1953,7 +2148,6 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 a.rounds += 1;
                 a.drafted += d;
                 a.accepted += k;
-                spec_log(a.temp, &confs[b], d, k, dec.len(), nrows, round_ms);
                 if let (Some(q), Some(v)) = (&dq, &yv) {
                     if super::spec::ranks_on() {
                         super::spec::spec_ranks(&lg.narrow(0, off, d as i64 + 1), &q.select(1, b as i64), &tree.ids[1..], &v[off as usize..off as usize + d], a.temp,
@@ -1968,8 +2162,42 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 keep.push(k as i64 + 1);
                 paths.push(path);
             }
+            let verify_sample_host_ms = t_verify.map(|t| t.elapsed().as_secs_f64() * 1e3);
             if !local || ctrl_check_on() { ctrl.send(&json!({"op": "scommit", "keep": keep, "paths": paths})); }
+            let t_commit = t_round.map(|_| Instant::now());
             spec_commit_paths(&m, &mut stores, sp, &paths);
+            let wall_ms = t_round_wall.elapsed().as_secs_f64() * 1e3;
+            for b in 0..sidx.len() {
+                let st = &mut stores[sidx[b]];
+                if is_fastpath {
+                    st.lookup_idx.observe_fastpath((keep[b] - 1).max(0) as usize, nr[b].saturating_sub(1), temps[b]);
+                } else {
+                    st.lookup_idx.tick_non_fastpath();
+                }
+            }
+            if spec_cost_online_on() && !is_fastpath {
+                online_cost.observe(dec.len(), nrows, wall_ms);
+            }
+            if let (Some(path), Some(t), Some(draft)) = (&spec_log_path, t_commit, draft_timing) {
+                // Rank 0 host wall times include existing waits. Commit ends when the local call returns.
+                // plan_host_ms includes prompt lookup extension/branch planning, and verify_sample_host_ms
+                // includes acceptance and any enabled diagnostics. The shared timings repeat for each sequence.
+                let commit_host_ms = t.elapsed().as_secs_f64() * 1e3;
+                let f = spec_log_file.get_or_insert_with(|| {
+                    std::fs::OpenOptions::new().create(true).append(true).open(path).expect("DS41_SPEC_LOG")
+                });
+                let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |x| x.as_millis() as u64);
+                for b in 0..dec.len() {
+                    let _ = writeln!(f, "{}", json!({
+                        "t": temps[b], "conf": confs[b], "d": nr[b] - 1, "k": keep[b] - 1,
+                        "b": dec.len(), "rows": nrows, "ms": round_ms, "ts": ts,
+                        "lookup_fastpath": draft.lookup_fastpath, "lookup_fastpath_host_ms": lookup_fastpath_host_ms,
+                        "draft1_host_ms": draft.draft1_host_ms, "chain2_host_ms": draft.chain2_host_ms,
+                        "chain2_batch": draft.chain2_batch, "plan_host_ms": plan_host_ms,
+                        "verify_sample_host_ms": verify_sample_host_ms, "commit_host_ms": commit_host_ms,
+                    }));
+                }
+            }
         } else if !dec.is_empty() {
             dec.sort();
             let sidx: Vec<usize> = dec.iter().map(|d| d.0).collect();
@@ -2060,6 +2288,33 @@ mod admission_tests {
         assert_eq!(p, AdmissionPlan { queue_idx: 0, store: 1, need: 500, evictions: vec![0] });
         assert!(pick_admission(&[], &[], 2000.0, order, fit).is_none());
         assert!(pick_admission(&[1.0], &[500, 1], 2000.0, order, fit).is_none());
+    }
+
+    #[test]
+    fn shared_seg_prefix_counts_matching_leading_segments() {
+        assert_eq!(shared_seg_prefix(&[10, 20, 30, 40], &[10, 20, 99, 40]), 2);
+        assert_eq!(shared_seg_prefix(&[], &[10, 20]), 0);
+        assert_eq!(shared_seg_prefix(&[1, 2, 3], &[1, 2, 3]), 3);
+    }
+
+    #[test]
+    fn online_cost_model_adapts_to_long_context_and_clamps_outliers() {
+        let mut m = OnlineCostModel::new((28.0, 1.0, 2.8));
+        assert_eq!(m.current(), (28.0, 1.0, 2.8));
+        for i in 0..30 {
+            let r = 4 + (i % 9);
+            let ms = 40.0 + 1.0 + 2.8 * r as f64;
+            m.observe(1, r, ms);
+        }
+        let (b, s, r) = m.current();
+        assert!(b > 35.0 && b < 42.0, "base should adapt toward 40.0, got {b}");
+        assert_eq!(s, 1.0);
+        assert!(r > 2.3 && r < 3.4, "row should remain stable near 2.8, got {r}");
+        for _ in 0..20 {
+            m.observe(1, 5, 9999.0);
+            m.observe(1, 5, 1.0);
+        }
+        assert!(m.current().0 <= 28.0 * 1.85 + 0.01);
     }
 
     #[test]

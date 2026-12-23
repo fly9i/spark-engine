@@ -1,6 +1,6 @@
 //! FFI to the DeepSeek-V4.1-Flash decode kernels (shim/ds41.cu), each checked against the libtorch reference ops of
 //! ops.rs by `ds41-kernel-test`.
-use tch::{Kind, Tensor};
+use crate::rtorch::{Kind, Tensor};
 
 extern "C" {
     fn ds41_fp8_gemv(x: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, y: *mut f32, m: i32, n: i32, k: i32, st: *mut std::ffi::c_void) -> i32;
@@ -19,6 +19,7 @@ extern "C" {
     fn ds41_fp4_unpack(x: *const std::ffi::c_void, y: *mut std::ffi::c_void, rows: i64, d: i32, block: i32, e4m3: i32, row_bytes: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_swiglu_quant(gu: *const f32, out: *mut std::ffi::c_void, t: i32, i: i32, lim: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_swiglu_quant_fp8(gu: *const f32, q: *mut std::ffi::c_void, s_out: *mut std::ffi::c_void, t: i32, i: i32, lim: f32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_swiglu_quant_fp8_b16(gu: *const std::ffi::c_void, q: *mut std::ffi::c_void, s_out: *mut std::ffi::c_void, t: i32, i: i32, lim: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_embed_slice_f32(emb: *const std::ffi::c_void, ids: *const i64, out: *mut f32, t: i32, d: i32, v0: i64, vlen: i64, st: *mut std::ffi::c_void) -> i32;
     fn ds41_embed_slice_b16(emb: *const std::ffi::c_void, ids: *const i64, out: *mut std::ffi::c_void, t: i32, d: i32, v0: i64, vlen: i64, st: *mut std::ffi::c_void) -> i32;
     fn ds41_act_quant_fp8(x: *const std::ffi::c_void, q: *mut std::ffi::c_void, s: *mut std::ffi::c_void, numel: i64, st: *mut std::ffi::c_void) -> i32;
@@ -26,6 +27,11 @@ extern "C" {
     fn ds41_fp8_gemm_mx_ex(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, y: *mut std::ffi::c_void,
                            m: i32, n: i32, k: i32, bf16out: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_fp8_gemm_mx_grouped(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, y: *mut std::ffi::c_void, m: i32, n: i32, k: i32, groups: i32, bf16out: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_fp8_gemm_mx_grouped_q8(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, yq: *mut std::ffi::c_void, ysc: *mut std::ffi::c_void, m: i32, n: i32, k: i32, groups: i32, ld_out: i32, st: *mut std::ffi::c_void) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn ds41_hc_boundary(x0: *const std::ffi::c_void, x1: *const std::ffi::c_void, x2: *const std::ffi::c_void, res: *const std::ffi::c_void, post: *const f32, comb: *const f32, pre: *const f32, y: *mut std::ffi::c_void, pre_out: *mut std::ffi::c_void,
+                        f: *const f32, scale: *const f32, base: *const f32, npre: *mut f32, npost: *mut f32, ncomb: *mut f32, part: *mut f32,
+                        t: i32, rows: i32, d: i32, norm_eps: f32, eps: f32, iters: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_fp8_gemm_mx(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, y: *mut f32,
                         m: i32, n: i32, k: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_fp8_gemv_mx_q(x: *const std::ffi::c_void, aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, w: *const std::ffi::c_void,
@@ -42,6 +48,8 @@ extern "C" {
     fn rs_lt_rows_find(w: *const f32, full: i32, n: i32, k: i32, verbose: i32) -> i32;
     fn rs_lt_rows_mm(x: *const f32, w: *const f32, y: *mut f32, full: i32, m: i32, n: i32, k: i32) -> i32;
     fn rs_lt_bf16_f32_warm(n: i32, k: i32) -> i32;
+    fn rs_lt_mxfp8_warm(n: i32, k: i32, bf16out: i32) -> i32;
+    fn rs_lt_mxfp8_grouped_q8_warm(g: i32, n: i32, k: i32) -> i32;
     fn rs_lt_bf16_f32_safe(x: *const std::ffi::c_void, w: *const std::ffi::c_void, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
     fn ds41_d2h(dst: *mut std::ffi::c_void, src: *const std::ffi::c_void, n: usize, st: *mut std::ffi::c_void) -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -61,6 +69,9 @@ extern "C" {
                       s1: *const std::ffi::c_void, w3: *const std::ffi::c_void, s3: *const std::ffi::c_void, w2: *const std::ffi::c_void,
                       s2: *const std::ffi::c_void, i: i32, add: *const f32, y: *mut f32, ws: *mut std::ffi::c_void, topk: i32, e: i32, skip: i32,
                       st: *mut std::ffi::c_void) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn ds41_markov_step_fin(packet: *const f32, world: i32, b: i32, emb: *const std::ffi::c_void, conf_m: *const f32, rank_dim: i32,
+                            cf_x: *const f32, blk: i32, j: i32, next_out: *mut i64, out_j: *mut f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_moe_mx_combine_rows(ws: *mut std::ffi::c_void, r: i32, i: i32, topk: i32, e: i32, add: *const f32, y: *mut f32, r0: i32, nr: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_moe_mx_col_passes(r: i32, topk: i32, e: i32) -> i32;
     fn ds41_moe_mx_ws_ptrs(ws: *mut std::ffi::c_void, r: i32, i: i32, topk: i32, e: i32, out: *mut *mut f32, pairmap: *mut *mut i32) -> i32;
@@ -438,7 +449,7 @@ pub struct HeadCoarseWs {
 }
 
 impl HeadCoarseWs {
-    pub fn new(v: i64, k: i64, world: i64, dev: tch::Device) -> Self {
+    pub fn new(v: i64, k: i64, world: i64, dev: crate::rtorch::Device) -> Self {
         const MAX_M: i64 = 32;
         const CMAX: i64 = 4096;
         const MAX_NB: i64 = 64;
@@ -730,6 +741,14 @@ pub fn route(logits: &Tensor, bias: &Tensor, k: i64, scale: f64) -> (Tensor, Ten
 /// full-shape call). DS41_ROUTER_ROWS=0: always None.
 /// Native BF16 x BF16 -> FP32 Tensor Core GEMM via cublasLt (DS41_BF16_TC_GEMM=1, default on; 0 off -> exact L0).
 /// Zero input/weight truncation with FP32 accumulation (same products as FP32 matmul on BF16 inputs).
+pub fn warm_mxfp8_prefill(n: i64, k: i64, bf16out: bool) {
+    if std::env::var("DS41_PF_LT_MX").is_ok_and(|v| v == "0") { return; }
+    let _ = unsafe { rs_lt_mxfp8_warm(n as i32, k as i32, bf16out as i32) };
+}
+pub fn warm_mxfp8_grouped_q8(g: i64, n: i64, k: i64) {
+    if std::env::var("DS41_PF_LT_MX").is_ok_and(|v| v == "0") || std::env::var("DS41_PF_LT_WOA").is_ok_and(|v| v == "0") { return; }
+    let _ = unsafe { rs_lt_mxfp8_grouped_q8_warm(g as i32, n as i32, k as i32) };
+}
 pub fn warm_bf16_gemm_f32(n: i64, k: i64) {
     if std::env::var("DS41_BF16_TC_GEMM").is_ok_and(|v| v == "0") { return; }
     let _ = unsafe { rs_lt_bf16_f32_warm(n as i32, k as i32) };
@@ -861,6 +880,15 @@ pub fn swiglu_quant_fp8(gu: &Tensor, lim: f64) -> (Tensor, Tensor) {
     assert_eq!(unsafe { ds41_swiglu_quant_fp8(g.data_ptr() as *const f32, q.data_ptr(), sc.data_ptr(), t as i32, i as i32, lim as f32, rs_current_stream()) }, 0, "ds41_swiglu_quant_fp8");
     (q, sc)
 }
+pub fn swiglu_quant_fp8_b16(gu: &Tensor, lim: f64) -> (Tensor, Tensor) {
+    let (t, i2) = (gu.size()[0], gu.size()[1]);
+    let i = i2 / 2;
+    let g = gu.to_kind(Kind::BFloat16).contiguous();
+    let q = Tensor::empty([t, i], (Kind::Uint8, g.device()));
+    let sc = Tensor::empty([t, i / 32], (Kind::Uint8, g.device()));
+    assert_eq!(unsafe { ds41_swiglu_quant_fp8_b16(g.data_ptr(), q.data_ptr(), sc.data_ptr(), t as i32, i as i32, lim as f32, rs_current_stream()) }, 0, "ds41_swiglu_quant_fp8_b16");
+    (q, sc)
+}
 
 /// `bf16_gemv` for 1..16 rows on the BF16 MMA. Not used: unlike the FP8 one, the CUDA-core BF16 GEMV stays memory-bound
 /// up to 8 rows (head [43136 x 5120]: 1.86 ms at m = 1, 1.89 ms at m = 8; this one 2.07 ms).
@@ -913,6 +941,27 @@ pub fn fp8_mm_grouped_q8_pad(x: &Tensor, w: &Tensor, ws: &Tensor, n: i64, groups
         let _ = ysc.narrow(0, m, pad_rows - m).zero_();
     }
     (yq, ysc)
+}
+/// wo_a of the prefill on the block-scaled FP8 MMA (DS41_PF_WOA_MX, L1): `(xq, xs)` the act_quant operands of the attention
+/// output, the result written as MXFP8 in the layout of `fp8_mm_grouped_q8_pad`. The products are the same exact values;
+/// only their FP32 summation order differs. None: shape not supported (nothing ran).
+#[allow(clippy::too_many_arguments)]
+pub fn fp8_gemm_mx_grouped_q8_pad(xq: &Tensor, xs: &Tensor, w: &Tensor, ws: &Tensor, n: i64, groups: i64, pad_rows: i64, pad_cols: i64) -> Option<(Tensor, Tensor)> {
+    let m = xq.size()[0];
+    let k = xq.size()[1] / groups;
+    let gn = groups * n;
+    if !xq.is_contiguous() || !xs.is_contiguous() || xq.size()[1] != groups * k || w.size() != [gn, k] || pad_rows < m || pad_cols < gn || pad_cols % 32 != 0 { return None; }
+    let yq = Tensor::empty([pad_rows, pad_cols], (Kind::Uint8, xq.device()));
+    let ysc = Tensor::empty([pad_rows, pad_cols / 32], (Kind::Uint8, xq.device()));
+    if pad_cols > gn { let _ = yq.narrow(1, gn, pad_cols - gn).zero_(); let _ = ysc.narrow(1, gn / 32, (pad_cols - gn) / 32).zero_(); }
+    let rc = unsafe { ds41_fp8_gemm_mx_grouped_q8(xq.data_ptr(), xs.data_ptr(), w.data_ptr(), ws.data_ptr(), yq.data_ptr(), ysc.data_ptr(), m as i32, n as i32, k as i32, groups as i32, pad_cols as i32, rs_current_stream()) };
+    if rc == 1 || rc == 3 { return None; }
+    assert_eq!(rc, 0, "ds41_fp8_gemm_mx_grouped_q8");
+    if pad_rows > m {
+        let _ = yq.narrow(0, m, pad_rows - m).zero_();
+        let _ = ysc.narrow(0, m, pad_rows - m).zero_();
+    }
+    Some((yq, ysc))
 }
 /// Same contract as `fp8_gemv` for any m (BF16 MMA tiles; used for m > 8).
 pub fn fp8_mm(x: &Tensor, w: &Tensor, ws: &Tensor) -> Tensor {
@@ -1023,6 +1072,31 @@ pub fn hc_post_pre_sum(xs: &[&Tensor], res: &Tensor, post: &Tensor, comb: &Tenso
     (y, pre_out)
 }
 
+/// One hyper-connection boundary in one pass over the streams (DS41_PF_HC_FUSE): `hc_post_pre_sum` (xs: the 1..3 ranks' BF16
+/// partial sums, or the finished sum alone) followed by `hc_mix_as` of the new streams over `rows` rows with the next
+/// hyper-connection's projection. Bitwise the separate kernels with DS41_PF_HC_S8. None: not for this call (nothing ran).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn hc_boundary(xs: &[&Tensor], rows: i64, res: &Tensor, post: &Tensor, comb: &Tensor, pre: &Tensor, f: &Tensor, scale: &Tensor, base: &Tensor,
+                   norm_eps: f64, eps: f64, iters: i64) -> Option<(Tensor, Tensor, (Tensor, Tensor, Tensor))> {
+    let bf = |x: &Tensor| x.kind() == Kind::BFloat16 && x.is_contiguous();
+    if xs.is_empty() || xs.len() > 3 || xs.iter().any(|x| !bf(x)) || !bf(res) { return None; }
+    let (t, d) = (xs[0].size()[0], xs[0].size()[1]);
+    let o = (Kind::Float, res.device());
+    let y = Tensor::empty([t, 4, d], (Kind::BFloat16, res.device()));
+    let pre_out = Tensor::empty([t, d], (Kind::BFloat16, res.device()));
+    let (npre, npost, ncomb) = (Tensor::empty([t, 4], o), Tensor::empty([t, 4], o), Tensor::empty([t, 4, 4], o));
+    let part = Tensor::empty([8 * t * 25], o);
+    let xp = |i: usize| xs.get(i).map_or(std::ptr::null(), |x| x.data_ptr() as *const std::ffi::c_void);
+    let (post, comb, pre) = (post.contiguous(), comb.contiguous(), pre.contiguous());
+    let rc = unsafe { ds41_hc_boundary(xp(0), xp(1), xp(2), res.data_ptr(), post.data_ptr() as *const f32, comb.data_ptr() as *const f32, pre.data_ptr() as *const f32,
+        y.data_ptr(), pre_out.data_ptr(), f.data_ptr() as *const f32, scale.data_ptr() as *const f32, base.data_ptr() as *const f32,
+        npre.data_ptr() as *mut f32, npost.data_ptr() as *mut f32, ncomb.data_ptr() as *mut f32, part.data_ptr() as *mut f32,
+        t as i32, rows as i32, d as i32, norm_eps as f32, eps as f32, iters as i32, rs_current_stream()) };
+    if rc == 1 || rc == 2 { return None; }
+    assert_eq!(rc, 0, "ds41_hc_boundary");
+    Some((y, pre_out, (npre, npost, ncomb)))
+}
+
 /// Sparse attention (shim/ds41_attn.cu), same contract as ops::sparse_attn for H <= 32 heads (BF16 output); `kv2`
 /// (optional) is a second pool addressed by indices >= kv rows (read in place, no concatenation). None when the kernel
 /// cannot run (more heads, or the device refused the shared memory).
@@ -1048,7 +1122,7 @@ pub fn sparse_attn_into_raq(q: &Tensor, pools: [Option<&Tensor>; 3], window: Opt
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
     let w = window.map_or(0, |x| x.0);
     let k = w + idx.size()[1];
-    if h > 32 || d != 512 || k == 0 { return None; }
+    if h > 64 || d != 512 || k == 0 { return None; }
     let q = q.to_kind(Kind::BFloat16).contiguous();
     let c_packed = pools[2].is_some_and(|x| x.kind() == Kind::Uint8);
     let p: Vec<Option<Tensor>> = pools.iter().enumerate().map(|(i, p)| p.map(|x| {
@@ -1091,7 +1165,7 @@ pub fn sparse_attn_into_raq_q8(q: &Tensor, pools: [Option<&Tensor>; 3], window: 
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
     let w = window.map_or(0, |x| x.0);
     let k = w + idx.size()[1];
-    if h > 32 || d != 512 || k == 0 || !oq.is_contiguous() || !os.is_contiguous() || oq.kind() != Kind::Uint8 || os.kind() != Kind::Uint8 || oq.size() != [t, h * d] || os.size() != [t, h * d / 32] {
+    if h > 64 || d != 512 || k == 0 || !oq.is_contiguous() || !os.is_contiguous() || oq.kind() != Kind::Uint8 || os.kind() != Kind::Uint8 || oq.size() != [t, h * d] || os.size() != [t, h * d / 32] {
         return false;
     }
     let q = q.to_kind(Kind::BFloat16).contiguous();
@@ -1216,6 +1290,10 @@ extern "C" {
     fn ds41_mtp_window_attn_ws_bytes(bsz: i32, blk: i32, h: i32, w: i32) -> usize;
     fn ds41_mtp_window_attn_causal(q: *const std::ffi::c_void, kv: *const std::ffi::c_void, desc_dev: *const std::ffi::c_void, sink: *const f32,
                                    out: *mut std::ffi::c_void, bsz: i32, blk: i32, h: i32, w: i32, scale: f32, ws: *mut std::ffi::c_void, prefix: i32, st: *mut std::ffi::c_void) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn ds41_mtp_window_attn_raq_q8(q: *const std::ffi::c_void, kv: *const std::ffi::c_void, desc_dev: *const std::ffi::c_void, pos: *const i64, sink: *const f32,
+                                   freqs: *const f32, oq: *mut std::ffi::c_void, os: *mut std::ffi::c_void, bsz: i32, blk: i32, h: i32, w: i32, scale: f32,
+                                   ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
     fn ds41_h2d(dst: *mut std::ffi::c_void, src: *const std::ffi::c_void, n: usize, st: *mut std::ffi::c_void) -> i32;
     fn ds41_event_new() -> *mut std::ffi::c_void;
     fn ds41_event_record(e: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
@@ -1259,6 +1337,39 @@ pub fn mtp_window_attn_causal_dev(q: &Tensor, kv: &Tensor, desc_dev: *const std:
 #[allow(clippy::too_many_arguments)]
 pub fn mtp_window_attn_dev(q: &Tensor, kv: &Tensor, desc_dev: *const std::ffi::c_void, sink: &Tensor, out: &Tensor, bsz: i64, blk: i64, w: i64, scale: f64, ws: Option<&Tensor>) -> bool {
     mtp_window_attn_causal_dev(q, kv, desc_dev, sink, out, bsz, blk, w, scale, ws, 0)
+}
+#[allow(clippy::too_many_arguments)]
+pub fn mtp_window_attn_raq_q8_dev(q: &Tensor, kv: &Tensor, desc_dev: *const std::ffi::c_void, pos: &Tensor, sink: &Tensor, freqs: &Tensor,
+                                  oq: &Tensor, os: &Tensor, bsz: i64, blk: i64, w: i64, scale: f64, ws: Option<&Tensor>) -> bool {
+    let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
+    if t != bsz * blk || d != 512 || h > 32 || !q.is_contiguous() || q.kind() != Kind::BFloat16 || !kv.is_contiguous() || kv.kind() != Kind::BFloat16 {
+        return false;
+    }
+    let pos = pos.to_kind(Kind::Int64).contiguous();
+    let sink = sink.to_kind(Kind::Float).contiguous();
+    let freqs = freqs.to_kind(Kind::Float).contiguous();
+    let wsp = ws.map_or(std::ptr::null_mut(), |w| w.data_ptr());
+    let rc = unsafe {
+        ds41_mtp_window_attn_raq_q8(q.data_ptr(), kv.data_ptr(), desc_dev, pos.data_ptr() as *const i64, sink.data_ptr() as *const f32,
+                                    freqs.data_ptr() as *const f32, oq.data_ptr(), os.data_ptr(), bsz as i32, blk as i32, h as i32, w as i32,
+                                    scale as f32, wsp, rs_current_stream())
+    };
+    if rc == 2 { return false; }
+    assert_eq!(rc, 0, "ds41_mtp_window_attn_raq_q8");
+    true
+}
+#[allow(clippy::too_many_arguments)]
+pub fn markov_step_fin(packet: &Tensor, world: i64, b: i64, emb: &Tensor, conf_m: &Tensor, cf_x: &Tensor, blk: i64, j: i64, next_out: &Tensor, out_j: &Tensor) {
+    let packet = packet.to_kind(Kind::Float).contiguous();
+    let emb = emb.to_kind(Kind::BFloat16).contiguous();
+    let conf_m = conf_m.to_kind(Kind::Float).contiguous();
+    let cf_x = cf_x.to_kind(Kind::Float).contiguous();
+    let rank_dim = emb.size()[1];
+    assert_eq!(unsafe {
+        ds41_markov_step_fin(packet.data_ptr() as *const f32, world as i32, b as i32, emb.data_ptr(), conf_m.data_ptr() as *const f32,
+                             rank_dim as i32, cf_x.data_ptr() as *const f32, blk as i32, j as i32,
+                             next_out.data_ptr() as *mut i64, out_j.data_ptr() as *mut f32, rs_current_stream())
+    }, 0, "ds41_markov_step_fin");
 }
 /// The descriptor sparse_attn_multi would pass for these sequences, written into `out` (host bytes for the device copy
 /// a captured sparse_attn_multi_dev reads). None: not supported (as sparse_attn_multi); Some(false): written, but a
@@ -1422,7 +1533,7 @@ thread_local! {
 /// Small host bytes -> a new device Uint8 tensor without blocking the host: copied into the next of 8 pinned slots
 /// (waiting only for that slot's previous copy), then uploaded on the current stream. A blocking copy from pageable
 /// memory waits for all queued work first.
-pub fn staged_upload(src: &[u8], dev: tch::Device) -> Tensor {
+pub fn staged_upload(src: &[u8], dev: crate::rtorch::Device) -> Tensor {
     let dst = Tensor::empty([src.len() as i64], (Kind::Uint8, dev));
     if src.is_empty() { return dst; }
     STAGED.with(|s| {
@@ -1441,7 +1552,7 @@ pub fn staged_upload(src: &[u8], dev: tch::Device) -> Tensor {
 }
 /// i64 values -> a device Int64 tensor through `staged_upload` (no host-blocking pageable copy; DS41_STAGED_SMALL=0:
 /// the blocking copy). Decode / verify / draft rounds upload their token ids and positions this way.
-pub fn upload_i64(v: &[i64], dev: tch::Device) -> Tensor {
+pub fn upload_i64(v: &[i64], dev: crate::rtorch::Device) -> Tensor {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("DS41_STAGED_SMALL").map_or(true, |v| v != "0")) || crate::tp::graph::capturing() || v.len() * 8 > (1 << 20) {
         return Tensor::from_slice(v).to_device(dev);
@@ -1451,7 +1562,7 @@ pub fn upload_i64(v: &[i64], dev: tch::Device) -> Tensor {
 }
 /// Host values into an existing contiguous device tensor (graph input buffers) through a staged pinned slot, without
 /// blocking the host (DS41_STAGED_SMALL=0: the blocking copy_).
-pub fn upload_into<T: tch::kind::Element>(dst: &Tensor, v: &[T]) {
+pub fn upload_into<T: crate::rtorch::kind::Element>(dst: &Tensor, v: &[T]) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let bytes = std::mem::size_of_val(v);
     assert!(dst.is_contiguous() && dst.numel() == v.len() && dst.kind().elt_size_in_bytes() == std::mem::size_of::<T>(), "upload_into");
@@ -1476,11 +1587,11 @@ pub fn upload_into<T: tch::kind::Element>(dst: &Tensor, v: &[T]) {
 /// `staged_upload` for prefill-sized bytes (engram rows, ~17 MB a layer): two pinned slots of their own (each reused
 /// after its previous copy ran), so the upload neither blocks the host until the queue drains (a pageable copy does:
 /// the GPU then idles while the host queues the next work) nor pins 8 large slots. DS41_STAGED_BIG=0: pageable.
-pub fn staged_upload_big(src: &[u8], dev: tch::Device) -> Tensor {
+pub fn staged_upload_big(src: &[u8], dev: crate::rtorch::Device) -> Tensor {
     thread_local! { static BIG: std::cell::RefCell<(usize, Vec<(HostBuf, Event)>)> = const { std::cell::RefCell::new((0, Vec::new())) }; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("DS41_STAGED_BIG").map_or(true, |v| v != "0")) || crate::tp::graph::capturing() {
-        return unsafe { Tensor::from_blob(src.as_ptr(), &[src.len() as i64], &[], Kind::Uint8, tch::Device::Cpu) }.to_device(dev);
+        return unsafe { Tensor::from_blob(src.as_ptr(), &[src.len() as i64], &[], Kind::Uint8, crate::rtorch::Device::Cpu) }.to_device(dev);
     }
     let dst = Tensor::empty([src.len() as i64], (Kind::Uint8, dev));
     if src.is_empty() { return dst; }
@@ -1760,14 +1871,15 @@ pub fn moe_scales_s2(s: &Tensor) -> (Tensor, i64, i64) {
     let ri = raw.to_kind(Kind::Int).cumsum(0, Kind::Int) - 1;
     let ri = ri.where_self(&raw, &Tensor::full([tiles], -1, (Kind::Int, dev))).contiguous();
     let nraw = i64::try_from(raw.sum(Kind::Int64)).unwrap();
-    let rawt = s.view([tiles, steps * 32]).index_select(0, &raw.nonzero().view([-1]));
+    let raw_idx = raw.nonzero().view([-1]);
+    let rawt = s.view([tiles, steps * 32]).index_select(0, &raw_idx);
     let desc = Tensor::cat(&[mn.to_kind(Kind::Uint8), ri.view_dtype(Kind::Uint8).view([tiles, 4]), Tensor::zeros([tiles, 4], (Kind::Uint8, dev))], 1);
     let blob = Tensor::cat(&[desc.view([-1]), cb.view([-1]), rawt.contiguous().view([-1])], 0);
     // decode check: coded tiles give base + code, raw tiles their copy
     let dec = (mn.view([tiles, 1, 8, 1]) + &code).to_kind(Kind::Uint8);
     let coded_ok = dec.eq_tensor(&s.view([tiles, steps, 8, 4])).logical_or(&raw.view([tiles, 1, 1, 1])).all();
     assert!(bool::try_from(coded_ok).unwrap(), "moe_scales_s2: coded tiles do not decode to the source");
-    assert!(rawt.equal(&s.view([tiles, steps * 32]).index_select(0, &raw.nonzero().view([-1]))), "moe_scales_s2: raw tiles");
+    assert!(rawt.equal(&s.view([tiles, steps * 32]).index_select(0, &raw_idx)), "moe_scales_s2: raw tiles");
     (blob, nraw, tiles)
 }
 /// act_quant into E4M3 bytes + UE8M0 bytes per 32: x BF16 [R, K] -> (q Uint8 [R, K], s Uint8 [R, K / 32]).
@@ -2099,10 +2211,28 @@ pub fn fp8_gemm_mx_q(xq: &Tensor, xs: &Tensor, w: &Tensor, ws: &Tensor) -> Tenso
 /// `fp8_gemm_mx` into `out` (FP32 [M, N], contiguous: e.g. a row range of a larger output).
 pub fn fp8_gemm_mx_into(x: &Tensor, w: &Tensor, ws: &Tensor, out: &Tensor) {
     let (xq, xs) = act_quant_fp8(x);
+    fp8_gemm_mx_q_into(&xq, &xs, w, ws, out);
+}
+pub fn fp8_gemm_mx_q_into(xq: &Tensor, xs: &Tensor, w: &Tensor, ws: &Tensor, out: &Tensor) {
     let (m, k) = (xq.size()[0], xq.size()[1]);
     let n = w.size()[0];
-    assert!(out.is_contiguous() && out.kind() == Kind::Float && out.size() == [m, n], "fp8_gemm_mx_into");
+    assert!(out.is_contiguous() && out.kind() == Kind::Float && out.size() == [m, n], "fp8_gemm_mx_q_into");
     assert_eq!(unsafe { ds41_fp8_gemm_mx(xq.data_ptr(), xs.data_ptr(), w.data_ptr(), ws.data_ptr(), out.data_ptr() as *mut f32, m as i32, n as i32, k as i32, rs_current_stream()) }, 0, "ds41_fp8_gemm_mx");
+}
+pub fn fp8_gemm_mx_q_bf16_into(xq: &Tensor, xs: &Tensor, w: &Tensor, ws: &Tensor, out: &Tensor) {
+    extern "C" { fn ds41_fp8_gemm_mx_ex(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, y: *mut std::ffi::c_void, m: i32, n: i32, k: i32, bf16out: i32, st: *mut std::ffi::c_void) -> i32; }
+    let (m, k) = (xq.size()[0], xq.size()[1]);
+    let n = w.size()[0];
+    assert!(out.is_contiguous() && out.kind() == Kind::BFloat16 && out.size() == [m, n], "fp8_gemm_mx_q_bf16_into");
+    assert_eq!(unsafe { ds41_fp8_gemm_mx_ex(xq.data_ptr(), xs.data_ptr(), w.data_ptr(), ws.data_ptr(), out.data_ptr(), m as i32, n as i32, k as i32, 1, rs_current_stream()) }, 0, "ds41_fp8_gemm_mx_ex_b16");
+}
+pub fn pf_attn_stg_enabled() -> bool {
+    extern "C" { fn ds41_pf_attn_stg_enabled() -> i32; }
+    unsafe { ds41_pf_attn_stg_enabled() != 0 }
+}
+pub fn pf_attn_hwdq_enabled() -> bool {
+    extern "C" { fn ds41_pf_attn_hwdq_enabled() -> i32; }
+    unsafe { ds41_pf_attn_hwdq_enabled() != 0 }
 }
 /// `fp8_gemm_mx` with the output rounded to BF16 inside (the same bits as converting the FP32 result).
 pub fn fp8_gemm_mx_bf16(x: &Tensor, w: &Tensor, ws: &Tensor) -> Tensor {
@@ -2489,7 +2619,7 @@ pub fn moe_ref(xq: &Tensor, idx: &Tensor, rw: &Tensor, w: [&Tensor; 6], table: &
     use super::load::dequant_mxfp4;
     let bf = |t: Tensor| t.to_kind(Kind::BFloat16).to_kind(Kind::Float);
     let (r, k) = (idx.size()[0], idx.size()[1]);
-    let iv: Vec<i64> = Vec::<i64>::try_from(idx.to_device(tch::Device::Cpu).view(-1)).unwrap();
+    let iv: Vec<i64> = Vec::<i64>::try_from(idx.to_device(crate::rtorch::Device::Cpu).view(-1)).unwrap();
     let mut outs = Vec::new();
     for (p, &e) in iv.iter().enumerate() {
         let x = xq.get(p as i64 / k).unsqueeze(0).to_kind(Kind::Float);
@@ -2513,8 +2643,8 @@ pub fn moe_ref(xq: &Tensor, idx: &Tensor, rw: &Tensor, w: [&Tensor; 6], table: &
 /// sorted, -1 past them) and the decoder replay's 128 rows; random BF16 values. Time per call and, for each value of
 /// DS41_ATTN_V in DS41_ATTN_VERSIONS (default "0"), whether the outputs are bitwise equal to the first.
 pub fn attn_bench() {
-    let _g = tch::no_grad_guard();
-    let dev = tch::Device::Cuda(0);
+    let _g = crate::rtorch::no_grad_guard();
+    let dev = crate::rtorch::Device::Cuda(0);
     extern "C" { fn ds41_attn_version(v: i32) -> i32; }
     let versions: Vec<i32> = std::env::var("DS41_ATTN_VERSIONS").map_or(vec![0], |v| v.split(',').map(|x| x.parse().unwrap()).collect());
     let (h, w) = (24i64, 128i64);
@@ -2546,10 +2676,10 @@ pub fn attn_bench() {
             let f = || sparse_attn_into(&q, [Some(&ring), Some(&kv), Some(&ckv)], Some((w, start, &pos)), 0, &idx, &sink, 1.0 / (512f64).sqrt(), None).expect("sparse_attn");
             outs.push(f());
             for _ in 0..3 { let _ = f(); }
-            tch::Cuda::synchronize(0);
+            crate::rtorch::Cuda::synchronize(0);
             let t0 = std::time::Instant::now();
             for _ in 0..20 { let _ = f(); }
-            tch::Cuda::synchronize(0);
+            crate::rtorch::Cuda::synchronize(0);
             line += &format!("  v{v} {:8.1} us", t0.elapsed().as_secs_f64() * 1e6 / 20.0);
         }
         let same = outs.windows(2).all(|p| p[0].view_dtype(Kind::Int16).equal(&p[1].view_dtype(Kind::Int16)));
@@ -2562,11 +2692,11 @@ pub fn attn_bench() {
 /// per call (weights rotated past L2) of each kernel version in DS41_GEMM_VERSIONS (default 2,3: the previous and the
 /// default) and whether their outputs are bitwise equal.
 pub fn gemm_bench() {
-    let _g = tch::no_grad_guard();
-    let dev = tch::Device::Cuda(0);
+    let _g = crate::rtorch::no_grad_guard();
+    let dev = crate::rtorch::Device::Cuda(0);
     extern "C" { fn ds41_gemm_version(v: i32) -> i32; }
-    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..5 { let _ = f(); } tch::Cuda::synchronize(0);
-        let t = std::time::Instant::now(); for _ in 0..40 { let _ = f(); } tch::Cuda::synchronize(0); t.elapsed().as_secs_f64() * 1e6 / 40.0 };
+    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..5 { let _ = f(); } crate::rtorch::Cuda::synchronize(0);
+        let t = std::time::Instant::now(); for _ in 0..40 { let _ = f(); } crate::rtorch::Cuda::synchronize(0); t.elapsed().as_secs_f64() * 1e6 / 40.0 };
     // (name, m, n, k, calls per 4096-token CED prefill on a rank: DS41_GEMM_SHAPES=1 of an offline 4k round; m = 683 a
     // part's local rows, 2048 a part's gathered rows, 4096 both parts' rows, 128 the decoder replay)
     let shapes: [(&str, i64, i64, i64, f64); 13] = [
@@ -2691,12 +2821,164 @@ pub fn gemm_bench() {
     }
 }
 
+/// Operands of the prefill kernel tests / bench: act-quantized attention rows and wo_a-like FP8 weights.
+fn pf_woa_case(m: i64, gl: i64, dev: crate::rtorch::Device) -> (Tensor, Tensor, Tensor) {
+    let x = act_quant(&(Tensor::randn([m, gl * 4096], (Kind::Float, dev)) * (Tensor::randn([m, gl * 128, 1], (Kind::Float, dev)) * 2.0).exp().expand([m, gl * 128, 32], false).reshape([m, gl * 4096])).to_kind(Kind::BFloat16));
+    // random E4M3 bytes without NaN (0x7f / 0xff), both signs
+    let w = (Tensor::randint(127, [gl * 1024, 4096], (Kind::Int64, dev)) + Tensor::randint(2, [gl * 1024, 4096], (Kind::Int64, dev)) * 128).to_kind(Kind::Uint8);
+    let s = Tensor::randint_low(110, 122, [gl * 32, 128], (Kind::Uint8, dev));
+    (x, w, s)
+}
+/// Operands of one hyper-connection boundary: nw inputs, residual streams, the closing mixes and the next projection.
+struct HcCase { xs: Vec<Tensor>, res: Tensor, post: Tensor, comb: Tensor, pre: Tensor, f: Tensor, scale: Tensor, base: Tensor }
+fn pf_hc_case(t: i64, nw: usize, dev: crate::rtorch::Device) -> HcCase {
+    let o = (Kind::Float, dev);
+    HcCase { xs: (0..nw).map(|_| Tensor::randn([t, 5120], o).to_kind(Kind::BFloat16)).collect(), res: Tensor::randn([t, 4, 5120], o).to_kind(Kind::BFloat16),
+             post: Tensor::rand([t, 4], o) * 2.0, comb: Tensor::rand([t, 4, 4], o) * 0.5, pre: Tensor::rand([t, 4], o),
+             f: Tensor::randn([24, 4 * 5120], o) * 0.01, scale: Tensor::from_slice(&[0.9f32, 1.1, 0.8]).to_device(dev), base: Tensor::randn([24], o) }
+}
+impl HcCase {
+    fn refs(&self) -> Vec<&Tensor> { self.xs.iter().collect() }
+    fn split(&self, rows: i64) -> (Tensor, Tensor, (Tensor, Tensor, Tensor)) {
+        let (y, p) = if self.xs.len() == 1 { hc_post_pre(&self.xs[0], &self.res, &self.post, &self.comb, &self.pre) }
+                     else { hc_post_pre_sum(&self.refs(), &self.res, &self.post, &self.comb, &self.pre) };
+        let m = hc_mix_as(&y, rows, &self.f, &self.scale, &self.base, 1e-6, 1e-6, 5).expect("hc_mix_as");
+        (y, p, m)
+    }
+    fn fused(&self, rows: i64) -> Option<(Tensor, Tensor, (Tensor, Tensor, Tensor))> {
+        hc_boundary(&self.refs(), rows, &self.res, &self.post, &self.comb, &self.pre, &self.f, &self.scale, &self.base, 1e-6, 1e-6, 5)
+    }
+}
+
+/// `ds41-pf-l1-bench`: the prefill candidates DS41_PF_WOA_MX / DS41_PF_HC_FUSE against today's kernels at the TP3 / TP2
+/// shapes, old and new interleaved in one process, operands rotated past L2. Median us per call (device-synchronized batches).
+pub fn pf_l1_bench() {
+    let _g = crate::rtorch::no_grad_guard();
+    let dev = crate::rtorch::Device::Cuda(0);
+    extern "C" { fn ds41_hc_test(s8: i32, shape: i32); fn ds41_pdl_prefill(on: i32) -> i32; }
+    let pdl = unsafe { ds41_pdl_prefill(1) };   // prefill launches without PDL
+    // median over rounds of interleaved arms, 12 calls a batch
+    let race = |arms: &[&dyn Fn(usize)]| -> Vec<f64> {
+        let mut v = vec![Vec::new(); arms.len()];
+        for r in 0..14 { for k in 0..arms.len() { let a = (k + r) % arms.len();
+            crate::rtorch::Cuda::synchronize(0);
+            let t = std::time::Instant::now();
+            for i in 0..12 { arms[a](r * 12 + i); }
+            crate::rtorch::Cuda::synchronize(0);
+            if r >= 2 { v[a].push(t.elapsed().as_secs_f64() * 1e6 / 12.0); }
+        } }
+        v.iter_mut().map(|x| { x.sort_by(|a, b| a.partial_cmp(b).unwrap()); x[x.len() / 2] }).collect()
+    };
+    for (m, gl) in [(128i64, 3i64), (683, 3), (1024, 4), (2048, 2), (2048, 3), (2048, 4)] {
+        let nc = ((64 << 20) / (m * gl * 4096 * 2) + 2) as usize;
+        let cs: Vec<_> = (0..nc).map(|_| pf_woa_case(m, gl, dev)).collect();
+        let q: Vec<_> = cs.iter().map(|c| act_quant_fp8(&c.0)).collect();
+        let pad = gl * 1024;
+        let us = race(&[&|i| { let c = &cs[i % nc]; let _ = fp8_mm_grouped_q8_pad(&c.0, &c.1, &c.2, 1024, gl, m, pad); },
+                        &|i| { let (c, q) = (&cs[i % nc], &q[i % nc]); let _ = fp8_gemm_mx_grouped_q8_pad(&q.0, &q.1, &c.1, &c.2, 1024, gl, m, pad).unwrap(); }]);
+        eprintln!("[ds41-pf-l1-bench] wo_a m={m} groups {gl}: BF16 MMA {:.1} us, FP8 MMA {:.1} us ({:+.1}%)", us[0], us[1], (us[1] / us[0] - 1.0) * 100.0);
+    }
+    // attention epilogue + wo_a: the whole producer / consumer pair (packed KV, window 128 + 512 compressed)
+    for h in [16i64, 24, 32] {
+        let (t, w, start) = (2048i64, 128i64, 8192i64);
+        let o = (Kind::Float, dev);
+        let gl = h / 8;
+        let clen = (start + t) / 4;
+        let n = 3usize;
+        let qs: Vec<Tensor> = (0..n).map(|_| (Tensor::randn([t, h, 512], o) * 0.5).to_kind(Kind::BFloat16)).collect();
+        let ring = Tensor::randn([w, 512], o).to_kind(Kind::BFloat16);
+        let kv = Tensor::randn([t, 512], o).to_kind(Kind::BFloat16);
+        let ckv = fp4_pack(&Tensor::randn([clen, 512], o).to_kind(Kind::BFloat16), 16, true, CKV_PACKED_BYTES);
+        let pos = Tensor::arange_start(start, start + t, (Kind::Int64, dev));
+        let idx = Tensor::rand([t, start / 4], o).topk(512, -1, true, false).1.sort(-1, false).0 + (w + t);
+        let sink = Tensor::zeros([h], o);
+        let freqs = Tensor::rand([32], o);
+        let ws: Vec<_> = (0..n).map(|_| { let c = pf_woa_case(64, gl, dev); (c.1, c.2) }).collect();
+        let sc = 1.0 / (512f64).sqrt();
+        let pools = [Some(&ring), Some(&kv), Some(&ckv)];
+        let a16 = |i: usize| sparse_attn_into_raq(&qs[i % n], pools, Some((w, start, &pos)), 0, &idx, &sink, sc, None, Some((&pos, &freqs))).unwrap();
+        let aq8 = |i: usize| { let q = Tensor::empty([t, h * 512], (Kind::Uint8, dev)); let s = Tensor::empty([t, h * 16], (Kind::Uint8, dev));
+            assert!(sparse_attn_into_raq_q8(&qs[i % n], pools, Some((w, start, &pos)), 0, &idx, &sink, sc, &q, &s, &pos, &freqs)); (q, s) };
+        let us = race(&[&|i| { let x = a16(i); let c = &ws[i % n]; let _ = fp8_mm_grouped_q8_pad(&x.view([t, -1]), &c.0, &c.1, 1024, gl, t, gl * 1024); },
+                        &|i| { let (q, s) = aq8(i); let c = &ws[i % n]; let _ = fp8_gemm_mx_grouped_q8_pad(&q, &s, &c.0, &c.1, 1024, gl, t, gl * 1024).unwrap(); },
+                        &|i| { let _ = a16(i); }, &|i| { let _ = aq8(i); }]);
+        eprintln!("[ds41-pf-l1-bench] attention + wo_a heads {h}: {:.1} us -> {:.1} us ({:+.1}%); attention alone BF16 {:.1}, FP8 {:.1}", us[0], us[1], (us[1] / us[0] - 1.0) * 100.0, us[2], us[3]);
+    }
+    for (t, rows, nw) in [(683i64, 2048i64, 1usize), (683, 2048, 3), (1024, 2048, 1), (1024, 2048, 2), (342, 1024, 1)] {
+        let cs: Vec<_> = (0..3).map(|_| pf_hc_case(t, nw, dev)).collect();
+        let f = |i: usize, shape: i32| { unsafe { ds41_hc_test(1, shape) }; let _ = cs[i % 3].fused(rows).unwrap(); };
+        let us = race(&[&|i| { unsafe { ds41_hc_test(0, -1) }; let _ = cs[i % 3].split(rows); }, &|i| { unsafe { ds41_hc_test(1, -1) }; let _ = cs[i % 3].split(rows); },
+                        &|i| f(i, 0), &|i| f(i, 1), &|i| f(i, 2), &|i| f(i, 3),
+                        &|i| { let c = &cs[i % 3]; let _ = if nw == 1 { hc_post_pre(&c.xs[0], &c.res, &c.post, &c.comb, &c.pre) } else { hc_post_pre_sum(&c.refs(), &c.res, &c.post, &c.comb, &c.pre) }; }]);
+        let p = |x: f64| (x / us[0] - 1.0) * 100.0;
+        eprintln!("[ds41-pf-l1-bench] hc boundary T={t} (of {rows}) inputs {nw}: split {:.1} us, split S8 {:.1} ({:+.1}%), fused 16x64x2 {:.1} ({:+.1}%), 32x32x2 {:.1} ({:+.1}%), 16x32x2 {:.1} ({:+.1}%), 16x32x3 {:.1} ({:+.1}%); post+pre alone {:.1}",
+            us[0], us[1], p(us[1]), us[2], p(us[2]), us[3], p(us[3]), us[4], p(us[4]), us[5], p(us[5]), us[6]);
+    }
+    // Item 3: packed-KV sparse attention (H=24 TP3 & H=32 TP2, T=2048, RAQ+Q8) with STG and HWDQ
+    extern "C" { fn ds41_pf_attn_opts(stg: i32, hwdq: i32); }
+    for h in [24i64, 32i64] {
+        let (t, w_win, start) = (2048i64, 128i64, 8192i64);
+        let q = (Tensor::randn([t, h, 512], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+        let ring = Tensor::randn([w_win, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let kv = Tensor::randn([t, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let clen = (start + t) / 4;
+        let ckv_p = fp4_pack(&(Tensor::randn([clen, 512], (Kind::Float, dev)) * 1.5).to_kind(Kind::BFloat16), 16, true, CKV_PACKED_BYTES);
+        let pos = Tensor::arange_start(start, start + t, (Kind::Int64, dev));
+        let mut iv = vec![-1i64; (t * 512) as usize];
+        for r in 0..t as usize {
+            let max_c = ((start as usize + r + 1) / 4).min(clen as usize);
+            let step = (max_c / 512).max(1);
+            for j in 0..512 { let c = (j * step + (r % step)) % max_c; iv[r * 512 + j] = (w_win + t) + c as i64; }
+        }
+        let idx = Tensor::from_slice(&iv).view([t, 512]).to_device(dev);
+        let sink = Tensor::randn([h], (Kind::Float, dev));
+        let freqs = Tensor::randn([t, 512], (Kind::Float, dev));
+        let scale = (512.0f64).powf(-0.5);
+        let oq = Tensor::empty([t, h * 512], (Kind::Uint8, dev));
+        let os = Tensor::empty([t, h * 16], (Kind::Uint8, dev));
+        let run_attn = |stg: i32, hwdq: i32| -> f64 {
+            unsafe { ds41_pf_attn_opts(stg, hwdq) };
+            for _ in 0..2 { assert!(sparse_attn_into_raq_q8(&q, [Some(&ring), Some(&kv), Some(&ckv_p)], Some((w_win, start, &pos)), 0, &idx, &sink, scale, &oq, &os, &pos, &freqs)); }
+            crate::rtorch::Cuda::synchronize(0);
+            let t0 = std::time::Instant::now();
+            for _ in 0..10 { assert!(sparse_attn_into_raq_q8(&q, [Some(&ring), Some(&kv), Some(&ckv_p)], Some((w_win, start, &pos)), 0, &idx, &sink, scale, &oq, &os, &pos, &freqs)); }
+            crate::rtorch::Cuda::synchronize(0);
+            t0.elapsed().as_secs_f64() * 1e6 / 10.0
+        };
+        let b0 = run_attn(0, 0);
+        let b_hw = run_attn(0, 1);
+        let b_stg = run_attn(1, 0);
+        let b_both = run_attn(1, 1);
+        let p = |x: f64| (x / b0 - 1.0) * 100.0;
+        eprintln!("[ds41-pf-l1-bench] attn packed H={h} T={t}: base {b0:.1} us, hwdq {b_hw:.1} ({:+.1}%), stg {b_stg:.1} ({:+.1}%), stg+hwdq {b_both:.1} ({:+.1}%)",
+            p(b_hw), p(b_stg), p(b_both));
+    }
+    unsafe { ds41_pf_attn_opts(-1, -1) };
+    // Item 4B: shared expert swiglu_quant + fp8_gemm_mx_into vs swiglu_quant_fp8 + fp8_gemm_mx_q_into
+    for (m, inter) in [(2048i64, 768i64), (2048, 1152)] {
+        let gu = Tensor::randn([m, inter * 2], (Kind::Float, dev));
+        let w2 = Tensor::randint(120, [5120, inter], (Kind::Uint8, dev));
+        let s2 = Tensor::full([5120 / 32, inter / 32], 120, (Kind::Uint8, dev));
+        let out = Tensor::empty([m, 5120], (Kind::Float, dev));
+        let tm = |f: &dyn Fn()| -> f64 {
+            for _ in 0..3 { f(); } crate::rtorch::Cuda::synchronize(0);
+            let t0 = std::time::Instant::now(); for _ in 0..20 { f(); } crate::rtorch::Cuda::synchronize(0);
+            t0.elapsed().as_secs_f64() * 1e6 / 20.0
+        };
+        let t_old = tm(&|| fp8_gemm_mx_into(&swiglu_quant(&gu, 10.0), &w2, &s2, &out));
+        let t_new = tm(&|| { let (hq, hs) = swiglu_quant_fp8(&gu, 10.0); fp8_gemm_mx_q_into(&hq, &hs, &w2, &s2, &out); });
+        eprintln!("[ds41-pf-l1-bench] shared_w2 m={m} I={inter}: old {t_old:.1} us, sh_q8 {t_new:.1} us ({:+.1}%)", (t_new / t_old - 1.0) * 100.0);
+    }
+    unsafe { ds41_hc_test(-1, -1); ds41_pdl_prefill(pdl); }
+}
+
+
 pub fn gemv_bench() {
-    let _g = tch::no_grad_guard();
-    let dev = tch::Device::Cuda(0);
+    let _g = crate::rtorch::no_grad_guard();
+    let dev = crate::rtorch::Device::Cuda(0);
     gemv_mx_init();
-    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..5 { let _ = f(); } tch::Cuda::synchronize(0);
-        let t = std::time::Instant::now(); for _ in 0..50 { let _ = f(); } tch::Cuda::synchronize(0); t.elapsed().as_secs_f64() * 1e6 / 50.0 };
+    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..5 { let _ = f(); } crate::rtorch::Cuda::synchronize(0);
+        let t = std::time::Instant::now(); for _ in 0..50 { let _ = f(); } crate::rtorch::Cuda::synchronize(0); t.elapsed().as_secs_f64() * 1e6 / 50.0 };
     let shapes: [(&str, i64, i64, i64); 10] = [("wq_a", 1280, 5120, 40), ("wq_b", 12288, 1280, 40), ("wkv", 512, 5120, 40), ("wo_a(group)", 1024, 4096, 120),
         ("wo_b", 5120, 3072, 40), ("shared w1/w3", 768, 5120, 80), ("shared w2", 5120, 768, 40), ("indexer wq_b", 4096, 1280, 8),
         ("engram wkv", 25600, 6144, 2), ("mtp main_proj", 5120, 15360, 0)];
@@ -2735,7 +3017,7 @@ pub fn gemv_bench() {
         let kbig = (Tensor::randn([tcb, 128], (Kind::Float, dev)) * 0.3).to_kind(Kind::BFloat16);
         let wb = Tensor::randn([tb, 32], (Kind::Float, dev)).to_kind(Kind::BFloat16);
         let pb = Tensor::arange_start(tcb * ratio - tb, tcb * ratio, (Kind::Int64, dev));
-        let tm = |f: &dyn Fn() -> Tensor| { let _ = f(); tch::Cuda::synchronize(0); let s = std::time::Instant::now(); for _ in 0..3 { let _ = f(); } tch::Cuda::synchronize(0); s.elapsed().as_secs_f64() * 1e3 / 3.0 };
+        let tm = |f: &dyn Fn() -> Tensor| { let _ = f(); crate::rtorch::Cuda::synchronize(0); let s = std::time::Instant::now(); for _ in 0..3 { let _ = f(); } crate::rtorch::Cuda::synchronize(0); s.elapsed().as_secs_f64() * 1e3 / 3.0 };
         let ms = tm(&|| index_score(&qb, &kbig, &wb, &pb, ratio));
         let ms1 = tm(&|| { let p: Vec<Tensor> = (0..tb).step_by(512).map(|r| index_score(&qb.narrow(0, r, 1), &kbig, &wb.narrow(0, r, 1), &pb.narrow(0, r, 1), ratio)).collect(); p[0].shallow_clone() }) * 512.0;
         eprintln!("[ds41-gemv-bench] index_score tiled vs per-row [{t} x {tc}]: {}; [{tb} x {tcb}] tiled {ms:.1} ms ({:.1} TFLOPS), per-row kernel ~{ms1:.0} ms (extrapolated)",
@@ -2826,9 +3108,9 @@ pub fn gemv_bench() {
 
 /// ds41-kernel-test: every decode MX GEMV shape of a TP3 rank, cold, per row count with the in-CTA quantization and with
 /// one act_quant_fp8 kernel first (DS41_GEMV_PREQ_ROWS), and whether the two agree bitwise.
-fn mx_table(dev: tch::Device) {
-    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..3 { let _ = f(); } tch::Cuda::synchronize(0);
-        let t = std::time::Instant::now(); for _ in 0..20 { let _ = f(); } tch::Cuda::synchronize(0); t.elapsed().as_secs_f64() * 1e6 / 20.0 };
+fn mx_table(dev: crate::rtorch::Device) {
+    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..3 { let _ = f(); } crate::rtorch::Cuda::synchronize(0);
+        let t = std::time::Instant::now(); for _ in 0..20 { let _ = f(); } crate::rtorch::Cuda::synchronize(0); t.elapsed().as_secs_f64() * 1e6 / 20.0 };
     // every decode MX GEMV shape of a TP3 rank, cold (copies rotating over >= 96 MB), GB/s of weight + scale bytes
     for (name, n, k) in [("qakv", 1792i64, 5120i64), ("qakv/3", 608, 5120), ("wq_b 24h", 12288, 1280), ("wq_b 16h", 8192, 1280), ("wo_b", 5120, 3072),
                          ("wo_b 2g", 5120, 2048), ("sh w13", 1536, 5120), ("sh w2", 5120, 768), ("idx wq_b", 4096, 1280)] {
@@ -2858,12 +3140,12 @@ fn mx_table(dev: tch::Device) {
 /// those switches open are bitwise the same rows computed by the <= 16-row path: MX GEMV (every decode shape, FP32 and
 /// BF16 out) against 16-row chunks and against single rows, the C12 GEMV (head slice, router) against 16-row chunks, the
 /// 160-slice mHC mix (standalone and as GEMV jobs) against 16-row chunks; plus times.
-fn w32_test(ck: &super::load::Checkpoint, dev: tch::Device) {
+fn w32_test(ck: &super::load::Checkpoint, dev: crate::rtorch::Device) {
     assert!(gemv32_on() && hc32_on(), "w32 test: set DS41_GEMV32=1 DS41_HC32=1");
     let _w = WideScope::new();
     assert_eq!(few_rows(), 32);
-    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..3 { let _ = f(); } tch::Cuda::synchronize(0);
-        let t = std::time::Instant::now(); for _ in 0..20 { let _ = f(); } tch::Cuda::synchronize(0); t.elapsed().as_secs_f64() * 1e6 / 20.0 };
+    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..3 { let _ = f(); } crate::rtorch::Cuda::synchronize(0);
+        let t = std::time::Instant::now(); for _ in 0..20 { let _ = f(); } crate::rtorch::Cuda::synchronize(0); t.elapsed().as_secs_f64() * 1e6 / 20.0 };
     let chunks = |x: &Tensor, f: &dyn Fn(&Tensor) -> Tensor| -> Tensor {
         let m = x.size()[0];
         Tensor::cat(&(0..m).step_by(16).map(|r| f(&x.narrow(0, r, 16.min(m - r)))).collect::<Vec<_>>(), 0)
@@ -2938,12 +3220,12 @@ fn w32_test(ck: &super::load::Checkpoint, dev: tch::Device) {
 /// routed experts (real layer weights, 2-bit scales, 16-row items up to 64) against 8-row calls and single rows, and
 /// the shared-expert parallel branch against the plain call; wo_a's grouped-GEMV chunks (as Model DS41_INV_WOA) against 8-row chunks and single
 /// rows; plus times.
-fn w64_test(ck: &super::load::Checkpoint, dev: tch::Device) {
+fn w64_test(ck: &super::load::Checkpoint, dev: crate::rtorch::Device) {
     assert!(batch_inv_on() && inv_rows() == 64, "w64 test: set DS41_BATCH_INVARIANT=1 DS41_INV_ROWS=64");
     let _w = WideScope::new();
     assert_eq!((few_rows(), wide_rows()), (32, 64));
-    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..3 { let _ = f(); } tch::Cuda::synchronize(0);
-        let t = std::time::Instant::now(); for _ in 0..20 { let _ = f(); } tch::Cuda::synchronize(0); t.elapsed().as_secs_f64() * 1e6 / 20.0 };
+    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..3 { let _ = f(); } crate::rtorch::Cuda::synchronize(0);
+        let t = std::time::Instant::now(); for _ in 0..20 { let _ = f(); } crate::rtorch::Cuda::synchronize(0); t.elapsed().as_secs_f64() * 1e6 / 20.0 };
     let chunks = |x: &Tensor, c: i64, f: &dyn Fn(&Tensor) -> Tensor| -> Tensor {
         let m = x.size()[0];
         Tensor::cat(&(0..m).step_by(c as usize).map(|r| f(&x.narrow(0, r, c.min(m - r)))).collect::<Vec<_>>(), 0)
@@ -3089,7 +3371,7 @@ fn w64_test(ck: &super::load::Checkpoint, dev: tch::Device) {
 /// ds41-kernel-test (DS41_KT_ONLY=s2): the routed experts with 2-bit coded scales (DS41_MX_S2) against the raw scales,
 /// real weights (layer `DS41_KT_LAYER`, default 3, TP3 rank 0 slice), every kernel path by row count: bitwise; then the
 /// same with a few tiles forced raw (scales spanning > 3); then cold timing of both formats at decode row counts.
-fn s2_test(ck: &super::load::Checkpoint, dev: tch::Device) {
+fn s2_test(ck: &super::load::Checkpoint, dev: crate::rtorch::Device) {
     let layer = std::env::var("DS41_KT_LAYER").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(3);
     let (i0, il) = (0i64, 768i64);
     let f = format!("layers.{layer}.ffn.experts");
@@ -3144,8 +3426,8 @@ fn s2_test(ck: &super::load::Checkpoint, dev: tch::Device) {
     bad += run([&b1, &q3, &b2], [&d1, &c3, &d2], "forced-raw");
     assert_eq!(bad, 0, "2-bit expert scales differ from the raw scales");
     // cold timing (random experts of 384 per call, 64 index sets), interleaved
-    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..5 { let _ = f(); } tch::Cuda::synchronize(0);
-        let t = std::time::Instant::now(); for _ in 0..200 { let _ = f(); } tch::Cuda::synchronize(0); t.elapsed().as_secs_f64() * 1e6 / 200.0 };
+    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..5 { let _ = f(); } crate::rtorch::Cuda::synchronize(0);
+        let t = std::time::Instant::now(); for _ in 0..200 { let _ = f(); } crate::rtorch::Cuda::synchronize(0); t.elapsed().as_secs_f64() * 1e6 / 200.0 };
     for r in [1i64, 2, 4, 8, 16] {
         let x = (Tensor::randn([r, 5120], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
         let ids: Vec<Tensor> = (0..64).map(|_| Tensor::rand([r, 384], (Kind::Float, dev)).topk(6, -1, true, true).1).collect();
@@ -3169,16 +3451,16 @@ fn s2_test(ck: &super::load::Checkpoint, dev: tch::Device) {
 /// with the draft keys, the verdict decides; the first emitted token must be distributed as p0 = softmax(lg0 / T), the
 /// second (given the first was an accepted draft) as p1, and the acceptance rate of draft 1 must be sum min(p, q).
 /// Chi-square against p with the bins' counts; DS41_RS_N trials (100000).
-fn rs_test(dev: tch::Device) {
+fn rs_test(dev: crate::rtorch::Device) {
     let n_tr = std::env::var("DS41_RS_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(100000);
     let v = 48i64;
     for &(temp, spread) in &[(1.0f32, 2.0f64), (0.7, 1.0), (1.0, 4.0)] {
-        tch::manual_seed(11);
+        crate::rtorch::manual_seed(11);
         let lg = (Tensor::randn([3, v], (Kind::Float, dev)) * spread).to_kind(Kind::Float);       // target rows 0, 1 (+ bonus 2)
         let q = (&lg.narrow(0, 0, 2) + Tensor::randn([2, v], (Kind::Float, dev)) * spread * 0.8).to_kind(Kind::Float);   // drafts' logits
         let p = (&lg / temp as f64).softmax(-1, Kind::Double);
         let qd = (&q / temp as f64).softmax(-1, Kind::Double);
-        let ph: Vec<f64> = Vec::<f64>::try_from(p.to_device(tch::Device::Cpu).view(-1)).unwrap();
+        let ph: Vec<f64> = Vec::<f64>::try_from(p.to_device(crate::rtorch::Device::Cpu).view(-1)).unwrap();
         let tv_acc: f64 = f64::try_from((p.narrow(0, 0, 1).minimum(&qd.narrow(0, 0, 1))).sum(Kind::Double)).unwrap();
         let mut c0 = vec![0usize; v as usize];
         let mut c1 = vec![0usize; v as usize];
@@ -3215,11 +3497,11 @@ fn rs_test(dev: tch::Device) {
 
 pub fn test(ckpt: &std::path::Path) {
     use super::load::{dequant_fp8, dequant_mxfp4, fp4_table, Checkpoint};
-    let _g = tch::no_grad_guard();
-    let dev = tch::Device::Cuda(0);
+    let _g = crate::rtorch::no_grad_guard();
+    let dev = crate::rtorch::Device::Cuda(0);
     let ck = Checkpoint::open(ckpt, dev);
     gemv_mx_init();
-    tch::manual_seed(7);
+    crate::rtorch::manual_seed(7);
     // the clamped sublayer norm variants against the original row kernel (DS41_KT_ONLY=clp: only this)
     {
         extern "C" { fn ds41_rms_clp_selftest(rows: i32, n: i32, k: i32, minc: i32, out: *mut i64) -> i32; }
@@ -3241,8 +3523,8 @@ pub fn test(ckpt: &std::path::Path) {
         let w_bf16 = (Tensor::randn([n, k], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
         let (wp, sp) = quant_mxfp4_dense_bf16(&w_bf16);
         // Unpack packed MXFP4 on CPU to verify exact MMA math
-        let wph: Vec<u8> = Vec::<u8>::try_from(wp.to_device(tch::Device::Cpu)).unwrap();
-        let sph: Vec<u8> = Vec::<u8>::try_from(sp.to_device(tch::Device::Cpu)).unwrap();
+        let wph: Vec<u8> = Vec::<u8>::try_from(wp.to_device(crate::rtorch::Device::Cpu)).unwrap();
+        let sph: Vec<u8> = Vec::<u8>::try_from(sp.to_device(crate::rtorch::Device::Cpu)).unwrap();
         let ns = (k / 128) as usize;
         let mut wf = vec![0f32; (n * k) as usize];
         for tile in 0..(n / 8) as usize {
@@ -3289,10 +3571,10 @@ pub fn test(ckpt: &std::path::Path) {
         let hx = Tensor::randn([5, hk], (Kind::Float, dev)).to_kind(Kind::BFloat16);
         let bench = |f: &dyn Fn() -> Tensor| {
             for _ in 0..3 { let _ = f(); }
-            tch::Cuda::synchronize(0);
+            crate::rtorch::Cuda::synchronize(0);
             let t0 = std::time::Instant::now();
             for _ in 0..20 { let _ = f(); }
-            tch::Cuda::synchronize(0);
+            crate::rtorch::Cuda::synchronize(0);
             t0.elapsed().as_secs_f64() * 1e6 / 20.0
         };
         let us8 = bench(&|| fp8_gemv_mx(&hx, &h8.w, &h8.s));
@@ -3305,8 +3587,8 @@ pub fn test(ckpt: &std::path::Path) {
         let mn = 43136i64;
         let mw = (Tensor::randn([mn, 256], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
         let (mwq, mws) = markov_fp4_quant(&mw);
-        let wqh: Vec<u8> = Vec::<u8>::try_from(mwq.view([-1]).to_device(tch::Device::Cpu)).unwrap();
-        let wsh: Vec<u8> = Vec::<u8>::try_from(mws.view([-1]).to_device(tch::Device::Cpu)).unwrap();
+        let wqh: Vec<u8> = Vec::<u8>::try_from(mwq.view([-1]).to_device(crate::rtorch::Device::Cpu)).unwrap();
+        let wsh: Vec<u8> = Vec::<u8>::try_from(mws.view([-1]).to_device(crate::rtorch::Device::Cpu)).unwrap();
         let mut mwf = vec![0f32; (mn * 256) as usize];
         for r in 0..mn as usize {
             for g in 0..8 {
@@ -3357,8 +3639,8 @@ pub fn test(ckpt: &std::path::Path) {
                     if grid > 100.0 { sc = sc.masked_fill(&Tensor::rand([t, tc], (Kind::Float, dev)).gt(16384.0 / tc as f64), f64::NEG_INFINITY); }
                     let sc = sc.to_kind(Kind::BFloat16);
                     let pos = Tensor::randint_low(tc / 2, tc, [t], (Kind::Int64, dev));
-                    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..3 { let _ = f(); } tch::Cuda::synchronize(0);
-                        let t0 = std::time::Instant::now(); for _ in 0..20 { let _ = f(); } tch::Cuda::synchronize(0); t0.elapsed().as_secs_f64() * 1e6 / 20.0 };
+                    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..3 { let _ = f(); } crate::rtorch::Cuda::synchronize(0);
+                        let t0 = std::time::Instant::now(); for _ in 0..20 { let _ = f(); } crate::rtorch::Cuda::synchronize(0); t0.elapsed().as_secs_f64() * 1e6 / 20.0 };
                     unsafe { ds41_topk_wide_force(0) };
                     let a = topk_idx(&sc, &pos, 1, k, 7);
                     let ta = time(&|| topk_idx(&sc, &pos, 1, k, 7));
@@ -3380,8 +3662,8 @@ pub fn test(ckpt: &std::path::Path) {
                 let kk = (Tensor::randn([tc, 128], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
                 let w = Tensor::randn([t, 32], (Kind::Float, dev)).to_kind(Kind::BFloat16);
                 let pos = Tensor::randint_low(tc / 2, tc, [t], (Kind::Int64, dev));
-                let time = |f: &dyn Fn() -> Tensor| { for _ in 0..3 { let _ = f(); } tch::Cuda::synchronize(0);
-                    let t0 = std::time::Instant::now(); for _ in 0..20 { let _ = f(); } tch::Cuda::synchronize(0); t0.elapsed().as_secs_f64() * 1e6 / 20.0 };
+                let time = |f: &dyn Fn() -> Tensor| { for _ in 0..3 { let _ = f(); } crate::rtorch::Cuda::synchronize(0);
+                    let t0 = std::time::Instant::now(); for _ in 0..20 { let _ = f(); } crate::rtorch::Cuda::synchronize(0); t0.elapsed().as_secs_f64() * 1e6 / 20.0 };
                 unsafe { ds41_index_tiled_min_force(99) };
                 let a = index_score(&q, &kk, &w, &pos, 1);
                 let ta = time(&|| index_score(&q, &kk, &w, &pos, 1));
@@ -3408,8 +3690,8 @@ pub fn test(ckpt: &std::path::Path) {
                 let w = Tensor::randn([t, 32], (Kind::Float, dev)).to_kind(Kind::BFloat16);
                 let pos = Tensor::full([t], tc * 4 - 1, (Kind::Int64, dev));
                 let cand = Tensor::rand([t, tc / 8], (Kind::Float, dev)).lt((16384.0 / tc as f64).min(1.0)).repeat_interleave_self_int(8, 1, None);
-                let time = |f: &dyn Fn() -> Tensor| { for _ in 0..5 { let _ = f(); } tch::Cuda::synchronize(0);
-                    let t0 = std::time::Instant::now(); for _ in 0..50 { let _ = f(); } tch::Cuda::synchronize(0); t0.elapsed().as_secs_f64() * 1e6 / 50.0 };
+                let time = |f: &dyn Fn() -> Tensor| { for _ in 0..5 { let _ = f(); } crate::rtorch::Cuda::synchronize(0);
+                    let t0 = std::time::Instant::now(); for _ in 0..50 { let _ = f(); } crate::rtorch::Cuda::synchronize(0); t0.elapsed().as_secs_f64() * 1e6 / 50.0 };
                 unsafe { ds41_index_score_kt_force(1) };
                 let base = index_score(&q, &k, &w, &pos, 4);
                 let masked = base.masked_fill(&cand.logical_not(), f64::NEG_INFINITY);
@@ -3442,8 +3724,8 @@ pub fn test(ckpt: &std::path::Path) {
                     let one = bf16_gemv(&x, &ww);
                     let two = Tensor::cat(&[bf16_gemv(&x.narrow(0, 0, 8), &ww), bf16_gemv(&x.narrow(0, 8, m - 8), &ww)], 0);
                     let same = one.equal(&two);
-                    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..5 { let _ = f(); } tch::Cuda::synchronize(0);
-                        let t0 = std::time::Instant::now(); for _ in 0..50 { let _ = f(); } tch::Cuda::synchronize(0); t0.elapsed().as_secs_f64() * 1e6 / 50.0 };
+                    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..5 { let _ = f(); } crate::rtorch::Cuda::synchronize(0);
+                        let t0 = std::time::Instant::now(); for _ in 0..50 { let _ = f(); } crate::rtorch::Cuda::synchronize(0); t0.elapsed().as_secs_f64() * 1e6 / 50.0 };
                     let (u1, u2) = (time(&|| bf16_gemv(&x, &ww)), time(&|| { let _ = bf16_gemv(&x.narrow(0, 0, 8), &ww); bf16_gemv(&x.narrow(0, 8, m - 8), &ww) }));
                     eprintln!("[ds41-kernel-test] c12 {name} m={m}: one call {u1:.1} us, 8 + {} rows {u2:.1} us (bitwise: {same})", m - 8);
                     assert!(same, "c12 16-row GEMV differs from the 8-row calls");
@@ -3506,8 +3788,8 @@ pub fn test(ckpt: &std::path::Path) {
         eprintln!("[ds41-kernel-test] {name}: max |diff| / max |ref| = {rel:.2e}");
         assert!(rel < 1e-5, "{name} differs");
     };
-    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..3 { let _ = f(); } tch::Cuda::synchronize(0);
-        let t = std::time::Instant::now(); for _ in 0..20 { let _ = f(); } tch::Cuda::synchronize(0); t.elapsed().as_secs_f64() * 1e6 / 20.0 };
+    let time = |f: &dyn Fn() -> Tensor| { for _ in 0..3 { let _ = f(); } crate::rtorch::Cuda::synchronize(0);
+        let t = std::time::Instant::now(); for _ in 0..20 { let _ = f(); } crate::rtorch::Cuda::synchronize(0); t.elapsed().as_secs_f64() * 1e6 / 20.0 };
     // FP8: attention wq_b [32768, 1280] and wo_b [5120, 8192]
     for name in ["layers.3.attn.wq_b", "layers.3.attn.wo_b", "layers.3.ffn.shared_experts.w1"] {
         let w = ck.get(&format!("{name}.weight"), Kind::Uint8);
@@ -3772,6 +4054,31 @@ pub fn test(ckpt: &std::path::Path) {
         eprintln!("[ds41-kernel-test] sparse_attn window pools T={t} start={start}: max |diff| vs explicit {d:.2e}");
         assert!(d == 0.0, "window indices differ");
     }
+    // packed-FP4 sparse attention (exercises DS41_PF_ATTN_V2=1 directly against unpacked reference)
+    for (t, h, start, lo, kf) in [(200i64, 24i64, 0i64, 0i64, 512i64), (200, 24, 1000, 500, 512), (200, 24, 1000, 0, 300), (200, 64, 1000, 0, 512)] {
+        let w = 128i64;
+        let q = (Tensor::randn([t, h, 512], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+        let ring = (Tensor::randn([w, 512], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+        let chunk = (Tensor::randn([t, 512], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+        let comp_raw = (Tensor::randn([900, 512], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+        let comp_p = fp4_pack(&comp_raw, 16, true, CKV_PACKED_BYTES);
+        let comp_u = fp4_unpack(&comp_p, 512, 16, true);
+        let pos = Tensor::arange_start(start, start + t, (Kind::Int64, dev));
+        let ci = (Tensor::randint(900, [t, kf], (Kind::Int64, dev)) + w + t).masked_fill(&Tensor::rand([t, kf], (Kind::Float, dev)).lt(0.1), -1);
+        let off = Tensor::arange(w, (Kind::Int64, dev));
+        let kpos = pos.unsqueeze(-1) - (w - 1) + off.unsqueeze(0);
+        let widx = (&kpos - start + w).where_self(&kpos.ge(start), &kpos.remainder(w)).masked_fill(&kpos.lt(lo.max(0)), -1);
+        let idx = Tensor::cat(&[widx, ci.shallow_clone()], 1);
+        let full = Tensor::cat(&[ring.shallow_clone(), chunk.shallow_clone(), comp_u.shallow_clone()], 0);
+        let sink = Tensor::randn([h], (Kind::Float, dev));
+        let scale = 512f64.powf(-0.5);
+        let fast = sparse_attn_into_raq(&q, [Some(&ring), Some(&chunk), Some(&comp_p)], Some((w, start, &pos)), lo, &ci, &sink, scale, None, None).unwrap();
+        let refv = super::ops::sparse_attn(&q, &full, &idx, &sink, scale, 256);
+        let d = (fast.to_kind(Kind::Float) - refv.to_kind(Kind::Float)).abs().max().double_value(&[]);
+        let m = refv.to_kind(Kind::Float).abs().max().double_value(&[]);
+        eprintln!("[ds41-kernel-test] sparse_attn packed-fp4 T={t} H={h} start={start} lo={lo} Kf={kf}: max |diff| {d:.2e} (max |ref| {m:.2e})");
+        assert!(d <= m * 2e-2, "packed-fp4 sparse_attn differs: {d} vs {m}");
+    }
     // indexer scores against the libtorch expression
     for (t, tc, ratio) in [(1i64, 3000i64, 1i64), (4, 700, 2), (300, 1500, 2)] {
         let q = (Tensor::randn([t, 32, 128], (Kind::Float, dev)) * 0.3).to_kind(Kind::BFloat16);
@@ -3881,17 +4188,17 @@ pub fn test(ckpt: &std::path::Path) {
 #[cfg(test)]
 mod packed_kv_tests {
     use super::*;
-    use tch::Device;
+    use crate::rtorch::Device;
 
     #[test]
     fn packed_kv_bitwise_exact() {
-        if !tch::Cuda::is_available() { return; }
-        let _g = tch::no_grad_guard();
+        if !crate::rtorch::Cuda::is_available() { return; }
+        let _g = crate::rtorch::no_grad_guard();
         let dev = Device::Cuda(0);
-        tch::manual_seed(42);
+        crate::rtorch::manual_seed(42);
         // 1. fp4_unpack(fp4_pack(x)) == fp4_quant(x) bitwise (including exact -0.0 and zero rows!)
         for (rows, d, blk, e4, rb) in [(17i64, 512i64, 16i64, true, CKV_PACKED_BYTES), (33, 128, 32, false, IKV_PACKED_BYTES)] {
-            let mut x = (Tensor::randn([rows, d], (Kind::Float, dev)) * 3.0).to_kind(Kind::BFloat16);
+            let x = (Tensor::randn([rows, d], (Kind::Float, dev)) * 3.0).to_kind(Kind::BFloat16);
             let _ = x.get(0).zero_(); // all-zero row
             let qref = fp4_quant(&x, blk, e4);
             let packed = fp4_pack(&x, blk, e4, rb);
@@ -3952,10 +4259,10 @@ mod packed_kv_tests {
 
     #[test]
     fn markov_fp4_fallback_matches_fused_and_bf16() {
-        if !tch::Cuda::is_available() { return; }
+        if !crate::rtorch::Cuda::is_available() { return; }
         let dev = Device::Cuda(0);
-        let _g = tch::no_grad_guard();
-        tch::manual_seed(42);
+        let _g = crate::rtorch::no_grad_guard();
+        crate::rtorch::manual_seed(42);
         let (n, k, m) = (1024i64, 256i64, 3i64);
         let w = (Tensor::randn([n, k], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
         // Include all-zero rows (UE8M0 scale == 0) and extreme-magnitude rows
@@ -3981,7 +4288,7 @@ mod packed_kv_tests {
         // Verify CUDA Graph capture & multi-input replay safety (zero host upload inside capture)
         let mut emb_g = emb.copy();
         let mut out_g = Tensor::empty([m, n], (Kind::Float, dev));
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         crate::tp::graph::begin().unwrap();
         let y_cap = markov_fp4_gemv(&emb_g, &wq, &ws);
         let _ = out_g.copy_(&y_cap);
@@ -3996,9 +4303,190 @@ mod packed_kv_tests {
             let _ = emb_g.copy_(&new_x);
             let _ = out_g.zero_();
             g.replay();
-            tch::Cuda::synchronize(0);
+            crate::rtorch::Cuda::synchronize(0);
             let eager = markov_fp4_gemv(&new_x, &wq, &ws);
             assert!(out_g.equal(&eager), "CUDA graph replay step {step} of markov_fp4_gemv must match eager bit-for-bit");
+        }
+    }
+}
+
+#[cfg(test)]
+mod pf_l1_tests {
+    use super::*;
+    use crate::rtorch::Device;
+    fn bits(a: &Tensor, b: &Tensor) -> bool {
+        let k = if a.kind() == Kind::Float { Kind::Int } else if a.kind() == Kind::BFloat16 { Kind::Int16 } else { a.kind() };
+        a.size() == b.size() && a.kind() == b.kind() && a.view_dtype(k).equal(&b.view_dtype(k))
+    }
+
+    /// DS41_PF_HC_FUSE: streams, next input and the three mixes bitwise those of the separate kernels with 8 K slices, for
+    /// every shape of the fused kernel; DS41_PF_HC_S8 itself changes nothing up to 1728 rows.
+    #[test]
+    fn hc_boundary_bitwise_exact() {
+        if !crate::rtorch::Cuda::is_available() { return; }
+        extern "C" { fn ds41_hc_test(s8: i32, shape: i32); }
+        let _g = crate::rtorch::no_grad_guard();
+        let dev = Device::Cuda(0);
+        crate::rtorch::manual_seed(7);
+        for (t, rows) in [(65i64, 65i64), (128, 128), (341, 1023), (683, 683), (683, 2048), (1024, 1024), (1024, 2048), (2048, 2048), (1, 2048)] {
+            for nw in 1..=3usize {
+                let c = pf_hc_case(t, nw, dev);
+                if t > 2 { let _ = c.res.get(1).zero_(); for x in &c.xs { let _ = x.get(1).zero_(); } }   // a padding row
+                unsafe { ds41_hc_test(0, -1) };
+                assert!(c.fused(rows).is_none(), "fused without the 8 slices");
+                let (y0, p0, m0) = c.split(rows);
+                unsafe { ds41_hc_test(1, -1) };
+                let (y, p, m) = c.split(rows);
+                assert!(bits(&y, &y0) && bits(&p, &p0));
+                let rel = (&m.2 - &m0.2).abs().max().double_value(&[]) / m0.2.abs().max().double_value(&[]);
+                if rows <= 1728 { assert!(bits(&m.0, &m0.0) && bits(&m.1, &m0.1) && bits(&m.2, &m0.2), "S8 changed rows={rows}"); } else { assert!(rel < 1e-5, "S8 rel {rel:e}"); }
+                for shape in 0..4 {
+                    unsafe { ds41_hc_test(1, shape) };
+                    let (fy, fp, fm) = c.fused(rows).expect("hc_boundary");
+                    assert!(bits(&fy, &y), "y T={t} rows={rows} nw={nw} shape={shape}");
+                    assert!(bits(&fp, &p), "pre_out T={t} rows={rows} nw={nw} shape={shape}");
+                    assert!(bits(&fm.0, &m.0) && bits(&fm.1, &m.1) && bits(&fm.2, &m.2), "mixes T={t} rows={rows} nw={nw} shape={shape}");
+                }
+            }
+        }
+        unsafe { ds41_hc_test(-1, -1) };
+    }
+
+    /// DS41_PF_WOA_MX (+ DS41_PF_LT_WOA): native path (m < 256 or LT off) matches act_quant_fp8(bf16) bit for bit;
+    /// cuBLASLt direct MXFP8 epilogue (m >= 256) matches dequantized reference & FP64 accuracy, keeps zero padding,
+    /// and preserves group independence.
+    #[test]
+    fn woa_mx_q8_exact_and_accurate() {
+        if !crate::rtorch::Cuda::is_available() { return; }
+        let _g = crate::rtorch::no_grad_guard();
+        let dev = Device::Cuda(0);
+        crate::rtorch::manual_seed(11);
+        let deq_mx = |q: &Tensor, sc: &Tensor| -> Tensor {
+            let s = sc.to_kind(Kind::Double) - 127.0;
+            q.view_dtype(Kind::Float8e4m3fn).to_kind(Kind::Double)
+                * Tensor::full([1], 2.0, (Kind::Double, dev)).pow(&s).repeat_interleave_self_int(32, 1, None)
+        };
+        let lt_on = std::env::var("DS41_PF_LT_WOA").map(|v| v != "0").unwrap_or(true);
+        let min_m: i64 = std::env::var("DS41_PF_LT_MIN_M").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+        for m in [65i64, 128, 256, 257, 683, 1024, 2048] {
+            for gl in [2i64, 3, 4] {
+                let (x, w, s) = pf_woa_case(m, gl, dev);
+                let (xq, xs) = act_quant_fp8(&x);
+                let (pr, pc) = (m + 2, 4096);
+                let (q, sc) = fp8_gemm_mx_grouped_q8_pad(&xq, &xs, &w, &s, 1024, gl, pr, pc).expect("not run");
+                let b = fp8_gemm_mx_grouped_bf16(&x, &w, &s, 1024, gl);
+                let (bq, bs) = act_quant_fp8(&b);
+                let qv = q.narrow(0, 0, m).narrow(1, 0, gl * 1024).contiguous();
+                let scv = sc.narrow(0, 0, m).narrow(1, 0, gl * 32).contiguous();
+                if !lt_on || m < min_m {
+                    assert!(bits(&qv, &bq) && bits(&scv, &bs), "q8 m={m} gl={gl}");
+                } else {
+                    let dq = deq_mx(&qv, &scv);
+                    let db = deq_mx(&bq, &bs);
+                    let rel = (&dq - &db).square().sum(Kind::Double).sqrt().double_value(&[])
+                        / db.square().sum(Kind::Double).sqrt().double_value(&[]);
+                    assert!(rel < 3e-2, "lt q8 vs native m={m} gl={gl}: rel L2 {rel:e}");
+                }
+                assert!(q.narrow(0, m, 2).count_nonzero(0).sum(Kind::Int64).int64_value(&[]) == 0 && sc.narrow(0, m, 2).count_nonzero(0).sum(Kind::Int64).int64_value(&[]) == 0, "padding rows");
+                if gl < 4 { assert!(q.narrow(1, gl * 1024, pc - gl * 1024).sum(Kind::Int64).int64_value(&[]) == 0, "padding columns"); }
+                for g in 0..gl {
+                    let one = fp8_gemm_mx_grouped_q8_pad(&xq.narrow(1, g * 4096, 4096).contiguous(), &xs.narrow(1, g * 128, 128).contiguous(), &w.narrow(0, g * 1024, 1024), &s.narrow(0, g * 32, 32), 1024, 1, m, 1024).unwrap();
+                    let qg = q.narrow(0, 0, m).narrow(1, g * 1024, 1024).contiguous();
+                    let sg = sc.narrow(0, 0, m).narrow(1, g * 32, 32).contiguous();
+                    if !lt_on || m < min_m {
+                        assert!(bits(&one.0, &qg), "group {g}");
+                    } else {
+                        let d1 = deq_mx(&one.0, &one.1);
+                        let dg = deq_mx(&qg, &sg);
+                        let rel = (&d1 - &dg).square().sum(Kind::Double).sqrt().double_value(&[])
+                            / dg.square().sum(Kind::Double).sqrt().double_value(&[]);
+                        assert!(rel < 3e-2, "lt group {g} m={m} gl={gl}: rel L2 {rel:e}");
+                    }
+                }
+                if m <= 257 {
+                    // weights as FP64: a unit-scale product through the engine's own dequantization
+                    let ws = s.to_kind(Kind::Double) - 127.0;
+                    let wd = w.view_dtype(Kind::Float8e4m3fn).to_kind(Kind::Double) * Tensor::full([1], 2.0, (Kind::Double, dev)).pow(&ws).repeat_interleave_self_int(32, 0, None).repeat_interleave_self_int(32, 1, None);
+                    let old = fp8_mm_grouped_bf16(&x, &w, &s, 1024, gl);
+                    let dq_all = deq_mx(&qv, &scv);
+                    let db_all = deq_mx(&bq, &bs);
+                    for g in 0..gl {
+                        let r = x.narrow(1, g * 4096, 4096).to_kind(Kind::Double).matmul(&wd.narrow(0, g * 1024, 1024).tr());
+                        let e = |y: &Tensor| ((y.narrow(1, g * 1024, 1024).to_kind(Kind::Double) - &r).square().sum(Kind::Double) / r.square().sum(Kind::Double)).sqrt().double_value(&[]);
+                        let (en, eo, eq, ebq) = (e(&b), e(&old), e(&dq_all), e(&db_all));
+                        assert!(en < 5e-3 && en <= 1.5 * eo, "m={m} g={g}: FP8 MMA rel L2 {en:e}, BF16 MMA {eo:e}");
+                        assert!(eq < 4e-2 && eq <= 1.25 * ebq, "m={m} g={g}: Q8 MXFP8 rel L2 vs FP64 {eq:e}, native Q8 {ebq:e}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Item 3 (DS41_PF_ATTN_HWDQ & DS41_PF_ATTN_STG) + Item 4B (DS41_PF_SH_Q8): strictly L0 bitwise exact!
+    #[test]
+    fn pf_attn_stg_hwdq_and_sh_q8_bitwise_exact() {
+        if !crate::rtorch::Cuda::is_available() { return; }
+        extern "C" {
+            fn ds41_pf_attn_opts(stg: i32, hwdq: i32);
+            fn ds41_test_unpack_ckv_hw(rows: *const std::ffi::c_void, out_sw: *mut std::ffi::c_void, out_hw: *mut std::ffi::c_void, nrows: i32, st: *mut std::ffi::c_void) -> i32;
+        }
+        let _g = crate::rtorch::no_grad_guard();
+        let dev = Device::Cuda(0);
+        // 1. Exhaustive 256 byte patterns x 254 finite E4M3 scales (excluding 0x7F/0xFF NaN) for unpack_ckv8_hw == unpack_ckv8!
+        let mut buf = vec![0u8; 254 * CKV_PACKED_BYTES as usize];
+        for (idx_s, sc) in (0u8..=255u8).filter(|&b| b != 0x7F && b != 0xFF).enumerate() {
+            let row = &mut buf[idx_s * CKV_PACKED_BYTES as usize..(idx_s + 1) * CKV_PACKED_BYTES as usize];
+            for j in 0..256 { row[j] = j as u8; }
+            for j in 0..32 { row[256 + j] = sc; }
+        }
+        let rows_t = Tensor::from_slice(&buf).view([254, CKV_PACKED_BYTES]).to_device(dev);
+        let out_sw = Tensor::empty([254, 512], (Kind::Int16, dev));
+        let out_hw = Tensor::empty([254, 512], (Kind::Int16, dev));
+        assert_eq!(unsafe { ds41_test_unpack_ckv_hw(rows_t.data_ptr(), out_sw.data_ptr(), out_hw.data_ptr(), 254, rs_current_stream()) }, 0);
+        assert!(out_sw.equal(&out_hw), "unpack_ckv8_hw != unpack_ckv8 on exhaustive 256x254 E2M1xE4M3 table!");
+        // 2. sparse_attn_online_kernel H=16, 24, 32 across T=17, 128 with -1 rows, BF16 / RAQ / RAQ_Q8 outputs!
+        crate::rtorch::manual_seed(19);
+        let (w_win, clen, k_idx) = (128i64, 640i64, 512i64);
+        let ring = Tensor::randn([w_win, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let ckv_p = fp4_pack(&(Tensor::randn([clen, 512], (Kind::Float, dev)) * 2.0).to_kind(Kind::BFloat16), 16, true, CKV_PACKED_BYTES);
+        let scale = (512.0f64).powf(-0.5);
+        for h in [16i64, 24, 32] {
+            let sink = Tensor::randn([h], (Kind::Float, dev));
+            for (t, start, all_neg) in [(17i64, 64i64, false), (128, 300, false), (32, 300, true)] {
+                let q = Tensor::randn([t, h, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+                let kv = Tensor::randn([t, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+                let pos = Tensor::arange_start(start, start + t, (Kind::Int64, dev));
+                let mut idx = Tensor::randint(clen, [t, k_idx], (Kind::Int64, dev)) + (w_win + t);
+                if all_neg { let _ = idx.fill_(-1); } else { let _ = idx.narrow(1, 0, 17).fill_(-1); let _ = idx.narrow(1, 490, 22).fill_(-1); }
+                let freqs = Tensor::randn([t, 512], (Kind::Float, dev));
+                let rq0 = Tensor::empty([t, h * 512], (Kind::Uint8, dev));
+                let rs0 = Tensor::empty([t, h * 16], (Kind::Uint8, dev));
+                unsafe { ds41_pf_attn_opts(0, 0) };
+                let r_b = sparse_attn_into(&q, [Some(&ring), Some(&kv), Some(&ckv_p)], Some((w_win, start, &pos)), 0, &idx, &sink, scale, None).unwrap();
+                assert!(sparse_attn_into_raq_q8(&q, [Some(&ring), Some(&kv), Some(&ckv_p)], Some((w_win, start, &pos)), 0, &idx, &sink, scale, &rq0, &rs0, &pos, &freqs));
+                for (stg, hw) in [(0, 1), (1, 0), (1, 1)] {
+                    let oq = Tensor::empty([t, h * 512], (Kind::Uint8, dev));
+                    let os = Tensor::empty([t, h * 16], (Kind::Uint8, dev));
+                    unsafe { ds41_pf_attn_opts(stg, hw) };
+                    let o_b = sparse_attn_into(&q, [Some(&ring), Some(&kv), Some(&ckv_p)], Some((w_win, start, &pos)), 0, &idx, &sink, scale, None).unwrap();
+                    assert!(sparse_attn_into_raq_q8(&q, [Some(&ring), Some(&kv), Some(&ckv_p)], Some((w_win, start, &pos)), 0, &idx, &sink, scale, &oq, &os, &pos, &freqs));
+                    assert!(bits(&r_b, &o_b), "attn bf16 mismatch H={h} T={t} all_neg={all_neg} stg={stg} hw={hw}");
+                    assert!(bits(&rq0, &oq) && bits(&rs0, &os), "attn q8 mismatch H={h} T={t} all_neg={all_neg} stg={stg} hw={hw}");
+                }
+            }
+        }
+        unsafe { ds41_pf_attn_opts(-1, -1) };
+        // 3. Item 4B: swiglu_quant_fp8 + fp8_gemm_mx_q_into == swiglu_quant + fp8_gemm_mx_into bitwise!
+        for (m, inter) in [(65i64, 768i64), (683, 1152)] {
+            let gu = Tensor::randn([m, inter * 2], (Kind::Float, dev));
+            let w2 = Tensor::randint(120, [5120, inter], (Kind::Uint8, dev));
+            let s2 = Tensor::full([5120 / 32, inter / 32], 120, (Kind::Uint8, dev));
+            let y0 = Tensor::empty([m, 5120], (Kind::Float, dev));
+            let y1 = Tensor::empty([m, 5120], (Kind::Float, dev));
+            fp8_gemm_mx_into(&swiglu_quant(&gu, 10.0), &w2, &s2, &y0);
+            let (hq, hs) = swiglu_quant_fp8(&gu, 10.0);
+            fp8_gemm_mx_q_into(&hq, &hs, &w2, &s2, &y1);
+            assert!(bits(&y0, &y1), "sh_q8 mismatch m={m} inter={inter}");
         }
     }
 }

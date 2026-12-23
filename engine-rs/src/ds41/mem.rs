@@ -29,7 +29,7 @@ pub fn warming(on: bool) { WARMING.store(on, Ordering::SeqCst); }
 /// 81 segments of each row signature each held their own blocks (several GiB over a few dozen signatures). Segments
 /// replay one after another on one stream; their temporaries may share memory, their outputs are held by the caller.
 pub const GRAPH_POOL: i64 = 0xd541;
-thread_local! { static BALLAST: std::cell::RefCell<Option<tch::Tensor>> = const { std::cell::RefCell::new(None) }; }
+thread_local! { static BALLAST: std::cell::RefCell<Option<crate::rtorch::Tensor>> = const { std::cell::RefCell::new(None) }; }
 /// Left free under the cap beyond the warm-up's cached peak (DS41_MEM_HEADROOM_GB, 2): eager growth, small blocks.
 fn headroom() -> i64 { (std::env::var("DS41_MEM_HEADROOM_GB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(2.0) * (1u64 << 30) as f64) as i64 }
 
@@ -103,8 +103,8 @@ pub fn occupy() {
         if EAGER.load(Ordering::SeqCst) < 0 { EAGER.store(cached, Ordering::SeqCst); }
         let want = cap - reserved - headroom() - (EAGER.load(Ordering::SeqCst) - cached).max(0);
         if want < (256 << 20) { return; }
-        let dev = tch::Device::Cuda(0);
-        match tch::Tensor::f_empty([want], (tch::Kind::Uint8, dev)) {
+        let dev = crate::rtorch::Device::Cuda(0);
+        match crate::rtorch::Tensor::f_empty([want], (crate::rtorch::Kind::Uint8, dev)) {
             Ok(t) => {
                 eprintln!("[ds41-mem] occupied {:.1} GiB (in use {:.1} GiB, eager cache {:.1} GiB kept, headroom {:.1} GiB, cap {:.1} GiB)",
                     gib(want), gib(allocated), gib(cached), gib(headroom()), gib(cap));

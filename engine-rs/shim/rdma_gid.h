@@ -3,10 +3,10 @@
 //  - the GID index of a RoCE device's port 1 that holds its IPv4-mapped RoCE v2 address. The index is not the same on
 //    every node (one node 3, another 4 -- that node's index 3 is empty), so it is looked up instead of fixed;
 //  - the RC path MTU: RoCE derives the port's active MTU from the netdev MTU (1500 -> IBV_MTU_1024, 9000 -> 4096) and
-//    with some driver / firmware versions mlx5 rejects the RTR transition (EINVAL) when path_mtu exceeds it (issue #2;
-//    others accept it). Each side sends its port's active MTU with its QP info and both program the smaller of the two,
-//    so ends with different netdev MTUs agree. A 1500-byte netdev MTU means 1024-byte RDMA packets: set the direct
-//    links to MTU 9000 for 4096 (640 KiB all-reduce over one 1024 link: ~80 us vs ~71 us).
+//    with some driver / firmware versions mlx5 rejects the RTR transition (EINVAL) when path_mtu exceeds it (public
+//    issue #2; ours accept it). Each side sends its port's active MTU with its QP info and both program the smaller of
+//    the two, so ends with different netdev MTUs agree. A 1500-byte netdev MTU means 1024-byte RDMA packets: keep the
+//    direct links at MTU 9000 (4096; 11-01 tp-arn-probe 640 KiB over one 1024 link: ~80 us vs ~71 us).
 #pragma once
 #include <infiniband/verbs.h>
 #include <algorithm>
@@ -18,8 +18,9 @@
 
 // `ip` (network order) the address to match, 0: the first IPv4-mapped RoCE v2 entry; `env` names an override variable
 // (its value is the index). Returns -1 when there is none.
-inline int rdma_ipv4_v2_gid(ibv_context* ctx, const char* dev_name, uint32_t ip, const char* env) {
+inline int rdma_ipv4_v2_gid(ibv_context* ctx, const char* dev_name, uint32_t ip, const char* env, const char* legacy_env = nullptr) {
   if (env) if (const char* g = std::getenv(env)) return std::atoi(g);
+  if (legacy_env) if (const char* g = std::getenv(legacy_env)) return std::atoi(g);
   static const uint8_t v4[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
   for (int i = 0; i < 64; ++i) {
     ibv_gid gid;

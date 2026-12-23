@@ -1,23 +1,17 @@
 #!/usr/bin/env bash
-# Stop DeepSeek-V4.1-Flash: front end first, then a graceful engine shutdown (all ranks exit together, the prefix cache
-# finishes its writes), then terminate leftovers on the three nodes.
-unset LD_PRELOAD LD_LIBRARY_PATH LIBTORCH
+# Stop DeepSeek-V4.1-Flash (ds41-http front end, legacy ds41_server.py if any, and ds41-serve on all nodes).
+set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-socket=/tmp/spark-ds41.sock
-pat="[d]s41-serve .*/rank[0-9] "
-pkill -f "[d]s41_server.py --socket $socket" 2> /dev/null
-sleep 1
-python3 - "$socket" <<'PY' 2> /dev/null || true
-import socket, sys
-s = socket.socket(socket.AF_UNIX); s.settimeout(30); s.connect(sys.argv[1]); s.sendall(b'{"shutdown":true}\n')
-PY
-alive() { pgrep -f "$pat" > /dev/null && return 0; for h in "${WORKERS[@]:1}"; do ssh -o ConnectTimeout=5 "$h" "pgrep -f '$pat'" > /dev/null 2>&1 && return 0; done; return 1; }
-for _ in $(seq 120); do alive || break; sleep 0.5; done
-for sig in TERM KILL; do
-  alive || break
-  pkill -$sig -f "$pat" 2> /dev/null
-  for h in "${WORKERS[@]:1}"; do ssh -o ConnectTimeout=5 "$h" "pkill -$sig -f '$pat'" 2> /dev/null; done
-  sleep 3
+kill_local() {
+  pkill -f "ds41-http .*--socket /tmp/spark-ds41\.sock" 2>/dev/null || true
+  pkill -f "ds41_server\.py .*--socket /tmp/spark-ds41\.sock" 2>/dev/null || true
+  pkill -f "[d]s41-serve .* /tmp/spark-ds41\.sock" 2>/dev/null || true
+}
+kill_local
+for ((r = 1; r < ${#WORKERS[@]}; r++)); do
+  ssh "${ssho[@]}" "${WORKERS[$r]}" "pkill -f '[d]s41-serve .* /tmp/spark-ds41-unused\.sock' 2>/dev/null || true" &
 done
-rm -f "$socket"
-alive && echo "engine still running" || echo "DeepSeek-V4.1-Flash stopped"
+wait
+sleep 1
+rm -f /tmp/spark-ds41.sock /tmp/spark-ds41-ready."$SPARK_PORT"
+echo "ds41 stopped"

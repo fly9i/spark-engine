@@ -19,6 +19,7 @@
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 
 namespace {
 constexpr int HC = 4, MIX = 24, THREADS = 256;
@@ -528,6 +529,159 @@ __global__ void hc_post_pre_sum_vec_kernel(const __nv_bfloat16* __restrict__ x0,
   for (int u = 0; u < 4; ++u) o2[u] = __floats2bfloat162_rn(ps[u].x, ps[u].y);
   reinterpret_cast<uint4*>(pre_out + (long long)t * D)[v] = ov;
 }
+
+// hc_post + hc_pre + the partial sums of the next hyper-connection in one pass (DS41_PF_HC_FUSE=1, SP prefill boundaries).
+// The streams h are produced here and consumed from shared memory instead of being read back. K is cut in 8 slices =
+// (stream j, half of D): every slice lies inside one stream, so one step over d feeds the four streams' accumulators with
+// k still ascending per accumulator, and part[8][T][25] is bitwise what hc_part_reg2 gives for 8 slices of the stored h
+// (same fmaf chain); y and pre_out are bitwise hc_post_vec_kernel<true> / hc_post_pre_sum_vec_kernel<NW>.
+// CTA = R rows x one half of D, R * 8 threads: thread (row, mg) computes DK / 8 elements of d for the four streams of its
+// row, then (after a barrier) the 3 mixes 3 mg .. 3 mg + 2 of its row over the step (mg 0 also the square sums). DK
+// elements of d per step, NS cp.async stages.
+template <int NW, int R, int DK, int NS>
+struct HcFuseSmem {
+  __nv_bfloat16 rs[NS][R][HC + NW][DK + 8];   // residual streams, then the NW inputs
+  float fs[NS][HC][MIX][DK + 4];
+  __nv_bfloat16 ys[R][HC][DK + 8];
+};
+template <int NW, int R, int DK, int NS>
+__global__ __launch_bounds__(R * 8) void hc_post_pre_part_kernel(const __nv_bfloat16* __restrict__ x0, const __nv_bfloat16* __restrict__ x1,
+    const __nv_bfloat16* __restrict__ x2, const __nv_bfloat16* __restrict__ res, const float* __restrict__ post, const float* __restrict__ comb,
+    const float* __restrict__ pre, const float* __restrict__ fn, __nv_bfloat16* __restrict__ y, __nv_bfloat16* __restrict__ pre_out,
+    float* __restrict__ part, int T, int D) {
+  constexpr int NTH = R * 8, UP = DK / 16;   // UP: BF16 pairs of d per thread and step
+  static_assert((DK == 32 || DK == 64) && NS >= 2, "hc_post_pre_part");
+  using V = std::conditional_t<DK == 64, uint4, uint2>;
+  const auto pr = [](const V& v, int u) { return __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(&v)[u]); };
+  pdl_entry();
+  extern __shared__ __align__(16) unsigned char hf_smem[];
+  auto& sm = *reinterpret_cast<HcFuseSmem<NW, R, DK, NS>*>(hf_smem);
+  const int tid = threadIdx.x, row = tid >> 3, mg = tid & 7, t0 = blockIdx.x * R, t = t0 + row;
+  const int half = blockIdx.y, d0 = half * (D / 2), nst = D / 2 / DK;
+  const bool live = t < T;
+  const __nv_bfloat16* const xp[3] = {x0, x1, x2};
+  auto load = [&](int s, int d) {
+    for (int i = tid; i < R * (HC + NW) * (DK / 8); i += NTH) {
+      const int c = (i % (DK / 8)) * 8, u = i / (DK / 8), r = u / (HC + NW), j = u % (HC + NW), tr = t0 + r;
+      const bool ok = tr < T;
+      const long long tt = ok ? tr : 0;
+      hc_cp16(&sm.rs[s][r][j][c], (j < HC ? res + (tt * HC + j) * D : xp[j - HC] + tt * D) + d + c, ok);
+    }
+    for (int i = tid; i < HC * MIX * (DK / 4); i += NTH) {
+      const int c = (i % (DK / 4)) * 4, u = i / (DK / 4), j = u / MIX, m = u % MIX;
+      hc_cp16(&sm.fs[s][j][m][c], fn + ((long long)m * HC + j) * D + d + c, true);
+    }
+  };
+  float cm[HC][HC], pk[HC], prk[HC];   // cm[k][j] = comb[j][k]
+#pragma unroll
+  for (int k = 0; k < HC; ++k) {
+    pk[k] = live ? post[t * HC + k] : 0.f; prk[k] = live ? pre[t * HC + k] : 0.f;
+#pragma unroll
+    for (int j = 0; j < HC; ++j) cm[k][j] = live ? comb[(t * HC + j) * HC + k] : 0.f;
+  }
+  float acc[HC][3], sq[HC];
+#pragma unroll
+  for (int k = 0; k < HC; ++k) { sq[k] = 0.f; acc[k][0] = acc[k][1] = acc[k][2] = 0.f; }
+#pragma unroll
+  for (int s = 0; s < NS - 1; ++s) { if (s < nst) load(s, d0 + s * DK); asm volatile("cp.async.commit_group;\n"); }
+  for (int n = 0; n < nst; ++n) {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(NS - 2) : "memory");
+    __syncthreads();
+    if (n + NS - 1 < nst) load((n + NS - 1) % NS, d0 + (n + NS - 1) * DK);
+    asm volatile("cp.async.commit_group;\n");
+    const int s = n % NS, d = d0 + n * DK;
+    {
+      // this thread's UP pairs of d: whole 4 UP-byte vectors to memory, as the separate kernels (4-byte stores cost L2 writes)
+      const int c0 = mg * UP * 2;
+      const auto rd = [&](int j) { return *reinterpret_cast<const V*>(&sm.rs[s][row][j][c0]); };
+      float2 xv[UP], r[HC][UP], ps[UP];
+      {
+        const V a0 = rd(HC);
+        const V a1 = NW >= 2 ? rd(HC + (NW >= 2 ? 1 : 0)) : a0, a2 = NW == 3 ? rd(HC + (NW == 3 ? 2 : 0)) : a0;
+#pragma unroll
+        for (int u = 0; u < UP; ++u) {
+          xv[u] = pr(a0, u); ps[u] = make_float2(0.f, 0.f);
+          if constexpr (NW >= 2) {
+            const float2 b1 = pr(a1, u);
+            float sx = __fadd_rn(xv[u].x, b1.x), sy = __fadd_rn(xv[u].y, b1.y);
+            if constexpr (NW == 3) { const float2 b2 = pr(a2, u); sx = __fadd_rn(sx, b2.x); sy = __fadd_rn(sy, b2.y); }
+            xv[u] = __bfloat1622float2(__floats2bfloat162_rn(sx, sy));
+          }
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < HC; ++j) {
+        const V v = rd(j);
+#pragma unroll
+        for (int u = 0; u < UP; ++u) r[j][u] = pr(v, u);
+      }
+#pragma unroll
+      for (int k = 0; k < HC; ++k) {
+        V o;
+#pragma unroll
+        for (int u = 0; u < UP; ++u) {
+          float2 b = make_float2(0.f, 0.f);
+#pragma unroll
+          for (int j = 0; j < HC; ++j) { b.x += cm[k][j] * r[j][u].x; b.y += cm[k][j] * r[j][u].y; }
+          const __nv_bfloat162 q = __floats2bfloat162_rn(pk[k] * xv[u].x + b.x, pk[k] * xv[u].y + b.y);
+          reinterpret_cast<__nv_bfloat162*>(&o)[u] = q;
+          const float2 qf = __bfloat1622float2(q);
+          ps[u].x += prk[k] * qf.x; ps[u].y += prk[k] * qf.y;
+        }
+        *reinterpret_cast<V*>(&sm.ys[row][k][c0]) = o;
+        if (live) __stcs(reinterpret_cast<V*>(y + ((long long)t * HC + k) * D + d + c0), o);
+      }
+      V o;
+#pragma unroll
+      for (int u = 0; u < UP; ++u) reinterpret_cast<__nv_bfloat162*>(&o)[u] = __floats2bfloat162_rn(ps[u].x, ps[u].y);
+      if (live) *reinterpret_cast<V*>(pre_out + (long long)t * D + d + c0) = o;
+    }
+    // All 8 threads (mg = 0..7) of `row = tid >> 3` reside in the same warp: __syncwarp() replaces CTA-wide __syncthreads()!
+    __syncwarp(0xffffffffu);
+#pragma unroll 4
+    for (int c = 0; c < DK; c += 4) {
+#pragma unroll
+      for (int k = 0; k < HC; ++k) {
+        const uint2 yv = *reinterpret_cast<const uint2*>(&sm.ys[row][k][c]);
+        const float2 v0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yv.x));
+        const float2 v1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yv.y));
+#pragma unroll
+        for (int b = 0; b < 3; ++b) {
+          const float4 f = *reinterpret_cast<const float4*>(&sm.fs[s][k][3 * mg + b][c]);
+          acc[k][b] = fmaf(v0.y, f.y, fmaf(v0.x, f.x, acc[k][b]));
+          acc[k][b] = fmaf(v1.y, f.w, fmaf(v1.x, f.z, acc[k][b]));
+        }
+        if (mg == 0) {
+          sq[k] = fmaf(v0.y, v0.y, fmaf(v0.x, v0.x, sq[k]));
+          sq[k] = fmaf(v1.y, v1.y, fmaf(v1.x, v1.x, sq[k]));
+        }
+      }
+    }
+  }
+  asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+  if (!live) return;
+#pragma unroll
+  for (int k = 0; k < HC; ++k) {
+    float* pr = part + ((long long)(2 * k + half) * T + t) * (MIX + 1);
+    pr[3 * mg] = acc[k][0]; pr[3 * mg + 1] = acc[k][1]; pr[3 * mg + 2] = acc[k][2];
+    if (mg == 0) pr[MIX] = sq[k];
+  }
+}
+template <int NW, int R, int DK, int NS>
+int launch_hc_fuse(const void* const* x, const void* res, const float* post, const float* comb, const float* pre, const float* fn,
+                   void* y, void* pre_out, float* part, int T, int D, cudaStream_t st) {
+  constexpr int SM = sizeof(HcFuseSmem<NW, R, DK, NS>);
+  static const bool ok = cudaFuncSetAttribute(hc_post_pre_part_kernel<NW, R, DK, NS>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM) == cudaSuccess;
+  if (!ok || D % (2 * DK)) { cudaGetLastError(); return 2; }
+  return (int)pdl_launch((hc_post_pre_part_kernel<NW, R, DK, NS>), dim3((T + R - 1) / R, 2), dim3(R * 8), SM, st, (const __nv_bfloat16*)x[0],
+                         (const __nv_bfloat16*)x[1], (const __nv_bfloat16*)x[2], (const __nv_bfloat16*)res, post, comb, pre, fn,
+                         (__nv_bfloat16*)y, (__nv_bfloat16*)pre_out, part, T, D);
+}
+int g_hc_s8 = -1, g_hc_fuse_shape = -1;
+int hc_env(const char* n, int d) { const char* e = std::getenv(n); return e && *e ? std::atoi(e) : d; }
+// DS41_PF_HC_S8=1 (L1 above 1728 rows, where the default is 6 .. 1 slices; the same bits below): 8 slices of K for every
+// register-blocked call, so that each lies in one stream. Implied by DS41_PF_HC_FUSE.
+bool hc_s8() { if (g_hc_s8 < 0) g_hc_s8 = hc_env("DS41_PF_HC_S8", 0) == 1 || hc_env("DS41_PF_HC_FUSE", 0) > 0; return g_hc_s8 > 0; }
 } // namespace
 
 extern "C" {
@@ -560,7 +714,7 @@ static void hc_part_launch(const void* h, const float* fn, float* part, int T, i
   else if (T <= 1536) pdl_launch((hc_part_reg2<16, 1>), dim3(dim3((T + 15) / 16, S)), dim3(128), 0, st, x, fn, part, T, D);
   else pdl_launch((hc_part_reg2<64, 2>), dim3(dim3((T + 63) / 64, S)), dim3(256), 0, st, x, fn, part, T, D);
 }
-static int hc_reg_slices(int T) { const int blocks = (T + RT - 1) / RT; const int s = (192 + blocks - 1) / blocks; return s < 1 ? 1 : s > 8 ? 8 : s; }
+static int hc_reg_slices(int T) { if (hc_s8()) return 8; const int blocks = (T + RT - 1) / RT; const int s = (192 + blocks - 1) / blocks; return s < 1 ? 1 : s > 8 ? 8 : s; }
 int ds41_hc_slices(int T, int D) {
   if (hc_narrow(T, D)) return 160;
   if (hc_reg(T, D)) return hc_reg_slices(T);
@@ -591,6 +745,27 @@ int ds41_hc_mix(const void* h, const float* fn, const float* scale, const float*
   else pdl_launch((hc_part_kernel<4>), dim3(dim3((T + 3) / 4, S)), dim3(THREADS), 0, st, (const __nv_bfloat16*)h, fn, part, T, D);
   if (S > 8) pdl_launch((hc_fin_kernel<true>), dim3(T), dim3(1024), 0, st, part, S, scale, base, pre, post, comb, T, D, norm_eps, eps, iters);
   else pdl_launch((hc_fin_kernel<false>), dim3((T + 3) / 4), dim3(128), 0, st, part, S, scale, base, pre, post, comb, T, D, norm_eps, eps, iters);
+  return (int)cudaGetLastError();
+}
+// tests / benches: DS41_PF_HC_S8 forced (0 / 1; -1: the environment again) and the fused kernel's shape (-1: the default)
+void ds41_hc_test(int s8, int shape) { g_hc_s8 = s8; g_hc_fuse_shape = shape; }
+// hc_post(_sum) + hc_pre with (post, comb, pre) of the hyper-connection being closed, then ds41_hc_mix_as of the result with
+// (fn, scale, base) of the next one, in one pass over the streams: see hc_post_pre_part_kernel. x1 / x2 may be null. `rows`
+// as in ds41_hc_mix_as. part: 8 * T * 25 floats. 1: not this path (nothing ran), 2: no shared memory.
+int ds41_hc_boundary(const void* x0, const void* x1, const void* x2, const void* res, const float* post, const float* comb, const float* pre,
+                     void* y, void* pre_out, const float* fn, const float* scale, const float* base, float* npre, float* npost, float* ncomb,
+                     float* part, int T, int rows, int D, float norm_eps, float eps, int iters, cudaStream_t st) {
+  if (T < 1 || !hc_s8() || hc_tf32() || !hc_reg(rows, D) || D % 128 || (x2 && !x1)) return 1;
+  const void* x[3] = {x0, x1, x2};
+  static const int env_shape = hc_env("DS41_PF_HC_SHAPE", 0);
+  const int sh = g_hc_fuse_shape >= 0 ? g_hc_fuse_shape : env_shape;
+#define HF(R, DK, NS) (x2 ? launch_hc_fuse<3, R, DK, NS>(x, res, post, comb, pre, fn, y, pre_out, part, T, D, st) \
+                       : x1 ? launch_hc_fuse<2, R, DK, NS>(x, res, post, comb, pre, fn, y, pre_out, part, T, D, st) \
+                            : launch_hc_fuse<1, R, DK, NS>(x, res, post, comb, pre, fn, y, pre_out, part, T, D, st))
+  const int rc = sh == 1 ? HF(32, 32, 2) : sh == 2 ? HF(16, 32, 2) : sh == 3 ? HF(16, 32, 3) : HF(16, 64, 2);
+#undef HF
+  if (rc) return rc;
+  pdl_launch((hc_fin_kernel<false>), dim3((T + 3) / 4), dim3(128), 0, st, part, 8, scale, base, npre, npost, ncomb, T, D, norm_eps, eps, iters);
   return (int)cudaGetLastError();
 }
 static bool hc_vec_on() { static const bool on = !(std::getenv("DS41_HC_VEC") && std::getenv("DS41_HC_VEC")[0] == '0'); return on; }

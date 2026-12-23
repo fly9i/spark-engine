@@ -5,7 +5,7 @@
 use super::load::Checkpoint;
 use serde_json::Value;
 use std::path::Path;
-use tch::{Kind, Tensor};
+use crate::rtorch::{Kind, Tensor};
 
 pub struct Hash {
     pub layer_ids: Vec<usize>,
@@ -158,16 +158,63 @@ pub fn warm(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) {
     let _ = tx.try_send((keep, w, s, rows, head_dim));
 }
 
-/// The host gather of a later engram layer's rows started on a background thread (the encoder layers before it run
-/// meanwhile); `upload` the result when the layer is reached.
-pub fn rows_async(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) -> std::thread::JoinHandle<(Vec<u8>, Vec<u8>)> {
-    if let Some(h) = io::take(ck, layer, &rows) { return h; }
+/// Handle for a background host gather (either a prefill prefetch `JoinHandle` or a zero-spawn persistent-worker reply).
+pub enum AsyncGather {
+    Thread(std::thread::JoinHandle<(Vec<u8>, Vec<u8>)>),
+    Chan(std::sync::mpsc::Receiver<(Vec<u8>, Vec<u8>)>),
+}
+impl AsyncGather {
+    pub fn join(self) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
+        match self {
+            AsyncGather::Thread(h) => h.join().map_err(|_| "engram gather thread panicked"),
+            AsyncGather::Chan(rx) => rx.recv().map_err(|_| "engram worker channel closed"),
+        }
+    }
+}
+
+/// Optional DS41_ENGRAM_DEC_URING=1: route small decode gathers through the persistent O_DIRECT io_uring pool.
+fn dec_uring_on() -> bool {
+    static U: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *U.get_or_init(|| std::env::var("DS41_ENGRAM_DEC_URING").is_ok_and(|v| v == "1"))
+}
+
+/// The host gather of a later engram layer's rows started on a persistent background worker (zero OS thread spawns per
+/// decode step; the encoder/decoder layers before it run meanwhile); `upload` the result when the layer is reached.
+pub fn rows_async(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) -> AsyncGather {
+    if let Some(h) = io::take(ck, layer, &rows) { return AsyncGather::Thread(h); }
+    let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, Vec<u8>)>(1);
+    let uring_tbl = if dec_uring_on() && io::explicit() { io::table(ck, layer) } else { None };
     let keep = ck.maps_keepalive();
     let (w, s) = tables(ck, layer);
-    std::thread::spawn(move || {
-        let _keep = keep;
-        gather(w, s, &rows, head_dim)
-    })
+    type Job = (
+        std::sync::Arc<Vec<memmap2::Mmap>>,
+        Option<std::sync::Arc<io::Table>>,
+        &'static [u8],
+        &'static [u8],
+        Vec<i64>,
+        i64,
+        std::sync::mpsc::SyncSender<(Vec<u8>, Vec<u8>)>,
+    );
+    static WORKERS: std::sync::OnceLock<Vec<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
+    static RR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let pool = WORKERS.get_or_init(|| {
+        (0..2).map(|idx| {
+            let (tx, rx) = std::sync::mpsc::channel::<Job>();
+            std::thread::Builder::new().name(format!("ds41-engram-w{idx}")).spawn(move || {
+                while let Ok((_keep, tbl, w, s, rows, hd, reply)) = rx.recv() {
+                    let out = match tbl {
+                        Some(t) => t.gather(&rows, hd),
+                        None => gather(w, s, &rows, hd),
+                    };
+                    let _ = reply.send(out);
+                }
+            }).expect("spawn ds41-engram worker");
+            tx
+        }).collect()
+    });
+    let slot = RR.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % pool.len();
+    let _ = pool[slot].send((keep, uring_tbl, w, s, rows, head_dim, res_tx));
+    AsyncGather::Chan(res_rx)
 }
 
 /// `rows` as the act_quant operands of their BF16 values (E4M3 bytes [n, head_dim], UE8M0 bytes [n, head_dim / 32]).
@@ -181,7 +228,7 @@ pub fn rows_q(ck: &Checkpoint, layer: usize, rows: &[i64], head_dim: i64) -> (Te
 
 /// The gathered bytes uploaded and requantized on the device (kern::requant_fp8): the bytes act_quant gives `upload`'s
 /// BF16 rows, with no FP32 / BF16 copy of them; the buffers go back to the pool.
-pub fn upload_q(wbuf: Vec<u8>, sbuf: Vec<u8>, dev: tch::Device) -> (Tensor, Tensor) {
+pub fn upload_q(wbuf: Vec<u8>, sbuf: Vec<u8>, dev: crate::rtorch::Device) -> (Tensor, Tensor) {
     let dev_bytes = |b: &Vec<u8>| super::kern::staged_upload_big(b, dev);
     let (wd, sd) = (dev_bytes(&wbuf), dev_bytes(&sbuf));
     give(wbuf);
@@ -197,14 +244,14 @@ pub fn dequant(q: &Tensor, s: &Tensor) -> Tensor {
 }
 
 /// Rows as BF16 [n, head_dim] on `dev` from the gathered FP8 bytes and E8M0 scales; the buffers go back to the pool.
-pub fn upload(wbuf: Vec<u8>, sbuf: Vec<u8>, n: i64, head_dim: i64, dev: tch::Device) -> Tensor {
+pub fn upload(wbuf: Vec<u8>, sbuf: Vec<u8>, n: i64, head_dim: i64, dev: crate::rtorch::Device) -> Tensor {
     // large (prefill): straight from the buffers, a blocking copy from pageable memory, so the buffers are free again
     // when it returns. Small (decode): staged in pinned memory and copied without blocking -- a blocking copy waits for
     // everything queued before it (the layers before the engram layer, ~6 ms of a verify step), and the GPU then waits
     // for the host to queue the rest (kern::staged_upload: reused pinned slots, each rewritten after its copy ran)
     let dev_bytes = |b: &Vec<u8>| {
         if b.len() <= 1 << 20 { return super::kern::staged_upload(b, dev); }
-        unsafe { Tensor::from_blob(b.as_ptr(), &[b.len() as i64], &[], Kind::Uint8, tch::Device::Cpu) }.to_device(dev)
+        unsafe { Tensor::from_blob(b.as_ptr(), &[b.len() as i64], &[], Kind::Uint8, crate::rtorch::Device::Cpu) }.to_device(dev)
     };
     let (wd, sd) = (dev_bytes(&wbuf), dev_bytes(&sbuf));
     give(wbuf);
@@ -268,17 +315,31 @@ pub fn gather(w: &[u8], s: &[u8], rows: &[i64], head_dim: i64) -> (Vec<u8>, Vec<
         stats(rows.len(), t0);
         return (wbuf, sbuf);
     }
-    std::thread::scope(|sc| {
-        for ((rs, wo), so) in rows.chunks(per).zip(wbuf.chunks_mut(per * wb)).zip(sbuf.chunks_mut(per * sb)) {
-            sc.spawn(move || {
-                for (i, &r) in rs.iter().enumerate() {
-                    let r = r as usize;
-                    wo[i * wb..(i + 1) * wb].copy_from_slice(&w[r * wb..(r + 1) * wb]);
-                    so[i * sb..(i + 1) * sb].copy_from_slice(&s[r * sb..(r + 1) * sb]);
-                }
-            });
-        }
-    });
+    if rows.len() <= 1024 {
+        rayon::scope(|sc| {
+            for ((rs, wo), so) in rows.chunks(per).zip(wbuf.chunks_mut(per * wb)).zip(sbuf.chunks_mut(per * sb)) {
+                sc.spawn(move |_| {
+                    for (i, &r) in rs.iter().enumerate() {
+                        let r = r as usize;
+                        wo[i * wb..(i + 1) * wb].copy_from_slice(&w[r * wb..(r + 1) * wb]);
+                        so[i * sb..(i + 1) * sb].copy_from_slice(&s[r * sb..(r + 1) * sb]);
+                    }
+                });
+            }
+        });
+    } else {
+        std::thread::scope(|sc| {
+            for ((rs, wo), so) in rows.chunks(per).zip(wbuf.chunks_mut(per * wb)).zip(sbuf.chunks_mut(per * sb)) {
+                sc.spawn(move || {
+                    for (i, &r) in rs.iter().enumerate() {
+                        let r = r as usize;
+                        wo[i * wb..(i + 1) * wb].copy_from_slice(&w[r * wb..(r + 1) * wb]);
+                        so[i * sb..(i + 1) * sb].copy_from_slice(&s[r * sb..(r + 1) * sb]);
+                    }
+                });
+            }
+        });
+    }
     stats(rows.len(), t0);
     (wbuf, sbuf)
 }

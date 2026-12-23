@@ -22,7 +22,7 @@ use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Instant;
-use tch::{Device, Kind, Tensor};
+use crate::rtorch::{Device, Kind, Tensor};
 
 fn env_i64(k: &str, d: i64) -> i64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
 
@@ -82,7 +82,7 @@ fn grow(m: &Model, pool: &super::model::KvPool, stores: &mut [Store], s: usize, 
         let Some(nb) = gap else { return false };
         (nb, give, true)
     };
-    tch::Cuda::synchronize(0);
+    crate::rtorch::Cuda::synchronize(0);
     for &j in give.iter().chain([&s]) {
         graphs.retain(|k, _| !k.contains(&j));
         graph_use.retain(|k, _| !k.contains(&j));
@@ -165,7 +165,7 @@ fn sample_rows(lg: &Tensor, temp: f32, seed: u64, pos0: i64) -> Vec<i64> {
 }
 
 pub fn serve(dir: &Path, socket: &Path) {
-    let _guard = tch::no_grad_guard();
+    let _guard = crate::rtorch::no_grad_guard();
     let max_seqs = env_i64("QWEN_SERVE_MAX_SEQS", 8).clamp(1, 8) as usize;
     let n_stores = env_i64("QWEN_SERVE_STORES", 8).max(max_seqs as i64) as usize;
     // KV pool (QWEN_KV_TOKENS, default 1048576 = the former 8 stores x 131072, the same memory): every store gets an equal
@@ -343,7 +343,7 @@ pub fn serve(dir: &Path, socket: &Path) {
                         for (&j, l) in give.iter().zip(saved) { stores[j].len = l; }
                     }
                     let Some(base) = gap else { break };
-                    tch::Cuda::synchronize(0);
+                    crate::rtorch::Cuda::synchronize(0);
                     for &j in give.iter().chain([&s]) { super::pcache::fence(j as u64); }
                     for &j in give.iter().chain([&s]) {
                         batch_graphs.retain(|k, _| !k.contains(&j));
@@ -795,7 +795,7 @@ fn evict_graphs(graphs: &mut HashMap<Vec<usize>, BatchG>, used: &HashMap<Vec<usi
     let held = |g: &HashMap<Vec<usize>, BatchG>| g.iter().filter(|(k, _)| k.len() > 1).map(|(_, b)| b.rows_held() * 5_000_000).sum::<i64>();
     while held(graphs) > budget {
         let Some(k) = graphs.keys().filter(|k| k.len() > 1 && k.as_slice() != current).min_by_key(|k| used.get(*k).copied().unwrap_or(0)).cloned() else { break };
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         graphs.remove(&k);
         eprintln!("[qwen-serve] dropped batch graphs of stores {:?}", k);
     }
@@ -808,12 +808,12 @@ thread_local! { static ACC: std::cell::RefCell<[[f64; 5]; 9]> = const { std::cel
 impl Clock {
     fn new() -> Self {
         let on = std::env::var("QWEN_SERVE_TIMING").is_ok();
-        if on { tch::Cuda::synchronize(0); }
+        if on { crate::rtorch::Cuda::synchronize(0); }
         Clock { on, t: Instant::now() }
     }
     fn lap(&mut self, phase: usize, n: usize) {
         if !self.on { return; }
-        tch::Cuda::synchronize(0);
+        crate::rtorch::Cuda::synchronize(0);
         let ms = self.t.elapsed().as_secs_f64() * 1e3;
         self.t = Instant::now();
         ACC.with(|a| {

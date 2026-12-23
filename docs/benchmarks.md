@@ -7,6 +7,7 @@
 | `bench/decode_bench.py [prose\|structured] [repeats] [max_tokens] [--temperature T] [--thinking] [--streams 1,2,3,4]` | Decode speed at 1–4 concurrent streams (the DGX Spark community method, see [Decode method](#decode-method-deepseek-and-qwen-2026-10-29-v038)): greedy and thinking off by default, 32-token warm-up, 400 output tokens, a `Request ID` line before each concurrent prompt; per stream `(completion_tokens - 1) / (t_last - t_first)`, aggregate = all decode tokens / wall window; median of `repeats` runs |
 | `bench/prefill_bench.py TOKENS [SEED]` | Prefill of a synthetic prompt of about `TOKENS` tokens (random words, so different seeds share no prefix); prints the engine's prefill time and tok/s |
 | `bench/ds41_decode_bench.py [--url URL] [--types prose,structured,code] [--conc 1,2,4]` | The DeepSeek-V4.1-Flash numbers ([ds41.md](ds41.md#7-performance)): greedy, thinking off, 32-token warm-up, 256 tokens per stream, prose / structured / code prompts |
+| `bench/ds41_agent_bench.py [--url URL]` | 45K–52K long-context Agent benchmark (`T=1.0` thinking, `T=1.0` code edit, `T=0` long copy, and incremental `pcache` fork with bit-exact SHA-256 verification) |
 | `bench/ds41_prefill_bench.py [repeats] [sizes]` | The DeepSeek-V4.1-Flash prefill numbers: 4K–64K prompts of real text, each with a unique prefix, streamed; tok/s = prompt tokens / TTFT, median of `repeats` |
 | `bench/text_check.py LABEL [BASELINE]` | 20 fixed prompts, 256 greedy tokens each, one at a time: compares two builds or settings (identical replies, first divergence) |
 
@@ -54,6 +55,26 @@ every column: **greedy, thinking off** (temperature 0) and **T 1, thinking on** 
 are counted). Per request: (completion tokens − 1) / (last token − first token); aggregate = all decode tokens / the
 window from the first token of the earliest request to the last token of the latest. Speculative decoding makes the
 speed depend on the text, so other prompts give other numbers.
+
+### DeepSeek-V4.1-Flash-1214 (v0.4.0, Pure Rust + CUDA 13.5, TP3 & TP2)
+
+Measured live end-to-end over the pure-Rust OpenAI-compatible HTTP server (`spark-engine ds41-http`) with **100% lossless built-in defaults** (`engine-rs/src/ds41/profile.rs`), default GB10 GPU clocks, zero clock locking, `deferred warm-up` complete, and `DS41_GLOBAL_LOOKUP=0` (clean cold prompts):
+
+| Category | Scenario / Length | Mode / Conc | TP3 (3× DGX Spark, CUDA 13.5) | TP2 (2× DGX Spark, CUDA 13.5) |
+| --- | --- | --- | ---: | ---: |
+| Cold Prefill (E2E HTTP) | `8K` (8,172 tok) | pure-Rust `ds41-http` | **8,956 tok/s** (peak **9,071**, TTFT 987 ms, engine 8,297) | **3,369 tok/s** (peak **3,444**, TTFT 2,543 ms) |
+| Cold Prefill (E2E HTTP) | `16K` (16,364 tok) | pure-Rust `ds41-http` | **10,155 tok/s** (peak **10,761**, TTFT 1,686 ms, engine 9,723) | **5,211 tok/s** (TTFT 3,257 ms, +8.5% vs cu130) |
+| Cold Prefill (E2E HTTP) | `32K` (32,748 tok) | pure-Rust `ds41-http` | **10,361 tok/s** (peak **10,459**, TTFT 3,217 ms, engine 10,180) | **5,714 tok/s** (peak **5,744**, TTFT 5,849 ms) |
+| Cold Prefill (E2E HTTP) | `64K` (65,516 tok) | pure-Rust `ds41-http` | **10,376 tok/s** (TTFT 6,390 ms, engine **10,268**, **+35.8%** vs v0.3.32) | **6,005 tok/s** (TTFT 11,023 ms, **+19.1%** vs v0.3.32) |
+| Bare Engine Prefill (ref) | `32K` (32,768 tok) | `ds41-bench` | **11,116 tok/s** (range `10,555–11,116`) | — |
+| Greedy Decode (`T=0`) | `prose` (classic single prompt) | `c1 / c4 / c8` | **85.0 / 141.0 / 174.9 tok/s** (`39.81–40.60 ms/rd`) | **52.3 / 87.4 tok/s** (`65.96 ms/rd`, TTFT 401 ms) |
+| Greedy Decode (`T=0`) | `prose-5` (5-prompt diverse) | `c1 / c4 / c8` | **66.4 / 111.1 / 136.8 tok/s** (`38.46 ms/rd`, max 73.4) | **41.8 / 68.5 tok/s** (`61.43 ms/rd`) |
+| Greedy Decode (`T=0`) | `structured` | `c1 / c4 / c8` | **157.3 / 290.3 / 342.7 tok/s** (`52.39 ms/rd`) | **106.3 / 202.6 tok/s** (`77.68 ms/rd`) |
+| Greedy Decode (`T=0`) | `code` | `c1 / c4 / c8` | **128.6 / 214.1 / 241.5 tok/s** (`53.34 ms/rd`) | **78.7 / 121.6 tok/s** (`85.30 ms/rd`) |
+| Greedy Decode (`T=0`) | `zh_prose / story / qa` | `c1` · `c4` | **59.3 / 52.7 / 59.4** · **124.2 / 113.9 / 114.5 tok/s** | **34.4 / 31.9 / 38.3** · **81.3 / 71.9 / 76.7 tok/s** |
+| Long-Context Agent (45K) | `T=1.0` thinking / `T=1.0` code edit / `T=0` copy | `c1` (`ds41_agent_bench.py`) | **192.5 (+73.3%) / 148.6 (+44.8%) / 173.8 (+60.8%) tok/s** (100% bit-exact SHA; 52K `pcache` fork reuses `12/12 segs`, 11.7 MiB read) | — |
+| Sampled Decode (`T=1.0`) | `prose / code / zh_prose / qa` (short) | `c1` | **71.6 / 111.9 / 50.0 / 55.2 tok/s** | **44.3 / 71.3 / 35.4 / 34.4 tok/s** |
+| Resource Capacity | KV pool / hot residency / cold load | — | **3.0M tok / 100% resident / 10.5 s (2.05×)** · `+2.7 GiB/rank` free RAM | **1.1M tok / 70.4% (10,818 slots) / 15 s** · `deferred warm-up 7.2 s` |
 
 ### DeepSeek-V4.1-Flash-1214 (v0.3.32, TP3 & TP2)
 

@@ -25,6 +25,7 @@
 #include <cuda_bf16.h>
 #include "host_pin.cuh"
 #include "rdma_gid.h"
+#include "spark_env.cuh"
 #include <infiniband/verbs.h>
 #include <arpa/inet.h>
 #include <ifaddrs.h>
@@ -430,10 +431,10 @@ __global__ void arn_rows_finish_bf16_kernel(float* out,const float* own,long lon
 // with combine_kernel's adds in its order, ds41_mx.cu): no FP32 y written and read back, and a chunk's combine runs
 // while the earlier chunks are on the wire
 // (b16: the pairs are BF16, ds41_moe_mx_pair_b16; vec8: 8 elements a thread, comb8_bf16)
-struct Comb { const void* out; const int* pairmap; const float* add; int topk; int hcols; int b16; int vec8; };
+struct Comb { const void* out; const int* pairmap; const void* add; int topk; int hcols; int b16; int vec8; int add_b16; };
 __device__ __forceinline__ float comb1(const Comb& cb,long long g){
   const long long r=g/cb.hcols;const int c=(int)(g%cb.hcols);
-  float acc=cb.add?cb.add[g]:0.f,s=0.f;
+  float acc=!cb.add?0.f:cb.add_b16?__bfloat162float(static_cast<const __nv_bfloat16*>(cb.add)[g]):static_cast<const float*>(cb.add)[g],s=0.f;
   if(cb.b16)for(int k=0;k<cb.topk;++k){const int pm=cb.pairmap[r*cb.topk+k];if(pm>=0)s+=__bfloat162float(static_cast<const __nv_bfloat16*>(cb.out)[(long long)pm*cb.hcols+c]);}
   else for(int k=0;k<cb.topk;++k){const int pm=cb.pairmap[r*cb.topk+k];if(pm>=0)s+=static_cast<const float*>(cb.out)[(long long)pm*cb.hcols+c];}
   return acc+s;
@@ -443,8 +444,11 @@ __device__ __forceinline__ float comb1(const Comb& cb,long long g){
 __device__ __forceinline__ uint4 comb8_bf16(const Comb& cb,long long g){
   const long long r=g/cb.hcols;const int c=(int)(g%cb.hcols);
   float acc[8],s[8];
-  if(cb.add){const float4 a=*reinterpret_cast<const float4*>(cb.add+g),b=*reinterpret_cast<const float4*>(cb.add+g+4);
-    acc[0]=a.x;acc[1]=a.y;acc[2]=a.z;acc[3]=a.w;acc[4]=b.x;acc[5]=b.y;acc[6]=b.z;acc[7]=b.w;}
+  if(cb.add){
+    if(cb.add_b16){const uint4 u=*reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(cb.add)+g);const unsigned w[4]={u.x,u.y,u.z,u.w};
+      for(int e=0;e<4;++e){const float2 f=__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[e]));acc[2*e]=f.x;acc[2*e+1]=f.y;}}
+    else{const float4 a=*reinterpret_cast<const float4*>(static_cast<const float*>(cb.add)+g),b=*reinterpret_cast<const float4*>(static_cast<const float*>(cb.add)+g+4);
+      acc[0]=a.x;acc[1]=a.y;acc[2]=a.z;acc[3]=a.w;acc[4]=b.x;acc[5]=b.y;acc[6]=b.z;acc[7]=b.w;}}
   else for(int e=0;e<8;++e)acc[e]=0.f;
   for(int e=0;e<8;++e)s[e]=0.f;
   for(int k=0;k<cb.topk;++k){
@@ -532,7 +536,7 @@ __global__ void arn_rows_wait_kernel(int rank,int world,unsigned long long two_a
     while(h->recv_flag[r][0][slot]!=s||(two&&h->recv_flag[r][1][slot]!=s)){if(++spins>(1ll<<34))__trap();}
   }
 }
-static bool arn_wait_split(){static const bool on=[]{const char* e=std::getenv("GLM53_RDMA_ARN_WAIT_SPLIT");return e&&e[0]=='1';}();return on;}
+static bool arn_wait_split(){static const bool on=[]{const char* e=spark_env("SPARK_RDMA_ARN_WAIT_SPLIT","GLM53_RDMA_ARN_WAIT_SPLIT");return e&&e[0]=='1';}();return on;}
 __global__ void arn_rows_finish_kernel(unsigned char* out,const unsigned char* own,long long blk,long long off,long long m,int rank,int world,
                                        int ag,const Host* h,DevState* st,unsigned long long split,int wait=1){
   const unsigned long long s=st->fseq+1;const int slot=(int)(s%NSLOT);
@@ -607,7 +611,7 @@ std::vector<DevInfo> local_devices(){
 }
 
 // The GID index holding the IPv4-mapped RoCE v2 address `ip`.
-int find_gid(ibv_context* ctx,const char* name,uint32_t ip){return rdma_ipv4_v2_gid(ctx,name,ip,"GLM53_RDMA_ARN_GID");}
+int find_gid(ibv_context* ctx,const char* name,uint32_t ip){return rdma_ipv4_v2_gid(ctx,name,ip,"SPARK_RDMA_ARN_GID","GLM53_RDMA_ARN_GID");}
 
 Dev* open_dev(const DevInfo& di){
   for(Dev* d:g_devs)if(d->name==di.name)return d;
@@ -660,7 +664,7 @@ void proxy_loop(int j){
   // idle back-off (GLM53_RDMA_ARN_IDLE_US, default 5000; 0: always spin): with no call for that long (no request
   // being served) the loop polls every ~100 us instead of spinning a core; while serving, calls come far more often
   // and it never sleeps (the first call after an idle spell waits at most one sleep)
-  static const long long idle_us=[]{const char* e=std::getenv("GLM53_RDMA_ARN_IDLE_US");return e?std::atoll(e):5000ll;}();
+  static const long long idle_us=[]{const char* e=spark_env("SPARK_RDMA_ARN_IDLE_US","GLM53_RDMA_ARN_IDLE_US");return e?std::atoll(e):5000ll;}();
   auto last=std::chrono::steady_clock::now();unsigned spins=0;bool idle=false;
   while(!g_stop.load(std::memory_order_relaxed)){
     const int slot=(int)(s%NSLOT);
@@ -710,7 +714,7 @@ extern "C" int glm53_rdma_arn_init(int rank,int world,KvSet kv_set,KvGet kv_get)
   memset((void*)g_host,0,sizeof(Host));
   if(cudaHostGetDevicePointer((void**)&g_host_dev,g_host,0)!=cudaSuccess)return 2;
   if(cudaMalloc(&g_state,sizeof(DevState))!=cudaSuccess)return 3;cudaMemset(g_state,0,sizeof(DevState));
-  {const char* k=std::getenv("GLM53_RDMA_ARN_SPLIT_KB");g_split=(unsigned long long)(k?std::atoi(k):32)*1024;}
+  {const char* k=spark_env("SPARK_RDMA_ARN_SPLIT_KB","GLM53_RDMA_ARN_SPLIT_KB");g_split=(unsigned long long)(k?std::atoi(k):32)*1024;}
   // 1. publish this rank's devices, read everyone's
   std::vector<DevInfo> mine=local_devices();
   uint32_t nd=(uint32_t)mine.size();
@@ -731,7 +735,7 @@ extern "C" int glm53_rdma_arn_init(int rank,int world,KvSet kv_set,KvGet kv_get)
       if((a.ip&a.mask)==(b.ip&b.mask)&&a.mask==b.mask)pairs.push_back({&a,&b});
     if(pairs.empty()){fprintf(stderr,"[rdma_arn] rank%d: no RoCE subnet shared with rank%d\n",rank,j);return 7;}
     P.nlink=(int)std::min<size_t>(pairs.size(),MAXL);
-    const char* single=std::getenv("GLM53_RDMA_ARN_SINGLE");if(single&&!strcmp(single,"1"))P.nlink=1;
+    const char* single=spark_env("SPARK_RDMA_ARN_SINGLE","GLM53_RDMA_ARN_SINGLE");if(single&&!strcmp(single,"1"))P.nlink=1;
     for(int l=0;l<P.nlink;++l){
       const DevInfo& local=rank==lo?*pairs[l].first:*pairs[l].second;
       Link& L=P.link[l];L.dev=open_dev(local);if(!L.dev)return 8;
@@ -764,7 +768,7 @@ extern "C" int glm53_rdma_arn_init(int rank,int world,KvSet kv_set,KvGet kv_get)
   {const char ok='1';if(!kv_put(kv_set,"arn/ready/"+std::to_string(rank),&ok,1))return 16;
    for(int r=0;r<world;++r){char c;if(!kv_take(kv_get,"arn/ready/"+std::to_string(r),&c,1))return 17;}}
   // 5. one proxy per peer, pinned to the big cores (GLM53_RDMA_ARN_CPUS, default "19,18,17")
-  std::vector<int> cpus;{const char* c=std::getenv("GLM53_RDMA_ARN_CPUS");std::string s=c?c:"19,18,17";size_t p=0;
+  std::vector<int> cpus;{const char* c=spark_env("SPARK_RDMA_ARN_CPUS","GLM53_RDMA_ARN_CPUS");std::string s=c?c:"19,18,17";size_t p=0;
     while(p<s.size()){size_t q=s.find(',',p);cpus.push_back(std::atoi(s.substr(p,q-p).c_str()));if(q==std::string::npos)break;p=q+1;}}
   int k=0;
   for(int j=0;j<world;++j){
@@ -808,12 +812,12 @@ extern "C" int glm53_rdma_arn_b16_cuda(const void* in,void* out,long long n,cuda
 // GLM53_RDMA_ARN_RSAG=0: one-shot calls (every peer gets the whole chunk), K in flight.
 extern "C" int glm53_rdma_arn_big_cuda(float* data,long long n,cudaStream_t s){
   if(!g_host||n<1)return 1;
-  static const bool rsag=[]{const char* e=std::getenv("GLM53_RDMA_ARN_RSAG");return !(e&&e[0]=='0');}();
-  static const int K=[]{const char* e=std::getenv("GLM53_RDMA_ARN_PIPE");int k=e?std::atoi(e):3;return k<1?1:(k>6?6:k);}();
+  static const bool rsag=[]{const char* e=spark_env("SPARK_RDMA_ARN_RSAG","GLM53_RDMA_ARN_RSAG");return !(e&&e[0]=='0');}();
+  static const int K=[]{const char* e=spark_env("SPARK_RDMA_ARN_PIPE","GLM53_RDMA_ARN_PIPE");int k=e?std::atoi(e):3;return k<1?1:(k>6?6:k);}();
   const long long chunk=(long long)(SLOT_BYTES/4),nch=(n+chunk-1)/chunk;
   auto len=[&](long long i){return std::min(chunk,n-i*chunk);};
   // more blocks than the small path (GLM53_RDMA_ARN_BIG_BLOCKS, 96): a 1 MiB chunk per kernel
-  static const int nb=[]{const char* e=std::getenv("GLM53_RDMA_ARN_BIG_BLOCKS");int b=e?std::atoi(e):96;return b<1?1:b;}();
+  static const int nb=[]{const char* e=spark_env("SPARK_RDMA_ARN_BIG_BLOCKS","GLM53_RDMA_ARN_BIG_BLOCKS");int b=e?std::atoi(e):96;return b<1?1:b;}();
   auto blocks=[&](long long m){long long b=(m/4+255)/256;return (int)std::max(1ll,std::min<long long>(nb,b));};
   if(!rsag){
     for(long long i=0;i<nch;++i){
@@ -836,10 +840,10 @@ extern "C" int glm53_rdma_arn_big_cuda(float* data,long long n,cudaStream_t s){
 // FP32 path. data ends up as FP32 holding BF16-rounded sums, identical on every rank.
 extern "C" int glm53_rdma_arn_big_bf16_cuda(float* data,long long n,cudaStream_t s){
   if(!g_host||n<1)return 1;
-  static const int K=[]{const char* e=std::getenv("GLM53_RDMA_ARN_PIPE");int k=e?std::atoi(e):3;return k<1?1:(k>6?6:k);}();
+  static const int K=[]{const char* e=spark_env("SPARK_RDMA_ARN_PIPE","GLM53_RDMA_ARN_PIPE");int k=e?std::atoi(e):3;return k<1?1:(k>6?6:k);}();
   const long long chunk=(long long)(SLOT_BYTES/2),nch=(n+chunk-1)/chunk;
   auto len=[&](long long i){return std::min(chunk,n-i*chunk);};
-  static const int nb=[]{const char* e=std::getenv("GLM53_RDMA_ARN_BIG_BLOCKS");int b=e?std::atoi(e):96;return b<1?1:b;}();
+  static const int nb=[]{const char* e=spark_env("SPARK_RDMA_ARN_BIG_BLOCKS","GLM53_RDMA_ARN_BIG_BLOCKS");int b=e?std::atoi(e):96;return b<1?1:b;}();
   auto blocks=[&](long long m){long long b=(m/2+255)/256;return (int)std::max(1ll,std::min<long long>(nb,b));};
   for(long long t=0;t<nch+2*K;++t){
     if(t<nch)arn_rs_send_bf16_kernel<<<blocks(len(t)),256,0,s>>>(data+t*chunk,len(t),g_host_dev,g_state);
@@ -856,7 +860,7 @@ extern "C" int glm53_rdma_arn_big_bf16_cuda(float* data,long long n,cudaStream_t
 // start-ds41.sh / bench/ds41/tp3-run.sh set 12); GLM TP2 prefill level within noise (8k 6390 / 6420 ms, 32k 25640 /
 // 25820 ms), so the default stays 3. The sums are per element in rank order whatever the chunking: the same bits.
 static int arn_rows_pipe(){
-  const char* e=std::getenv("GLM53_RDMA_ARN_ROWS_PIPE");
+  const char* e=spark_env("SPARK_RDMA_ARN_ROWS_PIPE","GLM53_RDMA_ARN_ROWS_PIPE");
   const int k=e?std::atoi(e):3;return k<1?1:(k>12?12:k);
 }
 // Fallback consumer of a send-only call: data = rank-ordered sum in place (optionally Half-rounded).
@@ -867,10 +871,10 @@ static int arn_rows_pipe(){
 extern "C" int glm53_rdma_arn_rows_bf16_cuda(const float* in,float* out,long long blk,cudaStream_t s);
 extern "C" int glm53_rdma_arn_rows_cuda(const void* in,void* out,long long blk,int ag,cudaStream_t s){
   if(!g_host||blk<16||blk%16)return 1;
-  static const bool rs_bf16=[]{const char* e=std::getenv("GLM53_RDMA_ARN_RS_BF16");return e&&e[0]=='1';}();
+  static const bool rs_bf16=[]{const char* e=spark_env("SPARK_RDMA_ARN_RS_BF16","GLM53_RDMA_ARN_RS_BF16");return e&&e[0]=='1';}();
   if(!ag&&rs_bf16)return glm53_rdma_arn_rows_bf16_cuda((const float*)in,(float*)out,blk,s);
   static const int K=arn_rows_pipe();
-  static const int nb=[]{const char* e=std::getenv("GLM53_RDMA_ARN_BIG_BLOCKS");int b=e?std::atoi(e):96;return b<1?1:b;}();
+  static const int nb=[]{const char* e=spark_env("SPARK_RDMA_ARN_BIG_BLOCKS","GLM53_RDMA_ARN_BIG_BLOCKS");int b=e?std::atoi(e):96;return b<1?1:b;}();
   const long long mmax=(long long)(SLOT_BYTES/g_world)/64*64,nch=(blk+mmax-1)/mmax;
   auto len=[&](long long i){return std::min(mmax,blk-i*mmax);};
   auto blocks=[&](long long m){long long b=(m/16+255)/256;return (int)std::max(1ll,std::min<long long>(nb,b));};
@@ -891,7 +895,7 @@ extern "C" int glm53_rdma_arn_rows_cuda(const void* in,void* out,long long blk,i
 extern "C" int glm53_rdma_arn_rows_bf16_cuda(const float* in,float* out,long long blk,cudaStream_t s){
   if(!g_host||blk<16||blk%16)return 1;
   static const int K=arn_rows_pipe();
-  static const int nb=[]{const char* e=std::getenv("GLM53_RDMA_ARN_BIG_BLOCKS");int b=e?std::atoi(e):96;return b<1?1:b;}();
+  static const int nb=[]{const char* e=spark_env("SPARK_RDMA_ARN_BIG_BLOCKS","GLM53_RDMA_ARN_BIG_BLOCKS");int b=e?std::atoi(e):96;return b<1?1:b;}();
   const long long blk_f=blk/4,mmax=(long long)(SLOT_BYTES/2/g_world)/32*32,nch=(blk_f+mmax-1)/mmax;   // FP32 elements per region
   auto len=[&](long long i){return std::min(mmax,blk_f-i*mmax);};
   auto blocks=[&](long long m){long long b=(m/2+255)/256;return (int)std::max(1ll,std::min<long long>(nb,b));};
@@ -909,7 +913,7 @@ extern "C" int glm53_rdma_arn_rows_bf16_cuda(const float* in,float* out,long lon
 template<class T> static int rows_bf16r(typename std::conditional<std::is_same<T,Comb>::value,Comb,const T*>::type in,void* out,long long blk_f,long long n_valid,cudaStream_t s){
   if(!g_host||blk_f<8||blk_f%8)return 1;
   static const int K=arn_rows_pipe();
-  static const int nb=[]{const char* e=std::getenv("GLM53_RDMA_ARN_BIG_BLOCKS");int b=e?std::atoi(e):96;return b<1?1:b;}();
+  static const int nb=[]{const char* e=spark_env("SPARK_RDMA_ARN_BIG_BLOCKS","GLM53_RDMA_ARN_BIG_BLOCKS");int b=e?std::atoi(e):96;return b<1?1:b;}();
   const long long mmax=(long long)(SLOT_BYTES/2/g_world)/32*32,nch=(blk_f+mmax-1)/mmax;
   auto len=[&](long long i){return std::min(mmax,blk_f-i*mmax);};
   auto blocks=[&](long long m){long long b=(m/2+255)/256;return (int)std::max(1ll,std::min<long long>(nb,b));};
@@ -929,8 +933,8 @@ extern "C" int glm53_rdma_arn_rows_bf16r_b16_cuda(const void* in,void* out,long 
 extern "C" int glm53_rdma_arn_rows_bf16r_comb_cuda(const void* pout,int pair_b16,const int* pairmap,const float* add,int topk,int hcols,void* out,long long blk_f,long long n_valid,cudaStream_t s){
   if(hcols%2)return 1;
   // GLM53_RDMA_ARN_COMB_VEC8=0: comb1 per element pair (the same sums)
-  static const int vec8=[]{const char* e=std::getenv("GLM53_RDMA_ARN_COMB_VEC8");return e&&e[0]=='0'?0:1;}();
-  return rows_bf16r<Comb>(Comb{pout,pairmap,add,topk,hcols,pair_b16,vec8},out,blk_f,n_valid,s);
+  static const int vec8=[]{const char* e=spark_env("SPARK_RDMA_ARN_COMB_VEC8","GLM53_RDMA_ARN_COMB_VEC8");return e&&e[0]=='0'?0:1;}();
+  return rows_bf16r<Comb>(Comb{pout,pairmap,(const void*)add,topk,hcols,pair_b16&1,vec8,(pair_b16>>1)&1},out,blk_f,n_valid,s);
 }
 extern "C" int glm53_rdma_arn_materialize_cuda(float* data,long long n,int round,cudaStream_t s){
   if(!g_host||n<1||(size_t)n*4>SLOT_BYTES)return 1;

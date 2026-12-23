@@ -31,7 +31,7 @@ use std::sync::{Arc,mpsc};
 use std::collections::HashMap;
 use std::time::Instant;
 use serde_json::{json,Value};
-use tch::{Device,Kind,Tensor};
+use crate::rtorch::{Device,Kind,Tensor};
 
 pub(crate) const FORMAT:u64=1;
 const ALIGN:usize=4096;
@@ -386,6 +386,7 @@ pub(crate) fn open(rank:usize,cfg:Config,identity:String,binary:String,link:Link
 impl Cache {
     /// Segment size in tokens.
     pub(crate) fn seg_tokens(&self)->i64 {self.seg}
+    pub(crate) fn entry_segs(&self,id:u64)->Option<&[u64]> {self.entries.iter().find(|e|e.id==id).map(|e|e.segs.as_slice())}
     /// Evict least recently used entries until `extra` more bytes fit (never `protect`). Replicated.
     fn evict_to(&mut self,extra:u64,protect:Option<u64>) {
         while self.total+extra>self.cap {
@@ -578,8 +579,12 @@ impl Cache {
     /// named in `host`, else on `dev`). The device copies run on the serve thread's stream, after whatever initialized
     /// the destinations. `touch`: a real restore (LRU and statistics); false for a read-back self-test.
     pub(crate) fn start(&mut self,id:u64,rows:&[Rows],into:&HashMap<String,Tensor>,host:&[&str],dev:Device,touch:bool)->Loading {
+        self.start_skip(id,0,rows,into,host,dev,touch)
+    }
+    /// Like `start`, skipping NVMe reads for the first `skip_segs` segments whose rows are already resident in `rows`.
+    pub(crate) fn start_skip(&mut self,id:u64,skip_segs:usize,rows:&[Rows],into:&HashMap<String,Tensor>,host:&[&str],dev:Device,touch:bool)->Loading {
         let t0=Instant::now();
-        let mut ld=Loading{id,which:0,plen:0,segs:Vec::new(),meta:Value::Null,owned:HashMap::new(),shared:None,job:None,err:None,t0,waited_ms:0.,bytes:0,touch};
+        let mut ld=Loading{id,which:0,plen:0,segs:Vec::new(),meta:Value::Null,owned:HashMap::new(),shared:None,job:None,err:None,t0,waited_ms:0.,bytes:0,skipped_segs:0,touch};
         let pc=self;
         let r=(||->Result<(),String>{
             pc.reap();
@@ -604,7 +609,10 @@ impl Cache {
             // Reads: (file, region, sums, destination pointer, host destination). Rows go straight into the store.
             let mut reads:Vec<(PathBuf,Region,Vec<u64>,usize,bool)>=Vec::new();
             let check=|r:&Region,t:&Tensor|->Result<(),String>{if r.kind!=t.kind()||r.shape!=t.size()||r.bytes!=nbytes(t)||r.off%ALIGN as u64!=0 {Err(format!("{}: {:?} {:?} ({} @ {}) vs {:?} {:?} ({})",r.name,r.kind,r.shape,r.bytes,r.off,t.kind(),t.size(),nbytes(t)))} else {Ok(())}};
+            let skip=skip_segs.min(e.segs.len());
+            ld.skipped_segs=skip;
             for (k,sid) in e.segs.iter().enumerate() {
+                if k<skip {continue;}
                 let sp=pc.segs.get(sid).ok_or("segment gone")?.path.clone();
                 let sh=read_header(&sp).ok_or("unreadable segment header")?;
                 if sh["identity"].as_str()!=Some(pc.identity.as_str())||sh["seg"].as_u64()!=Some(*sid)||sh["start"].as_i64()!=Some(k as i64*s) {return Err("segment header mismatch".into());}
@@ -685,13 +693,14 @@ pub(crate) struct Loaded {pub which:usize,pub ids:Vec<i64>,pub owned:HashMap<Str
 pub(crate) struct Loading {
     id:u64,which:usize,plen:usize,segs:Vec<u64>,meta:Value,
     owned:HashMap<String,Tensor>,shared:Option<Arc<LoadShared>>,job:Option<std::thread::JoinHandle<Result<(),String>>>,err:Option<String>,
-    t0:Instant,waited_ms:f64,bytes:usize,touch:bool,
+    t0:Instant,waited_ms:f64,bytes:usize,pub(crate) skipped_segs:usize,touch:bool,
 }
 impl Loading {
     /// A load that failed before it started (e.g. the cache is off).
     pub(crate) fn failed(why:&str)->Self {
-        Loading{id:0,which:0,plen:0,segs:Vec::new(),meta:Value::Null,owned:HashMap::new(),shared:None,job:None,err:Some(why.into()),t0:Instant::now(),waited_ms:0.,bytes:0,touch:false}
+        Loading{id:0,which:0,plen:0,segs:Vec::new(),meta:Value::Null,owned:HashMap::new(),shared:None,job:None,err:Some(why.into()),t0:Instant::now(),waited_ms:0.,bytes:0,skipped_segs:0,touch:false}
     }
+    pub(crate) fn read_bytes(&self)->usize {self.bytes}
     /// Every chunk is read (or the load failed): `finish` only copies what is still staged.
     pub(crate) fn ready(&self)->bool {self.err.is_some()||self.shared.as_ref().is_some_and(|s|s.read_done.load(Ordering::Acquire))}
     fn drain(&mut self,discard:bool,mut pc:Option<&mut Cache>)->Result<(),String> {

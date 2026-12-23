@@ -1,7 +1,7 @@
 //! FFI to the Qwen CUDA kernels (shim/qwen_*.cu). All launches go to torch's current stream; the kernels run the
 //! instantiation of the loaded model (set_variant, from cfg::load).
 use std::ffi::c_void;
-use tch::Tensor;
+use crate::rtorch::Tensor;
 
 type St = *mut c_void;
 extern "C" {
@@ -71,7 +71,7 @@ pub fn set_variant(v: i32) {
 }
 /// KV cache element type of a QSA cache tensor: None = fp8 + scales (the original kernels), Some(1) bf16, Some(2) fp32, Some(3) fp16.
 fn kv_wide(kc: &Tensor) -> Option<i32> {
-    match kc.kind() { tch::Kind::BFloat16 => Some(1), tch::Kind::Float => Some(2), tch::Kind::Half => Some(3), _ => None }
+    match kc.kind() { crate::rtorch::Kind::BFloat16 => Some(1), crate::rtorch::Kind::Float => Some(2), crate::rtorch::Kind::Half => Some(3), _ => None }
 }
 #[inline] fn st() -> St { unsafe { rs_current_stream() } }
 #[inline] fn p(t: &Tensor) -> *mut c_void { t.data_ptr() }
@@ -79,14 +79,14 @@ fn kv_wide(kc: &Tensor) -> Option<i32> {
 #[inline] fn ok(r: i32, what: &str) { assert_eq!(r, 0, "qwen kernel {what} failed ({r})"); }
 
 pub fn exl3_had_in(x: &Tensor, suh: &Tensor, xh: &Tensor, m: i64, k: i64) {
-    let f32 = (x.kind() == tch::Kind::Float) as i32;
+    let f32 = (x.kind() == crate::rtorch::Kind::Float) as i32;
     ok(unsafe { qwen_exl3_had_in(p(x), f32, x.stride()[0], p(suh), p(xh), m as i32, k as i32, st()) }, "exl3_had_in");
 }
 pub fn exl3_gemv(xh: &Tensor, tr: &Tensor, part: &Tensor, m: i64, k: i64, n: i64, bits: i32, s: i32) {
     ok(unsafe { qwen_exl3_gemv(p(xh), p(tr), p(part), m as i32, k as i32, n as i32, bits, s, st()) }, "exl3_gemv");
 }
 pub fn exl3_finish(part: &Tensor, s: i32, svh: &Tensor, y: &Tensor, m: i64, n: i64) {
-    let f32 = (y.kind() == tch::Kind::Float) as i32;
+    let f32 = (y.kind() == crate::rtorch::Kind::Float) as i32;
     ok(unsafe { qwen_exl3_finish(p(part), s, p(svh), p(y), f32, y.stride()[0], m as i32, n as i32, st()) }, "exl3_finish");
 }
 #[allow(clippy::too_many_arguments)]
@@ -235,7 +235,7 @@ pub fn gdn_recur_segs_p(y: &Tensor, ab: &Tensor, z: &Tensor, a_log: &Tensor, dt_
     assert_eq!(pp.len() as i32, sg.n());
     let (py, pab, pn): (Vec<usize>, Vec<usize>, Vec<usize>) = (pp.iter().map(|p| p[0]).collect(), pp.iter().map(|p| p[1]).collect(), pp.iter().map(|p| p[2]).collect());
     let rows = sg.r0.iter().zip(&sg.t).map(|(a, b)| a + b).max().unwrap_or(0);
-    let ws = Tensor::empty([unsafe { qwen_gdn_ws_bytes(rows) } as i64], (tch::Kind::Uint8, y.device()));
+    let ws = Tensor::empty([unsafe { qwen_gdn_ws_bytes(rows) } as i64], (crate::rtorch::Kind::Uint8, y.device()));
     ok(unsafe { qwen_gdn_recur_segs_p(p(y), p(ab), ab.stride()[0], p(z), z.stride()[0], p(a_log), p(dt_bias), p(norm), sg.n(),
                                       sg.r0.as_ptr(), sg.t.as_ptr(), sg.s.as_ptr(), opt(nd), opt(out), write as i32, p(&ws),
                                       py.as_ptr(), pab.as_ptr(), pn.as_ptr(), st()) }, "gdn_recur_segs_p");
@@ -251,7 +251,7 @@ pub fn gdn_pend_copy(y: &Tensor, ab: &Tensor, sg: &Segs, nd: Option<&Tensor>, pp
 pub fn gdn_recur_segs(y: &Tensor, ab: &Tensor, z: &Tensor, a_log: &Tensor, dt_bias: &Tensor, norm: &Tensor, sg: &Segs,
                       nd: Option<&Tensor>, out: Option<&Tensor>, write: bool) {
     let rows = sg.r0.iter().zip(&sg.t).map(|(a, b)| a + b).max().unwrap_or(0);
-    let ws = Tensor::empty([unsafe { qwen_gdn_ws_bytes(rows) } as i64], (tch::Kind::Uint8, y.device()));
+    let ws = Tensor::empty([unsafe { qwen_gdn_ws_bytes(rows) } as i64], (crate::rtorch::Kind::Uint8, y.device()));
     ok(unsafe { qwen_gdn_recur_segs(p(y), p(ab), ab.stride()[0], p(z), z.stride()[0], p(a_log), p(dt_bias), p(norm), sg.n(),
                                     sg.r0.as_ptr(), sg.t.as_ptr(), sg.s.as_ptr(), opt(nd), opt(out), write as i32, p(&ws), st()) }, "gdn_recur_segs");
 }
@@ -385,7 +385,7 @@ pub fn gdn_recur_segs_z(y: &Tensor, ab: &Tensor, zp: &Tensor, z_svh: &Tensor, a_
                                           a_log: *const c_void, dt_bias: *const c_void, norm_w: *const c_void, nseg: i32, r0: *const i32, t: *const i32,
                                           s: *const *mut c_void, nd: *const c_void, out: *mut c_void, write: i32, ws: *mut c_void, st: St) -> i32; }
     let rows = sg.r0.iter().zip(&sg.t).map(|(a, b)| a + b).max().unwrap_or(0);
-    let ws = Tensor::empty([unsafe { qwen_gdn_ws_bytes(rows) } as i64], (tch::Kind::Uint8, y.device()));
+    let ws = Tensor::empty([unsafe { qwen_gdn_ws_bytes(rows) } as i64], (crate::rtorch::Kind::Uint8, y.device()));
     ok(unsafe { qwen_gdn_recur_segs_z(p(y), p(ab), ab.stride()[0], p(zp), zp.stride()[0], p(z_svh), p(a_log), p(dt_bias), p(norm), sg.n(),
                                       sg.r0.as_ptr(), sg.t.as_ptr(), sg.s.as_ptr(), std::ptr::null_mut(), p(out), write as i32, p(&ws), st()) }, "gdn_recur_segs_z");
 }
@@ -469,7 +469,7 @@ pub fn bf16_gemv_multi(x: &Tensor, m: i64, jobs: &[GemvJob], pdl: bool) {
         fn spark_bf16_gemv_multi(x: *const c_void, ldx: i64, m: i32, jobs: *const GemvJob, nj: i32, ws: *mut c_void, pdl: i32, st: St) -> i32;
     }
     let b = unsafe { spark_bf16_gemv_multi_ws_bytes(m as i32, jobs.as_ptr(), jobs.len() as i32) } as i64;
-    let ws = Tensor::empty([b], (tch::Kind::Uint8, tch::Device::Cuda(0)));
+    let ws = Tensor::empty([b], (crate::rtorch::Kind::Uint8, crate::rtorch::Device::Cuda(0)));
     ok(unsafe { spark_bf16_gemv_multi(p(x), x.stride()[0], m as i32, jobs.as_ptr(), jobs.len() as i32, p(&ws), pdl as i32, st()) }, "bf16_gemv_multi");
 }
 /// `bf16_gemv_multi` on the gated input silu(g) * u (g, u [M, K] fp32 with the same row stride; qwen_moe_silu_mul's expression,
@@ -482,7 +482,7 @@ pub fn bf16_gemv_multi_gu(g: &Tensor, u: &Tensor, m: i64, jobs: &[GemvJob]) {
     }
     assert_eq!(g.stride()[0], u.stride()[0]);
     let b = unsafe { spark_bf16_gemv_multi_ws_bytes(m as i32, jobs.as_ptr(), jobs.len() as i32) } as i64;
-    let ws = Tensor::empty([b], (tch::Kind::Uint8, tch::Device::Cuda(0)));
+    let ws = Tensor::empty([b], (crate::rtorch::Kind::Uint8, crate::rtorch::Device::Cuda(0)));
     ok(unsafe { spark_bf16_gemv_multi_gu(p(g), g.stride()[0], m as i32, jobs.as_ptr(), jobs.len() as i32, p(&ws), 0, std::ptr::null(), p(u), st()) },
        "bf16_gemv_multi_gu");
 }
@@ -490,7 +490,7 @@ pub fn bf16_gemv_multi_gu(g: &Tensor, u: &Tensor, m: i64, jobs: &[GemvJob]) {
 pub fn bf16_c12_verify(w: &Tensor, c: &[Tensor; 6], n: i64, k: i64) -> i64 {
     extern "C" { fn spark_bf16_c12_verify(w: *const c_void, m8: *const c_void, e4: *const c_void, eb: *const c_void, ep: *const c_void,
                                           ec: *const c_void, ev: *const c_void, n: i32, k: i32, bad: *mut c_void, st: St) -> i32; }
-    let bad = Tensor::zeros([1], (tch::Kind::Int64, tch::Device::Cuda(0)));
+    let bad = Tensor::zeros([1], (crate::rtorch::Kind::Int64, crate::rtorch::Device::Cuda(0)));
     ok(unsafe { spark_bf16_c12_verify(p(w), p(&c[0]), p(&c[1]), p(&c[2]), p(&c[3]), p(&c[4]), p(&c[5]), n as i32, k as i32, p(&bad), st()) },
        "bf16_c12_verify");
     bad.int64_value(&[0])
@@ -516,7 +516,7 @@ pub fn head_coarse(x: &Tensor, m: i64, q: &Tensor, sc: &Tensor, b: &Tensor, c: i
                              exact: *const GemvJob, out: *mut c_void, ldo: i64, ws: *mut c_void, guard: *mut c_void, cert: *mut c_void, st: St) -> i32;
     }
     let (v, k) = (q.size()[0], q.size()[1]);
-    let ws = Tensor::empty([unsafe { spark_head_coarse_ws_bytes(m as i32, v as i32, c as i32) } as i64], (tch::Kind::Uint8, tch::Device::Cuda(0)));
+    let ws = Tensor::empty([unsafe { spark_head_coarse_ws_bytes(m as i32, v as i32, c as i32) } as i64], (crate::rtorch::Kind::Uint8, crate::rtorch::Device::Cuda(0)));
     ok(unsafe { spark_head_coarse(p(x), x.stride()[0], m as i32, p(q), p(sc), p(b), v as i32, k as i32, c as i32, top as i32, exact, p(out), out.stride()[0],
                                   p(&ws), p(guard), p(cert), st()) }, "head_coarse");
 }
@@ -603,7 +603,7 @@ pub fn bf16_hc_down(n: &Tensor, r: i64, w: &Tensor, c12: Option<&[Tensor; 6]>, n
                                   cnt: *mut c_void, ws: *mut c_void, st: St) -> i32;
     }
     let b = unsafe { spark_bf16_hc_down_ws_bytes(r as i32, nrows as i32, k as i32) } as i64;
-    let ws = Tensor::empty([b], (tch::Kind::Uint8, tch::Device::Cuda(0)));
+    let ws = Tensor::empty([b], (crate::rtorch::Kind::Uint8, crate::rtorch::Device::Cuda(0)));
     if let Some(c) = c12 {
         ok(unsafe { spark_bf16_hc_down_c12(p(n), n.stride()[0], r as i32, p(&c[0]), p(&c[1]), p(&c[2]), p(&c[3]) as *const i32, p(&c[4]) as *const i32,
                                            p(&c[5]), nrows as i32, k as i32, rk as i32, p(t), opt(post), p(cnt), p(&ws), st()) },

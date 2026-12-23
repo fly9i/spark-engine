@@ -1,5 +1,10 @@
 # Configuration
 
+> **v0.4.0 highlights**:
+> - **Built-in TP2/TP3 profiles (`engine-rs/src/ds41/profile.rs`)**: All DeepSeek-V4.1-Flash topology-specific defaults are compiled directly into the binary and selected automatically by `SPARK_TP_WORLD=3|2`. `ds41-tp3.env.example` and `ds41-tp2.env.example` only need your paths, nodes, and network addresses.
+> - **Unified `SPARK_*` environment variables**: Generic `GLM53_*` runtime variables (`SPARK_TP_WORLD`, `SPARK_TP_RANK`, `SPARK_MASTER_ADDR`, `SPARK_MASTER_PORT`, `SPARK_RDMA_AR_*`, `SPARK_HOST_REGISTER`, `SPARK_MEM_DEBUG`, `SPARK_PCACHE`, etc.) are now canonical; legacy `GLM53_*` names remain accepted as automatic fallbacks.
+> - **Pure-Rust `ds41-http` front end**: DeepSeek-V4.1-Flash runs directly inside `spark-engine ds41-http` with zero Python/PyTorch runtime. `SPARK_PYTHON` is only required for Qwen4 / Qwen3.8 front ends (no PyTorch needed). GLM-5.3-Flash was retired in `v0.4.0` (see the `v0.3.32` tag).
+
 Three layers of settings:
 
 1. **`spark.env`** – deployment: paths, nodes, network, port (this page).

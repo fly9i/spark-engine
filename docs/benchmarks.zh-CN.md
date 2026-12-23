@@ -7,6 +7,7 @@
 | `bench/decode_bench.py [prose\|structured] [repeats] [max_tokens] [--temperature T] [--thinking] [--streams 1,2,3,4]` | 1~4 路并发下的 decode 速度（DGX Spark 社区常用方法，见[解码测速方法](#解码测速方法deepseek-与-qwen2026-10-29v038)）：默认贪心、关闭思考，32 token 预热，输出 400 个 token，多路时每路提示前加 `Request ID` 行；单流速度为 `(completion_tokens - 1) / (t_last - t_first)`，总速度 = 全部 decode token / 墙钟时间窗口；取 `repeats` 次运行的中位数 |
 | `bench/prefill_bench.py TOKENS [SEED]` | 对约 `TOKENS` 个 token 的合成提示词做 prefill（随机单词，因此不同 seed 之间没有共享前缀）；输出引擎的 prefill 时间和 tok/s |
 | `bench/ds41_decode_bench.py [--url URL] [--types prose,structured,code] [--conc 1,2,4]` | DeepSeek-V4.1-Flash 的数据（[ds41.zh-CN.md](ds41.zh-CN.md#7-性能)）：贪心，关闭思考，32 token 预热，每流 256 个 token，prose / structured / code 提示词 |
+| `bench/ds41_agent_bench.py [--url URL]` | 45K–52K 长上下文 Agent 基准（`T=1.0` 思考、`T=1.0` 改码、`T=0` 长复述与增量 `pcache` 分叉，附带逐位 SHA-256 校验） |
 | `bench/ds41_prefill_bench.py [repeats] [sizes]` | DeepSeek-V4.1-Flash 的 prefill 数据：4K–64K 的真实文本提示，每个唯一前缀，流式；tok/s = 提示 token 数 / TTFT，取 `repeats` 次的中位 |
 | `bench/text_check.py LABEL [BASELINE]` | 20 个固定提示词，每个贪心生成 256 个 token，逐个运行：比较两个构建或两组设置（回复是否一致、首个分歧点） |
 
@@ -47,6 +48,26 @@ GLM-5.3-Flash（decode 与 prefill）：2026-10-08 在 DGX OS 7.5.0、GPU 时钟
 每档 5 次取中位数。两种采样方式在每列标注：**贪心、关思考**（温度 0）与 **T 1、开思考**（温度 1、top-p 1，思考 token 计入）。每路速度 =
 （completion token − 1）÷（末 token − 首 token）；聚合 = 全部解码 token ÷ 从最早一路首 token 到最晚一路末 token 的时间窗。因为有投机解码，
 速度随文本变化，换提示会得到不同数字。
+
+### DeepSeek-V4.1-Flash-1214（v0.4.0，纯 Rust + CUDA 13.5，TP3 与 TP2）
+
+在纯 Rust OpenAI 兼容 HTTP 服务（`spark-engine ds41-http`）上以**100% 数学无损内置默认配置**（`engine-rs/src/ds41/profile.rs`）、GB10 默认 GPU 时钟、不锁频、`deferred warm-up` 完成且 `DS41_GLOBAL_LOOKUP=0`（干净冷提示）实测：
+
+| 类别 | 场景 / 长度 | 模式 / 并发 | TP3 速度（3× DGX Spark，CUDA 13.5） | TP2 速度（2× DGX Spark，CUDA 13.5） |
+| --- | --- | --- | ---: | ---: |
+| 冷预填（E2E HTTP） | `8K`（8,172 tok） | 纯 Rust `ds41-http` | **8,956 tok/s**（峰值 **9,071**，TTFT 987 ms，engine 8,297） | **3,369 tok/s**（峰值 **3,444**，TTFT 2,543 ms） |
+| 冷预填（E2E HTTP） | `16K`（16,364 tok） | 纯 Rust `ds41-http` | **10,155 tok/s**（峰值 **10,761**，TTFT 1,686 ms，engine 9,723） | **5,211 tok/s**（TTFT 3,257 ms，比 cu130 +8.5%） |
+| 冷预填（E2E HTTP） | `32K`（32,748 tok） | 纯 Rust `ds41-http` | **10,361 tok/s**（峰值 **10,459**，TTFT 3,217 ms，engine 10,180） | **5,714 tok/s**（峰值 **5,744**，TTFT 5,849 ms） |
+| 冷预填（E2E HTTP） | `64K`（65,516 tok） | 纯 Rust `ds41-http` | **10,376 tok/s**（TTFT 6,390 ms，engine **10,268**，较 v0.3.32 **+35.8%**） | **6,005 tok/s**（TTFT 11,023 ms，较 v0.3.32 **+19.1%**） |
+| 裸引擎预填参考 | `32K`（32,768 tok） | `ds41-bench` | **11,116 tok/s**（区间 `10,555–11,116`） | — |
+| 贪心解码（T=0） | `prose`（经典单提示） | `c1 / c4 / c8` | **85.0 / 141.0 / 174.9 tok/s**（`39.81–40.60 ms/rd`） | **52.3 / 87.4 tok/s**（`65.96 ms/rd`，TTFT 401 ms） |
+| 贪心解码（T=0） | `prose-5`（5 提示多样） | `c1 / c4 / c8` | **66.4 / 111.1 / 136.8 tok/s**（`38.46 ms/rd`，最高 73.4） | **41.8 / 68.5 tok/s**（`61.43 ms/rd`） |
+| 贪心解码（T=0） | `structured`（结构化） | `c1 / c4 / c8` | **157.3 / 290.3 / 342.7 tok/s**（`52.39 ms/rd`） | **106.3 / 202.6 tok/s**（`77.68 ms/rd`） |
+| 贪心解码（T=0） | `code`（代码生成） | `c1 / c4 / c8` | **128.6 / 214.1 / 241.5 tok/s**（`53.34 ms/rd`） | **78.7 / 121.6 tok/s**（`85.30 ms/rd`） |
+| 贪心解码（T=0） | `zh_prose / story / qa` | `c1` · `c4` | **59.3 / 52.7 / 59.4** · **124.2 / 113.9 / 114.5 tok/s** | **34.4 / 31.9 / 38.3** · **81.3 / 71.9 / 76.7 tok/s** |
+| 长上下文 Agent（45K） | `T=1.0` 思考 / `T=1.0` 改码 / `T=0` 复述 | `c1`（`ds41_agent_bench.py`） | **192.5 (+73.3%) / 148.6 (+44.8%) / 173.8 (+60.8%) tok/s**（100% 逐位一致 SHA；52K `pcache` 增量恢复复用 `12/12 segs`，仅读 11.7 MiB） | — |
+| 采样解码（T=1.0） | `prose / code / zh_prose / qa`（短提示） | `c1` | **71.6 / 111.9 / 50.0 / 55.2 tok/s** | **44.3 / 71.3 / 35.4 / 34.4 tok/s** |
+| 资源容量与启动 | KV 池 / 热专家驻留 / 冷启动 | — | **3.0M tok / 100% 常驻 / 10.5 s（2.05×）** · 每节点多省 `+2.7 GiB` 内存 | **1.1M tok / 70.4%（10,818 槽）/ 15 s** · `deferred warm-up 7.2 s` |
 
 ### DeepSeek-V4.1-Flash-1214（v0.3.32，TP3 与 TP2）
 

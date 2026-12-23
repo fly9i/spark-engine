@@ -1,10 +1,8 @@
 [package]
 name = "spark-engine"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2021"
-description = "Inference engine for GLM-5.3-Flash (TP2/TP3), DeepSeek-V4.1-Flash (TP3) and Qwen3.8-Flash-Next on NVIDIA DGX Spark (GB10)"
-license = "MIT"
-repository = "https://github.com/fly9i/spark-engine"
+description = "spark-engine: pure-Rust + CUDA inference engine for DeepSeek-V4.1-Flash and Qwen3.8/Qwen4 on NVIDIA DGX Spark (GB10)"
 
 [dependencies]
 serde_json = "1"
@@ -12,13 +10,10 @@ memmap2 = "0.9"
 half = "2"
 sha2 = "0.10"
 rayon = "1"
-tch = "0.20"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico", "qoi"] }
 
 [profile.release]
 debug = true
-
-[patch.crates-io]
-torch-sys = { path = "../third_party/torch-sys-0.20.0" }
 
 [build-dependencies]
 cc = "1"

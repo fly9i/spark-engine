@@ -2,7 +2,7 @@
 //! (and reference/ds41/kernel.py, the golden reference): FP8/FP4 fake quantization with the same scale rules, RMSNorm,
 //! RoPE with YaRN, hyper-connection Sinkhorn, sparse attention with sink. v0 builds them from libtorch ops; D4 replaces
 //! the hot ones with fused kernels checked against these.
-use tch::{Kind, Tensor};
+use crate::rtorch::{Kind, Tensor};
 
 /// 2^e for an Int32 tensor of exponents, built from the bits (exact).
 pub fn pow2(e: &Tensor) -> Tensor {
@@ -89,7 +89,7 @@ impl Rope {
         Rope { freqs: Tensor::from_slice(&freqs) }
     }
     /// The frequencies on `dev` (graph capture needs them there: no host copies inside a capture).
-    pub fn to(self, dev: tch::Device) -> Rope { Rope { freqs: self.freqs.to_device(dev) } }
+    pub fn to(self, dev: crate::rtorch::Device) -> Rope { Rope { freqs: self.freqs.to_device(dev) } }
     pub fn freqs(&self) -> &Tensor { &self.freqs }
     /// (cos, sin) [n, dim/2] for positions `pos` (Int64, any device).
     pub fn at(&self, pos: &Tensor) -> (Tensor, Tensor) {

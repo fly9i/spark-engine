@@ -5,17 +5,18 @@
 // rank0, ~2.3 s bursts over ~1 GB of the engine's pinned pages, during which decode rounds slow down (bench/w78b).
 // Anonymous private pages pinned with cudaHostRegister fail compaction's early check for pinned anonymous pages
 // (reference count above the map count) and are never isolated or unmapped.
-// Default (GLM53_HOST_REGISTER unset or !=0) selects mmap + cudaHostRegister; GLM53_HOST_REGISTER=0 falls back to
-// cudaHostAlloc as before. Same flags semantics (mapped + portable), page-aligned, zero-filled.
+// GLM53_HOST_REGISTER=1 selects mmap + cudaHostRegister; otherwise cudaHostAlloc as before. Same flags semantics
+// (mapped + portable), page-aligned, zero-filled.
 #pragma once
 #include <cuda_runtime.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <cstdlib>
 #include <cstring>
+#include "spark_env.cuh"
 
 static inline bool glm53_host_register_enabled(){
-  const char* e=std::getenv("GLM53_HOST_REGISTER");return !(e&&!std::strcmp(e,"0"));
+  const char* e=spark_env("SPARK_HOST_REGISTER","GLM53_HOST_REGISTER");return !(e&&!std::strcmp(e,"0"));
 }
 static inline cudaError_t glm53_host_alloc_mapped(void** p,size_t bytes){
   if(!glm53_host_register_enabled())return cudaHostAlloc(p,bytes,cudaHostAllocMapped|cudaHostAllocPortable);

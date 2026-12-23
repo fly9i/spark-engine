@@ -7,7 +7,7 @@
 //! layer outputs exist as tensors.
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use tch::{Device, Kind, Tensor};
+use crate::rtorch::{Device, Kind, Tensor};
 
 thread_local! {
     static D: RefCell<Option<BTreeMap<String, Vec<Tensor>>>> = const { RefCell::new(None) };

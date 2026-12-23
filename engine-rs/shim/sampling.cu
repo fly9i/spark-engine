@@ -539,3 +539,164 @@ extern "C" int spark_samp_head_cert_cuda(const float* val, const int* cand, int 
   samp_head_cert<<<M, 256, 0, s>>>(val, cand, C, cnt, thr, (const SampRow*)rows, top, guard, cert);
   return int(cudaGetLastError());
 }
+
+// ---- Migrated from legacy latent.cu & dataflow.cu (shared Gumbel sampling & segment scatter copy) ----
+struct GumbelRows {float temp[64];unsigned long long key[64];};
+__global__ void gumbel_noise(float* __restrict__ out,long long stride,int cols,long long col_offset,GumbelRows p){
+  int r=blockIdx.y;float t=p.temp[r];unsigned long long key=p.key[r];
+  for(int c=blockIdx.x*blockDim.x+threadIdx.x;c<cols;c+=gridDim.x*blockDim.x){
+    float v=0.f;
+    if(t>0.f){unsigned long long h=glm53_mix64(key^glm53_mix64((unsigned long long)(c+col_offset)+0x9e3779b97f4a7c15ULL));
+      // G=-log(E), E=-log(1-r) ~ Exp(1), r in (0,1) with 53-bit resolution in double. A float u near 1
+      // rounds to 1.0 and turns __logf chains into +inf noise (always-sampled columns), so no float here.
+      double r=((double)(h>>11)+0.5)*(1.0/9007199254740992.0);double e=-log1p(-r);v=(float)(-(double)t*log(e));}
+    out[r*stride+c]=v;}
+}
+// Coupled drafting (GLM53_DRAFT_COUPLED=1): the same T*G(key_t, id) the verifier row for output position t adds to
+// the target logits, evaluated at the drafter's 16 candidate ids per position (same hash, same double math).
+__global__ void gumbel_candidates(const long long* __restrict__ ids,const float* __restrict__ temps,const long long* __restrict__ keys,float* __restrict__ out,int positions){
+  const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=positions*16)return;
+  const int t=i/16;const float temp=temps[t];float v=0.f;
+  if(temp>0.f){unsigned long long h=glm53_mix64((unsigned long long)keys[t]^glm53_mix64((unsigned long long)ids[i]+0x9e3779b97f4a7c15ULL));
+    double r=((double)(h>>11)+0.5)*(1.0/9007199254740992.0);double e=-log1p(-r);v=(float)(-(double)temp*log(e));}
+  out[i]=v;
+}
+extern "C" int glm53_gumbel_candidates_cuda(const long long* ids,const float* temps,const long long* keys,float* out,int positions,cudaStream_t s){
+  if(positions<1||positions>64)return int(cudaErrorInvalidValue);
+  gumbel_candidates<<<(positions*16+127)/128,128,0,s>>>(ids,temps,keys,out,positions);return int(cudaGetLastError());
+}
+extern "C" int glm53_gumbel_noise_cuda(float* out,long long stride,int rows,int cols,long long col_offset,const float* temps,const unsigned long long* keys,cudaStream_t s){
+  if(rows<=0)return 0;if(rows>64)return 1;GumbelRows p;
+  for(int i=0;i<rows;i++){p.temp[i]=temps[i];p.key[i]=keys[i];}
+  dim3 grid((cols+255)/256<64?(cols+255)/256:64,rows);gumbel_noise<<<grid,256,0,s>>>(out,stride,cols,col_offset,p);return int(cudaGetLastError());
+}
+
+// ---- GLM53_GUMBEL_FUSED=1: verifier top-1 packet straight from the local head values, the Gumbel noise evaluated on
+// the fly (no [rows, width] noise buffer, no FP64 pass over the whole slice). The result is bitwise the old
+// perturb (values + noise) -> max_dim -> packet: every block first scores its columns with an FP32 estimate of the noise
+// whose error is far below eps, then evaluates the exact FP64 noise (same expression as gumbel_noise) only for columns
+// whose estimate is within eps of the block maximum, and keeps ATen's max rule (NaN wins, larger wins, lowest index on
+// ties). Per-row temperature/key live in a small device buffer written by gumbel_params (graph replays read it).
+__global__ void gumbel_params(float* __restrict__ temps,unsigned long long* __restrict__ keys,int rows,GumbelRows p){
+  const int i=threadIdx.x;if(i<64){temps[i]=i<rows?p.temp[i]:0.f;keys[i]=i<rows?p.key[i]:0ULL;}
+}
+extern "C" int glm53_gumbel_params_cuda(float* temps,unsigned long long* keys,int rows,const float* t,const unsigned long long* k,cudaStream_t s){
+  if(rows<0||rows>64)return int(cudaErrorInvalidValue);GumbelRows p;
+  for(int i=0;i<64;i++){p.temp[i]=i<rows?t[i]:0.f;p.key[i]=i<rows?k[i]:0ULL;}
+  gumbel_params<<<1,64,0,s>>>(temps,keys,rows,p);return int(cudaGetLastError());
+}
+__global__ void __launch_bounds__(256) gumbel_argmax_part(const float* __restrict__ values,int width,long long col_offset,
+    const float* __restrict__ temps,const unsigned long long* __restrict__ keys,float* __restrict__ part_v,int* __restrict__ part_i){
+  const int r=blockIdx.y,nb=gridDim.x,chunk=(width+nb-1)/nb,c0=blockIdx.x*chunk,c1=min(width,c0+chunk);
+  const float t=temps[r];const unsigned long long key=keys[r];const float* row=values+(long long)r*width;
+  __shared__ float sm[8];__shared__ float sv[8];__shared__ int si[8];
+  const int lane=threadIdx.x&31,warp=threadIdx.x>>5;
+  // 1: lower bound of the block maximum from the estimates
+  float lo=-INFINITY;
+  for(int c=c0+threadIdx.x;c<c1;c+=256){const float s=row[c]+gumbel_estimate(key,c+col_offset,t);
+    const float eps=(t>0.f&&isfinite(s))?t*1e-4f+1e-5f*fabsf(s):0.f;if(s==s)lo=fmaxf(lo,s-eps);}
+  for(int o=16;o;o>>=1)lo=fmaxf(lo,__shfl_xor_sync(0xffffffffu,lo,o));
+  if(lane==0)sm[warp]=lo;__syncthreads();
+  lo=sm[0];for(int w=1;w<8;++w)lo=fmaxf(lo,sm[w]);
+  // 2: exact values for the columns that can reach it (and every NaN)
+  float bv=-INFINITY;int bi=0x7fffffff;
+  for(int c=c0+threadIdx.x;c<c1;c+=256){const float l=row[c];const float s=l+gumbel_estimate(key,c+col_offset,t);
+    const float eps=(t>0.f&&isfinite(s))?t*1e-4f+1e-5f*fabsf(s):0.f;
+    if(s!=s||s+eps>=lo){const float x=l+gumbel_exact(key,c+col_offset,t);if(bi==0x7fffffff||gumbel_better(x,c,bv,bi)){bv=x;bi=c;}}}
+  for(int o=16;o;o>>=1){const float ov=__shfl_xor_sync(0xffffffffu,bv,o);const int oi=__shfl_xor_sync(0xffffffffu,bi,o);
+    if(oi!=0x7fffffff&&(bi==0x7fffffff||gumbel_better(ov,oi,bv,bi))){bv=ov;bi=oi;}}
+  if(lane==0){sv[warp]=bv;si[warp]=bi;}__syncthreads();
+  if(threadIdx.x==0){for(int w=1;w<8;++w)if(si[w]!=0x7fffffff&&(bi==0x7fffffff||gumbel_better(sv[w],si[w],bv,bi))){bv=sv[w];bi=si[w];}
+    part_v[r*nb+blockIdx.x]=bv;part_i[r*nb+blockIdx.x]=bi;}
+}
+// packet [world, rows, 2]: zeros except this rank's lane = (best value, float(global id)).
+__global__ void gumbel_argmax_packet(const float* __restrict__ part_v,const int* __restrict__ part_i,int nb,int rows,int world,int rank,
+    long long start,float* __restrict__ packet){
+  const int i=threadIdx.x;
+  for(int j=i;j<world*rows*2;j+=blockDim.x)packet[j]=0.f;
+  __syncthreads();
+  if(i<rows){float bv=-INFINITY;int bi=0x7fffffff;
+    for(int b=0;b<nb;++b){const int ci=part_i[i*nb+b];if(ci!=0x7fffffff&&(bi==0x7fffffff||gumbel_better(part_v[i*nb+b],ci,bv,bi))){bv=part_v[i*nb+b];bi=ci;}}
+    packet[((long long)rank*rows+i)*2]=bv;packet[((long long)rank*rows+i)*2+1]=(float)(bi+start);}
+}
+extern "C" int glm53_gumbel_argmax_packet_cuda(const float* values,int rows,int width,long long start,const float* temps,const unsigned long long* keys,
+    float* part_v,int* part_i,float* packet,int world,int rank,cudaStream_t s){
+  if(rows<1||rows>64||width<1||world<1||rank<0||rank>=world)return int(cudaErrorInvalidValue);
+  const int nb=32;
+  gumbel_argmax_part<<<dim3(nb,rows),256,0,s>>>(values,width,start,temps,keys,part_v,part_i);
+  gumbel_argmax_packet<<<1,256,0,s>>>(part_v,part_i,nb,rows,world,rank,start,packet);
+  return int(cudaGetLastError());
+}
+
+
+// Coupled draft pick for graph-replayed draft steps (Qwen QWEN_DRAFT_COUPLED=1): per row g the argmax over the draft
+// columns c of lg[g, c] + T_g * G(key, id_c), id_c = keep[c] (or c), key = keys[j * rows + g] with j = *cnt (or 0):
+// the noise the verify adds for the token this draft guesses. Temperature and keys are read from device memory (written
+// by the host before the replay). The FP32 noise estimate is enough: a draft only changes which tokens are verified,
+// never the sampled output, so near-ties need not be resolved like the verify does. T_g <= 0: `plain` (the argmax).
+__global__ void coupled_pick(const float* __restrict__ lg,long long stride,int width,const long long* __restrict__ keep,
+                             const float* __restrict__ temps,const unsigned long long* __restrict__ keys,const long long* __restrict__ cnt,
+                             int rows,const long long* __restrict__ plain,long long* __restrict__ tok){
+  const int g=blockIdx.x;const float t=temps[g];
+  if(!(t>0.f)){if(threadIdx.x==0)tok[g]=plain[g];return;}   // greedy rows: the plain argmax already computed
+  const unsigned long long key=keys[(cnt?*cnt:0)*rows+g];
+  float bv=-CUDART_INF_F;int bi=0x7fffffff;
+  for(int c=threadIdx.x;c<width;c+=blockDim.x){
+    const float v=lg[g*stride+c]+gumbel_estimate(key,keep?keep[c]:c,t);
+    if(gumbel_better(v,c,bv,bi)){bv=v;bi=c;}
+  }
+  __shared__ float sv[1024];__shared__ int si[1024];
+  sv[threadIdx.x]=bv;si[threadIdx.x]=bi;__syncthreads();
+  for(int s=blockDim.x/2;s>0;s>>=1){
+    if(threadIdx.x<s&&gumbel_better(sv[threadIdx.x+s],si[threadIdx.x+s],sv[threadIdx.x],si[threadIdx.x])){sv[threadIdx.x]=sv[threadIdx.x+s];si[threadIdx.x]=si[threadIdx.x+s];}
+    __syncthreads();
+  }
+  if(threadIdx.x==0)tok[g]=keep?keep[si[0]]:si[0];
+}
+extern "C" int spark_coupled_pick_cuda(const float* lg,long long stride,int width,const long long* keep,const float* temps,
+                                       const unsigned long long* keys,const long long* cnt,int rows,const long long* plain,long long* tok,cudaStream_t s){
+  if(rows<=0)return 0;
+  coupled_pick<<<rows,1024,0,s>>>(lg,stride,width,keep,temps,keys,cnt,rows,plain,tok);return int(cudaGetLastError());
+}
+
+// Scatter copy of n byte segments (seg[4*i..]: source offset, destination offset, bytes, first 16-byte destination
+// chunk of the segment in a running count; seg[4*n+3] = total chunks) from src to dst, one launch for all. The checkpoint
+// loaders copy a layer's tensors out of host read-ahead buffers (GB10: the GPU reads host memory in place) to their
+// 256-aligned places in one device allocation. Destination offsets are 16-aligned; sources are at any byte offset
+// (safetensors tensors are 2-byte aligned at best), so each thread loads the two aligned 16-byte words around its
+// source and funnel-shifts them. The source buffer must be readable 16 bytes past each segment's end.
+__global__ void spark_copy_segments_kernel(char* __restrict__ dst, const char* __restrict__ src, const long long* __restrict__ seg, int n) {
+  const long long total = seg[4 * n + 3];
+  for (long long c = blockIdx.x * (long long)blockDim.x + threadIdx.x; c < total; c += (long long)gridDim.x * blockDim.x) {
+    int lo = 0, hi = n - 1;
+    while (lo < hi) { const int mid = (lo + hi + 1) >> 1; if (seg[4 * mid + 3] <= c) lo = mid; else hi = mid - 1; }
+    const long long k = c - seg[4 * lo + 3], len = seg[4 * lo + 2], off = k * 16;
+    const char* s = src + seg[4 * lo] + off;
+    char* d = dst + seg[4 * lo + 1] + off;
+    if (off + 16 <= len) {
+      const uintptr_t a = (uintptr_t)s & ~(uintptr_t)15;
+      const unsigned sh = (unsigned)((uintptr_t)s - a);
+      const uint4 w0 = *reinterpret_cast<const uint4*>(a);
+      uint4 o;
+      if (sh == 0) o = w0;
+      else {
+        const uint4 w1 = *reinterpret_cast<const uint4*>(a + 16);
+        const unsigned w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+        const unsigned q = sh >> 2, b = (sh & 3) * 8;
+        unsigned r[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) r[j] = __funnelshift_r(w[q + j], w[q + j + 1], b);
+        o = make_uint4(r[0], r[1], r[2], r[3]);
+      }
+      *reinterpret_cast<uint4*>(d) = o;
+    } else {
+      for (long long j = off; j < len; ++j) d[j - off] = s[j - off];
+    }
+  }
+}
+extern "C" int spark_copy_segments(void* dst, const void* src, const long long* seg, int n, long long chunks, cudaStream_t st) {
+  if (n <= 0 || chunks <= 0) return 0;
+  const long long b = (chunks + 255) / 256;
+  spark_copy_segments_kernel<<<(int)(b < 8192 ? b : 8192), 256, 0, st>>>((char*)dst, (const char*)src, seg, n);
+  return (int)cudaGetLastError();
+}

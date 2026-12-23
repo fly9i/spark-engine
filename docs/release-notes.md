@@ -1,3 +1,51 @@
+spark-engine v0.4.0 for NVIDIA DGX Spark (GB10, aarch64, **CUDA 13.5**, `sm_121`).
+
+> **Pure-Rust + CUDA 13.5 full-stack milestone**: zero PyTorch, zero LibTorch, zero ExLlamaV3 C++ build, and zero Python runtime for DeepSeek-V4.1-Flash — delivering **10.3K+ tok/s TP3 / 6.0K tok/s TP2** lossless cold prefill, **2.05× faster cold load** (`10.5 s`), **+2.7 GiB/rank freed RAM**, built-in TP2/TP3 topology profiles, unified `SPARK_*` environment variables, and **+45% to +73%** bit-exact long-context `T=1.0`/`T=0` Agent decode speedups.
+
+### Major Changes in v0.4.0
+
+- **Zero LibTorch / Zero Python Full-Stack Single Binary (CUDA 13.5)**:
+  - Replaced PyTorch/LibTorch (`666 MiB` `.so`), `torch-sys`, and `exllamav3` with a native pure-Rust tensor runtime & CUDA slab/coalescing allocator (`engine-rs/src/rtorch/`) and custom CUDA ops (`engine-rs/shim/rtorch_ops.cu`).
+  - Added a pure-Rust multimodal OpenAI-compatible HTTP server (`spark-engine ds41-http`, `engine-rs/src/ds41/http/`) with built-in Rust BPE tokenizer, MiniJinja chat template engine, SSE streaming, tool-call & reasoning parser, and native PNG/JPEG/WebP image decoding.
+  - Cuts TP3 cold load **21.4 s → 10.5 s (2.05×)** and frees **+2.7 GiB/rank** unified RAM (`host anon 0.94 GiB`); Qwen4/Qwen3.8 cold load drops to `6.3–7.8 s`.
+  - Retired legacy `GLM-5.3-Flash` code, profiles, and launchers (available on the `v0.3.32` tag).
+- **10.3K+ tok/s TP3 & 6.0K tok/s TP2 Lossless Cold Prefill (CUDA 13.5)**:
+  - Version-keyed cuBLASLt MXFP8 GEMM cache (`~/.cache/spark-engine/lt-cu135.cache`, auto-invalidating across CUDA/driver upgrades), 2-CTA `up_gemm_v2_64`, `down_gemm_v2`, 64-head Token-Owner Attention (`PF_TOA`), `PF_WOA_MX`, `PF_HC_FUSE`, Blackwell HW FP4 unpack (`PF_ATTN_HWDQ`), `PF_SH_Q8`, and TP3 rank-2 vision offload (`DS41_VISION_RANK=2`).
+  - Lifts TP3 64K E2E HTTP cold prefill to **10,376 tok/s** (`+35.8%` vs `v0.3.32`, bare-engine 32K ref **11,116 tok/s**) and TP2 64K cold prefill to **6,005 tok/s** (`+19.1%` vs `v0.3.32`).
+- **Bit-Exact IEEE Softmax & Decode Kernel Fusions**:
+  - Fixed `k_softmax` reciprocal approximation to exact IEEE FP32 division (`0:39:226` 100% bit-exact `max_abs=0.0`, `nz=0`).
+  - Added zero-spill `markov_step_fin_kernel` (−60 tiny launches/round), fused `ds41_mtp_window_attn_raq_q8`, and `wo_a MT=2 U=2` double occupancy (`code c8` **241.5 tok/s**).
+- **Long-Context & `T=1.0` Agent Acceleration (100% Bit-Exact via Gumbel-Max Verification)**:
+  - Dual 3-gram + 6-gram O(1) incremental full-history lookup (`DS41_LOOKUP_WINDOW=0`) enabled at both `T=0` and `T>0` (`DS41_LOOKUP_TEMP=1`, streak/cooldown-gated fast-path), plus discrete `16 / 24 / 32`-row long-copy draft tiers (`DS41_LOOKUP_LONG_MAX=32`).
+  - Incremental `pcache` restore skipping already-resident KV segments (52K fork reuses `12/12 segs`, reading only `11.7 MiB` in `9–10 ms`).
+  - Centered-ridge online speculative cost calibration (`DS41_SPEC_COST_ONLINE=1`, broadcast across ranks via `sdraft`).
+  - Measured on `bench/ds41_agent_bench.py` (45K context, same prompt & seed, **100% `sha_exact=True`**): `t1_thinking` **111.1 → 192.5 tok/s (+73.3%)**, `t1_code_edit` **102.6 → 148.6 tok/s (+44.8%)**, `t0_long_copy` **108.1 → 173.8 tok/s (+60.8%)**.
+- **Built-In TP2/TP3 Profiles, `SPARK_*` Env Unification & Log Rotation**:
+  - Hard-bound all topology-specific defaults in `engine-rs/src/ds41/profile.rs` keyed by `SPARK_TP_WORLD=3|2` (including TP3 `DS41_SPEC_TREE=0` / `VISION_RANK=2` / `KV=3.0M` vs TP2 `DS41_SPEC_TREE=1` / `HEADROOM_GB=8.0` → **10,818 / 15,360 slots = 70.4%** / `VISION_RANK=1` / `KV=1.1M`).
+  - Renamed all generic `GLM53_*` environment variables to `SPARK_*` (`SPARK_TP_WORLD`, `SPARK_TP_RANK`, `SPARK_MASTER_ADDR`, `SPARK_MASTER_PORT`, `SPARK_RDMA_AR_*`, `SPARK_HOST_REGISTER`, `SPARK_MEM_DEBUG`, etc.) with full backward-compatible legacy fallback.
+  - Automatic 5-file log rotation in `start-ds41.sh`.
+
+### Authoritative Benchmarks (`DeepSeek-V4.1-Flash-1214`, v0.4.0 CUDA 13.5, lossless built-in defaults, `DS41_GLOBAL_LOOKUP=0`)
+
+| Category | Scenario / Length | Mode / Conc | TP3 (3× DGX Spark) | TP2 (2× DGX Spark) |
+| --- | --- | --- | ---: | ---: |
+| Cold Prefill (E2E HTTP) | `8K` (8,172 tok) | pure-Rust `ds41-http` | **8,956 tok/s** (peak **9,071**, TTFT 987 ms) | **3,369 tok/s** (peak **3,444**, TTFT 2,543 ms) |
+| Cold Prefill (E2E HTTP) | `16K` (16,364 tok) | pure-Rust `ds41-http` | **10,155 tok/s** (peak **10,761**, TTFT 1,686 ms) | **5,211 tok/s** (TTFT 3,257 ms) |
+| Cold Prefill (E2E HTTP) | `32K` (32,748 tok) | pure-Rust `ds41-http` | **10,361 tok/s** (peak **10,459**, TTFT 3,217 ms) | **5,714 tok/s** (peak **5,744**, TTFT 5,849 ms) |
+| Cold Prefill (E2E HTTP) | `64K` (65,516 tok) | pure-Rust `ds41-http` | **10,376 tok/s** (TTFT 6,390 ms, engine **10,268**) | **6,005 tok/s** (TTFT 11,023 ms) |
+| Greedy Decode (`T=0`) | `prose` (classic single prompt) | `c1 / c4 / c8` | **85.0 / 141.0 / 174.9 tok/s** | **52.3 / 87.4 tok/s** |
+| Greedy Decode (`T=0`) | `prose-5` (5-prompt diverse) | `c1 / c4 / c8` | **66.4 / 111.1 / 136.8 tok/s** | **41.8 / 68.5 tok/s** |
+| Greedy Decode (`T=0`) | `structured` | `c1 / c4 / c8` | **157.3 / 290.3 / 342.7 tok/s** | **106.3 / 202.6 tok/s** |
+| Greedy Decode (`T=0`) | `code` | `c1 / c4 / c8` | **128.6 / 214.1 / 241.5 tok/s** | **78.7 / 121.6 tok/s** |
+| Greedy Decode (`T=0`) | `zh_prose / story / qa` | `c1` · `c4` | **59.3 / 52.7 / 59.4** · **124.2 / 113.9 / 114.5 tok/s** | **34.4 / 31.9 / 38.3** · **81.3 / 71.9 / 76.7 tok/s** |
+| Long-Context Agent (45K) | `T=1.0` thinking / code edit / `T=0` copy | `c1` (`ds41_agent_bench.py`) | **192.5 (+73.3%) / 148.6 (+44.8%) / 173.8 (+60.8%) tok/s** | — |
+| Sampled Decode (`T=1.0`) | `prose / code / zh_prose / qa` (short) | `c1` | **71.6 / 111.9 / 50.0 / 55.2 tok/s** | **44.3 / 71.3 / 35.4 / 34.4 tok/s** |
+| Resource Capacity | KV pool / hot residency / cold load | — | **3.0M tok / 100% resident / 10.5 s** | **1.1M tok / 70.4% (10,818 slots) / 15 s** |
+
+- **Verification**: `cargo test --release` **48/48 passed**; TP3 `serve_test` **9/9 passed**; `vision_e2e` ALL PASS; `agent_bench.py` **100% bit-exact SHA-256** (`T=1.0` & `T=0`); GitHub Actions `aarch64-cu135-sm121` CI build passed.
+
+---
+
 spark-engine v0.3.32 for NVIDIA DGX Spark (GB10, aarch64, CUDA 13.0, sm_121).
 
 > **Major lossless speed optimizations for DeepSeek-V4.1-Flash (TP3 & TP2) are now largely complete.**

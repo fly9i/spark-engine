@@ -15,6 +15,7 @@
 //   m8: ((row*(K/64) + pair)*4 + lane_t)*16 + (chunk&1)*8 + i   holds k = chunk*32 + lane_t*8 + i, pair = chunk/2
 //   e4: ((row*(K/128) + quad)*4 + lane_t)*16 + (chunk&3)*4      uint32 of 8 nibbles (nibble i = weight i), quad = chunk/4
 #pragma once
+#include "spark_env.cuh"
 #include "fp8_skinny.cuh"
 
 struct C12View {const uint8_t* m8; const uint8_t* e4; const uint8_t* eb; const int* esc_ptr; const int* esc_col; const uint16_t* esc_val; int n,k;};
@@ -116,7 +117,7 @@ inline int skinny_c12_launch(const float* X,const C12View& w,void* Y,int M,int o
   if(M<1||M>32||!c12_shape_ok(w.n,w.k,ks))return int(cudaErrorInvalidValue);
   auto grid=[&](int KS){int rt=8/KS;return (w.n+16*rt-1)/(16*rt);};
   // GLM53_C12_QU (read once): quads per iteration, 1 or 2; 2 only when every split holds an even quad count.
-  static const int qu_env=[]{const char* e=std::getenv("GLM53_C12_QU");return e?std::atoi(e):1;}();
+  static const int qu_env=[]{const char* e=spark_env("SPARK_C12_QU","GLM53_C12_QU");return e?std::atoi(e):1;}();
   const bool qu2=qu_env==2&&((w.k>>5)/ks/4)%2==0;
 #define L(KS,NT,O) do{if(xhalf){if(qu2)skinny_c12<KS,NT,O,2,true><<<grid(KS),256,0,s>>>(X,w,Y,M);else skinny_c12<KS,NT,O,1,true><<<grid(KS),256,0,s>>>(X,w,Y,M);}\
   else if(qu2)skinny_c12<KS,NT,O,2><<<grid(KS),256,0,s>>>(X,w,Y,M);else skinny_c12<KS,NT,O,1><<<grid(KS),256,0,s>>>(X,w,Y,M);}while(0)

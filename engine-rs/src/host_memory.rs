@@ -44,7 +44,7 @@ pub fn thread_read_bytes()->u64 {
 extern "C" {#[link_name="gettid"] fn libc_gettid()->i32;}
 
 pub fn finish_loading(phase:&str) {
-    if std::env::var("GLM53_HOST_TRIM").as_deref()!=Ok("1"){return;}
+    if crate::tp::spark_env("HOST_TRIM").as_deref()!=Some("1"){return;}
     let before=snapshot();let now=std::time::Instant::now();
     extern "C" {fn malloc_trim(pad:usize)->i32;}
     // glibc owns the arena synchronization and identifies unallocated pages.
@@ -71,7 +71,7 @@ pub fn cuda_snapshot(reset_peak:bool)->Value {
 /// the kernel to drop the files' clean page cache, so the unified memory is not held by
 /// ~20 GB of duplicate weight bytes that kswapd must otherwise reclaim under pressure.
 pub fn release_file_cache(dirs:&[&std::path::Path]) {
-    if std::env::var("GLM53_RELEASE_FILE_CACHE").as_deref()!=Ok("1"){return;}
+    if crate::tp::spark_env("RELEASE_FILE_CACHE").as_deref()!=Some("1"){return;}
     let roots:Vec<std::path::PathBuf>=dirs.iter().filter_map(|d|std::fs::canonicalize(d).ok()).collect();
     let mut files=Vec::new();
     for root in &roots {if let Ok(rd)=std::fs::read_dir(root){for e in rd.flatten(){let p=e.path();
@@ -82,7 +82,7 @@ pub fn release_file_cache(dirs:&[&std::path::Path]) {
 /// release_file_cache for an explicit list of files (DS41: the source checkpoint without the engram tables, which
 /// decode still reads through the mapping). Same switch (GLM53_RELEASE_FILE_CACHE=1).
 pub fn release_files(paths:&[std::path::PathBuf]) {
-    if std::env::var("GLM53_RELEASE_FILE_CACHE").as_deref()!=Ok("1"){return;}
+    if crate::tp::spark_env("RELEASE_FILE_CACHE").as_deref()!=Some("1"){return;}
     extern "C" {fn madvise(addr:*mut std::ffi::c_void,len:usize,advice:i32)->i32;fn posix_fadvise(fd:i32,offset:i64,len:i64,advice:i32)->i32;}
     const MADV_DONTNEED:i32=4;const POSIX_FADV_DONTNEED:i32=4;
     let before=snapshot();let now=std::time::Instant::now();
