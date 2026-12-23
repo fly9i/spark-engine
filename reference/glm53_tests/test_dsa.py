@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 import os
 """DSA 稀疏参考的边界语义测试(真权重层 3,容器内跑)。
 

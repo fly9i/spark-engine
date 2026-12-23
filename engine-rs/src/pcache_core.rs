@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Persistent prefix cache on the local NVMe, model-independent core (GLM: crate::pcache, DeepSeek-V4.1:
 //! crate::ds41::pcache). A model describes a sequence checkpoint as data:
 //! - row arrays ([`Rows`]): per-token tensors, one row per `div` tokens (GLM: an MLA layer's latent rows, div 1, and its

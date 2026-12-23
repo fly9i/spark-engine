@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Glm5Next 全栈 forward(M0 正确性参考,CPU/fp32)。
 
 数据流:x = embed → hc_expand(4 流)→ 45 层

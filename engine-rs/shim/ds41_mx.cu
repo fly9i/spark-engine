@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // DeepSeek-V4.1-Flash kernels on the native block-scaled tensor-core MMA of GB10 (sm_121a; docs/07 D4):
 //   mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0
 // A = activations as E4M3 bytes with one UE8M0 scale per 32 along K (exactly the official act_quant), B = the routed

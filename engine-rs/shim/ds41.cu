@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // DeepSeek-V4.1-Flash decode kernels (docs/07 D4): weights in the checkpoint formats, read once per call.
 //
 // The official GEMMs (inference/kernel.py fp8_gemm / fp4_gemm) multiply FP8 (or FP4) operands, sum each 32-wide K block

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // W04 candidate (default off, GLM53_FP8_SKINNY=1): Y[M,N] = scale[n] * (half(X[M,K]) . e4m3(W[N,K])), FP32 accumulate, M<=16.
 // Same operand semantics as fp8_small_*: X Float->Half RN, e4m3->Half exact, mma f16/f32,
 // then *scale, optional Half rounding. Summation order differs (L1).

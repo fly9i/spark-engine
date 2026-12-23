@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // DeepSeek-V4.1-Flash small fused ops (docs/07 D4), replacing chains of libtorch elementwise kernels in decode:
 // ds41_rms_norm: y = bf16(w * (x * rsqrt(mean(x^2) + eps))) per row, FP32 math (ops.rs rms_norm; BF16 x and w).
 // ds41_rope: rotate the last rd dims of every row [n, H, d] (BF16) as adjacent complex pairs by pos[i] * freqs[j]

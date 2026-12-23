@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Additional tensor ops (norm, amax/amin, view_dtype, equal, index_copy_, index_add,
 //! repeat_interleave, constant_pad_nd, unique_dim, argsort, masked_select, svd, cholesky).
 

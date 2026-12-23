@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! TP2(M1.5):c10d/NCCL 进程组包装。env:GLM53_TP_RANK/GLM53_TP_WORLD/
 //! GLM53_MASTER_ADDR/GLM53_MASTER_PORT;NCCL_* 由启动脚本注入(见 env-tp2.sh)。
 

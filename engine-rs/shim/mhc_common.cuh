@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // mHC (hc_mult 4) pieces shared by GLM (mhc.cu) and DeepSeek-V4.1 (ds41_hc.cu): the gate sigmoid and the 4x4 comb
 // matrix's row softmax and Sinkhorn, one element per lane of a 16-lane group (lane & 15 = 4 row + col), in the
 // reference's operation order (pairwise shuffle sums, then divide), so either model's results are unchanged.

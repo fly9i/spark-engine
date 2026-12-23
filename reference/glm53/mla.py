@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """DSA 层 MLA 参考(无 rope:qk_rope_head_dim=0,mla_use_nope)。
 
 权重(q_a/q_b、kv_a 512、kv_b [16384|16384] = w_kc|w_vo、o_proj)。

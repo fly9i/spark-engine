@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Pure-Rust safetensors reader and writer (zero libtorch dependency).
 
 use super::{Device, Kind, TchError, Tensor};

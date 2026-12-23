@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Skinny GEMV with BF16 weights and FP32 activations, exact in the weights: y[m, n] = sum_k x[m, k] * W[n, k] for decode /
 // verify rows (M <= 64). W row-major [N, K] (the checkpoint's Linear orientation, bf16), x fp32 [M, K] (row stride ldx),
 // y fp32 [M, N] (row stride ldy). Model-independent (first user: Qwen4's dense projections, HC, router, a/b, PLE).

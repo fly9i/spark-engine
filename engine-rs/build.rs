@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Build script for spark-engine (pure-Rust + CUDA 13.5, zero LibTorch/Python dependencies).
 use std::env;
 use std::hash::{Hash, Hasher};

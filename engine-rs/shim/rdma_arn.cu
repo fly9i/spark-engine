@@ -1,5 +1,5 @@
 #include <type_traits>
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // N-way lean FP32 allreduce over RoCE RC queue pairs (GLM53_RDMA_ARN_INIT=1; TP3, docs/06-TP3.md §5.2).
 //
 // One-shot full mesh: every rank writes its whole buffer into each peer's recv area (indexed by the sender's rank),

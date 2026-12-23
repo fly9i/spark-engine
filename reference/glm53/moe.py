@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """GLM-5.3-Flash MoE:路由 + 专家(EXL3 按需解码)+ 共享专家 + dense MLP。
 
 路由语义(vllm glm5next / FusedMoE noaux_tc,scoring=sigmoid):

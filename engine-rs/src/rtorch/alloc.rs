@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Pure-Rust CUDA caching allocator with CUDA-Graph private pools, cross-stream event safety,
 //! memory fraction cap, and pinned host memory support (replaces libtorch CUDACachingAllocator).
 

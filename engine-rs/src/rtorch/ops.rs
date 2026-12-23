@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Tensor math, indexing, reduction, GEMM, softmax, topk, layer_norm, SDPA & operator overloads.
 
 use super::tensor::numel_of;

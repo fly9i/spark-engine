@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Proposal 2 (GLM53_C12=1): entry points of the lossless 12-bit weight format (c12.cuh).
 #include "c12.cuh"
 #include "gumbel.cuh"

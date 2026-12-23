@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Many-row GEMM with BF16 weights and FP32 activations (prefill), the companion of bf16_gemv.cu (decode rows):
 // y[m, n] = sum_k x[m, k] * W[n, k], W row-major [N, K] bf16 as stored (no derived copy of the weights), x fp32 [M, K]
 // (row stride ldx), y fp32 [M, N] (row stride ldy). Model-independent (first user: Qwen4's dense projections and HC / router /

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Pure-Rust zero-libtorch tensor runtime for spark-engine (CUDA + CPU).
 #![allow(dead_code, clippy::too_many_arguments)]
 

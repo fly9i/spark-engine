@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // DeepSeek-V4.1-Flash routed experts (docs/07 D4), this rank's slice of the expert intermediate dimension I:
 //   y[r] = sum_k (in slot order) w2_e . q(bf16(silu(bf16(w1_e . x_r)) * bf16(w3_e . x_r) * route_w[r][k]))   (FP32)
 // with e = idx[r][k], SwiGLU limit 10 (gate <= 10, -10 <= up <= 10), q = act_quant (UE8M0 per 32) as the official

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """KDA(gated delta net,有界安全门)参考实现 — 2026-09-21 对齐 GPU 内核验证。
 
 已验证语义(T=24 随机全维,vs chunk_kda_with_fused_gate 相对误差 6e-6):

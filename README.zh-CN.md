@@ -267,4 +267,4 @@ GB10 的 CPU 与 GPU 共用统一内存且默认无 swap。请勿在推理节点
 
 ## 许可证
 
-[MIT](LICENSE)。
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）。

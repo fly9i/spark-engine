@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Lossless 12-bit weight coding (`shim/c12.cuh`) shared by DeepSeek-V4.1-Flash and Qwen.
 use crate::rtorch::{Kind, Tensor};
 

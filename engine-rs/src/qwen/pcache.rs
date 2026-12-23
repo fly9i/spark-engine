@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Persistent prefix cache for Qwen3.8-Flash-Next on the local NVMe (QWEN_PCACHE=1, serving only). Mirrors the GLM
 //! engine's prefix cache (src/pcache.rs) — same O_DIRECT pinned double-buffered writer, per-chunk checksums, JSON
 //! tensor-table header, streaming prefix hash, LRU byte-budget index, binary+model+numerics identity — but single

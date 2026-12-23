@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 import os
 """MoE 路由 + 专家执行测试。"""
 from pathlib import Path

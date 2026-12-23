@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """config.json → 强类型配置 + 层平面图。"""
 from __future__ import annotations
 

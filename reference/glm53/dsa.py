@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """DSA(DeepSeek Sparse Attention)慢速正确参考 — 审阅 §3.3:覆盖 index_topk=2048 边界之外。
 
 语义逐行对齐 engine/ref_modeling_glm5_next.py 的 Glm5NextTextIndexer

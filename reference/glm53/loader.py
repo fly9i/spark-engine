@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """120-shard safetensors 索引 + 张量读取(仅依赖 numpy,memmap 零拷贝)。
 
 索引一次扫描全部 header(120 × ~500KB,数秒),缓存到 <model>/.engine-index.json。

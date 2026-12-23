@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Proposal 2 (lossless entropy coding of BF16 weights), format "C12": 12 bits per weight instead of 16.
 //   m8  [N,K] bytes   sign<<7 | 7-bit BF16 mantissa
 //   e4  [N,K/2] bytes 4-bit exponent index idx = eb[row] - e (0..14); 15 = escape

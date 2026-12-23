@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Shared top-k threshold search for one row per CTA (GLM DSA dsa_topk_rows, DeepSeek-V4.1 topk_idx): radix select over
 // order-preserving unsigned keys, DIGITS 8-bit digits from the top. Finds T, the k-th largest of the keys key(i), i < n,
 // plus `pad` virtual copies of `padkey` (a known tail, e.g. GLM's -FLT_MAX mask, counted without scanning it), and

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Programmatic dependent launch (docs/07): in the decode / verify CUDA graphs consecutive kernels are separated by the
 // graph's launch gap (~1.5 us; ~3000 kernels per decode step). A kernel launched with pdl_launch may start while the
 // previous kernel of the stream still runs; it calls pdl_entry() first, which lets its own successor launch early and

@@ -267,4 +267,4 @@ Third-party software used at build or run time is listed in [THIRD_PARTY.md](THI
 
 ## License
 
-[MIT](LICENSE).
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Pure-Rust GPU/CPU Tensor container, zero-copy views, strides, host/device transfers, and conversions.
 
 use super::alloc;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // FP8 E4M3 weights with one FP32 scale per 128 x 128 block (W = fp8 * s[n / 128][k / 128], the DeepSeek-V3 / Qwen4 official
 // "fp8, weight_block_size [128, 128], activation_scheme dynamic" format): device building blocks shared by the decode /
 // verify routed-expert kernels (fp8_b128.cu) and, later, the prefill GEMM. Model-independent.

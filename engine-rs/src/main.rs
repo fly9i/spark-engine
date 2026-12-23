@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! spark-engine: unified Rust + CUDA inference engine for DeepSeek-V4.1-Flash (TP3 / TP2)
 //! and Qwen3.8-Flash-Next / Qwen4-35B-A3B (single-GPU) on NVIDIA DGX Spark (GB10 / SM_121).
 #![allow(dead_code)]

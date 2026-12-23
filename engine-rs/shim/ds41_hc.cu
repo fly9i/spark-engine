@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // DeepSeek-V4.1-Flash manifold-constrained hyper-connections (hc_mult 4), fused (docs/07 D4). Semantics of the v0 ops
 // (model.rs hc_mixes / hc_pre / hc_post, ops.rs hc_split_sinkhorn), FP32 throughout; only summation orders differ.
 //

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """DeepSeek-V4.1 image input end to end (OpenAI front end): answers checked against known image content. Needs pillow.
 
   ds41_vision_e2e.py [base_url, default http://127.0.0.1:8888/v1] [chart.png|-] [boundary]

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Pure-CUDA tensor ops & cuBLAS GEMM backend for src/rtorch (zero libtorch dependency).
 
 #include <cuda_runtime.h>

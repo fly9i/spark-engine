@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // DeepSeek-V4.1 mHC mixes of a few rows (decode / verify) as side jobs of the GEMV that follows them (horizontal
 // fusion, docs/07 10-26): the first CTAs of the GEMV's grid run the mix's partial sums (hc_part_kernel<1, 64>: 160
 // slices of K, four per 256-thread CTA) or its finalize (hc_fin_kernel<true>: one CTA per token), the other CTAs the

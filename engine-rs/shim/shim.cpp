@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! engine-rs pure-CUDA C++ runtime shim (ZERO libtorch / ATen / c10 / c10d dependencies):
 //! - Thread-local CUDA stream management, side stream & multi-stream fork/join
 //! - Pure CUDA Graph capture & replay backed by Rust allocator graph memory pools

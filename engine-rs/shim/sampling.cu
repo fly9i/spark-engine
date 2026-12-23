@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Sampling transforms of logits rows (model-agnostic; first user: Qwen `qwen-serve`, src/qwen/sampler.rs), in the order of
 // vLLM v0 / transformers: penalties -> temperature -> top-k -> top-p -> min-p -> Gumbel-max sample.
 //

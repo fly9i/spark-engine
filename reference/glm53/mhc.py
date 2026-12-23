@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """MHC(多残差流超连接)参考实现。数学对齐 vllm mhc kernels/torch.py
 (检查点约定:sinkhorn 列/行归一序、post_mult=2.0、eps=1e-6、repeat=20)。
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Growable KV pool backing (GLM53_KV_VMM=1, crate::kv_pool): CUDA virtual memory management. Every region (one per
 // store slot and per-token tensor) reserves the virtual range of its largest size once, so its address never changes
 // and captured graphs keep pointing at it; physical chunks from one shared pool are mapped at the end of a region as it

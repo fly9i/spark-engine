@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 import os
 """KDA / MLA / MHC 模块 sanity(真权重,单层)。"""
 from pathlib import Path

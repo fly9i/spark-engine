@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Serving KV pool (GLM: GLM53_KV_POOL=1, sized by GLM53_MEM_UTIL; DeepSeek-V4.1 serving: always, VMM, sized by the
 //! memory left after the warm-up, ds41/serve.rs). Like vLLM's gpu_memory_utilization: after the
 //! weights are resident, the context-proportional state of every sequence store (per MLA layer: the latent rows

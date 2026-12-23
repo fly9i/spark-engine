@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! `pcache-golden <out_dir>`: model-independent NVMe prefix cache regression test directly over `pcache_core`.
 use crate::pcache_core::{self as core, Config, Link, Part, Rows, Snapshot};
 use std::collections::HashMap;

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 import os
 """torch 快路径 vs numpy 参考 / golden hash。"""
 from pathlib import Path

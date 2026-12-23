@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Shared Gumbel-max sampling helpers (keyed by (seed, pos, global vocab id)).
 #pragma once
 #include <math.h>

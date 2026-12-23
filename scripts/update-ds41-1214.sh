@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Run from an existing v0.3.28 or v0.3.29 installation. No weights, service restart or binary download.
 set -euo pipefail
 root=$(cd "${1:-.}" && pwd)

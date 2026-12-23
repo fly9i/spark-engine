@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """EXL3/MCG 解码:生产语义的参考实现(2026-09-20 PoC 验证)。
 
 语义(方案文档 §1.2,勿手推公式,以 bench/poc_nibmap_true.npy 映射表为准):

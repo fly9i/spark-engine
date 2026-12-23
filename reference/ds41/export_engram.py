@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Export the engram n-gram hashing constants of DeepSeek-V4.1-Flash for the engine.
 
 The official NgramHashState derives them from the tokenizer (compressed-token map) and the config (per layer and

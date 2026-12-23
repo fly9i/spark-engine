@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 import os
 """架构普查:权重清点 × config 交叉核对。在 :exl3 容器内运行(需 numpy)。"""
 from __future__ import annotations

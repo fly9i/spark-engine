@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """torch 基础件:RMSNorm / clamp-SwiGLU / bf16 桥接。语义对齐 vllm glm5next。"""
 from __future__ import annotations
 

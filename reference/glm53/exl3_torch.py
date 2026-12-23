@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """EXL3 解码 torch 快路径。inner 与 numpy 参考逐位一致(纯 gather);
 Hadamard/尺度为 fp32 矩阵乘(与 numpy 数值等价,求和序可能差 ulp 级)。"""
 from __future__ import annotations

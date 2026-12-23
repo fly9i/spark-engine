@@ -1,5 +1,5 @@
 #include "spark_env.cuh"
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // GLM53_DRAFT_Q4=1: DFlash2 drafter weights as affine 4-bit (one FP32 scale and minimum per row and 128 k), read by
 // a skinny BF16 GEMM. Draft side only (L2): drafts may change, verified output cannot.
 //   q  per (row, quad of 128 k, lane_t): one uint32 per chunk u (k = (4*quad+u)*32 + lane_t*8 + i at nibble i),

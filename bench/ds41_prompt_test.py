@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Offline checks of the DS41 front end's request conversion (no engine, no GPU).
 
 1. Prompt ids: for requests whose text holds no added-token strings, SafeEncoder gives exactly the ids of the old

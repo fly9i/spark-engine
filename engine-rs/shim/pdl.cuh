@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Programmatic dependent launch (PDL), shared by every model's kernels (GLM, DeepSeek-V4.1, Qwen). Each model keeps its
 // own switch and launch helper (ds41_pdl.cuh: DS41_PDL, default on; fp8_skinny.cuh: GLM53_PDL=1; moe_exl3.cuh: the
 // compile-time C::PDL) on top of these primitives.

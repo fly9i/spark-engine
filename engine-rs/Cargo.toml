@@ -2,6 +2,7 @@
 name = "spark-engine"
 version = "0.4.0"
 edition = "2021"
+license-file = "../LICENSE"
 description = "spark-engine: pure-Rust + CUDA inference engine for DeepSeek-V4.1-Flash and Qwen3.8/Qwen4 on NVIDIA DGX Spark (GB10)"
 
 [dependencies]

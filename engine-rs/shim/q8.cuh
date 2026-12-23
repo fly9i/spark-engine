@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Near-lossless dense format "Q8" (GLM53_Q8=1): symmetric int8 per weight plus one FP32 scale per (row, 128 k),
 // 8.25 bits per weight instead of C12's ~12. Lossy (requantization of the BF16 checkpoint values): the decoded
 // operand is Half_RN(q * scale) with |q| <= 127 and scale chosen per group (absmax, or the MSE-best clip).

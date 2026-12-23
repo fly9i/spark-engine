@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Pure-torch stand-in for DeepSeek-V4.1-Flash `inference/kernel.py` (tilelang), same numerics.
 
 Imported as `kernel` ahead of the official module (see export_engram.py), so the official `model.py` runs

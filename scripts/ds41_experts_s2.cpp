@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Convert a DeepSeek-V4.1-Flash TP2 expert store (`experts_mx.bin`, produced by `spark-engine ds41-shard-experts-mx`)
 // into a lossless 2-bit S2 scale-compressed store (`experts_mx_s2.{bin,json}` + `experts_mx_s2_raw.bin`).
 // Build & run: g++ -O3 -pthread scripts/ds41_experts_s2.cpp -o /tmp/ds41_experts_s2 && /tmp/ds41_experts_s2 <shard_rank_dir>

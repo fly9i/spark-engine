@@ -1,6 +1,6 @@
 # Third-party software and models
 
-This repository contains only original code (MIT). As of `v0.4.0`, the engine binary has **zero PyTorch, zero LibTorch, and zero ExLlamaV3 C++ dependencies**. The following components are used at build or run time and are fetched or installed separately; none of their source is stored here.
+This repository contains only original code ([MITNC-1.0](LICENSE), `LicenseRef-MITNC-1.0`). As of `v0.4.0`, the engine binary has **zero PyTorch, zero LibTorch, and zero ExLlamaV3 C++ dependencies**. The following components are used at build or run time and are fetched or installed separately; none of their source is stored here.
 
 | Component | Use | License | How it is obtained |
 | --- | --- | --- | --- |

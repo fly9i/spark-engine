@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Routed-expert MoE on FP8 E4M3 experts with 128 x 128 FP32 block scales (fp8_b128.cuh), decode / verify rows (R <= 64,
 // top-k <= 16, E <= 1024 experts). Model-independent; first user: Qwen4-35B-A3B (H 2048, I 512, 256 experts top-8).
 //   out[r] = add[r] + sum_k w[r][k] * down_e(silu(gate_e(x[r])) * up_e(x[r])),  e = idx[r][k]

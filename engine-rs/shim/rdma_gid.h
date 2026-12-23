@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Shared by the RDMA transports (rdma_ar, rdma_big, rdma_arn):
 //  - the GID index of a RoCE device's port 1 that holds its IPv4-mapped RoCE v2 address. The index is not the same on
 //    every node (one node 3, another 4 -- that node's index 3 is empty), so it is looked up instead of fixed;
