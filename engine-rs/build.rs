@@ -141,12 +141,11 @@ fn main() {
     compile_all(&jobs);
 
     let mut shim_build = cc::Build::new();
-    for i in 0..cpp_srcs.len() {
-        shim_build.object(&jobs[i].3);
+    for job in &jobs {
+        shim_build.object(&job.3);
     }
     shim_build.compile("exl3shim");
-    for (i, k) in kernels.iter().enumerate() {
-        cc::Build::new().object(&jobs[cpp_srcs.len() + i].3).compile(&format!("{k}cuda"));
+    for k in kernels {
         println!("cargo:rerun-if-changed=shim/{k}.cu");
     }
 
