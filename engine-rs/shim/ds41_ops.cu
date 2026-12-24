@@ -504,10 +504,17 @@ __global__ void rms_norm_q8_1row_kernel(const __nv_bfloat16* __restrict__ x, con
         const __nv_bfloat16* we = reinterpret_cast<const __nv_bfloat16*>(&wv);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-          const float z = live ? __fmul_rn(__bfloat162float(we[j]), __fmul_rn(__bfloat162float(e[j]), rr)) : 0.f;
-          zf[u][j] = z;
+          zf[u][j] = live ? __fmul_rn(__bfloat162float(we[j]), __fmul_rn(__bfloat162float(e[j]), rr)) : 0.f;
+        }
+        if (live) {
 #pragma unroll
-          for (int q = 0; q < KM; ++q) if (live && q < cl.k) acc[q] += z * __ldg(cl.d + (long long)q * n + i * 8 + j);
+          for (int q = 0; q < KM; ++q) if (q < cl.k) {
+            const float4* d4 = reinterpret_cast<const float4*>(cl.d + (long long)q * n);
+            const float4 a4 = __ldg(d4 + i * 2);
+            const float4 b4 = __ldg(d4 + i * 2 + 1);
+            acc[q] += zf[u][0] * a4.x; acc[q] += zf[u][1] * a4.y; acc[q] += zf[u][2] * a4.z; acc[q] += zf[u][3] * a4.w;
+            acc[q] += zf[u][4] * b4.x; acc[q] += zf[u][5] * b4.y; acc[q] += zf[u][6] * b4.z; acc[q] += zf[u][7] * b4.w;
+          }
         }
       }
       spark_clamp_reduce(cl, acc, cred, ce, row);
@@ -516,6 +523,11 @@ __global__ void rms_norm_q8_1row_kernel(const __nv_bfloat16* __restrict__ x, con
     }
   } else {
     ceq[0] = 0.f;
+  }
+  bool any_ce = false;
+  if constexpr (HAS_CLAMP) {
+#pragma unroll
+    for (int q = 0; q < KM; ++q) if (q < cl.k && ceq[q] != 0.f) any_ce = true;
   }
   uint4* yr = WRITE_Y ? reinterpret_cast<uint4*>(y + (long long)row * n) : nullptr;
   uint8_t* yqr = yq + (long long)row * n;
@@ -530,14 +542,31 @@ __global__ void rms_norm_q8_1row_kernel(const __nv_bfloat16* __restrict__ x, con
     float am = 0.f;
     if (is_live) {
       if constexpr (HAS_CLAMP) {
+        if (any_ce) {
+          float zz[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-          float z = zf[u][j];
+          for (int j = 0; j < 8; ++j) zz[j] = zf[u][j];
 #pragma unroll
-          for (int q = 0; q < KM; ++q) if (q < cl.k) z -= ceq[q] * __ldg(cl.d + (long long)q * n + i * 8 + j);
-          oe[j] = __float2bfloat16(z);
-          vf[j] = __bfloat162float(oe[j]);
-          am = fmaxf(am, fabsf(vf[j]));
+          for (int q = 0; q < KM; ++q) if (q < cl.k && ceq[q] != 0.f) {
+            const float4* d4 = reinterpret_cast<const float4*>(cl.d + (long long)q * n);
+            const float4 a4 = __ldg(d4 + i * 2);
+            const float4 b4 = __ldg(d4 + i * 2 + 1);
+            zz[0] -= ceq[q] * a4.x; zz[1] -= ceq[q] * a4.y; zz[2] -= ceq[q] * a4.z; zz[3] -= ceq[q] * a4.w;
+            zz[4] -= ceq[q] * b4.x; zz[5] -= ceq[q] * b4.y; zz[6] -= ceq[q] * b4.z; zz[7] -= ceq[q] * b4.w;
+          }
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            oe[j] = __float2bfloat16(zz[j]);
+            vf[j] = __bfloat162float(oe[j]);
+            am = fmaxf(am, fabsf(vf[j]));
+          }
+        } else {
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            oe[j] = __float2bfloat16(zf[u][j]);
+            vf[j] = __bfloat162float(oe[j]);
+            am = fmaxf(am, fabsf(vf[j]));
+          }
         }
       } else {
         const uint4 wv = reinterpret_cast<const uint4*>(w)[i];
@@ -817,59 +846,61 @@ __global__ void route_kernel(const float* __restrict__ logits, const float* __re
     }
   }
 }
-// Fast decode/verify route kernel (T <= 32, E <= 384, K <= 8): 1 CTA (4 warps = 128 threads) per row,
-// 3 experts per thread -> STACK:0, 4x fewer transcendentals, 100% bitwise identical to route_kernel.
-__global__ __launch_bounds__(128) void route_small_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
-                                                          int64_t* __restrict__ idx, float* __restrict__ wts,
-                                                          int T, int E, int K, float scale) {
+// Fast decode/verify route kernel (T <= 32, E <= 384, K <= 8): 1 warp (32 threads) per row,
+// 12 experts per lane in registers -> ZERO __syncthreads(), ZERO smem, STACK:0, 100% bitwise identical to route_kernel.
+__global__ __launch_bounds__(32) void route_small_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
+                                                         int64_t* __restrict__ idx, float* __restrict__ wts,
+                                                         int T, int E, int K, float scale) {
   pdl_entry();
   const int row = blockIdx.x;
   if (row >= T) return;
-  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  float sc0, sc1, sc2, b0, b1, b2;
-  auto init_one = [&](int e, float& sc, float& bb) {
+  const int lane = threadIdx.x;
+  float sc[12], bb[12];
+#pragma unroll
+  for (int m = 0; m < 12; ++m) {
+    const int e = lane + m * 32;
     if (e < E) {
-      const float x = logits[(long long)row * E + e];
-      sc = sqrtf(x > 20.f ? x : log1pf(expf(x)));
-      bb = sc + bias[e];
-    } else { sc = 0.f; bb = -INFINITY; }
-  };
-  init_one(tid, sc0, b0);
-  init_one(tid + 128, sc1, b1);
-  init_one(tid + 256, sc2, b2);
-  __shared__ float sw_v[4], s_picked[8];
-  __shared__ int sw_i[4], s_bi, s_pid[8];
+      const float x = __ldg(logits + (long long)row * E + e);
+      const float s = sqrtf(x > 20.f ? x : log1pf(expf(x)));
+      sc[m] = s;
+      bb[m] = s + __ldg(bias + e);
+    } else {
+      sc[m] = 0.f;
+      bb[m] = -INFINITY;
+    }
+  }
+  __shared__ int pid[8];
+  __shared__ float picked[8];
   for (int k = 0; k < K; ++k) {
-    float bv = b0; int bi = tid;
-    if (b1 > bv || (b1 == bv && tid + 128 < bi)) { bv = b1; bi = tid + 128; }
-    if (b2 > bv || (b2 == bv && tid + 256 < bi)) { bv = b2; bi = tid + 256; }
+    float bv = bb[0]; int bi = lane;
+#pragma unroll
+    for (int m = 1; m < 12; ++m) {
+      if (bb[m] > bv) { bv = bb[m]; bi = lane + m * 32; }
+    }
+#pragma unroll
     for (int o = 16; o; o >>= 1) {
       const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
       const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
       if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
-    if (lane == 0) { sw_v[warp] = bv; sw_i[warp] = bi; }
-    __syncthreads();
-    if (tid == 0) {
-      float bv0 = sw_v[0]; int bi0 = sw_i[0];
-      for (int w = 1; w < 4; ++w)
-        if (sw_v[w] > bv0 || (sw_v[w] == bv0 && sw_i[w] < bi0)) { bv0 = sw_v[w]; bi0 = sw_i[w]; }
-      s_bi = bi0;
-      s_pid[k] = bi0;
+    const int win = bi;
+    float my_sc = 0.f;
+    if ((win & 31) == lane) {
+      const int wm = win >> 5;
+#pragma unroll
+      for (int m = 0; m < 12; ++m) {
+        if (m == wm) { my_sc = sc[m]; bb[m] = -INFINITY; }
+      }
     }
-    __syncthreads();
-    const int win = s_bi;
-    if (tid == win) { s_picked[k] = sc0; b0 = -INFINITY; }
-    else if (tid + 128 == win) { s_picked[k] = sc1; b1 = -INFINITY; }
-    else if (tid + 256 == win) { s_picked[k] = sc2; b2 = -INFINITY; }
+    const float pk = __shfl_sync(0xffffffffu, my_sc, win & 31);
+    if (lane == 0) { pid[k] = win; picked[k] = pk; }
   }
-  __syncthreads();
-  if (tid == 0) {
+  if (lane == 0) {
     float sum = 0.f;
-    for (int k = 0; k < K; ++k) sum += s_picked[k];
+    for (int k = 0; k < K; ++k) sum += picked[k];
     for (int k = 0; k < K; ++k) {
-      idx[(long long)row * K + k] = s_pid[k];
-      wts[(long long)row * K + k] = (K > 1 ? s_picked[k] / (sum + 1e-20f) : s_picked[k]) * scale;
+      idx[(long long)row * K + k] = pid[k];
+      wts[(long long)row * K + k] = (K > 1 ? picked[k] / (sum + 1e-20f) : picked[k]) * scale;
     }
   }
 }
@@ -1191,7 +1222,7 @@ int ds41_route(const float* logits, const float* bias, int64_t* idx, float* w, i
   if (E > 384 || K > 8 || K < 1) return 1;
   static const bool fast_route = !(std::getenv("DS41_ROUTE_FAST") && std::getenv("DS41_ROUTE_FAST")[0] == '0');
   if (fast_route && T <= 32) {
-    pdl_launch(route_small_kernel, dim3(T), dim3(128), 0, st, logits, bias, idx, w, T, E, K, scale);
+    pdl_launch(route_small_kernel, dim3(T), dim3(32), 0, st, logits, bias, idx, w, T, E, K, scale);
   } else {
     pdl_launch(route_kernel, dim3((T + 3) / 4), dim3(128), 0, st, logits, bias, idx, w, T, E, K, scale);
   }

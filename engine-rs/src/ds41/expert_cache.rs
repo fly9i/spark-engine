@@ -25,6 +25,27 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 use crate::rtorch::{Device, Kind, Tensor};
 
+#[inline]
+fn prefill_batch() -> usize {
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("DS41_EXPERT_PF_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(20usize).clamp(8, 64))
+}
+
+#[inline]
+fn async_scatter_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS41_EXPERT_ASYNC_SCATTER").map_or(true, |v| v != "0"))
+}
+
+extern "C" {
+    fn cudaStreamCreateWithFlags(stream: *mut *mut std::ffi::c_void, flags: u32) -> i32;
+    fn cudaStreamDestroy(stream: *mut std::ffi::c_void) -> i32;
+    fn cudaEventCreateWithFlags(ev: *mut *mut std::ffi::c_void, flags: u32) -> i32;
+    fn cudaEventRecord(ev: *mut std::ffi::c_void, stream: *mut std::ffi::c_void) -> i32;
+    fn cudaEventDestroy(ev: *mut std::ffi::c_void) -> i32;
+    fn cudaStreamWaitEvent(stream: *mut std::ffi::c_void, ev: *mut std::ffi::c_void, flags: u32) -> i32;
+}
+
 /// Default staging slots: 80 x 9.4 MiB ≈ 716 MiB reusable PageBuf staging pool (DS41_EXPERT_STAGE_SLOTS overrides;
 /// compile-time maximum is no longer fixed so the pool size and in-flight capacity can be tuned without a rebuild).
 const EVICT_WINDOW: usize = 64;     // deterministic clock-hand scan window
@@ -1479,6 +1500,12 @@ impl IoCoordinator {
         ev
     }
 
+    fn record_event_on(&mut self, stream: *mut std::ffi::c_void) -> super::kern::Event {
+        let ev = self.pool.take_event();
+        ev.record_on(stream);
+        ev
+    }
+
     fn recycle_event(&mut self, ev: super::kern::Event) {
         self.pool.recycle_event(ev);
     }
@@ -1762,6 +1789,49 @@ struct CacheInner {
     stats: ExpertCacheStats,
 }
 
+/// Dedicated non-blocking CUDA stream for overlapping cold-expert weight scatters with Pass 1 (HOT) compute.
+struct ScatterStream {
+    stream: *mut std::ffi::c_void,
+    start_ev: *mut std::ffi::c_void,
+    done_ev: *mut std::ffi::c_void,
+}
+unsafe impl Send for ScatterStream {}
+unsafe impl Sync for ScatterStream {}
+impl ScatterStream {
+    fn new() -> Self {
+        let mut stream = std::ptr::null_mut();
+        let mut start_ev = std::ptr::null_mut();
+        let mut done_ev = std::ptr::null_mut();
+        assert_eq!(unsafe { cudaStreamCreateWithFlags(&mut stream, 1) }, 0, "scatter stream create");
+        assert_eq!(unsafe { cudaEventCreateWithFlags(&mut start_ev, 2) }, 0, "scatter start_ev create");
+        assert_eq!(unsafe { cudaEventCreateWithFlags(&mut done_ev, 2) }, 0, "scatter done_ev create");
+        Self { stream, start_ev, done_ev }
+    }
+    /// Order `scatter_stream` after all prior main-stream work (previous layer's MoE) BEFORE Pass 1 (HOT) launches.
+    fn fork_from_main(&self) {
+        unsafe {
+            assert_eq!(cudaEventRecord(self.start_ev, rs_current_stream()), 0, "scatter start_ev record");
+            assert_eq!(cudaStreamWaitEvent(self.stream, self.start_ev, 0), 0, "scatter stream wait start");
+        }
+    }
+    /// Order main-stream Pass 2 (COLD) after all cold-expert scatters queued on `scatter_stream`.
+    fn join_to_main(&self) {
+        unsafe {
+            assert_eq!(cudaEventRecord(self.done_ev, self.stream), 0, "scatter done_ev record");
+            assert_eq!(cudaStreamWaitEvent(rs_current_stream(), self.done_ev, 0), 0, "main stream wait scatter");
+        }
+    }
+}
+impl Drop for ScatterStream {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = cudaEventDestroy(self.start_ev);
+            let _ = cudaEventDestroy(self.done_ev);
+            let _ = cudaStreamDestroy(self.stream);
+        }
+    }
+}
+
 pub struct ExpertCache {
     pub meta: ExpertsMxMeta,
     pub slots: usize,
@@ -1777,6 +1847,8 @@ pub struct ExpertCache {
     hot_path: Option<PathBuf>,
     /// Precomputed Layer-0 token_id -> (top6 expert ids, quantized u8 weights) for zero-GPU-cost L0 prefetch
     l0_table: std::sync::OnceLock<Vec<([u16; 6], [u8; 6])>>,
+    /// Side CUDA stream overlapping cold-expert weight scatters with Pass 1 (HOT) GEMMs during Split-MoE prefill
+    scatter_st: ScatterStream,
 }
 
 impl ExpertCache {
@@ -1975,6 +2047,7 @@ impl ExpertCache {
             inner: Mutex::new(inner),
             hot_path,
             l0_table: std::sync::OnceLock::new(),
+            scatter_st: ScatterStream::new(),
         };
 
         // Pre-warm cache at full pipelined O_DIRECT NVMe speed (~7-8s): uses persisted hot-expert list if both ranks agree!
@@ -2144,6 +2217,10 @@ impl ExpertCache {
     }
 
     fn scatter_batch_locked(&self, g: &mut CacheInner, copies: &[(usize, i32)]) {
+        self.scatter_batch_locked_on(g, copies, unsafe { rs_current_stream() });
+    }
+
+    fn scatter_batch_locked_on(&self, g: &mut CacheInner, copies: &[(usize, i32)], stream: *mut std::ffi::c_void) {
         if copies.is_empty() {
             return;
         }
@@ -2164,7 +2241,7 @@ impl ExpertCache {
                     descs.as_ptr().cast(),
                     copies.len() as i32,
                     w1.data_ptr(), s1.data_ptr(), w3.data_ptr(), s3.data_ptr(), w2.data_ptr(), s2.data_ptr(),
-                    self.meta.bw, self.meta.bs, rs_current_stream(),
+                    self.meta.bw, self.meta.bs, stream,
                 ),
                 PoolStorage::S2 { w1, d1, c1, w3, d3, c3, w2, d2, c2, .. } => ds41_scatter_expert_slots_s2(
                     descs.as_ptr().cast(),
@@ -2172,12 +2249,12 @@ impl ExpertCache {
                     w1.data_ptr(), d1.data_ptr(), c1.data_ptr(),
                     w3.data_ptr(), d3.data_ptr(), c3.data_ptr(),
                     w2.data_ptr(), d2.data_ptr(), c2.data_ptr(),
-                    self.meta.bw, self.meta.d1, self.meta.c1, self.meta.d2, self.meta.c2, rs_current_stream(),
+                    self.meta.bw, self.meta.d1, self.meta.c1, self.meta.d2, self.meta.c2, stream,
                 ),
             }
         };
         assert_eq!(rc, 0, "ds41_scatter_expert_slots");
-        let ev = g.io.record_event();
+        let ev = g.io.record_event_on(stream);
         g.desc_events[di] = Some(ev);
     }
 
@@ -3026,16 +3103,16 @@ impl ExpertCache {
         }
 
         // If no split is worthwhile, finish synchronously on the normal path
+        let pf_batch = prefill_batch();
         if hot_count < 16 || remaining.len() < 16 {
-            const BATCH: usize = 20;
             if !remaining.is_empty() {
-                let take = remaining.len().min(BATCH);
+                let take = remaining.len().min(pf_batch).min(g.io.free_buf_count().max(1));
                 let batch: Vec<usize> = remaining.drain(..take).collect();
                 let mut cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
                 loop {
                     let next_pending = if !remaining.is_empty() {
                         let avail = g.io.free_buf_count();
-                        let take = remaining.len().min(BATCH).min(avail);
+                        let take = remaining.len().min(pf_batch).min(avail);
                         if take > 0 {
                             let nb: Vec<usize> = remaining.drain(..take).collect();
                             g.io.submit_demand_batch(&nb, &mut ready)
@@ -3069,7 +3146,7 @@ impl ExpertCache {
                     if !next_pending.is_empty() {
                         cur_pending = next_pending;
                     } else if !remaining.is_empty() {
-                        let take = remaining.len().min(BATCH);
+                        let take = remaining.len().min(pf_batch).min(g.io.free_buf_count().max(1));
                         let batch: Vec<usize> = remaining.drain(..take).collect();
                         cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
                     } else {
@@ -3087,9 +3164,11 @@ impl ExpertCache {
         // Upload `slot_hot` (`aux[0]`): hot + landed experts have slot >= 0, remaining cold experts have -1!
         let hot_snap = g.slot_shadow[layer].clone();
         self.upload_aux_slots_locked(&mut g, 0, &hot_snap);
-        // Kick off first batch of cold expert reads asynchronously BEFORE returning so NVMe overlaps Pass 1 immediately!
-        const BATCH: usize = 20;
-        let take = remaining.len().min(BATCH);
+        if async_scatter_on() {
+            // Order `scatter_stream` after all prior main-stream work (previous layer's MoE) BEFORE Pass 1 (HOT) launches.
+            self.scatter_st.fork_from_main();
+        }
+        let take = remaining.len().min(pf_batch).min(g.io.free_buf_count().max(1));
         let batch: Vec<usize> = remaining.drain(..take).collect();
         let cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
         (
@@ -3102,13 +3181,17 @@ impl ExpertCache {
     }
 
     /// Split-MoE prefill phase 2: completes all cold expert NVMe reads while Pass 1 runs on GPU,
-    /// scatters them into unpinned cache slots, uploads `slot_cold` (`aux[1]`, ONLY newly-loaded cold experts >= 0)
-    /// + full `slot_devs[layer]`, and starts full-throttle prefetch for `next_layer`!
+    /// scatters them into unpinned cache slots on the async `scatter_stream` (overlapped with Pass 1 HOT GEMMs!),
+    /// orders main stream via `join_to_main`, and uploads `slot_cold` (`aux[1]`, ONLY newly-loaded cold experts >= 0)
+    /// + full `slot_devs[layer]`.
     pub fn finish_layer_split(&self, mut sp: SplitPrefill, next_layer: usize, prefetch_next: usize) -> &Tensor {
         let ne = self.meta.n_experts;
         let layer = sp.layer;
         let base = layer * ne;
         let mut cold_slots = vec![-1i32; ne];
+        let use_async = async_scatter_on();
+        let scatter_st = if use_async { self.scatter_st.stream } else { unsafe { rs_current_stream() } };
+        let mut any_scattered = false;
         let mut g = self.inner.lock().unwrap();
         let mut flush_cold = |g: &mut CacheInner, ready: &mut Vec<(usize, usize)>| {
             if ready.is_empty() {
@@ -3130,16 +3213,17 @@ impl ExpertCache {
                 copies.push((buf_id, slot as i32));
                 bufs.push(buf_id);
             }
-            self.scatter_batch_locked(g, &copies);
-            let ev = g.io.record_event();
+            self.scatter_batch_locked_on(g, &copies, scatter_st);
+            let ev = g.io.record_event_on(scatter_st);
             g.io.release_bufs(&bufs, ev);
+            any_scattered = true;
         };
-        const BATCH: usize = 20;
+        let pf_batch = prefill_batch();
         let mut cur_pending = sp.cur_pending;
         loop {
             let next_pending = if !sp.remaining.is_empty() {
                 let avail = g.io.free_buf_count();
-                let take = sp.remaining.len().min(BATCH).min(avail);
+                let take = sp.remaining.len().min(pf_batch).min(avail);
                 if take > 0 {
                     let nb: Vec<usize> = sp.remaining.drain(..take).collect();
                     g.io.submit_demand_batch(&nb, &mut sp.ready)
@@ -3154,12 +3238,15 @@ impl ExpertCache {
             if !next_pending.is_empty() {
                 cur_pending = next_pending;
             } else if !sp.remaining.is_empty() {
-                let take = sp.remaining.len().min(BATCH);
+                let take = sp.remaining.len().min(pf_batch).min(g.io.free_buf_count().max(1));
                 let batch: Vec<usize> = sp.remaining.drain(..take).collect();
                 cur_pending = g.io.submit_demand_batch(&batch, &mut sp.ready);
             } else {
                 break;
             }
+        }
+        if use_async && any_scattered {
+            self.scatter_st.join_to_main();
         }
         self.upload_aux_slots_locked(&mut g, 1, &cold_slots);
         self.upload_layer_slots_locked(&mut g, layer);

@@ -989,7 +989,30 @@ __global__ __launch_bounds__(256, 2) void index_score_tiled_mxf4_kernel(
       wv[n][c] = __bfloat162float(w[(long long)tq * NH + n * 8 + 2 * qd + c]);
   const long long lens = (pos[tq] + 1) / ratio;
   const int kb = blockIdx.y * ks, ke = min(Tc, kb + ks);
-  const int ntiles = (ke - kb + M_TILE - 1) / M_TILE;
+  // CTA-level causal skip: if every row in this CTA has lens <= kb, fill [kb, ke) with -inf and skip all k_pack loads & MMAs (100% L0 bit-exact).
+  const int t0_cta = blockIdx.x * ROWS_PER_CTA;
+  long long max_lens = 0;
+#pragma unroll
+  for (int rr = 0; rr < ROWS_PER_CTA; ++rr) {
+    const int tr = t0_cta + rr;
+    if (tr < T) {
+      const long long lr = (pos[tr] + 1) / ratio;
+      if (lr > max_lens) max_lens = lr;
+    }
+  }
+  const __nv_bfloat16 neg_inf = __float2bfloat16(-INFINITY);
+  if (kb >= max_lens) {
+    const int n_cols = ke - kb;
+    const int n_rows = min(ROWS_PER_CTA, T - t0_cta);
+    const int total = n_rows * n_cols;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) {
+      const int rr = i / n_cols, cc = i % n_cols;
+      out[(long long)(t0_cta + rr) * Tc + kb + cc] = neg_inf;
+    }
+    return;
+  }
+  const int eff_ke = (int)min((long long)ke, max_lens);
+  const int ntiles = (eff_ke - kb + M_TILE - 1) / M_TILE;
   auto load = [&](int tl, int buf) {
     uint8_t* dst = kp[buf];
     constexpr int N16 = IKV_PACKED_BYTES / 16;
@@ -1050,12 +1073,22 @@ __global__ __launch_bounds__(256, 2) void index_score_tiled_mxf4_kernel(
         if (qd == 0) {
           for (int hh = 0; hh < 2; ++hh) {
             const int c = kb + tl * M_TILE + m * 16 + g + hh * 8;
-            if (c < ke) out[(long long)t * Tc + c] = c >= lens ? __float2bfloat16(-INFINITY) : __float2bfloat16(sum[hh]);
+            if (c < ke) out[(long long)t * Tc + c] = c >= lens ? neg_inf : __float2bfloat16(sum[hh]);
           }
         }
       }
     }
     __syncthreads();
+  }
+  const int tail_start = kb + ntiles * M_TILE;
+  if (tail_start < ke) {
+    const int n_cols = ke - tail_start;
+    const int n_rows = min(ROWS_PER_CTA, T - t0_cta);
+    const int total = n_rows * n_cols;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) {
+      const int rr = i / n_cols, cc = i % n_cols;
+      out[(long long)(t0_cta + rr) * Tc + tail_start + cc] = neg_inf;
+    }
   }
 #endif
 }

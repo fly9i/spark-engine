@@ -6,6 +6,31 @@
 //! `temp == 0` AND `temp > 0` produce 100% L0 bit-for-bit identical output tokens to plain decoding for any `(seed, temp)`.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Zero-overhead identity hasher for already-mixed `u64` n-gram keys (`hash3`/`hash6` already apply `mix64`).
+/// Eliminates SipHash overhead on 50K–1M token `HistoryIndex::sync` and every decode lookup (100% deterministic).
+#[derive(Default)]
+struct IdentityU64Hasher(u64);
+impl Hasher for IdentityU64Hasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut v = 0u64;
+        for &b in bytes {
+            v = v.rotate_left(8) ^ (b as u64);
+        }
+        self.0 = v;
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+type FastU64Map<V> = HashMap<u64, V, BuildHasherDefault<IdentityU64Hasher>>;
 
 pub fn prompt_lookup_on() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -20,21 +45,28 @@ pub fn global_lookup_on() -> bool {
 }
 
 const GLOBAL_RING_CAP: usize = 65536;
-static GLOBAL_RING: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+struct GlobalLookupRing {
+    ring: Vec<i64>,
+    idx: HistoryIndex,
+}
+static GLOBAL_RING: std::sync::OnceLock<std::sync::Mutex<GlobalLookupRing>> = std::sync::OnceLock::new();
+fn global_ring() -> &'static std::sync::Mutex<GlobalLookupRing> {
+    GLOBAL_RING.get_or_init(|| std::sync::Mutex::new(GlobalLookupRing {
+        ring: Vec::with_capacity(GLOBAL_RING_CAP),
+        idx: HistoryIndex::default(),
+    }))
+}
 
 /// Append committed tokens (identical on every TP rank under DS41_CTRL_LOCAL) to the rolling cross-request ring.
 pub fn record_global_tokens(tokens: &[i64]) {
     if !prompt_lookup_on() || !global_lookup_on() || tokens.is_empty() {
         return;
     }
-    let mut ring = GLOBAL_RING.lock().unwrap();
-    if ring.capacity() == 0 {
-        ring.reserve(GLOBAL_RING_CAP);
-    }
-    ring.extend_from_slice(tokens);
-    if ring.len() > GLOBAL_RING_CAP {
-        let drop_n = ring.len() - GLOBAL_RING_CAP;
-        ring.drain(..drop_n);
+    let mut g = global_ring().lock().unwrap();
+    g.ring.extend_from_slice(tokens);
+    if g.ring.len() > GLOBAL_RING_CAP {
+        let drop_n = g.ring.len() - GLOBAL_RING_CAP;
+        g.ring.drain(..drop_n);
     }
 }
 
@@ -120,8 +152,8 @@ pub struct HistoryIndex {
     indexed: usize,
     head_sig: u64,
     last_tok: i64,
-    map3: HashMap<u64, Vec<u32>>,
-    map6: HashMap<u64, Vec<u32>>,
+    map3: FastU64Map<Vec<u32>>,
+    map6: FastU64Map<Vec<u32>>,
     /// Rank-0 adaptive fast-path state (only mutated/read on rank 0 before broadcasting `fastpath` in `sdraft`).
     pub fp_streak: u8,
     pub fp_cooldown: u8,
@@ -430,8 +462,9 @@ pub fn apply_lookup_indexed(
         if !global_lookup_on() {
             return None;
         }
-        let ring = GLOBAL_RING.lock().unwrap();
-        find_ngram_continuation(&ring, &q, 4, 12, max_total - drafts.len(), GLOBAL_RING_CAP)
+        let mut g = global_ring().lock().unwrap();
+        let GlobalLookupRing { ref ring, ref mut idx } = *g;
+        idx.find_continuation(ring, &q, 4, 12, max_total - drafts.len(), GLOBAL_RING_CAP)
     });
     if let Some((n, cont)) = m {
         let base_p = if temp > 0.0 {
@@ -537,8 +570,9 @@ pub fn find_lookup_branch_indexed(
         if !global_lookup_on() {
             return None;
         }
-        let ring = GLOBAL_RING.lock().unwrap();
-        find_ngram_continuation(&ring, &q, min_n, 12, max_ext, GLOBAL_RING_CAP)
+        let mut g = global_ring().lock().unwrap();
+        let GlobalLookupRing { ref ring, ref mut idx } = *g;
+        idx.find_continuation(ring, &q, min_n, 12, max_ext, GLOBAL_RING_CAP)
     });
     let (n, cont) = hit?;
     if cont.is_empty() || cont[0] == drafts[0] {
@@ -591,6 +625,38 @@ mod tests {
         let mut c = vec![3.0, 3.0, 3.0, -2.0, -2.0];
         apply_lookup(&h, 1, &mut d, &mut c, 8, 0.0);
         assert_eq!(d, vec![2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn fast_identity_hash_and_o1_global_ring_exact_and_fast() {
+        let n = 65_536usize;
+        let hist: Vec<i64> = (0..n as i64).map(|i| (i.wrapping_mul(2654435761) >> 16) & 65535).collect();
+        let query = vec![999_991i64, 999_992, 999_993, 999_994, 999_995, 999_996]; // miss case (worst-case for linear scan!)
+
+        let t_lin = std::time::Instant::now();
+        for _ in 0..200 {
+            assert!(find_ngram_continuation(&hist, &query, 4, 12, 8, n).is_none());
+        }
+        let lin_us = t_lin.elapsed().as_secs_f64() * 1e6 / 200.0;
+
+        let t_sync = std::time::Instant::now();
+        let mut idx = HistoryIndex::default();
+        idx.sync(&hist);
+        let sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+
+        let t_o1 = std::time::Instant::now();
+        for _ in 0..200 {
+            assert!(idx.find_continuation(&hist, &query, 4, 12, 8, n).is_none());
+        }
+        let o1_us = t_o1.elapsed().as_secs_f64() * 1e6 / 200.0;
+
+        // Verify hit matches linear scan bit-for-bit!
+        let hit_q = hist[12340..12348].to_vec();
+        assert_eq!(
+            find_ngram_continuation(&hist, &hit_q, 4, 12, 8, n),
+            idx.find_continuation(&hist, &hit_q, 4, 12, 8, n)
+        );
+        eprintln!("[lookup-bench] 65K sync={sync_ms:.2}ms | miss query: linear={lin_us:.1}us vs O(1)={o1_us:.2}us ({:.0}x)", lin_us / o1_us.max(0.01));
     }
 
     #[test]

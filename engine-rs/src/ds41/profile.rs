@@ -26,6 +26,7 @@ pub const SHARED_SERVE_DEFAULTS: &[(&str, &str)] = &[
     ("DS41_VISION", "1"),
     ("DS41_WOA_DIRECT_Q8", "1"),
     ("DS41_SPEC_CALIB", "1.04,0.11;1.10,0.11"),
+    ("DS41_SPEC_COST_ONLINE", "0"),
     ("DS41_CHAIN2_CONF_BIAS", "1.0,1.0,0.0"),
     ("DS41_MEM_KEEP_PREFILL", "1"),
     ("DS41_MOE_PAIR_BF16", "1"),
@@ -33,17 +34,22 @@ pub const SHARED_SERVE_DEFAULTS: &[(&str, &str)] = &[
     ("DS41_PF_HC_FUSE", "1"),
     ("DS41_PF_ATTN_HWDQ", "1"),
     ("DS41_PF_SH_Q8", "1"),
+    ("DS41_MOE_SWIZZLE", "8"),
 ];
 
 /// TP3-bound serving defaults (3x DGX Spark GB10, 100% RAM-resident experts).
 pub const TP3_SERVE_DEFAULTS: &[(&str, &str)] = &[
-    ("DS41_KV_TOKENS", "3000000"),
+    ("DS41_KV_TOKENS", "2000000"),
+    ("DS41_MEM_MARGIN_GB", "7.0"),
+    ("DS41_ENGRAM_DIST_CACHE", "1"),
+    ("DS41_ENGRAM_FREE_FLOOR_GB", "7.2"),
     ("DS41_SERVE_STORES", "8"),
     ("DS41_SPEC_MAX_BATCH", "8"),
     ("DS41_INV_ROWS", "64"),
     ("DS41_SPEC_ROW_STEP_MS", "12"),
     ("DS41_SPEC_TREE", "0"),
     ("DS41_SPEC_COST", "28.0,1.0,2.8"),
+    ("DS41_SPEC_PHYS", "depth:25.0,3.6,2.75,3.65,3.15,0.78,2.8"),
     ("DS41_CHAIN2_MIN_P", "0.82"),
     ("DS41_CHAIN2_MAX_D", "10"),
     ("DS41_CHAIN2_MAX_BATCH", "4"),
@@ -51,7 +57,6 @@ pub const TP3_SERVE_DEFAULTS: &[(&str, &str)] = &[
     ("DS41_CED_SUB", "8192"),
     ("DS41_CED_GROUP", "2"),
     ("DS41_VISION_RANK", "2"),
-    ("DS41_MOE_SWIZZLE", "8"),
 ];
 
 /// TP2-bound serving defaults (2x DGX Spark GB10, S2 lossless cold-expert NVMe cache).
@@ -81,6 +86,7 @@ pub const TP2_SERVE_DEFAULTS: &[(&str, &str)] = &[
     ("DS41_SERVE_STORES", "4"),
     ("DS41_SPEC_TREE", "1"),
     ("DS41_SPEC_COST", "41.5,2.0,5.3"),
+    ("DS41_SPEC_PHYS", "33.86,5.84,58.28,2.00,3.5"),
     ("DS41_CHAIN2_MIN_P", "0.78"),
     ("DS41_CHAIN2_MAX_D", "8"),
     ("DS41_CHAIN2_MAX_BATCH", "2"),
@@ -88,8 +94,7 @@ pub const TP2_SERVE_DEFAULTS: &[(&str, &str)] = &[
     ("DS41_MTP_MAIN_PROJ_FP4", "1"),
     ("DS41_VISION_RANK", "1"),
     ("DS41_PF_ATTN_STG", "1"),
-    ("DS41_PF_SLICE", "2"),
-    ("DS41_PF_PIPE_OPT", "1"),
+    ("DS41_PF_TOA", "1"),
 ];
 
 pub fn topology_defaults(world: usize) -> &'static [(&'static str, &'static str)] {
@@ -173,10 +178,19 @@ mod tests {
         assert_eq!(tp3.get("DS41_EXPERT_CACHE"), None);
         assert_eq!(tp2.get("DS41_EXPERT_CACHE_HEADROOM_GB"), Some(&"8.0"));
         assert_eq!(tp2.get("DS41_KV_TOKENS"), Some(&"1100000"));
-        assert_eq!(tp3.get("DS41_KV_TOKENS"), Some(&"3000000"));
+        assert_eq!(tp3.get("DS41_KV_TOKENS"), Some(&"2000000"));
+        assert_eq!(tp3.get("DS41_MEM_MARGIN_GB"), Some(&"7.0"));
+        assert_eq!(tp3.get("DS41_ENGRAM_DIST_CACHE"), Some(&"1"));
+        assert_eq!(tp3.get("DS41_ENGRAM_FREE_FLOOR_GB"), Some(&"7.2"));
         assert_eq!(tp2.get("DS41_SERVE_STORES"), Some(&"4"));
         assert_eq!(tp3.get("DS41_SERVE_STORES"), Some(&"8"));
         assert_eq!(tp2.get("DS41_VISION_RANK"), Some(&"1"));
         assert_eq!(tp3.get("DS41_VISION_RANK"), Some(&"2"));
+        assert_eq!(tp2.get("DS41_PF_TOA"), Some(&"1"));
+        assert_eq!(tp3.get("DS41_SPEC_PHYS"), Some(&"depth:25.0,3.6,2.75,3.65,3.15,0.78,2.8"));
+        assert_eq!(tp2.get("DS41_SPEC_PHYS"), Some(&"33.86,5.84,58.28,2.00,3.5"));
+        let shared_map: HashMap<&str, &str> = SHARED_SERVE_DEFAULTS.iter().copied().collect();
+        assert_eq!(shared_map.get("DS41_SPEC_COST_ONLINE"), Some(&"0"));
+        assert_eq!(shared_map.get("DS41_MOE_SWIZZLE"), Some(&"8"));
     }
 }

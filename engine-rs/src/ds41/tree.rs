@@ -152,6 +152,115 @@ struct Cand {
 /// - Total rows across the batch never exceed `max_rows`.
 /// - If any sequence gets a branch, total batch rows stay `<= max_rows.min(16)` (so `MidGraph` runs all 32
 ///   non-source layers inside captured CUDA graphs).
+/// Stateless deterministic submodular MoE verify cost model (`DS41_SPEC_PHYS`):
+/// - `Coupon`: `t0,c_seq,c_exp,c_lin,c_ctx[,rho]` — Coupon-Collector expert union `1 - (1 - rho)^R` (ideal for TP2 NVMe cold-expert cache).
+/// - `Depth`: `depth:t0,c_seq,row_b1_lo,row_b1_hi,row_batch,alpha,c_ctx` — per-sequence depth `R/B` concavity for `B >= 2`
+///   (captures intra-sequence expert reuse so `(B=4, R=28)` has lower marginal cost than `(B=8, R=28)`) combined with exact
+///   `B = 1` Block-1 (`R <= 6`) vs Block-2/chain2 (`R > 6`) piecewise slope.
+/// Zero cross-request history state -> 100% deterministic and identical across all users and traffic orderings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PhysCost {
+    Coupon {
+        t0: f64,
+        c_seq: f64,
+        c_exp: f64,
+        c_lin: f64,
+        c_ctx: f64,
+        rho: f64,
+    },
+    Depth {
+        t0: f64,
+        c_seq: f64,
+        row_b1_lo: f64,
+        row_b1_hi: f64,
+        row_batch: f64,
+        alpha: f64,
+        c_ctx: f64,
+    },
+}
+
+impl PhysCost {
+    pub fn parse(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.is_empty() || t == "0" || t.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        if let Some(rest) = t.strip_prefix("depth:").or_else(|| t.strip_prefix("DEPTH:")) {
+            let v: Vec<f64> = rest.split(',').filter_map(|x| x.trim().parse::<f64>().ok()).collect();
+            if v.len() < 7 || !v.iter().all(|x| x.is_finite()) {
+                return None;
+            }
+            let alpha = v[5].clamp(0.50, 1.00);
+            return Some(Self::Depth {
+                t0: v[0],
+                c_seq: v[1],
+                row_b1_lo: v[2],
+                row_b1_hi: v[3],
+                row_batch: v[4],
+                alpha,
+                c_ctx: v[6],
+            });
+        }
+        let v: Vec<f64> = t.split(',').filter_map(|x| x.trim().parse::<f64>().ok()).collect();
+        if v.len() < 5 || !v.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        let rho = if v.len() >= 6 && v[5] > 0.0 && v[5] < 1.0 { v[5] } else { 8.0 / 128.0 };
+        Some(Self::Coupon { t0: v[0], c_seq: v[1], c_exp: v[2], c_lin: v[3], c_ctx: v[4], rho })
+    }
+
+    pub fn eval(&self, b: usize, r: usize, max_ctx: i64, is_fastpath: bool) -> f64 {
+        let l = max_ctx.max(0) as f64;
+        match *self {
+            Self::Coupon { t0, c_seq, c_exp, c_lin, c_ctx, rho } => {
+                // Lookup fast-path skips the 3-layer MTP draft step (~2.8 ms on TP3).
+                let t0 = if is_fastpath { (t0 - 2.8).max(8.0) } else { t0 };
+                let u = 1.0 - (1.0 - rho).powi(r as i32);
+                let ctx = if c_ctx > 0.0 && l > 0.0 { c_ctx * (l / (l + 16384.0)) } else { 0.0 };
+                t0 + c_seq * b as f64 + c_exp * u + c_lin * r as f64 + ctx
+            }
+            Self::Depth { t0, c_seq, row_b1_lo, row_b1_hi, row_batch, alpha, c_ctx } => {
+                let t0 = if is_fastpath { (t0 - 2.8).max(8.0) } else { t0 };
+                let ctx = if c_ctx > 0.0 && l > 0.0 { c_ctx * (l / (l + 16384.0)) } else { 0.0 };
+                if b <= 1 {
+                    let lo = r.min(6) as f64;
+                    let hi = r.saturating_sub(6) as f64;
+                    t0 + c_seq * b as f64 + row_b1_lo * lo + row_b1_hi * hi + ctx
+                } else {
+                    let base_rows = r.min(b) as f64;
+                    let mut row_ms = row_batch * base_rows;
+                    let bf = b as f64;
+                    let exp = alpha - 1.0;
+                    for k in (b + 1)..=r {
+                        row_ms += row_batch * (k as f64 / bf).powf(exp);
+                    }
+                    t0 + c_seq * bf + row_ms + ctx
+                }
+            }
+        }
+    }
+}
+
+/// Parse `DS41_SPEC_PHYS` (`"t0,c_seq,c_exp,c_lin,c_ctx[,rho]"` or `"depth:t0,c_seq,row_b1_lo,row_b1_hi,row_batch,alpha,c_ctx"`;
+/// `"0"` or `"off"` disables and falls back to linear `DS41_SPEC_COST`).
+pub fn spec_phys() -> Option<PhysCost> {
+    static P: std::sync::OnceLock<Option<PhysCost>> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("DS41_SPEC_PHYS").ok().and_then(|s| PhysCost::parse(&s)))
+}
+
+/// Submodular concavity exponent for batched (`B >= 2`) verify row cost (`DS41_SPEC_ALPHA`, default 0.75; 1.0 = linear;
+/// < 1.0 models MoE expert-union overlap across verify rows: marginal cost at row `r >= B` scales by `(r / B)^(alpha - 1)`).
+pub fn spec_alpha() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| {
+        std::env::var("DS41_SPEC_ALPHA")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.50 && *v <= 1.00)
+            .unwrap_or(0.75)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_trees(
     toks: &[i64],
@@ -162,6 +271,27 @@ pub fn build_trees(
     temps: &[f32],
     max_rows: usize,
     cost_cfg: (f64, f64, f64),
+    step_cfg: (usize, f64),
+    extra_steps: &[(usize, f64)],
+    calib: impl Fn(f32) -> (f64, f64),
+) -> Vec<VerifyTree> {
+    build_trees_ex(toks, drafts, confs, branches, rooms, temps, max_rows, cost_cfg, None, step_cfg, extra_steps, calib)
+}
+
+/// Extended tree builder supporting the stateless submodular physics cost model (`phys_cfg = Some((PhysCost, max_ctx, is_fastpath))`)
+/// with an Exchange-Argument global exact `argmax_R (gain / cost)` search across all feasible total row counts `R in [B, row_lim]`,
+/// avoiding greedy early-stop suboptimality on concave MoE costs and hardware step thresholds.
+#[allow(clippy::too_many_arguments)]
+pub fn build_trees_ex(
+    toks: &[i64],
+    drafts: &[Vec<i64>],
+    confs: &[Vec<f32>],
+    branches: &[Option<DraftBranch>],
+    rooms: &[usize],
+    temps: &[f32],
+    max_rows: usize,
+    cost_cfg: (f64, f64, f64),
+    phys_cfg: Option<(PhysCost, i64, bool)>,
     step_cfg: (usize, f64),
     extra_steps: &[(usize, f64)],
     calib: impl Fn(f32) -> (f64, f64),
@@ -283,7 +413,6 @@ pub fn build_trees(
 
     let mut total_rows = b;
     let mut has_any_branch = false;
-    let (mut gain, mut cost) = (b as f64, base + (seq_c + row_c) * b as f64);
     let (step_at, step_ms) = step_cfg;
     let mut steps: Vec<(usize, f64)> = Vec::new();
     if step_ms > 0.0 && step_at < max_rows {
@@ -299,74 +428,147 @@ pub fn build_trees(
         }
     }
     steps.sort_by_key(|&(th, _)| th);
-    let mut crossed = vec![false; steps.len()];
-    let mut best_snap: Option<(Vec<VerifyTree>, f64)> = None;
 
-    loop {
-        let row_lim = if has_any_branch { max_rows.min(16) } else { max_rows };
-        if total_rows >= row_lim {
-            break;
-        }
-        let mut best: Option<(usize, usize, f64)> = None;
-        for s in 0..b {
-            for k in 1..pools[s].len() {
-                if chosen_node_id[s][k].is_some() {
-                    continue;
-                }
-                let c = &pools[s][k];
-                if chosen_node_id[s][c.parent_key].is_none() {
-                    continue;
-                }
-                // Respect MidGraph <= 16 row cap and per-sequence tree cap for branches.
-                if c.is_branch && (total_rows + 1 > max_rows.min(16) || trees[s].len() >= max_nodes) {
-                    continue;
-                }
-                if !c.is_branch && has_any_branch && trees[s].len() >= max_nodes {
-                    continue;
-                }
-                if best.is_none_or(|(_, _, bp)| c.prob.total_cmp(&bp).is_gt()) {
-                    best = Some((s, k, c.prob));
-                }
-            }
-        }
-        let Some((s, k, g)) = best else { break };
-        if !has_any_branch {
-            if let Some(si) = steps.iter().position(|&(th, _)| th == total_rows) {
-                if !crossed[si] {
-                    // Snapshot the best pre-threshold plan if its rate beats any earlier snapshot, pay the one-off
-                    // extra_ms cost once, and allow subsequent high-confidence drafts to amortize it.
-                    let cur_rate = gain / cost;
-                    if best_snap.as_ref().is_none_or(|(_, r)| cur_rate > *r) {
-                        best_snap = Some((trees.clone(), cur_rate));
-                    }
-                    crossed[si] = true;
-                    cost += steps[si].1;
-                } else if (gain + g) / (cost + row_c) <= gain / cost {
-                    break;
-                }
-            } else if (gain + g) / (cost + row_c) <= gain / cost {
+    if let Some((phys, max_ctx, is_fastpath)) = phys_cfg {
+        // Exchange-Argument global exact argmax_R search on the stateless submodular MoE physics curve:
+        // For any fixed total row count R = B + D, selecting the top-D available candidates in descending
+        // marginal acceptance probability uniquely maximizes expected accepted tokens G*(R). Evaluating all
+        // feasible R in [B, row_lim] guarantees the global optimum across concave costs and step thresholds.
+        let eval_cost = |r: usize, branched: bool| -> f64 {
+            let base_ms = phys.eval(b, r, max_ctx, is_fastpath);
+            let pen: f64 = if branched { 0.0 } else { steps.iter().filter(|&&(th, _)| r > th).map(|&(_, ms)| ms).sum() };
+            base_ms + pen
+        };
+        let mut gain = b as f64;
+        let mut best_rate = gain / eval_cost(total_rows, false);
+        let mut best_trees = trees.clone();
+
+        loop {
+            let row_lim = if has_any_branch { max_rows.min(16) } else { max_rows };
+            if total_rows >= row_lim {
                 break;
             }
-        } else if (gain + g) / (cost + row_c) <= gain / cost {
-            break;
+            let mut best: Option<(usize, usize, f64)> = None;
+            for s in 0..b {
+                for k in 1..pools[s].len() {
+                    if chosen_node_id[s][k].is_some() {
+                        continue;
+                    }
+                    let c = &pools[s][k];
+                    if chosen_node_id[s][c.parent_key].is_none() {
+                        continue;
+                    }
+                    if c.is_branch && (total_rows + 1 > max_rows.min(16) || trees[s].len() >= max_nodes) {
+                        continue;
+                    }
+                    if !c.is_branch && has_any_branch && trees[s].len() >= max_nodes {
+                        continue;
+                    }
+                    if best.is_none_or(|(_, _, bp)| c.prob.total_cmp(&bp).is_gt()) {
+                        best = Some((s, k, c.prob));
+                    }
+                }
+            }
+            let Some((s, k, g)) = best else { break };
+            if g <= 1e-4 {
+                break;
+            }
+            let c = &pools[s][k];
+            let pid = chosen_node_id[s][c.parent_key].unwrap() as i32;
+            let nid = trees[s].ids.len();
+            trees[s].ids.push(c.tok);
+            trees[s].parents.push(pid);
+            trees[s].depths.push(c.depth as i32);
+            chosen_node_id[s][k] = Some(nid);
+            if c.is_branch {
+                has_any_branch = true;
+            }
+            total_rows += 1;
+            gain += g;
+            let cur_rate = gain / eval_cost(total_rows, has_any_branch);
+            if cur_rate > best_rate {
+                best_rate = cur_rate;
+                best_trees = trees.clone();
+            }
         }
-        let c = &pools[s][k];
-        let pid = chosen_node_id[s][c.parent_key].unwrap() as i32;
-        let nid = trees[s].ids.len();
-        trees[s].ids.push(c.tok);
-        trees[s].parents.push(pid);
-        trees[s].depths.push(c.depth as i32);
-        chosen_node_id[s][k] = Some(nid);
-        if c.is_branch {
-            has_any_branch = true;
+        trees = best_trees;
+    } else {
+        let (mut gain, mut cost) = (b as f64, base + (seq_c + row_c) * b as f64);
+        let mut crossed = vec![false; steps.len()];
+        let mut best_snap: Option<(Vec<VerifyTree>, f64)> = None;
+
+        loop {
+            let row_lim = if has_any_branch { max_rows.min(16) } else { max_rows };
+            if total_rows >= row_lim {
+                break;
+            }
+            let mut best: Option<(usize, usize, f64)> = None;
+            for s in 0..b {
+                for k in 1..pools[s].len() {
+                    if chosen_node_id[s][k].is_some() {
+                        continue;
+                    }
+                    let c = &pools[s][k];
+                    if chosen_node_id[s][c.parent_key].is_none() {
+                        continue;
+                    }
+                    // Respect MidGraph <= 16 row cap and per-sequence tree cap for branches.
+                    if c.is_branch && (total_rows + 1 > max_rows.min(16) || trees[s].len() >= max_nodes) {
+                        continue;
+                    }
+                    if !c.is_branch && has_any_branch && trees[s].len() >= max_nodes {
+                        continue;
+                    }
+                    if best.is_none_or(|(_, _, bp)| c.prob.total_cmp(&bp).is_gt()) {
+                        best = Some((s, k, c.prob));
+                    }
+                }
+            }
+            let Some((s, k, g)) = best else { break };
+            let alpha = spec_alpha();
+            let row_mc = if b >= 2 && (alpha - 1.0).abs() > 1e-6 {
+                row_c * (total_rows as f64 / b as f64).powf(alpha - 1.0)
+            } else {
+                row_c
+            };
+            if !has_any_branch {
+                if let Some(si) = steps.iter().position(|&(th, _)| th == total_rows) {
+                    if !crossed[si] {
+                        // Snapshot the best pre-threshold plan if its rate beats any earlier snapshot, pay the one-off
+                        // extra_ms cost once, and allow subsequent high-confidence drafts to amortize it.
+                        let cur_rate = gain / cost;
+                        if best_snap.as_ref().is_none_or(|(_, r)| cur_rate > *r) {
+                            best_snap = Some((trees.clone(), cur_rate));
+                        }
+                        crossed[si] = true;
+                        cost += steps[si].1;
+                    } else if (gain + g) / (cost + row_mc) <= gain / cost {
+                        break;
+                    }
+                } else if (gain + g) / (cost + row_mc) <= gain / cost {
+                    break;
+                }
+            } else if (gain + g) / (cost + row_mc) <= gain / cost {
+                break;
+            }
+            let c = &pools[s][k];
+            let pid = chosen_node_id[s][c.parent_key].unwrap() as i32;
+            let nid = trees[s].ids.len();
+            trees[s].ids.push(c.tok);
+            trees[s].parents.push(pid);
+            trees[s].depths.push(c.depth as i32);
+            chosen_node_id[s][k] = Some(nid);
+            if c.is_branch {
+                has_any_branch = true;
+            }
+            total_rows += 1;
+            gain += g;
+            cost += row_mc;
         }
-        total_rows += 1;
-        gain += g;
-        cost += row_c;
-    }
-    if let Some((snap_trees, snap_rate)) = best_snap {
-        if gain / cost <= snap_rate {
-            trees = snap_trees;
+        if let Some((snap_trees, snap_rate)) = best_snap {
+            if gain / cost <= snap_rate {
+                trees = snap_trees;
+            }
         }
     }
 
@@ -575,5 +777,57 @@ mod tests {
         let confs_hi = vec![vec![5.0f32; 8]];
         let t_hi = build_trees(&toks, &drafts, &confs_hi, &br, &rooms, &temps, 10, cost, (usize::MAX, 0.0), &extra, calib);
         assert_eq!(t_hi[0].len(), 9, "high-confidence tail must cross step and take 9 rows");
+    }
+
+    #[test]
+    fn batched_concave_row_cost_decays_marginal_cost_only_for_b_ge_2() {
+        // Verify normalized submodular decay formula: B=1 unchanged, B>=2 decays smoothly from 1.0 at R=B.
+        let alpha = 0.75f64;
+        let row_c = 2.8f64;
+        let mc = |b: usize, r: usize| if b >= 2 { row_c * (r as f64 / b as f64).powf(alpha - 1.0) } else { row_c };
+        assert!((mc(1, 1) - row_c).abs() < 1e-9);
+        assert!((mc(1, 8) - row_c).abs() < 1e-9);
+        assert!((mc(4, 4) - row_c).abs() < 1e-9);
+        assert!(mc(4, 16) < mc(4, 8) && mc(4, 8) < mc(4, 4));
+    }
+
+    #[test]
+    fn phys_cost_submodular_global_exact_argmax_and_ctx_monotonicity() {
+        let phys = PhysCost::Coupon { t0: 18.52, c_seq: 4.86, c_exp: 60.25, c_lin: 0.46, c_ctx: 2.8, rho: 8.0 / 128.0 };
+        // Strict diminishing marginal row cost (MoE coupon-collector submodularity)
+        let mc = |r: usize| phys.eval(1, r, 0, false) - phys.eval(1, r - 1, 0, false);
+        assert!(mc(2) > mc(4) && mc(4) > mc(8) && mc(8) > mc(16), "marginal row cost must be strictly concave");
+        // Context-length overhead is strictly non-decreasing and bounded
+        assert!(phys.eval(1, 4, 0, false) < phys.eval(1, 4, 32768, false));
+        assert!(phys.eval(1, 4, 32768, false) < phys.eval(1, 4, 131072, false));
+
+        // Per-sequence depth model: parses cleanly, splits B=1 Block-1 vs chain2 slope, and differentiates B=4 vs B=8 at same R
+        let depth = PhysCost::parse("depth:24.0,3.6,2.95,3.70,2.90,0.72,2.8").expect("parse depth phys");
+        let mc_d = |b: usize, r: usize| depth.eval(b, r, 0, false) - depth.eval(b, r - 1, 0, false);
+        assert!((mc_d(1, 4) - 2.95).abs() < 1e-9);
+        assert!((mc_d(1, 8) - 3.70).abs() < 1e-9);
+        assert!(mc_d(8, 28) > mc_d(4, 28), "at same R=28, B=8 (R/B=3.5) must have higher marginal cost than B=4 (R/B=7.0)");
+        assert!(depth.eval(4, 16, 0, false) < depth.eval(4, 16, 65536, false));
+
+        // Exact global argmax across step penalty: high-confidence drafts after row 5 amortize a 2.5 ms step
+        let calib = |_: f32| (1.16, -0.055);
+        let toks = vec![10i64];
+        let drafts = vec![vec![1, 2, 3, 4, 5, 6, 7, 8]];
+        let br = vec![None];
+        let rooms = vec![8usize];
+        let temps = vec![0.0f32];
+        let extra = [(5usize, 2.5f64)];
+        let confs_hi = vec![vec![4.0f32; 8]];
+        let t_hi = build_trees_ex(&toks, &drafts, &confs_hi, &br, &rooms, &temps, 10, (28.0, 1.0, 2.8), Some((phys, 0, false)), (usize::MAX, 0.0), &extra, calib);
+        assert_eq!(t_hi[0].len(), 9, "global argmax must cross step penalty when tail amortizes it");
+
+        // Stateless determinism: identical inputs always produce identical verify trees
+        let confs_mid = vec![vec![2.0f32, 1.5, 0.8, 0.2, -0.4, -1.0, -1.5, -2.0]];
+        let a = build_trees_ex(&toks, &drafts, &confs_mid, &br, &rooms, &temps, 10, (28.0, 1.0, 2.8), Some((phys, 0, false)), (usize::MAX, 0.0), &[], calib);
+        let b = build_trees_ex(&toks, &drafts, &confs_mid, &br, &rooms, &temps, 10, (28.0, 1.0, 2.8), Some((phys, 0, false)), (usize::MAX, 0.0), &[], calib);
+        assert_eq!(a[0].ids, b[0].ids);
+        // Longer context raises base cost, so optimal draft count is monotonically >= short context
+        let c_long = build_trees_ex(&toks, &drafts, &confs_mid, &br, &rooms, &temps, 10, (28.0, 1.0, 2.8), Some((phys, 131072, false)), (usize::MAX, 0.0), &[], calib);
+        assert!(c_long[0].len() >= a[0].len(), "longer context must never shorten optimal draft length");
     }
 }

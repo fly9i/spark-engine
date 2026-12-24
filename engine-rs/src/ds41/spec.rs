@@ -411,9 +411,20 @@ impl Model {
         }
         let hid_cat = Tensor::cat(&slices, 0);
         let pos = super::kern::upload_i64(&posv, self.dev);
-        let main_x = rmsn(&self.mtp_main_proj(&mt.main_proj, &hid_cat), &mt.main_norm, c.norm_eps);
+        let mp = self.mtp_main_proj(&mt.main_proj, &hid_cat);
+        let (main_x, main_q8) = if super::model::decode_norm_q8_on() && tot <= 32 {
+            match super::kern::rms_norm_cl_q8(&mp, &mt.main_norm, c.norm_eps, None, tot, true) {
+                Some((Some(y), q, sc)) => (y, Some((q, sc))),
+                _ => (rmsn(&mp, &mt.main_norm, c.norm_eps), None),
+            }
+        } else {
+            (rmsn(&mp, &mt.main_norm, c.norm_eps), None)
+        };
         let slot_all = pos.remainder(c.window);
-        let kv_all = mt.wkv_all.as_ref().map(|w| w.mm(&main_x));
+        let kv_all = mt.wkv_all.as_ref().map(|w| match &main_q8 {
+            Some((q, sc)) => w.mm_bf16_q(q, sc).unwrap_or_else(|| w.mm(&main_x)),
+            None => w.mm(&main_x),
+        });
         let mut off_col = 0i64;
         for (i, layer) in mt.layers.iter().enumerate() {
             let a = &layer.attn;
@@ -421,7 +432,12 @@ impl Model {
                 Some(all) => { let d = a.wkv.n(); let s = all.narrow(1, off_col, d); off_col += d; s }
                 None => a.wkv.mm(&main_x),
             };
-            let kv = super::kern::act_quant(&rot(&rmsn(&proj, &a.kv_norm, c.norm_eps), &a.rope, &pos, c.rope_dim, false));
+            let kv = if super::model::decode_norm_q8_on() {
+                super::kern::rmsn_rope_act_quant_strided(&proj, &a.kv_norm, c.norm_eps, &pos, a.rope.freqs(), c.rope_dim, false)
+                    .unwrap_or_else(|| super::kern::act_quant(&rot(&rmsn(&proj, &a.kv_norm, c.norm_eps), &a.rope, &pos, c.rope_dim, false)))
+            } else {
+                super::kern::act_quant(&rot(&rmsn(&proj, &a.kv_norm, c.norm_eps), &a.rope, &pos, c.rope_dim, false))
+            };
             let mut off = 0i64;
             for (s, &keep) in seqs.iter_mut().zip(&keeps) {
                 if keep > 0 {

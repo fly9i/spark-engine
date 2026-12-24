@@ -13,6 +13,7 @@
 // during the softmax and P V of tile t. Each tile's P V is summed by the tensor cores from zero, then O = O * corr + tile in
 // fp32 (as qwen_qsa.cu attn_flb_kernel).
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <cstdint>
 #include <cfloat>
 
@@ -86,6 +87,43 @@ __global__ void split_kernel(const float* __restrict__ x, int64_t xrs, const flo
     }
 }
 
+// BF16-input variant of split_kernel: reads BF16 directly from fused qkv without a temporary FP32 copy,
+// computes NeoX 2D RoPE and scale in exact FP32 (matching split_kernel bit-for-bit on BF16 inputs).
+__global__ void split_bf16_kernel(const __nv_bfloat16* __restrict__ x, int64_t xrs, const float* __restrict__ cs, const float* __restrict__ sn,
+                                  int r0, int nr, int n, int np, int heads, int hd, int hdp, float scale, __half* __restrict__ hi,
+                                  __half* __restrict__ lo)
+{
+    const int h2 = hdp / 2;
+    const int64_t total = (int64_t) nr * heads * h2;
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < total; i += (int64_t) gridDim.x * blockDim.x)
+    {
+        const int c = (int) (i % h2) * 2;
+        const int64_t rh = i / h2;
+        const int h = (int) (rh % heads), r = r0 + (int) (rh / heads);
+        float a = 0.f, b = 0.f;
+        if (c < hd)
+        {
+            const __nv_bfloat16* xr = x + (int64_t) (r - r0) * xrs + (int64_t) h * hd;
+            float2 v = __bfloat1622float2(*(const __nv_bfloat162*) (xr + c));
+            if (cs)
+            {
+                const int half = hd / 2;
+                const float2 w = __bfloat1622float2(*(const __nv_bfloat162*) (c < half ? (xr + c + half) : (xr + c - half)));
+                const float2 cc = *(const float2*) (cs + (int64_t) (r - r0) * hd + c), ss = *(const float2*) (sn + (int64_t) (r - r0) * hd + c);
+                const float wx = c < half ? -w.x : w.x, wy = c < half ? -w.y : w.y;
+                v.x = __fadd_rn(__fmul_rn(v.x, cc.x), __fmul_rn(wx, ss.x));
+                v.y = __fadd_rn(__fmul_rn(v.y, cc.y), __fmul_rn(wy, ss.y));
+            }
+            a = v.x * scale; b = v.y * scale;
+        }
+        uint32_t ph, pl;
+        split2(a, b, ph, pl);
+        const int64_t o = (((int64_t) (r / n) * heads + h) * np + r % n) * hdp + c;
+        *(uint32_t*) (hi + o) = ph;
+        *(uint32_t*) (lo + o) = pl;
+    }
+}
+
 template <int HDP> struct L { static constexpr int LD = HDP + 8; };   // staged row: +16 bytes, ldmatrix rows in distinct banks
 
 // one 64 x HDP tile of hi and lo (rows k0.. of a padded (segment, head) block) -> shared memory, cp.async
@@ -102,8 +140,8 @@ __device__ __forceinline__ void load_tile(const __half* __restrict__ ghi, const 
     }
 }
 
-template <int HDP>
-__global__ __launch_bounds__(NW * 32, 1) void attn_kernel(const __half* __restrict__ ws, float* __restrict__ out, int g, int n, int np,
+template <int HDP, bool OUT_BF16 = false>
+__global__ __launch_bounds__(NW * 32, 1) void attn_kernel(const __half* __restrict__ ws, void* __restrict__ out_v, int g, int n, int np,
                                                            int heads, int hd)
 {
     constexpr int LD = L<HDP>::LD, KS = HDP / 16, NT = HDP / 8;
@@ -243,32 +281,44 @@ __global__ __launch_bounds__(NW * 32, 1) void attn_kernel(const __half* __restri
     // out rows q0 + warp*16 + gq (+ 8), dims 8j + 2t (+1)
     const int64_t rs = (int64_t) heads * hd;
     const int r0 = q0 + warp * 16 + gq, r1 = r0 + 8;
-    float* ob = out + (int64_t) s * n * rs + (int64_t) h * hd;
-    #pragma unroll
-    for (int j = 0; j < NT; ++j)
-    {
-        const int d = j * 8 + 2 * t;
-        if (d >= hd) continue;
-        if (r0 < n) *(float2*) (ob + (int64_t) r0 * rs + d) = make_float2(o[j][0] / l0, o[j][1] / l0);
-        if (r1 < n) *(float2*) (ob + (int64_t) r1 * rs + d) = make_float2(o[j][2] / l1, o[j][3] / l1);
+    if constexpr (OUT_BF16) {
+        __nv_bfloat16* ob = (__nv_bfloat16*) out_v + (int64_t) s * n * rs + (int64_t) h * hd;
+        #pragma unroll
+        for (int j = 0; j < NT; ++j)
+        {
+            const int d = j * 8 + 2 * t;
+            if (d >= hd) continue;
+            if (r0 < n) *(__nv_bfloat162*) (ob + (int64_t) r0 * rs + d) = __floats2bfloat162_rn(o[j][0] / l0, o[j][1] / l0);
+            if (r1 < n) *(__nv_bfloat162*) (ob + (int64_t) r1 * rs + d) = __floats2bfloat162_rn(o[j][2] / l1, o[j][3] / l1);
+        }
+    } else {
+        float* ob = (float*) out_v + (int64_t) s * n * rs + (int64_t) h * hd;
+        #pragma unroll
+        for (int j = 0; j < NT; ++j)
+        {
+            const int d = j * 8 + 2 * t;
+            if (d >= hd) continue;
+            if (r0 < n) *(float2*) (ob + (int64_t) r0 * rs + d) = make_float2(o[j][0] / l0, o[j][1] / l0);
+            if (r1 < n) *(float2*) (ob + (int64_t) r1 * rs + d) = make_float2(o[j][2] / l1, o[j][3] / l1);
+        }
     }
 }
 
 inline int hdp_of(int hd) { return hd <= 64 ? 64 : hd <= 80 ? 80 : 0; }
 
-template <int HDP>
-int launch(const __half* ws, float* out, int g, int n, int np, int heads, int hd, cudaStream_t st)
+template <int HDP, bool OUT_BF16 = false>
+int launch(const __half* ws, void* out, int g, int n, int np, int heads, int hd, cudaStream_t st)
 {
     constexpr int SMEM = 4 * KT * L<HDP>::LD * 2;
     static bool init = false;
     if (!init)
     {
-        cudaError_t e = cudaFuncSetAttribute(attn_kernel<HDP>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+        cudaError_t e = cudaFuncSetAttribute(attn_kernel<HDP, OUT_BF16>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
         if (e != cudaSuccess) return (int) e;
         init = true;
     }
     const dim3 grid((n + QT - 1) / QT, heads, g);
-    attn_kernel<HDP><<<grid, NW * 32, SMEM, st>>>(ws, out, g, n, np, heads, hd);
+    attn_kernel<HDP, OUT_BF16><<<grid, NW * 32, SMEM, st>>>(ws, out, g, n, np, heads, hd);
     return (int) cudaGetLastError();
 }
 
@@ -306,6 +356,27 @@ extern "C" int spark_vit_attn_f32x(const void* ws, float* out, int g, int n, int
     const int hdp = vit::hdp_of(hd);
     if (!hdp || hd % 4 || n <= 0 || g <= 0) return (int) cudaErrorInvalidValue;
     const int np = (n + vit::QT - 1) / vit::QT * vit::QT;
-    if (hdp == 64) return vit::launch<64>((const __half*) ws, out, g, n, np, heads, hd, st);
-    return vit::launch<80>((const __half*) ws, out, g, n, np, heads, hd, st);
+    if (hdp == 64) return vit::launch<64, false>((const __half*) ws, out, g, n, np, heads, hd, st);
+    return vit::launch<80, false>((const __half*) ws, out, g, n, np, heads, hd, st);
+}
+extern "C" int spark_vit_attn_split_bf16(const void* x, int64_t xrs, const float* cs, const float* sn, int which, int r0, int nr, int g, int n,
+                                         int heads, int hd, float scale, void* ws, cudaStream_t st)
+{
+    const int hdp = vit::hdp_of(hd);
+    if (!hdp || hd % 4 || which < 0 || which > 2) return (int) cudaErrorInvalidValue;
+    const int np = (n + vit::QT - 1) / vit::QT * vit::QT;
+    const int64_t plane = (int64_t) g * heads * np * hdp;
+    __half* hi = (__half*) ws + 2 * which * plane;
+    const int64_t total = (int64_t) nr * heads * (hdp / 2);
+    const int blocks = (int) ((total + 255) / 256 < 4096 ? (total + 255) / 256 : 4096);
+    vit::split_bf16_kernel<<<blocks, 256, 0, st>>>((const __nv_bfloat16*) x, xrs, cs, sn, r0, nr, n, np, heads, hd, hdp, scale, hi, hi + plane);
+    return (int) cudaGetLastError();
+}
+extern "C" int spark_vit_attn_f32x_bf16(const void* ws, void* out, int g, int n, int heads, int hd, cudaStream_t st)
+{
+    const int hdp = vit::hdp_of(hd);
+    if (!hdp || hd % 4 || n <= 0 || g <= 0) return (int) cudaErrorInvalidValue;
+    const int np = (n + vit::QT - 1) / vit::QT * vit::QT;
+    if (hdp == 64) return vit::launch<64, true>((const __half*) ws, out, g, n, np, heads, hd, st);
+    return vit::launch<80, true>((const __half*) ws, out, g, n, np, heads, hd, st);
 }

@@ -677,6 +677,142 @@ int launch_hc_fuse(const void* const* x, const void* res, const float* post, con
                          (const __nv_bfloat16*)x[1], (const __nv_bfloat16*)x[2], (const __nv_bfloat16*)res, post, comb, pre, fn,
                          (__nv_bfloat16*)y, (__nv_bfloat16*)pre_out, part, T, D);
 }
+
+// XOR-swizzled bank-conflict-free compact R=32 DK=64 NS=2 boundary kernel for NW=1 (88.0 KiB SMEM <= 99 KiB,
+// 8 warps/CTA, 2x fn L2 reuse, 0 spills, reuses rs[s][row][0..3] in-place for ys, 100% L0 bit-exact to R=16).
+template <int R, int DK, int NS>
+struct HcFuseSmemSwz1 {
+  __nv_bfloat16 rs[NS][R][HC + 1][DK];
+  float fs[NS][HC][MIX][DK];
+};
+template <int R, int DK, int NS>
+__global__ __launch_bounds__(R * 8) void hc_post_pre_part_swz1_kernel(
+    const __nv_bfloat16* __restrict__ x0, const __nv_bfloat16* __restrict__ res,
+    const float* __restrict__ post, const float* __restrict__ comb,
+    const float* __restrict__ pre, const float* __restrict__ fn,
+    __nv_bfloat16* __restrict__ y, __nv_bfloat16* __restrict__ pre_out,
+    float* __restrict__ part, int T, int D) {
+  constexpr int NTH = R * 8, UP = DK / 16;
+  static_assert(DK == 64 && NS == 2, "hc_post_pre_part_swz1");
+  using V = uint4;
+  const auto pr = [](const V& v, int u) { return __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(&v)[u]); };
+  pdl_entry();
+  extern __shared__ __align__(16) unsigned char hf_smem[];
+  auto& sm = *reinterpret_cast<HcFuseSmemSwz1<R, DK, NS>*>(hf_smem);
+  const int tid = threadIdx.x, row = tid >> 3, mg = tid & 7, t0 = blockIdx.x * R, t = t0 + row;
+  const int half = blockIdx.y, d0 = half * (D / 2), nst = D / 2 / DK;
+  const bool live = t < T;
+  auto load = [&](int s, int d) {
+    for (int i = tid; i < R * (HC + 1) * (DK / 8); i += NTH) {
+      const int c8 = i & 7, u = i >> 3, r = u / (HC + 1), j = u % (HC + 1), tr = t0 + r;
+      const bool ok = tr < T;
+      const long long tt = ok ? tr : 0;
+      const int cs = (c8 ^ (r & 7)) * 8;
+      hc_cp16(&sm.rs[s][r][j][cs], (j < HC ? res + (tt * HC + j) * D : x0 + tt * D) + d + c8 * 8, ok);
+    }
+    for (int i = tid; i < HC * MIX * (DK / 4); i += NTH) {
+      const int c4 = i & 15, u = i >> 4, j = u / MIX, m = u % MIX;
+      const int cs = (c4 ^ (m & 7)) * 4;
+      hc_cp16(&sm.fs[s][j][m][cs], fn + ((long long)m * HC + j) * D + d + c4 * 4, true);
+    }
+  };
+  float cm[HC][HC], pk[HC], prk[HC];
+#pragma unroll
+  for (int k = 0; k < HC; ++k) {
+    pk[k] = live ? post[t * HC + k] : 0.f; prk[k] = live ? pre[t * HC + k] : 0.f;
+#pragma unroll
+    for (int j = 0; j < HC; ++j) cm[k][j] = live ? comb[(t * HC + j) * HC + k] : 0.f;
+  }
+  float acc[HC][3], sq[HC];
+#pragma unroll
+  for (int k = 0; k < HC; ++k) { sq[k] = 0.f; acc[k][0] = acc[k][1] = acc[k][2] = 0.f; }
+  if (nst > 0) { load(0, d0); asm volatile("cp.async.commit_group;\n"); }
+  const int rswz = row & 7;
+  const int c0_swz = (mg ^ rswz) * 8;
+  for (int n = 0; n < nst; ++n) {
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    __syncthreads();
+    const int s = n & 1, d = d0 + n * DK;
+    if (n + 1 < nst) { load(s ^ 1, d + DK); asm volatile("cp.async.commit_group;\n"); }
+    {
+      const int c0 = mg * 8;
+      const auto rd = [&](int j) { return *reinterpret_cast<const V*>(&sm.rs[s][row][j][c0_swz]); };
+      float2 xv[UP], r[HC][UP], ps[UP];
+      {
+        const V a0 = rd(HC);
+#pragma unroll
+        for (int u = 0; u < UP; ++u) { xv[u] = pr(a0, u); ps[u] = make_float2(0.f, 0.f); }
+      }
+#pragma unroll
+      for (int j = 0; j < HC; ++j) {
+        const V v = rd(j);
+#pragma unroll
+        for (int u = 0; u < UP; ++u) r[j][u] = pr(v, u);
+      }
+#pragma unroll
+      for (int k = 0; k < HC; ++k) {
+        V o;
+#pragma unroll
+        for (int u = 0; u < UP; ++u) {
+          float2 b = make_float2(0.f, 0.f);
+#pragma unroll
+          for (int j = 0; j < HC; ++j) { b.x += cm[k][j] * r[j][u].x; b.y += cm[k][j] * r[j][u].y; }
+          const __nv_bfloat162 q = __floats2bfloat162_rn(pk[k] * xv[u].x + b.x, pk[k] * xv[u].y + b.y);
+          reinterpret_cast<__nv_bfloat162*>(&o)[u] = q;
+          const float2 qf = __bfloat1622float2(q);
+          ps[u].x += prk[k] * qf.x; ps[u].y += prk[k] * qf.y;
+        }
+        *reinterpret_cast<V*>(&sm.rs[s][row][k][c0_swz]) = o;
+        if (live) __stcs(reinterpret_cast<V*>(y + ((long long)t * HC + k) * D + d + c0), o);
+      }
+      V o;
+#pragma unroll
+      for (int u = 0; u < UP; ++u) reinterpret_cast<__nv_bfloat162*>(&o)[u] = __floats2bfloat162_rn(ps[u].x, ps[u].y);
+      if (live) *reinterpret_cast<V*>(pre_out + (long long)t * D + d + c0) = o;
+    }
+    __syncwarp(0xffffffffu);
+#pragma unroll 4
+    for (int c4 = 0; c4 < 16; ++c4) {
+      const int c8 = c4 >> 1, sub = (c4 & 1) * 4;
+      const int ry_off = (c8 ^ rswz) * 8 + sub;
+#pragma unroll
+      for (int k = 0; k < HC; ++k) {
+        const uint2 yv = *reinterpret_cast<const uint2*>(&sm.rs[s][row][k][ry_off]);
+        const float2 v0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yv.x));
+        const float2 v1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yv.y));
+#pragma unroll
+        for (int b = 0; b < 3; ++b) {
+          const int m = 3 * mg + b;
+          const float4 f = *reinterpret_cast<const float4*>(&sm.fs[s][k][m][(c4 ^ (m & 7)) * 4]);
+          acc[k][b] = fmaf(v0.y, f.y, fmaf(v0.x, f.x, acc[k][b]));
+          acc[k][b] = fmaf(v1.y, f.w, fmaf(v1.x, f.z, acc[k][b]));
+        }
+        if (mg == 0) {
+          sq[k] = fmaf(v0.y, v0.y, fmaf(v0.x, v0.x, sq[k]));
+          sq[k] = fmaf(v1.y, v1.y, fmaf(v1.x, v1.x, sq[k]));
+        }
+      }
+    }
+    __syncthreads();
+  }
+  if (!live) return;
+#pragma unroll
+  for (int k = 0; k < HC; ++k) {
+    float* pr = part + ((long long)(2 * k + half) * T + t) * (MIX + 1);
+    pr[3 * mg] = acc[k][0]; pr[3 * mg + 1] = acc[k][1]; pr[3 * mg + 2] = acc[k][2];
+    if (mg == 0) pr[MIX] = sq[k];
+  }
+}
+int launch_hc_fuse_swz1(const void* x0, const void* res, const float* post, const float* comb, const float* pre, const float* fn,
+                        void* y, void* pre_out, float* part, int T, int D, cudaStream_t st) {
+  constexpr int R = 32, DK = 64, NS = 2;
+  constexpr int SM = sizeof(HcFuseSmemSwz1<R, DK, NS>);
+  static const bool ok = cudaFuncSetAttribute(hc_post_pre_part_swz1_kernel<R, DK, NS>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM) == cudaSuccess;
+  if (!ok || D % (2 * DK)) { cudaGetLastError(); return 2; }
+  return (int)pdl_launch((hc_post_pre_part_swz1_kernel<R, DK, NS>), dim3((T + R - 1) / R, 2), dim3(R * 8), SM, st,
+                         (const __nv_bfloat16*)x0, (const __nv_bfloat16*)res, post, comb, pre, fn,
+                         (__nv_bfloat16*)y, (__nv_bfloat16*)pre_out, part, T, D);
+}
 int g_hc_s8 = -1, g_hc_fuse_shape = -1;
 int hc_env(const char* n, int d) { const char* e = std::getenv(n); return e && *e ? std::atoi(e) : d; }
 // DS41_PF_HC_S8=1 (L1 above 1728 rows, where the default is 6 .. 1 slices; the same bits below): 8 slices of K for every
@@ -762,7 +898,9 @@ int ds41_hc_boundary(const void* x0, const void* x1, const void* x2, const void*
 #define HF(R, DK, NS) (x2 ? launch_hc_fuse<3, R, DK, NS>(x, res, post, comb, pre, fn, y, pre_out, part, T, D, st) \
                        : x1 ? launch_hc_fuse<2, R, DK, NS>(x, res, post, comb, pre, fn, y, pre_out, part, T, D, st) \
                             : launch_hc_fuse<1, R, DK, NS>(x, res, post, comb, pre, fn, y, pre_out, part, T, D, st))
-  const int rc = sh == 1 ? HF(32, 32, 2) : sh == 2 ? HF(16, 32, 2) : sh == 3 ? HF(16, 32, 3) : HF(16, 64, 2);
+  const int rc = sh == 1 ? HF(32, 32, 2) : sh == 2 ? HF(16, 32, 2) : sh == 3 ? HF(16, 32, 3)
+               : (!x1 && !x2 && T >= 256) ? launch_hc_fuse_swz1(x0, res, post, comb, pre, fn, y, pre_out, part, T, D, st)
+               : HF(16, 64, 2);
 #undef HF
   if (rc) return rc;
   pdl_launch((hc_fin_kernel<false>), dim3((T + 3) / 4), dim3(128), 0, st, part, 8, scale, base, npre, npost, ncomb, T, D, norm_eps, eps, iters);

@@ -39,6 +39,7 @@ extern "C" {
 }
 pub fn empty_cache() { unsafe { rs_empty_cache() } }
 
+pub fn mem_available_bytes() -> i64 { mem_available() }
 fn mem_available() -> i64 {
     let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     s.lines().find(|l| l.starts_with("MemAvailable:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) * 1024

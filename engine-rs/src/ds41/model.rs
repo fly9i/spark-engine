@@ -356,8 +356,11 @@ impl FfnQ8 {
             }
             match split_res {
                 (Some((slot_hot, sp_state)), _) if ordered_split() => {
+                    // Launch Pass 2 (COLD) BEFORE prefetching `next_layer` so any staging-buffer event sync
+                    // inside `prefetch_layer_missing` overlaps with Pass 2 GPU compute instead of stalling it!
                     let rows = ordered_rows(&q, &s, &top, &wts, cache.pool_ptrs(), slot_hot, il, m.c.n_experts, on && !moe_rs_comb(),
-                                            || cache.finish_layer_split(sp_state, next_layer, pf_next));
+                                            || cache.finish_layer_split(sp_state, next_layer, 0));
+                    cache.prefetch_layer_missing(next_layer, pf_next);
                     match rows {
                         Some(r) if on => (Some(r), None, ys),
                         Some(r) => { let ysf = ys.to_kind(Kind::Float); (None, Some(r.combine_all(&ysf, false)), ysf) }
@@ -371,10 +374,11 @@ impl FfnQ8 {
                 (Some((slot_hot, sp_state)), _) => {
                     // Pass 1 (HOT): run cached experts + ys immediately on GPU while NVMe workers finish cold experts!
                     let y_hot = prof("moe.experts", || super::kern::moe_mx_q_slot(&q, &s, &top, &wts, cache.pool_ptrs(), slot_hot, il, m.c.n_experts, Some(&ys)));
-                    let slot_cold = prof("moe.excache", || cache.finish_layer_split(sp_state, next_layer, pf_next));
+                    let slot_cold = prof("moe.excache", || cache.finish_layer_split(sp_state, next_layer, 0));
                     // Pass 2 (COLD): run newly-loaded cold experts and fuse combine onto y_hot inside reduce-scatter!
                     let sp = if on { prof("moe.experts", || super::kern::moe_mx_q_rows_slot(&q, &s, &top, &wts, cache.pool_ptrs(), slot_cold, il, m.c.n_experts, !moe_rs_comb())) } else { None };
                     let y = if sp.is_none() { Some(prof("moe.experts", || super::kern::moe_mx_q_slot(&q, &s, &top, &wts, cache.pool_ptrs(), slot_cold, il, m.c.n_experts, Some(&y_hot)))) } else { None };
+                    cache.prefetch_layer_missing(next_layer, pf_next);
                     (sp, y, y_hot)
                 }
                 (_, Some(slot_dev)) => {
@@ -699,8 +703,18 @@ impl Fp8W {
         if !gemv_on() { return None; }
         let (m, k) = (xq.size()[0], xq.size()[1]);
         if let Some(q4) = &self.fp4 {
-            if m >= 1 && m <= 32 && k == q4.k && (q4.k & 127) == 0 && (q4.n & 7) == 0 {
-                return Some(super::kern::mxfp4_gemv_mx_q(xq, xs, &q4.w, &q4.s, q4.n, q4.k, true));
+            if m >= 1 && k == q4.k && (q4.k & 127) == 0 && (q4.n & 7) == 0 {
+                if m <= 32 {
+                    return Some(super::kern::mxfp4_gemv_mx_q(xq, xs, &q4.w, &q4.s, q4.n, q4.k, true));
+                }
+                let mut parts = Vec::with_capacity(((m + 31) / 32) as usize);
+                let mut off = 0i64;
+                while off < m {
+                    let len = (m - off).min(32);
+                    parts.push(super::kern::mxfp4_gemv_mx_q(&xq.narrow(0, off, len), &xs.narrow(0, off, len), &q4.w, &q4.s, q4.n, q4.k, true));
+                    off += len;
+                }
+                return Some(Tensor::cat(&parts, 0));
             }
             return None;
         }
@@ -5741,7 +5755,7 @@ impl Model {
         // of the full-scoring layers instead (index_key_split); the later candidate layers stay replicated
         static KSPLIT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
         let key_split = *KSPLIT.get_or_init(|| std::env::var("DS41_INDEX_KEY_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(65536));
-        if world > 1 && Self::rdma_arn_on() && key_split > 0 && clen >= key_split.max(world * 4 * k_top) && t <= 16 && !use_cand && k_top > 0
+        if world > 1 && Self::rdma_arn_on() && key_split > 0 && clen >= key_split.max(world * 4 * k_top) && t <= 32 && !use_cand && k_top > 0
             && !crate::tp::graph::capturing() && attn_fused() && c.index_heads == 32 && c.index_dim == 128 && ops_fused() && topk_fused() {
             let (ids, cand_out) = prof("idx.key_split", || self.index_key_split(&q, &wts, &k, pos, ratio, clen, k_top, offset, need_cand));
             // DS41_INDEX_KEY_SPLIT_CHECK=1: also the replicated selection, asserted equal (indices and candidate blocks)
@@ -5782,7 +5796,10 @@ impl Model {
             clen.max(1) * if is_cand { 14 } else { 3 }
         };
         static MB: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-        let budget = *MB.get_or_init(|| std::env::var("DS41_INDEX_MB").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(512)) << 20;
+        // Default 128 MiB (was 512 MiB): caps [rb, Tc] score buffer to <=85 MB at Tc=65536 (128K+), avoiding
+        // unified-memory/allocator fragmentation stalls (-435 ms at 128K, +280 MiB MemAvailable) while keeping
+        // full SM occupancy (100% L0 bit-exact).
+        let budget = *MB.get_or_init(|| std::env::var("DS41_INDEX_MB").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(128)) << 20;
         let rb = (budget / per_row).max(1);
         if rb >= t || k_top == 0 { return self.index_rows(q, wts, k, pos, ratio, clen, k_top, offset, is_cand, cand); }
         let mut ids = Vec::new();
@@ -6014,13 +6031,17 @@ impl Model {
             let (xq, xs) = super::kern::act_quant_fp8(x);
             match split_res {
                 (Some((slot_hot, sp_state)), _) if ordered_split() => {
-                    ordered_moe(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_hot, cache.slot_dev(lid), il, self.c.n_experts, &ys,
-                                None, || cache.finish_layer_split(sp_state, next_layer, pf_next))
+                    let y = ordered_moe(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_hot, cache.slot_dev(lid), il, self.c.n_experts, &ys,
+                                        None, || cache.finish_layer_split(sp_state, next_layer, 0));
+                    cache.prefetch_layer_missing(next_layer, pf_next);
+                    y
                 }
                 (Some((slot_hot, sp_state)), _) => {
                     let y_hot = prof("moe.experts", || super::kern::moe_mx_q_slot(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_hot, il, self.c.n_experts, Some(&ys)));
-                    let slot_cold = prof("moe.excache", || cache.finish_layer_split(sp_state, next_layer, pf_next));
-                    prof("moe.experts", || super::kern::moe_mx_q_slot(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_cold, il, self.c.n_experts, Some(&y_hot)))
+                    let slot_cold = prof("moe.excache", || cache.finish_layer_split(sp_state, next_layer, 0));
+                    let y = prof("moe.experts", || super::kern::moe_mx_q_slot(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_cold, il, self.c.n_experts, Some(&y_hot)));
+                    cache.prefetch_layer_missing(next_layer, pf_next);
+                    y
                 }
                 (_, Some(slot_dev)) => {
                     cache.prefetch_layer_missing(next_layer, pf_next);
@@ -6094,13 +6115,17 @@ impl Model {
                 let (xq, xs) = super::kern::act_quant_fp8(x);
                 match split_res {
                     (Some((slot_hot, sp_state)), _) if ordered_split() => {
-                        ordered_moe(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_hot, cache.slot_dev(lid), il, c.n_experts, &ys,
-                                    None, || cache.finish_layer_split(sp_state, lid + 1, pf_next))
+                        let y = ordered_moe(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_hot, cache.slot_dev(lid), il, c.n_experts, &ys,
+                                            None, || cache.finish_layer_split(sp_state, lid + 1, 0));
+                        cache.prefetch_layer_missing(lid + 1, pf_next);
+                        y
                     }
                     (Some((slot_hot, sp_state)), _) => {
                         let y_hot = prof("moe.experts", || super::kern::moe_mx_q_slot(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_hot, il, c.n_experts, Some(&ys)));
-                        let slot_cold = prof("moe.excache", || cache.finish_layer_split(sp_state, lid + 1, pf_next));
-                        prof("moe.experts", || super::kern::moe_mx_q_slot(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_cold, il, c.n_experts, Some(&y_hot)))
+                        let slot_cold = prof("moe.excache", || cache.finish_layer_split(sp_state, lid + 1, 0));
+                        let y = prof("moe.experts", || super::kern::moe_mx_q_slot(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_cold, il, c.n_experts, Some(&y_hot)));
+                        cache.prefetch_layer_missing(lid + 1, pf_next);
+                        y
                     }
                     (_, Some(slot_dev)) => {
                         cache.prefetch_layer_missing(lid + 1, pf_next);

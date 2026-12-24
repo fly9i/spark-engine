@@ -236,6 +236,20 @@ struct ExpertCopyDesc {
   int32_t slot;
   int32_t pad;
 };
+__device__ __forceinline__ void copy_u4_stream(uint4* __restrict__ dst, const uint4* __restrict__ src, size_t n16) {
+  const size_t step = (size_t)gridDim.x * blockDim.x;
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  for (; i + step < n16; i += 2 * step) {
+    const uint4 v0 = __ldcs(src + i);
+    const uint4 v1 = __ldcs(src + i + step);
+    __stcs(dst + i, v0);
+    __stcs(dst + i + step, v1);
+  }
+  if (i < n16) {
+    __stcs(dst + i, __ldcs(src + i));
+  }
+}
+
 __global__ void scatter_expert_slots_kernel(
     const ExpertCopyDesc* __restrict__ descs, int n,
     uint4* __restrict__ w1, uint4* __restrict__ s1,
@@ -246,27 +260,12 @@ __global__ void scatter_expert_slots_kernel(
   if (ei >= n) return;
   const uint4* src = descs[ei].src;
   const size_t slot = (size_t)descs[ei].slot;
-  const size_t total = 3 * (bw16 + bs16);
-  const size_t off_s1 = bw16;
-  const size_t off_w3 = off_s1 + bs16;
-  const size_t off_s3 = off_w3 + bw16;
-  const size_t off_w2 = off_s3 + bs16;
-  const size_t off_s2 = off_w2 + bw16;
-  uint4* d_w1 = w1 + slot * bw16;
-  uint4* d_s1 = s1 + slot * bs16;
-  uint4* d_w3 = w3 + slot * bw16;
-  uint4* d_s3 = s3 + slot * bs16;
-  uint4* d_w2 = w2 + slot * bw16;
-  uint4* d_s2 = s2 + slot * bs16;
-  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
-    const uint4 v = src[i];
-    if (i < off_s1) d_w1[i] = v;
-    else if (i < off_w3) d_s1[i - off_s1] = v;
-    else if (i < off_s3) d_w3[i - off_w3] = v;
-    else if (i < off_w2) d_s3[i - off_s3] = v;
-    else if (i < off_s2) d_w2[i - off_w2] = v;
-    else d_s2[i - off_s2] = v;
-  }
+  copy_u4_stream(w1 + slot * bw16, src, bw16); src += bw16;
+  copy_u4_stream(s1 + slot * bs16, src, bs16); src += bs16;
+  copy_u4_stream(w3 + slot * bw16, src, bw16); src += bw16;
+  copy_u4_stream(s3 + slot * bs16, src, bs16); src += bs16;
+  copy_u4_stream(w2 + slot * bw16, src, bw16); src += bw16;
+  copy_u4_stream(s2 + slot * bs16, src, bs16);
 }
 
 __global__ void scatter_expert_slots_s2_kernel(
@@ -279,36 +278,15 @@ __global__ void scatter_expert_slots_s2_kernel(
   if (ei >= n) return;
   const uint4* src = descs[ei].src;
   const size_t slot = (size_t)descs[ei].slot;
-  const size_t o_d1 = bw16;
-  const size_t o_c1 = o_d1 + d1_16;
-  const size_t o_w3 = o_c1 + c1_16;
-  const size_t o_d3 = o_w3 + bw16;
-  const size_t o_c3 = o_d3 + d1_16;
-  const size_t o_w2 = o_c3 + c1_16;
-  const size_t o_d2 = o_w2 + bw16;
-  const size_t o_c2 = o_d2 + d2_16;
-  const size_t total = o_c2 + c2_16;
-  uint4* pw1 = w1 + slot * bw16;
-  uint4* pd1 = d1 + slot * d1_16;
-  uint4* pc1 = c1 + slot * c1_16;
-  uint4* pw3 = w3 + slot * bw16;
-  uint4* pd3 = d3 + slot * d1_16;
-  uint4* pc3 = c3 + slot * c1_16;
-  uint4* pw2 = w2 + slot * bw16;
-  uint4* pd2 = d2 + slot * d2_16;
-  uint4* pc2 = c2 + slot * c2_16;
-  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
-    const uint4 v = src[i];
-    if (i < o_d1) pw1[i] = v;
-    else if (i < o_c1) pd1[i - o_d1] = v;
-    else if (i < o_w3) pc1[i - o_c1] = v;
-    else if (i < o_d3) pw3[i - o_w3] = v;
-    else if (i < o_c3) pd3[i - o_d3] = v;
-    else if (i < o_w2) pc3[i - o_c3] = v;
-    else if (i < o_d2) pw2[i - o_w2] = v;
-    else if (i < o_c2) pd2[i - o_d2] = v;
-    else pc2[i - o_c2] = v;
-  }
+  copy_u4_stream(w1 + slot * bw16, src, bw16); src += bw16;
+  copy_u4_stream(d1 + slot * d1_16, src, d1_16); src += d1_16;
+  copy_u4_stream(c1 + slot * c1_16, src, c1_16); src += c1_16;
+  copy_u4_stream(w3 + slot * bw16, src, bw16); src += bw16;
+  copy_u4_stream(d3 + slot * d1_16, src, d1_16); src += d1_16;
+  copy_u4_stream(c3 + slot * c1_16, src, c1_16); src += c1_16;
+  copy_u4_stream(w2 + slot * bw16, src, bw16); src += bw16;
+  copy_u4_stream(d2 + slot * d2_16, src, d2_16); src += d2_16;
+  copy_u4_stream(c2 + slot * c2_16, src, c2_16);
 }
 
 // gate/up + SwiGLU + act_quant -> h E4M3 [P, I] + scales [P, I/32]. 4 warps, MT m16 tiles; KS = 1: grid (I / 128, Gmax),

@@ -9,8 +9,8 @@
 //! images return explicit HTTP 4xx errors so the caller/agent can handle or transcode them cleanly.
 
 use crate::mm_canvas::{MM_BASE, MM_TOP};
-use image::imageops::FilterType;
 use image::{ImageReader, Limits};
+use rayon::prelude::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -240,6 +240,200 @@ fn sniff_kind(b: &[u8]) -> &'static str {
     "image"
 }
 
+
+// ----------------------------------------------------------------------------- Fast 20-core + NEON bit-exact Catmull-Rom resize
+
+#[inline]
+fn catmullrom_kernel(x: f32) -> f32 {
+    let a = x.abs();
+    let b = 0.0f32;
+    let c = 0.5f32;
+    let k = if a < 1.0 {
+        (12.0 - 9.0 * b - 6.0 * c) * a.powi(3)
+            + (-18.0 + 12.0 * b + 6.0 * c) * a.powi(2)
+            + (6.0 - 2.0 * b)
+    } else if a < 2.0 {
+        (-b - 6.0 * c) * a.powi(3)
+            + (6.0 * b + 30.0 * c) * a.powi(2)
+            + (-12.0 * b - 48.0 * c) * a
+            + (8.0 * b + 24.0 * c)
+    } else {
+        0.0
+    };
+    k / 6.0
+}
+
+struct AxisTaps {
+    offsets: Vec<u32>,
+    lengths: Vec<u32>,
+    lefts: Vec<u32>,
+    weights: Vec<f32>,
+}
+
+fn build_catmullrom_taps(src_len: usize, dst_len: usize) -> AxisTaps {
+    let ratio = src_len as f32 / dst_len as f32;
+    let sratio = if ratio < 1.0 { 1.0 } else { ratio };
+    let src_support = 2.0 * sratio;
+    let est_taps = (src_support.ceil() as usize * 2 + 2).max(4);
+    let mut offsets = Vec::with_capacity(dst_len);
+    let mut lengths = Vec::with_capacity(dst_len);
+    let mut lefts = Vec::with_capacity(dst_len);
+    let mut weights = Vec::with_capacity(dst_len * est_taps);
+
+    for out_i in 0..dst_len {
+        let input = (out_i as f32 + 0.5) * ratio;
+        let left = ((input - src_support).floor() as i64).clamp(0, src_len as i64 - 1) as usize;
+        let right = ((input + src_support).ceil() as i64).clamp(left as i64 + 1, src_len as i64) as usize;
+        let center = input - 0.5;
+        let start = weights.len();
+        let mut sum = 0.0f32;
+        for i in left..right {
+            let w = catmullrom_kernel((i as f32 - center) / sratio);
+            weights.push(w);
+            sum += w;
+        }
+        for w in &mut weights[start..] {
+            *w /= sum;
+        }
+        offsets.push(start as u32);
+        lengths.push((right - left) as u32);
+        lefts.push(left as u32);
+    }
+    AxisTaps { offsets, lengths, lefts, weights }
+}
+
+/// Accumulate `dst[j] += (src[j] as f32) * w` using ARMv9 NEON (exact IEEE-754 mul+add, 0 ULP diff vs scalar).
+#[inline]
+fn accum_u8_row_scaled(dst: &mut [f32], src: &[u8], w: f32) {
+    let n = dst.len();
+    debug_assert_eq!(n, src.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut j = 0usize;
+        unsafe {
+            let vw = vdupq_n_f32(w);
+            while j + 16 <= n {
+                let s16 = vld1q_u8(src.as_ptr().add(j));
+                let lo16 = vmovl_u8(vget_low_u8(s16));
+                let hi16 = vmovl_u8(vget_high_u8(s16));
+
+                let f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16)));
+                let f1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16)));
+                let f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16)));
+                let f3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16)));
+
+                let dp = dst.as_mut_ptr().add(j);
+                vst1q_f32(dp,          vaddq_f32(vld1q_f32(dp),          vmulq_f32(f0, vw)));
+                vst1q_f32(dp.add(4),   vaddq_f32(vld1q_f32(dp.add(4)),   vmulq_f32(f1, vw)));
+                vst1q_f32(dp.add(8),   vaddq_f32(vld1q_f32(dp.add(8)),   vmulq_f32(f2, vw)));
+                vst1q_f32(dp.add(12),  vaddq_f32(vld1q_f32(dp.add(12)),  vmulq_f32(f3, vw)));
+                j += 16;
+            }
+        }
+        while j < n {
+            dst[j] += (src[j] as f32) * w;
+            j += 1;
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for j in 0..n {
+            dst[j] += (src[j] as f32) * w;
+        }
+    }
+}
+
+/// Fused L1-resident, 20-core `rayon` + ARMv9 NEON Catmull-Rom RGB8 resize directly into a centered RGB(127,127,127) canvas.
+/// Bit-exact (`max_diff == 0`) with `image::imageops::resize(..., FilterType::CatmullRom)` + center pad, zero intermediate
+/// full-image f32 buffer allocation (each worker keeps a single row in L1d cache).
+fn resize_and_pad_rgb8_catmullrom(
+    src_raw: &[u8],
+    src_w: usize,
+    src_h: usize,
+    new_w: usize,
+    new_h: usize,
+    target_w: usize,
+    target_h: usize,
+) -> Vec<u8> {
+    let mut canvas = vec![127u8; target_h * target_w * 3];
+    let pad_x = (target_w - new_w) / 2;
+    let pad_y = (target_h - new_h) / 2;
+    let dst_stride = target_w * 3;
+    let src_stride = src_w * 3;
+
+    if new_w == src_w && new_h == src_h {
+        let row_bytes = new_w * 3;
+        for y in 0..new_h {
+            let s0 = y * src_stride;
+            let d0 = (pad_y + y) * dst_stride + pad_x * 3;
+            canvas[d0..d0 + row_bytes].copy_from_slice(&src_raw[s0..s0 + row_bytes]);
+        }
+        return canvas;
+    }
+
+    let vtaps = build_catmullrom_taps(src_h, new_h);
+    let htaps = build_catmullrom_taps(src_w, new_w);
+    let pad_x3 = pad_x * 3;
+    let active_start = pad_y * dst_stride;
+    let active_end = (pad_y + new_h) * dst_stride;
+    let active_slice = &mut canvas[active_start..active_end];
+
+    let process_row = |outy: usize, dst_row: &mut [u8], row_f32: &mut Vec<f32>| {
+        row_f32.clear();
+        row_f32.resize(src_stride, 0.0f32);
+        let voff = vtaps.offsets[outy] as usize;
+        let vlen = vtaps.lengths[outy] as usize;
+        let vleft = vtaps.lefts[outy] as usize;
+        let vw = &vtaps.weights[voff..voff + vlen];
+        for (i, &w) in vw.iter().enumerate() {
+            let sr = (vleft + i) * src_stride;
+            accum_u8_row_scaled(row_f32, &src_raw[sr..sr + src_stride], w);
+        }
+
+        let dst_active = &mut dst_row[pad_x3..pad_x3 + new_w * 3];
+        for outx in 0..new_w {
+            let hoff = htaps.offsets[outx] as usize;
+            let hlen = htaps.lengths[outx] as usize;
+            let hleft = htaps.lefts[outx] as usize;
+            let hw = &htaps.weights[hoff..hoff + hlen];
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            let base = hleft * 3;
+            for (i, &w) in hw.iter().enumerate() {
+                let p = base + i * 3;
+                // Safety: hleft + hlen <= src_w => p + 2 < src_stride == row_f32.len()
+                unsafe {
+                    r += *row_f32.get_unchecked(p) * w;
+                    g += *row_f32.get_unchecked(p + 1) * w;
+                    b += *row_f32.get_unchecked(p + 2) * w;
+                }
+            }
+            let d = outx * 3;
+            dst_active[d] = r.clamp(0.0, 255.0).round() as u8;
+            dst_active[d + 1] = g.clamp(0.0, 255.0).round() as u8;
+            dst_active[d + 2] = b.clamp(0.0, 255.0).round() as u8;
+        }
+    };
+
+    if new_h >= 64 && src_w * src_h >= 65_536 {
+        active_slice
+            .par_chunks_mut(dst_stride)
+            .enumerate()
+            .for_each_init(|| Vec::with_capacity(src_stride), |row_f32, (outy, dst_row)| {
+                process_row(outy, dst_row, row_f32);
+            });
+    } else {
+        let mut row_f32 = Vec::with_capacity(src_stride);
+        for (outy, dst_row) in active_slice.chunks_mut(dst_stride).enumerate() {
+            process_row(outy, dst_row, &mut row_f32);
+        }
+    }
+    canvas
+}
+
 /// Decode raster image bytes -> RGB8, plan DS4.1 grid, bicubic resize, and center-pad with RGB(127,127,127).
 /// PR #10 decode-first contract: attempt raster decoding before classifying errors via `sniff_kind`, so
 /// raster images carrying C2PA/XMP `<svg>` metadata chunks decode cleanly while SVG/PDF/audio/video fail with 415.
@@ -286,59 +480,80 @@ fn decode_and_pad_ds41(raw: &[u8], max_tokens: usize) -> Result<(usize, usize, u
     let new_w = ((src_w as f64 * scale).round() as usize).clamp(1, target_w);
     let new_h = ((src_h as f64 * scale).round() as usize).clamp(1, target_h);
 
-    let resized = if new_w == src_w && new_h == src_h {
-        rgb
-    } else {
-        image::imageops::resize(&rgb, new_w as u32, new_h as u32, FilterType::CatmullRom)
-    };
-
-    if new_w == target_w && new_h == target_h {
-        return Ok((target_h, target_w, n_tokens, resized.into_raw()));
+    if new_w == src_w && new_h == src_h && new_w == target_w && new_h == target_h {
+        return Ok((target_h, target_w, n_tokens, rgb.into_raw()));
     }
-
-    let mut canvas = vec![127u8; target_h * target_w * 3];
-    let pad_x = (target_w - new_w) / 2;
-    let pad_y = (target_h - new_h) / 2;
-    let src_raw = resized.as_raw();
-    let row_bytes = new_w * 3;
-    let dst_stride = target_w * 3;
-    for y in 0..new_h {
-        let src_off = y * row_bytes;
-        let dst_off = (pad_y + y) * dst_stride + pad_x * 3;
-        canvas[dst_off..dst_off + row_bytes].copy_from_slice(&src_raw[src_off..src_off + row_bytes]);
-    }
+    let canvas = resize_and_pad_rgb8_catmullrom(rgb.as_raw(), src_w, src_h, new_w, new_h, target_w, target_h);
     Ok((target_h, target_w, n_tokens, canvas))
 }
 
 // ----------------------------------------------------------------------------- base64 & URL fetch
 
+const B64_LUT: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 26 {
+        t[(b'A' as usize) + i] = i as u8;
+        t[(b'a' as usize) + i] = (i + 26) as u8;
+        i += 1;
+    }
+    let mut d = 0usize;
+    while d < 10 {
+        t[(b'0' as usize) + d] = (d + 52) as u8;
+        d += 1;
+    }
+    t[b'+' as usize] = 62;
+    t[b'-' as usize] = 62;
+    t[b'/' as usize] = 63;
+    t[b'_' as usize] = 63;
+    t[b'=' as usize] = 0xFD;
+    t[b' ' as usize] = 0xFE;
+    t[b'\t' as usize] = 0xFE;
+    t[b'\n' as usize] = 0xFE;
+    t[b'\r' as usize] = 0xFE;
+    t[0x0C] = 0xFE;
+    t
+};
+
 fn base64_decode(input: &str) -> Result<Vec<u8>, MediaError> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4 + 4);
+    let mut i = 0usize;
+    // Fast 4-char -> 3-byte bulk loop (zero whitespace / padding encountered yet)
+    while i + 4 <= bytes.len() {
+        let a = B64_LUT[bytes[i] as usize];
+        let b = B64_LUT[bytes[i + 1] as usize];
+        let c = B64_LUT[bytes[i + 2] as usize];
+        let d = B64_LUT[bytes[i + 3] as usize];
+        if ((a | b | c | d) & 0xC0) != 0 {
+            break;
+        }
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+        i += 4;
+    }
+    // Tail / whitespace / padding fallback with exact validation
     let mut buf = [0u8; 4];
     let mut n = 0usize;
     let mut pad = 0usize;
-    for b in input.bytes() {
-        if b.is_ascii_whitespace() {
+    for &byte in &bytes[i..] {
+        let v = B64_LUT[byte as usize];
+        if v == 0xFE {
             continue;
         }
-        if b == b'=' {
+        if v == 0xFD {
             pad += 1;
             buf[n] = 0;
             n += 1;
-        } else {
+        } else if v < 64 {
             if pad > 0 {
                 return Err(MediaError::new(400, "invalid base64 padding"));
             }
-            let val = match b {
-                b'A'..=b'Z' => b - b'A',
-                b'a'..=b'z' => b - b'a' + 26,
-                b'0'..=b'9' => b - b'0' + 52,
-                b'+' | b'-' => 62,
-                b'/' | b'_' => 63,
-                _ => return Err(MediaError::new(400, "invalid base64 character")),
-            };
-            buf[n] = val;
+            buf[n] = v;
             n += 1;
+        } else {
+            return Err(MediaError::new(400, "invalid base64 character"));
         }
         if n == 4 {
             out.push((buf[0] << 2) | (buf[1] >> 4));
@@ -887,10 +1102,18 @@ impl MediaLoader {
 
     pub fn load_images(&self, parts: &[Value], req_mm_kwargs: Option<&Value>) -> Result<(Vec<Arc<CanvasItem>>, f64), MediaError> {
         let t0 = Instant::now();
-        let mut out = Vec::with_capacity(parts.len());
-        for p in parts {
-            out.push(self.load_image_part(p, req_mm_kwargs)?);
-        }
+        let out = if parts.len() <= 1 {
+            let mut v = Vec::with_capacity(parts.len());
+            for p in parts {
+                v.push(self.load_image_part(p, req_mm_kwargs)?);
+            }
+            v
+        } else {
+            parts
+                .par_iter()
+                .map(|p| self.load_image_part(p, req_mm_kwargs))
+                .collect::<Result<Vec<_>, MediaError>>()?
+        };
         Ok((out, t0.elapsed().as_secs_f64() * 1e3))
     }
 }
@@ -985,4 +1208,72 @@ pub fn build_engine_mm_json(items: &[(Arc<CanvasItem>, usize)]) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod mm_fast_tests {
+    use super::*;
+    use image::imageops::FilterType;
+    use image::RgbImage;
+
+    #[test]
+    fn fast_neon_catmullrom_matches_image_crate_bit_exact() {
+        for &(sw, sh, nw, nh, tw, th) in &[
+            (1920usize, 1080usize, 1344usize, 756usize, 1344usize, 756usize),
+            (3840, 2160, 1456, 819, 1456, 826),
+            (320, 240, 616, 462, 616, 462), // upscale
+            (777, 513, 600, 396, 616, 406), // odd + center pad
+        ] {
+            let mut raw = vec![0u8; sw * sh * 3];
+            for (i, b) in raw.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(2654435761) >> 24) & 0xFF) as u8;
+            }
+            let img = RgbImage::from_raw(sw as u32, sh as u32, raw.clone()).unwrap();
+            let t_ref = Instant::now();
+            let ref_resized = image::imageops::resize(&img, nw as u32, nh as u32, FilterType::CatmullRom);
+            let ref_ms = t_ref.elapsed().as_secs_f64() * 1e3;
+            let mut ref_canvas = vec![127u8; tw * th * 3];
+            let px = (tw - nw) / 2;
+            let py = (th - nh) / 2;
+            for y in 0..nh {
+                let s0 = y * nw * 3;
+                let d0 = (py + y) * tw * 3 + px * 3;
+                ref_canvas[d0..d0 + nw * 3].copy_from_slice(&ref_resized.as_raw()[s0..s0 + nw * 3]);
+            }
+
+            let t_fast = Instant::now();
+            let fast_canvas = resize_and_pad_rgb8_catmullrom(&raw, sw, sh, nw, nh, tw, th);
+            let fast_ms = t_fast.elapsed().as_secs_f64() * 1e3;
+
+            let max_diff = ref_canvas.iter().zip(&fast_canvas).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+            eprintln!("[mm-bench] {sw}x{sh} -> {nw}x{nh} (pad {tw}x{th}): image={ref_ms:.2}ms vs fast={fast_ms:.2}ms ({:.1}x) | max_diff={max_diff}", ref_ms / fast_ms.max(0.01));
+            assert_eq!(max_diff, 0, "CatmullRom mismatch at {sw}x{sh} -> {nw}x{nh}");
+            assert_eq!(canvas_digest(th, tw, &ref_canvas), canvas_digest(th, tw, &fast_canvas));
+        }
+
+        // Also benchmark 8x 4K parallel vs sequential + 12MB base64 decode
+        let raw4k: Vec<u8> = (0..3840 * 2160 * 3).map(|i| ((i * 131 + 17) & 0xFF) as u8).collect();
+        let t8 = Instant::now();
+        let _: Vec<Vec<u8>> = (0..8usize).into_par_iter().map(|_| resize_and_pad_rgb8_catmullrom(&raw4k, 3840, 2160, 1456, 819, 1456, 826)).collect();
+        eprintln!("[mm-bench] 8x 4K parallel resize+pad total: {:.2} ms", t8.elapsed().as_secs_f64() * 1e3);
+
+        // Base64 fast LUT correctness & speed
+        let payload: Vec<u8> = (0..9_000_000usize).map(|i| (i & 0xFF) as u8).collect();
+        let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut enc = String::with_capacity(payload.len() * 4 / 3 + 4);
+        for ch in payload.chunks(3) {
+            let b0 = ch[0];
+            let b1 = *ch.get(1).unwrap_or(&0);
+            let b2 = *ch.get(2).unwrap_or(&0);
+            enc.push(alpha[(b0 >> 2) as usize] as char);
+            enc.push(alpha[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+            enc.push(if ch.len() > 1 { alpha[(((b1 & 15) << 2) | (b2 >> 6)) as usize] as char } else { '=' });
+            enc.push(if ch.len() > 2 { alpha[(b2 & 63) as usize] as char } else { '=' });
+        }
+        let tb = Instant::now();
+        let dec = base64_decode(&enc).unwrap();
+        let bms = tb.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(dec, payload);
+        eprintln!("[mm-bench] 12MB base64 decode: {bms:.2} ms ({:.1} GB/s)", (enc.len() as f64) / (bms * 1e6));
+    }
 }

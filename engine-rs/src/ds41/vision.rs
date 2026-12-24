@@ -14,6 +14,20 @@ use crate::rtorch::{Device, Kind, Tensor};
 
 pub fn enabled() -> bool { std::env::var("DS41_VISION").as_deref() == Ok("1") }
 
+fn vis_att_f32x() -> bool { std::env::var("DS41_VIS_ATT_F32X").as_deref() != Ok("0") }
+
+extern "C" {
+    fn spark_vit_attn_ws_halves(g: i32, n: i32, heads: i32, hd: i32) -> i64;
+    fn spark_vit_attn_split_bf16(
+        x: *const std::ffi::c_void, xrs: i64, cos: *const f32, sin: *const f32, which: i32, r0: i32, nr: i32,
+        g: i32, n: i32, heads: i32, hd: i32, scale: f32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void,
+    ) -> i32;
+    fn spark_vit_attn_f32x_bf16(
+        ws: *const std::ffi::c_void, out: *mut std::ffi::c_void, g: i32, n: i32, heads: i32, hd: i32, st: *mut std::ffi::c_void,
+    ) -> i32;
+    fn rs_current_stream() -> *mut std::ffi::c_void;
+}
+
 /// Which rank hosts the DeepSeek-ViT weights when `DS41_VISION=1`.
 /// In TP2 with cold-expert cache (`world == 2 && expert_cache`), rank 0 also hosts the front end and request buffers
 /// (~1.3-1.7 GiB tighter than rank 1), so offloading Vision (~1.2 GiB + warm-up working set) to rank 1 balances both
@@ -78,12 +92,12 @@ impl Vision {
         let (layers, dim, heads, patch, ratio) = (i("vision_n_layers"), i("vision_dim"), i("vision_n_heads"), i("vision_patch_size"), i("vision_downsample_ratio"));
         let theta = v["vision_rope_theta"].as_f64().unwrap_or(10000.0);
         let g = |k: &str| ck.get(k, Kind::BFloat16);
-        // RMSNorm weights are FP32 parameters in the official module (loaded from BF16: exact)
-        let f = |k: &str| ck.get(k, Kind::BFloat16).to_kind(Kind::Float);
+        // RMSNorm weights in the checkpoint are BF16: keep BF16 so CUDA uses fused ds41_rms_norm
+        // (FP32 internal accumulation, identical math to FP32 weight cast without 6x intermediate allocations).
         let blocks = (0..layers).map(|l| {
             let b = |n: &str| format!("vision.blocks.{l}.{n}");
-            Block { n1: f(&b("norm1.weight")), wqkv: g(&b("attn.wqkv.weight")), bqkv: g(&b("attn.wqkv.bias")), wo: g(&b("attn.wo.weight")),
-                    bo: g(&b("attn.wo.bias")), n2: f(&b("norm2.weight")), w1: g(&b("mlp.w1.weight")), w2: g(&b("mlp.w2.weight")) }
+            Block { n1: g(&b("norm1.weight")), wqkv: g(&b("attn.wqkv.weight")), bqkv: g(&b("attn.wqkv.bias")), wo: g(&b("attn.wo.weight")),
+                    bo: g(&b("attn.wo.bias")), n2: g(&b("norm2.weight")), w1: g(&b("mlp.w1.weight")), w2: g(&b("mlp.w2.weight")) }
         }).collect();
         let dev = ck.dev;
         // inv_freq = 1 / theta^(arange(0, rope_dim, 2) / rope_dim), rope_dim = head_dim / 2, FP32
@@ -93,7 +107,7 @@ impl Vision {
         let inv_freq = p.ones_like() / p;
         let delims = Tensor::stack(&[g("image_start"), g("image_end"), g("image_newline")], 0);
         let vis = Vision { dim, heads, patch, ratio, max_tokens: i("vision_max_n_token"), pe_w: g("vision.patch_embed.proj.weight"),
-            pe_b: g("vision.patch_embed.proj.bias"), blocks, norm: f("vision.norm.weight"), a_w1: g("aligner.w1.weight"), a_b1: g("aligner.w1.bias"),
+            pe_b: g("vision.patch_embed.proj.bias"), blocks, norm: g("vision.norm.weight"), a_w1: g("aligner.w1.weight"), a_b1: g("aligner.w1.bias"),
             a_w2: g("aligner.w2.weight"), a_b2: g("aligner.w2.bias"), delims, inv_freq, dev };
         eprintln!("[ds41-vision] loaded: {layers} blocks of {dim}, {heads} heads, patch {patch}, downsample {ratio}, theta {theta}");
         vis
@@ -114,9 +128,12 @@ impl Vision {
     }
 
     fn rms(x: &Tensor, w: &Tensor) -> Tensor {
+        if x.device().is_cuda() && x.kind() == Kind::BFloat16 && w.kind() == Kind::BFloat16 {
+            return super::kern::rms_norm(x, w, 1e-6);
+        }
         let xf = x.to_kind(Kind::Float);
         let xf = &xf * (xf.square().mean_dim([-1i64].as_slice(), true, Kind::Float) + 1e-6).rsqrt();
-        (w * xf).to_kind(x.kind())
+        (w.to_kind(Kind::Float) * xf).to_kind(x.kind())
     }
 
     /// Canvas uint8 [1, H, W, 3] -> patches [nh * nw, 3 * p * p] BF16 (row-major patches, (c, y, x) inside).
@@ -139,21 +156,59 @@ impl Vision {
         let hp = Tensor::arange(nh, (Kind::Int64, self.dev)).view([nh, 1]).expand([nh, nw], false).reshape([n, 1]).to_kind(Kind::Float);
         let wp = Tensor::arange(nw, (Kind::Int64, self.dev)).view([1, nw]).expand([nh, nw], false).reshape([n, 1]).to_kind(Kind::Float);
         let fr = Tensor::cat(&[hp * self.inv_freq.unsqueeze(0), wp * self.inv_freq.unsqueeze(0)], 1);
-        let (cos, sin) = (fr.cos().unsqueeze(1), fr.sin().unsqueeze(1));    // [n, 1, hd / 2]
+        let (cos_h, sin_h) = (fr.cos(), fr.sin());                           // [n, hd / 2] FP32
+        let ws_halves = if self.dev.is_cuda() && vis_att_f32x() {
+            unsafe { spark_vit_attn_ws_halves(1, n as i32, heads as i32, hd as i32) }
+        } else { 0 };
+        let use_f32x = ws_halves > 0;
+        let (ws_opt, out_bf16_opt, cos_full_opt, sin_full_opt) = if use_f32x {
+            let ws = Tensor::zeros([ws_halves], (Kind::Half, self.dev));
+            let out_bf16 = Tensor::empty([n, self.dim], (Kind::BFloat16, self.dev));
+            let cos_full = Tensor::cat(&[&cos_h, &cos_h], 1).contiguous();
+            let sin_full = Tensor::cat(&[&sin_h, &sin_h], 1).contiguous();
+            (Some(ws), Some(out_bf16), Some(cos_full), Some(sin_full))
+        } else {
+            (None, None, None, None)
+        };
+        let (cos, sin) = if use_f32x { (Tensor::new(), Tensor::new()) } else { (cos_h.unsqueeze(1), sin_h.unsqueeze(1)) };
         let rot = |t: &Tensor| {
             let tf = t.to_kind(Kind::Float);
             let (a, b) = (tf.narrow(2, 0, hd / 2), tf.narrow(2, hd / 2, hd / 2));
             Tensor::cat(&[&a * &cos - &b * &sin, &b * &cos + &a * &sin], 2).to_kind(t.kind())
         };
+        let scale_f32 = (hd as f32).powf(-0.5);
         for b in &self.blocks {
             let qkv = Self::rms(&x, &b.n1).linear(&b.wqkv, Some(&b.bqkv));
-            let (q, k, v) = (qkv.narrow(1, 0, self.dim), qkv.narrow(1, self.dim, self.dim), qkv.narrow(1, 2 * self.dim, self.dim));
-            let (q, k, v) = (rot(&q.view([n, heads, hd])), rot(&k.view([n, heads, hd])), v.reshape([n, heads, hd]));
-            // [1, heads, n, hd]: the fused (memory-efficient / flash) kernels need 4-D inputs; the reference's 3-D call takes the
-            // math path, which materializes heads x n x n scores (4.4 GB at the largest image)
-            let sd = |t: &Tensor| t.transpose(0, 1).unsqueeze(0);
-            let o = Tensor::scaled_dot_product_attention(&sd(&q), &sd(&k), &sd(&v), None::<Tensor>, 0.0, false, None::<f64>, false);
-            x = x + o.squeeze_dim(0).transpose(0, 1).reshape([n, self.dim]).linear(&b.wo, Some(&b.bo));
+            let attn_out = if use_f32x && qkv.kind() == Kind::BFloat16 {
+                // Tensor-core FP32-accurate FlashAttention (shim/vit_attn.cu: direct BF16 QKV load + fused FP32 NeoX
+                // 2D RoPE + hi/lo FP16 MMA + direct BF16 output, zero FP32 copies and zero n x n score materialization).
+                let qkv_c = qkv.contiguous();
+                let qkv_v = qkv_c.view([n, 3, heads, hd]);
+                let ws_ptr = ws_opt.as_ref().unwrap().data_ptr();
+                let out_bf16 = out_bf16_opt.as_ref().unwrap();
+                let c_ptr = cos_full_opt.as_ref().unwrap().data_ptr() as *const f32;
+                let s_ptr = sin_full_opt.as_ref().unwrap().data_ptr() as *const f32;
+                let st = unsafe { rs_current_stream() };
+                let xrs = qkv_v.stride()[0];
+                let q_ptr = qkv_v.select(1, 0).data_ptr();
+                let k_ptr = qkv_v.select(1, 1).data_ptr();
+                let v_ptr = qkv_v.select(1, 2).data_ptr();
+                let rc0 = unsafe { spark_vit_attn_split_bf16(q_ptr, xrs, c_ptr, s_ptr, 0, 0, n as i32, 1, n as i32, heads as i32, hd as i32, scale_f32, ws_ptr, st) };
+                let rc1 = unsafe { spark_vit_attn_split_bf16(k_ptr, xrs, c_ptr, s_ptr, 1, 0, n as i32, 1, n as i32, heads as i32, hd as i32, 1.0, ws_ptr, st) };
+                let rc2 = unsafe { spark_vit_attn_split_bf16(v_ptr, xrs, std::ptr::null(), std::ptr::null(), 2, 0, n as i32, 1, n as i32, heads as i32, hd as i32, 1.0, ws_ptr, st) };
+                let rc3 = unsafe { spark_vit_attn_f32x_bf16(ws_ptr, out_bf16.data_ptr(), 1, n as i32, heads as i32, hd as i32, st) };
+                assert_eq!((rc0, rc1, rc2, rc3), (0, 0, 0, 0), "ds41 vit_attn_f32x_bf16 failed");
+                out_bf16.linear(&b.wo, Some(&b.bo))
+            } else {
+                let (q, k, v) = (qkv.narrow(1, 0, self.dim), qkv.narrow(1, self.dim, self.dim), qkv.narrow(1, 2 * self.dim, self.dim));
+                let (q, k, v) = (rot(&q.view([n, heads, hd])), rot(&k.view([n, heads, hd])), v.reshape([n, heads, hd]));
+                // [1, heads, n, hd]: the fused (memory-efficient / flash) kernels need 4-D inputs; the reference's 3-D call takes the
+                // math path, which materializes heads x n x n scores (4.4 GB at the largest image)
+                let sd = |t: &Tensor| t.transpose(0, 1).unsqueeze(0);
+                let o = Tensor::scaled_dot_product_attention(&sd(&q), &sd(&k), &sd(&v), None::<Tensor>, 0.0, false, None::<f64>, false);
+                o.squeeze_dim(0).transpose(0, 1).reshape([n, self.dim]).linear(&b.wo, Some(&b.bo))
+            };
+            x = x + attn_out;
             let gu = Self::rms(&x, &b.n2).linear::<Tensor>(&b.w1, None);
             let il = gu.size()[1] / 2;
             x = x + (gu.narrow(1, 0, il).silu() * gu.narrow(1, il, il)).linear::<Tensor>(&b.w2, None);
@@ -241,5 +296,64 @@ mod vision_span_tests {
         let want = Tensor::cat(&[rows, delims], 0).index_select(0, &Tensor::from_slice(&idx));
         assert_eq!(got.size(), want.size());
         assert_eq!(Vec::<f32>::try_from(got.reshape([-1])).unwrap(), Vec::<f32>::try_from(want.reshape([-1])).unwrap());
+    }
+
+    #[test]
+    fn vit_attn_f32x_matches_fp32_sdpa() {
+        let _g = crate::rtorch::no_grad_guard();
+        let dev = Device::Cuda(0);
+        let (n, heads, hd) = (257i64, 16i64, 64i64);
+        let dim = heads * hd;
+        let qkv = Tensor::randn([n, 3 * dim], (Kind::BFloat16, dev)) * 0.5;
+        let fr = Tensor::randn([n, hd / 2], (Kind::Float, dev));
+        let (cos_h, sin_h) = (fr.cos(), fr.sin());
+        let cos_full = Tensor::cat(&[&cos_h, &cos_h], 1).contiguous();
+        let sin_full = Tensor::cat(&[&sin_h, &sin_h], 1).contiguous();
+
+        // Reference: FP32 RoPE + FP32 SDPA
+        let (cos, sin) = (cos_h.unsqueeze(1), sin_h.unsqueeze(1));
+        let rot_f = |t: &Tensor| {
+            let tf = t.to_kind(Kind::Float);
+            let (a, b) = (tf.narrow(2, 0, hd / 2), tf.narrow(2, hd / 2, hd / 2));
+            Tensor::cat(&[&a * &cos - &b * &sin, &b * &cos + &a * &sin], 2)
+        };
+        let qf = rot_f(&qkv.narrow(1, 0, dim).view([n, heads, hd]));
+        let kf = rot_f(&qkv.narrow(1, dim, dim).view([n, heads, hd]));
+        let vf = qkv.narrow(1, 2 * dim, dim).reshape([n, heads, hd]).to_kind(Kind::Float);
+        let sd = |t: &Tensor| t.transpose(0, 1).unsqueeze(0);
+        let ref_f32 = Tensor::scaled_dot_product_attention(&sd(&qf), &sd(&kf), &sd(&vf), None::<Tensor>, 0.0, false, None::<f64>, false)
+            .squeeze_dim(0).transpose(0, 1).reshape([n, dim]);
+
+        // Reference BF16 SDPA (old vision.rs)
+        let (qb, kb, vb) = (qf.to_kind(Kind::BFloat16), kf.to_kind(Kind::BFloat16), vf.to_kind(Kind::BFloat16));
+        let ref_bf16 = Tensor::scaled_dot_product_attention(&sd(&qb), &sd(&kb), &sd(&vb), None::<Tensor>, 0.0, false, None::<f64>, false)
+            .squeeze_dim(0).transpose(0, 1).reshape([n, dim]).to_kind(Kind::Float);
+
+        // New: direct BF16 spark_vit_attn_split_bf16 + spark_vit_attn_f32x_bf16
+        let nh_ws = unsafe { spark_vit_attn_ws_halves(1, n as i32, heads as i32, hd as i32) };
+        let ws = Tensor::zeros([nh_ws], (Kind::Half, dev));
+        let out_bf16 = Tensor::empty([n, dim], (Kind::BFloat16, dev));
+        let qkv_c = qkv.contiguous();
+        let qkv_v = qkv_c.view([n, 3, heads, hd]);
+        let st = unsafe { rs_current_stream() };
+        let xrs = qkv_v.stride()[0];
+        let q_ptr = qkv_v.select(1, 0).data_ptr();
+        let k_ptr = qkv_v.select(1, 1).data_ptr();
+        let v_ptr = qkv_v.select(1, 2).data_ptr();
+        let scale_f32 = (hd as f32).powf(-0.5);
+        unsafe {
+            assert_eq!(spark_vit_attn_split_bf16(q_ptr, xrs, cos_full.data_ptr() as *const f32, sin_full.data_ptr() as *const f32, 0, 0, n as i32, 1, n as i32, heads as i32, hd as i32, scale_f32, ws.data_ptr(), st), 0);
+            assert_eq!(spark_vit_attn_split_bf16(k_ptr, xrs, cos_full.data_ptr() as *const f32, sin_full.data_ptr() as *const f32, 1, 0, n as i32, 1, n as i32, heads as i32, hd as i32, 1.0, ws.data_ptr(), st), 0);
+            assert_eq!(spark_vit_attn_split_bf16(v_ptr, xrs, std::ptr::null(), std::ptr::null(), 2, 0, n as i32, 1, n as i32, heads as i32, hd as i32, 1.0, ws.data_ptr(), st), 0);
+            assert_eq!(spark_vit_attn_f32x_bf16(ws.data_ptr(), out_bf16.data_ptr(), 1, n as i32, heads as i32, hd as i32, st), 0);
+        }
+        // Comparing against ref_f32.to_kind(Kind::BFloat16) checks exact BF16 output rounding from FP32 attention
+        let ref_f32_rounded = ref_f32.to_kind(Kind::BFloat16).to_kind(Kind::Float);
+        let out_f = out_bf16.to_kind(Kind::Float);
+        let d_f32x = f64::try_from((&out_f - &ref_f32_rounded).abs().max()).unwrap();
+        let l2_f32x = f64::try_from((&out_f - &ref_f32_rounded).pow_tensor_scalar(2).sum(Kind::Float).sqrt() / ref_f32_rounded.pow_tensor_scalar(2).sum(Kind::Float).sqrt()).unwrap();
+        let l2_bf16 = f64::try_from((&ref_bf16 - &ref_f32).pow_tensor_scalar(2).sum(Kind::Float).sqrt() / ref_f32.pow_tensor_scalar(2).sum(Kind::Float).sqrt()).unwrap();
+        eprintln!("single-layer f32x_bf16 vs fp32_sdpa(bf16-cast): relL2={l2_f32x:.3e} max_abs={d_f32x:.3e} (old bf16_sdpa relL2={l2_bf16:.3e})");
+        assert!(l2_f32x < 1e-4, "f32x_bf16 error too large: {l2_f32x}");
     }
 }

@@ -121,16 +121,18 @@ fn stats(rows: usize, t: std::time::Instant) {
 }
 
 pub fn rows(ck: &Checkpoint, layer: usize, rows: &[i64], head_dim: i64) -> Tensor {
-    // rows a background read already has (the next chunk's, read while this one ran); otherwise through the mapping
-    // (warm pages are a plain copy there; a cold first chunk costs about the same either way)
+    // rows a background read already has (the next chunk's, read while this one ran); otherwise distributed compact
+    // RAM cache (when active) or the mmap
     let (wbuf, sbuf) = match io::take(ck, layer, rows) {
         Some(h) => h.join().expect("engram prefetch thread"),
-        None => { let (w, s) = tables(ck, layer); gather(w, s, rows, head_dim) }
+        None => super::engram_dist::gather(layer, rows, head_dim)
+            .unwrap_or_else(|| { let (w, s) = tables(ck, layer); gather(w, s, rows, head_dim) }),
     };
     upload(wbuf, sbuf, rows.len() as i64, head_dim, ck.dev)
 }
 
 /// The weight and scale tables of an engram layer (mapped for the life of the process).
+pub(crate) fn tables_pub(ck: &Checkpoint, layer: usize) -> (&'static [u8], &'static [u8]) { tables(ck, layer) }
 fn tables(ck: &Checkpoint, layer: usize) -> (&'static [u8], &'static [u8]) {
     let (wn, sn) = (format!("layers.{layer}.engram.embed.weight"), format!("layers.{layer}.engram.embed.scale"));
     // SAFETY: the checkpoint (and its maps) lives as long as the model, i.e. the process
@@ -144,18 +146,20 @@ pub fn warm(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) {
     if rows.is_empty() { return; }
     let keep = ck.maps_keepalive();
     let (w, s) = tables(ck, layer);
-    type WarmMsg = (std::sync::Arc<Vec<memmap2::Mmap>>, &'static [u8], &'static [u8], Vec<i64>, i64);
+    type WarmMsg = (std::sync::Arc<Vec<memmap2::Mmap>>, usize, &'static [u8], &'static [u8], Vec<i64>, i64);
     static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<WarmMsg>> = std::sync::OnceLock::new();
     let tx = TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<WarmMsg>(8);
         std::thread::Builder::new().name("ds41-engram-warm".into()).spawn(move || {
-            while let Ok((_keep, w, s, rows, hd)) = rx.recv() {
-                let _ = gather(w, s, &rows, hd);
+            while let Ok((_keep, l, w, s, rows, hd)) = rx.recv() {
+                if !super::engram_dist::warm_local_shard(l, &rows) {
+                    let _ = gather(w, s, &rows, hd);
+                }
             }
         }).expect("spawn ds41-engram-warm");
         tx
     });
-    let _ = tx.try_send((keep, w, s, rows, head_dim));
+    let _ = tx.try_send((keep, layer, w, s, rows, head_dim));
 }
 
 /// Handle for a background host gather (either a prefill prefetch `JoinHandle` or a zero-spawn persistent-worker reply).
@@ -188,6 +192,7 @@ pub fn rows_async(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) 
     let (w, s) = tables(ck, layer);
     type Job = (
         std::sync::Arc<Vec<memmap2::Mmap>>,
+        usize,
         Option<std::sync::Arc<io::Table>>,
         &'static [u8],
         &'static [u8],
@@ -201,11 +206,11 @@ pub fn rows_async(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) 
         (0..2).map(|idx| {
             let (tx, rx) = std::sync::mpsc::channel::<Job>();
             std::thread::Builder::new().name(format!("ds41-engram-w{idx}")).spawn(move || {
-                while let Ok((_keep, tbl, w, s, rows, hd, reply)) = rx.recv() {
-                    let out = match tbl {
+                while let Ok((_keep, l, tbl, w, s, rows, hd, reply)) = rx.recv() {
+                    let out = super::engram_dist::gather(l, &rows, hd).unwrap_or_else(|| match tbl {
                         Some(t) => t.gather(&rows, hd),
                         None => gather(w, s, &rows, hd),
-                    };
+                    });
                     let _ = reply.send(out);
                 }
             }).expect("spawn ds41-engram worker");
@@ -213,7 +218,7 @@ pub fn rows_async(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) 
         }).collect()
     });
     let slot = RR.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % pool.len();
-    let _ = pool[slot].send((keep, uring_tbl, w, s, rows, head_dim, res_tx));
+    let _ = pool[slot].send((keep, layer, uring_tbl, w, s, rows, head_dim, res_tx));
     AsyncGather::Chan(res_rx)
 }
 
@@ -221,7 +226,8 @@ pub fn rows_async(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) 
 pub fn rows_q(ck: &Checkpoint, layer: usize, rows: &[i64], head_dim: i64) -> (Tensor, Tensor) {
     let (wbuf, sbuf) = match io::take(ck, layer, rows) {
         Some(h) => h.join().expect("engram prefetch thread"),
-        None => { let (w, s) = tables(ck, layer); gather(w, s, rows, head_dim) }
+        None => super::engram_dist::gather(layer, rows, head_dim)
+            .unwrap_or_else(|| { let (w, s) = tables(ck, layer); gather(w, s, rows, head_dim) }),
     };
     upload_q(wbuf, sbuf, ck.dev)
 }
@@ -498,7 +504,7 @@ pub mod io {
         let h = std::thread::spawn(move || {
             let _s = Signal(me);
             if let Some(p) = prev { p.wait(); }
-            t.gather(&r, head_dim)
+            super::super::engram_dist::gather(layer, &r, head_dim).unwrap_or_else(|| t.gather(&r, head_dim))
         });
         let mut p = pending().lock().unwrap();
         let v = p.entry(key(ck, layer)).or_default();

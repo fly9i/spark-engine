@@ -72,13 +72,70 @@ struct AdmissionPlan { queue_idx: usize, store: usize, need: i64, evictions: Vec
 /// First-FIFO (unless the head has aged past `aging_ms`) request and its preferred free store that can be admitted.
 /// `order(qi)` returns the free stores in preference order for queued request `qi`; `fit(store, need)` returns the idle
 /// stores to evict (in LRU order) when `store` can be grown to `need` (empty when it already fits), or None.
+/// DS41_ADMIT_AFFINITY (L2, default on; 0 off): when multiple requests are queued and the queue head has not aged
+/// past `DS41_ADMIT_AGING_MS`, prefer admitting the queued request whose 256-bit recent-token fingerprint overlaps
+/// most with currently active sequences (shrinking MoE unique-expert union across concurrent streams; 100% L0 bit-exact).
+fn admit_affinity_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_ADMIT_AFFINITY").map_or(true, |v| v != "0"))
+}
+
+/// Fast 256-bit token-set fingerprint over the trailing <= 256 tokens (pure CPU, deterministic, zero alloc).
+fn token_fingerprint(toks: &[i64]) -> [u64; 4] {
+    let mut bits = [0u64; 4];
+    let start = toks.len().saturating_sub(256);
+    for &t in &toks[start..] {
+        let mut x = (t as u64).wrapping_mul(0x9e3779b97f4a7c15);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+        x ^= x >> 27;
+        let idx = (x & 255) as usize;
+        bits[idx >> 6] |= 1u64 << (idx & 63);
+    }
+    bits
+}
+
+fn fp_jaccard_milli(a: &[u64; 4], b: &[u64; 4]) -> u32 {
+    let mut inter = 0u32;
+    let mut uni = 0u32;
+    for i in 0..4 {
+        inter += (a[i] & b[i]).count_ones();
+        uni += (a[i] | b[i]).count_ones();
+    }
+    if uni == 0 { 0 } else { inter * 1000 / uni }
+}
+
 fn pick_admission(
     waits_ms: &[f64], needs: &[i64], aging_ms: f64,
     mut order: impl FnMut(usize) -> Vec<usize>,
     mut fit: impl FnMut(usize, i64) -> Option<Vec<usize>>,
 ) -> Option<AdmissionPlan> {
+    pick_admission_ranked(waits_ms, needs, aging_ms, None, &mut order, &mut fit)
+}
+
+fn pick_admission_ranked(
+    waits_ms: &[f64], needs: &[i64], aging_ms: f64,
+    scores: Option<&[(u32, u32)]>, // (prefix_hit_flag, affinity_milli)
+    mut order: impl FnMut(usize) -> Vec<usize>,
+    mut fit: impl FnMut(usize, i64) -> Option<Vec<usize>>,
+) -> Option<AdmissionPlan> {
     if waits_ms.is_empty() || waits_ms.len() != needs.len() { return None; }
     let allow_skip = waits_ms[0] < aging_ms;
+    if let Some(sc) = scores {
+        if allow_skip && waits_ms.len() >= 2 && sc.len() == waits_ms.len() {
+            let mut idxs: Vec<usize> = (0..waits_ms.len()).collect();
+            idxs.sort_by(|&a, &b| sc[b].cmp(&sc[a]).then_with(|| a.cmp(&b)));
+            for qi in idxs {
+                let need = needs[qi];
+                for s in order(qi) {
+                    if let Some(evictions) = fit(s, need) {
+                        return Some(AdmissionPlan { queue_idx: qi, store: s, need, evictions });
+                    }
+                }
+            }
+            return None;
+        }
+    }
     for qi in 0..waits_ms.len() {
         if qi > 0 && !allow_skip { return None; }
         let need = needs[qi];
@@ -467,7 +524,12 @@ fn plan_verify_trees(
     if is_fastpath {
         cost_use.0 = (cost_use.0 - 5.0).max(12.0);
     }
-    super::tree::build_trees(toks, drafts, confs, branches, rooms, temps, spec_max_rows(), cost_use, (step_at, spec_row_step_ms()), spec_cost_steps(), spec_calib)
+    let phys_cfg = super::tree::spec_phys().map(|phys| {
+        // Lockstep-identical across all TP ranks: every rank tracks identical `stores[st].seq.pos`.
+        let max_ctx = sidx.iter().map(|&st| stores[st].seq.pos).max().unwrap_or(0);
+        (phys, max_ctx, is_fastpath)
+    });
+    super::tree::build_trees_ex(toks, drafts, confs, branches, rooms, temps, spec_max_rows(), cost_use, phys_cfg, (step_at, spec_row_step_ms()), spec_cost_steps(), spec_calib)
 }
 fn spec_verify(m: &Model, stores: &mut [Store], sidx: &[usize], rows: &[Vec<i64>]) -> (Tensor, SpecPending) {
     let trees: Vec<super::tree::VerifyTree> = rows.iter().cloned().map(super::tree::VerifyTree::chain).collect();
@@ -895,6 +957,34 @@ impl Ctrl {
     fn recv_raw(&mut self, n: usize) -> Vec<u8> {
         match self { Ctrl::Follow(r) => { let mut b = vec![0u8; n]; r.read_exact(&mut b).expect("ctrl recv_raw"); b } _ => unreachable!() }
     }
+    /// Startup all-to-all JSON gather-broadcast across ranks (used for peer mesh endpoint discovery).
+    fn gather_broadcast(&mut self, my_val: &Value) -> Vec<Value> {
+        match self {
+            Ctrl::Solo => vec![my_val.clone()],
+            Ctrl::Lead(ps) => {
+                let mut all = Vec::with_capacity(ps.len() + 1);
+                all.push(my_val.clone());
+                for p in ps.iter_mut() {
+                    let mut line = String::new();
+                    let mut br = BufReader::new(&mut *p);
+                    br.read_line(&mut line).expect("ctrl gather read");
+                    all.push(serde_json::from_str(&line).expect("ctrl gather json"));
+                }
+                let out = format!("{}\n", json!(all));
+                for p in ps.iter_mut() {
+                    p.write_all(out.as_bytes()).expect("ctrl gather bcast");
+                }
+                all
+            }
+            Ctrl::Follow(r) => {
+                let line = format!("{my_val}\n");
+                r.get_mut().write_all(line.as_bytes()).expect("ctrl gather send");
+                let mut resp = String::new();
+                r.read_line(&mut resp).expect("ctrl gather recv");
+                serde_json::from_str(&resp).expect("ctrl gather resp json")
+            }
+        }
+    }
 }
 
 /// One row-graph / draft-graph warm-up item (DS41_WARM_DEFER: the batched shapes captured after the engine is ready).
@@ -1223,6 +1313,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             m.insert("pf_sh_q8".into(), json!(super::model::pf_sh_q8()));
             m.insert("spec_cost_b1_bits".into(), json!(spec_cost_b1().map(|(a, b, c)| [a.to_bits(), b.to_bits(), c.to_bits()])));
             m.insert("spec_cost_steps_bits".into(), json!(spec_cost_steps().iter().map(|&(th, ms)| (th, ms.to_bits())).collect::<Vec<_>>()));
+            m.insert("spec_alpha_bits".into(), json!(super::tree::spec_alpha().to_bits()));
         }
         if tp.rank == 0 {
             ctrl.send(&json!({"op": "cfg_check", "cfg": my_cfg}));
@@ -1351,12 +1442,57 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
               tp.rank, pool.vmm_bytes() as f64 / (1u64 << 30) as f64, per);
     super::mem::no_ballast();
     super::mem::report(tp.rank);
+    if super::engram_dist::enabled() {
+        if let Some(hs) = &m.hash {
+            let (listener, port) = if tp.world > 1 {
+                super::engram_dist::bind_listener().map(|(l, p)| (Some(l), p)).unwrap_or((None, 0))
+            } else {
+                (None, 0)
+            };
+            let my_ep = json!({ "port": port, "ips": super::engram_dist::local_ipv4s() });
+            let all_ep = ctrl.gather_broadcast(&my_ep);
+            let peer_endpoints: Vec<(u16, Vec<String>)> = all_ep.iter().map(|v| {
+                let pt = v["port"].as_u64().unwrap_or(0) as u16;
+                let ips = v["ips"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+                (pt, ips)
+            }).collect();
+            // Guarantee >= DS41_ENGRAM_FREE_FLOOR_GB (default 7.2 GiB) free RAM per node even after deferred CUDA
+            // graph captures, 128K prefill peak (~3.7 GiB transient scratch + host anon), and OS page cache settle.
+            // Note: `pool.vmm_bytes()` is ALREADY eagerly created & pinned via `cuMemCreate(PINNED)` before
+            // `avail_now` is sampled, so do NOT subtract it twice.
+            let avail_now = super::mem::mem_available_bytes();
+            let future_commit = 3800i64 << 20;
+            let floor_bytes = (super::engram_dist::free_floor_gb() * (1u64 << 30) as f64) as i64;
+            let safe_budget = (avail_now - future_commit - floor_bytes).max(0) as usize;
+            let req_mb = env_i64("DS41_ENGRAM_CACHE_MB", 0);
+            let budget_bytes = if req_mb > 0 {
+                let req = (req_mb as usize) << 20;
+                if std::env::var("DS41_ENGRAM_CACHE_FORCE").is_ok_and(|v| v == "1") { req } else { req.min(safe_budget) }
+            } else {
+                safe_budget
+            };
+            let _ = super::engram_dist::init(
+                tp.rank,
+                tp.world,
+                &m.tables,
+                &m.c.engram_layers,
+                hs.head_dim,
+                budget_bytes,
+                listener,
+                &peer_endpoints,
+            );
+            if tp.world > 1 {
+                let sync = Tensor::ones([1], (Kind::Float, dev));
+                crate::tp::allreduce(&sync);
+            }
+        }
+    }
     super::mem::watch(tp.rank);
     if tp.rank != 0 {
         let mut pending: Option<SpecPending> = None;
         let mut round_ts: (Vec<f32>, Vec<u64>) = (Vec::new(), Vec::new());   // this round's temperatures / seeds (sdraft)
         let mut wstores: Vec<Store> = Vec::new();
-        let mut remote_vis: HashMap<(u64, usize, usize), Tensor> = HashMap::new();
+        let mut remote_vis: HashMap<(u64, usize, usize), (Tensor, Option<VisGate>)> = HashMap::new();
         let mut f_restore: Option<(usize, u64, pcache_core::Loading, Vec<i64>, Instant)> = None;
         // DS41_CTRL_STATS=1: per op, host time blocked in ctrl.recv and spent handling it; printed every 300 speculative
         // rounds (only waits right after an sdraft/sverify/scommit count, i.e. inside a decode loop)
@@ -1384,12 +1520,24 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                     let nbytes = v["bytes"].as_u64().unwrap() as usize;
                     let buf = ctrl.recv_raw(nbytes);
                     if let Some(vis_enc) = &vision {
+                        // Launch remote ViT encode asynchronously on the side stream so decode/prefill on
+                        // other ranks or prior chunks are not stalled while vis_rank encodes the image.
+                        let stream = unsafe { spark_side_stream_enter() };
                         let span = vis_enc.span_from_bytes(h, w, &buf);
-                        remote_vis.insert((uid, ii, si), span);
+                        let g = VisGate::new();
+                        let rc = unsafe { cudaEventRecord(g.ev, stream) };
+                        assert_eq!(rc, 0, "remote vision event record");
+                        unsafe { spark_side_stream_leave() };
+                        remote_vis.insert((uid, ii, si), (span, Some(g)));
                     }
                 }
                 Some("vis_clear") => {
                     let uid = v["req"].as_u64().unwrap();
+                    for (&(u, _, _), (_, gate)) in remote_vis.iter_mut() {
+                        if u == uid {
+                            if let Some(g) = gate.take() { g.sync(); }
+                        }
+                    }
                     remote_vis.retain(|&(u, _, _), _| u != uid);
                 }
                 Some("fwd") => {
@@ -1404,13 +1552,19 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                                 let a = sl.as_array().unwrap();
                                 let (ii, si, slo, slen, off) = (a[0].as_u64().unwrap() as usize, a[1].as_u64().unwrap() as usize,
                                     a[2].as_i64().unwrap(), a[3].as_i64().unwrap(), a[4].as_u64().unwrap() as usize);
-                                let span = remote_vis.get(&(uid, ii, si)).expect("remote_vis segment missing");
+                                let (span, gate) = remote_vis.get_mut(&(uid, ii, si)).expect("remote_vis segment missing");
+                                if let Some(g) = gate.take() {
+                                    g.wait_main();
+                                    unsafe { spark_tensor_record_current_stream(span.as_ptr() as *const std::ffi::c_void); }
+                                }
                                 pieces.push((off, span.narrow(0, slo, slen)));
                             }
                             if let Some(drops) = v["vis_drop"].as_array() {
                                 for dr in drops {
                                     let a = dr.as_array().unwrap();
-                                    remote_vis.remove(&(uid, a[0].as_u64().unwrap() as usize, a[1].as_u64().unwrap() as usize));
+                                    if let Some((_, Some(g))) = remote_vis.remove(&(uid, a[0].as_u64().unwrap() as usize, a[1].as_u64().unwrap() as usize)) {
+                                        g.sync();
+                                    }
                                 }
                             }
                             if pieces.is_empty() {
@@ -1759,7 +1913,31 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                     fs
                 };
                 let fit = |s: usize, need: i64| -> Option<Vec<usize>> { plan_lease_fit(&stores, s, need, granule) };
-                pick_admission(&waits, &needs, admit_aging_ms, order, fit)
+                let aff_scores: Option<Vec<(u32, u32)>> = if admit_affinity_on() && queue.len() >= 2 && waits[0] < admit_aging_ms && !active.is_empty() {
+                    let act_fps: Vec<[u64; 4]> = active.iter().filter(|a| !a.cancelled).map(|a| {
+                        let tail = if a.out.len() >= 16 { &a.out[..] } else { &a.prompt[..] };
+                        token_fingerprint(tail)
+                    }).collect();
+                    if act_fps.is_empty() {
+                        None
+                    } else {
+                        Some(queue.iter().map(|q| {
+                            let p = &q.1;
+                            let has_ram = free.iter().any(|&i| {
+                                let h = &stores[i].history;
+                                !h.is_empty() && h.len() < p.len() && p.starts_with(h)
+                            });
+                            let has_disk = !has_ram && pc.as_ref().and_then(|pc| pc.lookup(p, 0, pc_min, |_| false)).is_some();
+                            let hit_flag = if has_ram || has_disk { 1u32 } else { 0u32 };
+                            let qfp = token_fingerprint(p);
+                            let sum_j: u32 = act_fps.iter().map(|afp| fp_jaccard_milli(&qfp, afp)).sum();
+                            (hit_flag, sum_j / act_fps.len() as u32)
+                        }).collect())
+                    }
+                } else {
+                    None
+                };
+                pick_admission_ranked(&waits, &needs, admit_aging_ms, aff_scores.as_deref(), order, fit)
             };
             let Some(plan) = plan else { break; };
             let best = plan.store;
@@ -1816,6 +1994,37 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                     unsafe { spark_side_stream_leave() };
                     active[aidx].vis_gate = gate;
                 }
+            } else if vis_on && vis_rank != 0 && active[active.len() - 1].restore.is_none() {
+                // Remote Vision (TP3 vision_rank=2 / TP2 vision_rank=1): ship all post-prefix image canvases
+                // immediately at admission so vis_rank encodes them asynchronously on its side stream.
+                let aidx = active.len() - 1;
+                let from = active[aidx].hit;
+                let uid = active[aidx].mm_uid;
+                let a = &mut active[aidx];
+                if let Some(st) = a.mm.as_mut() {
+                    let t_vis = Instant::now();
+                    let mut shipped = false;
+                    for (ii, it) in st.items.iter().enumerate() {
+                        let fb = (it.height * it.width * 3) as usize;
+                        for (si, &(p, l, frame)) in it.segments.iter().enumerate() {
+                            if p + l <= from { continue; }
+                            if a.mm_sent.insert((ii, si)) {
+                                use std::io::{Seek, SeekFrom};
+                                let mut f = std::fs::File::open(&it.path).unwrap_or_else(|e| panic!("mm canvas {}: {e}", it.path.display()));
+                                let mut buf = vec![0u8; fb];
+                                f.seek(SeekFrom::Start(frame as u64 * fb as u64)).unwrap();
+                                f.read_exact(&mut buf).unwrap_or_else(|e| panic!("mm canvas {}: {e}", it.path.display()));
+                                ctrl.send_to(vis_rank, &json!({
+                                    "op": "vis_seg", "req": uid, "ii": ii, "si": si,
+                                    "h": it.height, "w": it.width, "bytes": buf.len()
+                                }), &buf);
+                                st.encoded_tokens += l;
+                                shipped = true;
+                            }
+                        }
+                    }
+                    if shipped { st.encode_ms += t_vis.elapsed().as_secs_f64() * 1e3; }
+                }
             }
         }
         if active.is_empty() { continue; }
@@ -1859,6 +2068,34 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                             } else { None };
                             unsafe { spark_side_stream_leave() };
                             active[idx].vis_gate = gate;
+                        }
+                    } else if vis_on && vis_rank != 0 && !active[idx].cancelled && active[idx].mm.is_some() {
+                        let from = active[idx].hit;
+                        let uid = active[idx].mm_uid;
+                        let a = &mut active[idx];
+                        if let Some(st) = a.mm.as_mut() {
+                            let t_vis = Instant::now();
+                            let mut shipped = false;
+                            for (ii, it) in st.items.iter().enumerate() {
+                                let fb = (it.height * it.width * 3) as usize;
+                                for (si, &(p, l, frame)) in it.segments.iter().enumerate() {
+                                    if p + l <= from { continue; }
+                                    if a.mm_sent.insert((ii, si)) {
+                                        use std::io::{Seek, SeekFrom};
+                                        let mut f = std::fs::File::open(&it.path).unwrap_or_else(|e| panic!("mm canvas {}: {e}", it.path.display()));
+                                        let mut buf = vec![0u8; fb];
+                                        f.seek(SeekFrom::Start(frame as u64 * fb as u64)).unwrap();
+                                        f.read_exact(&mut buf).unwrap_or_else(|e| panic!("mm canvas {}: {e}", it.path.display()));
+                                        ctrl.send_to(vis_rank, &json!({
+                                            "op": "vis_seg", "req": uid, "ii": ii, "si": si,
+                                            "h": it.height, "w": it.width, "bytes": buf.len()
+                                        }), &buf);
+                                        st.encoded_tokens += l;
+                                        shipped = true;
+                                    }
+                                }
+                            }
+                            if shipped { st.encode_ms += t_vis.elapsed().as_secs_f64() * 1e3; }
                         }
                     }
                 }
@@ -2082,7 +2319,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             let fastpath = try_lookup_fastpath(&mut stores, &sidx, &toks, &temps, m.c.vocab, m.expert_cache.is_some());
             let is_fastpath = fastpath.is_some();
             let lookup_fastpath_host_ms = t_lookup.map(|t| t.elapsed().as_secs_f64() * 1e3);
-            let cost_override = if spec_cost_online_on() && !(sidx.len() == 1 && spec_cost_b1().is_some()) {
+            let cost_override = if super::tree::spec_phys().is_none() && spec_cost_online_on() && !(sidx.len() == 1 && spec_cost_b1().is_some()) {
                 Some(online_cost.current())
             } else {
                 None
@@ -2269,6 +2506,40 @@ mod admission_tests {
         let free = [0usize, 1];
         let p = pick_admission(&waits, &needs, 2000.0, |_| free.to_vec(), fit_caps(&[100, 200])).unwrap();
         assert_eq!(p, AdmissionPlan { queue_idx: 1, store: 0, need: 100, evictions: vec![] });
+    }
+
+    #[test]
+    fn admission_affinity_prefers_matching_domain_respects_prefix_and_aging() {
+        let fp_code_a = token_fingerprint(&[101, 102, 103, 104, 105, 106, 107, 108]);
+        let fp_code_b = token_fingerprint(&[101, 102, 103, 104, 105, 106, 207, 208]);
+        let fp_prose  = token_fingerprint(&[901, 902, 903, 904, 905, 906, 907, 908]);
+        let sim_code = fp_jaccard_milli(&fp_code_a, &fp_code_b);
+        let sim_prose = fp_jaccard_milli(&fp_code_a, &fp_prose);
+        assert!(sim_code > sim_prose * 2, "expected higher code-code similarity: {sim_code} vs {sim_prose}");
+
+        // Head is prose (qi=0, fresh wait=100ms < 2000ms), qi=1 is code (high affinity) -> admits qi=1.
+        let p = pick_admission_ranked(
+            &[100.0, 50.0], &[10, 10], 2000.0,
+            Some(&[(0, sim_prose), (0, sim_code)]),
+            |_| vec![0], |_, _| Some(vec![]),
+        ).unwrap();
+        assert_eq!(p.queue_idx, 1);
+
+        // Prefix hit (flag=1) always beats pure affinity (flag=0).
+        let p_hit = pick_admission_ranked(
+            &[100.0, 50.0], &[10, 10], 2000.0,
+            Some(&[(1, sim_prose), (0, sim_code)]),
+            |_| vec![0], |_, _| Some(vec![]),
+        ).unwrap();
+        assert_eq!(p_hit.queue_idx, 0);
+
+        // Once head ages past aging_ms, strict FIFO wins (starvation-free).
+        let p_aged = pick_admission_ranked(
+            &[2500.0, 50.0], &[10, 10], 2000.0,
+            Some(&[(0, sim_prose), (0, sim_code)]),
+            |_| vec![0], |_, _| Some(vec![]),
+        ).unwrap();
+        assert_eq!(p_aged.queue_idx, 0);
     }
 
     #[test]
