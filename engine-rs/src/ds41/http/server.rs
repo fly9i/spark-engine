@@ -3,6 +3,7 @@
 
 use super::bpe::BpeTokenizer;
 use super::encoding::{encode_chat_request, parse_thinking_and_effort, OutputSplitter, SpecialIds};
+use super::metrics::{unwrap_stats, Metrics, RequestSummary};
 use super::mm::{self, MediaLoader, MediaOpts, MediaPolicy};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -117,7 +118,7 @@ impl EngineClient {
     fn stats(&self) -> Result<Value, String> {
         let (id, rx) = self.start_request(json!({"stats": true}))?;
         match rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(v) => Ok(v),
+            Ok(v) => Ok(unwrap_stats(&v).clone()),
             Err(e) => {
                 self.waiters.lock().unwrap().remove(&id);
                 Err(format!("stats timeout: {e}"))
@@ -131,6 +132,7 @@ struct AppState {
     sp: SpecialIds,
     eng: Arc<EngineClient>,
     media: Option<MediaLoader>,
+    metrics: Metrics,
     model_name: String,
     max_model_len: AtomicU64,
 }
@@ -286,49 +288,35 @@ fn parse_temperature(body: &Value, thinking: bool) -> Result<f64, (u16, String)>
 }
 
 fn handle_metrics(st: &AppState, stream: &mut TcpStream) {
-    let mn = &st.model_name;
-    let mut out = String::new();
-    match st.eng.stats() {
-        Ok(s) => {
-            out.push_str(&format!("glm53_engine_stats_up{{model_name=\"{mn}\",engine=\"0\"}} 1\n"));
-            if let Some(cap) = s.get("max_context").and_then(|v| v.as_u64()) {
-                st.max_model_len.store(cap, Ordering::Relaxed);
-            }
-            let hits = s.get("prefix_cache_hits").and_then(|v| v.as_u64()).unwrap_or(0);
-            let queries = s.get("prefix_cache_queries").and_then(|v| v.as_u64()).unwrap_or(0);
-            let running = s.get("active").and_then(|v| v.as_u64()).unwrap_or(0);
-            let waiting = s.get("queued").and_then(|v| v.as_u64()).unwrap_or(0);
-            out.push_str(&format!("vllm:prefix_cache_hits_total{{model_name=\"{mn}\"}} {hits}\n"));
-            out.push_str(&format!("vllm:prefix_cache_queries_total{{model_name=\"{mn}\"}} {queries}\n"));
-            out.push_str(&format!("vllm:num_requests_running{{model_name=\"{mn}\"}} {running}\n"));
-            out.push_str(&format!("vllm:num_requests_waiting{{model_name=\"{mn}\"}} {waiting}\n"));
-        }
-        Err(_) => {
-            out.push_str(&format!("glm53_engine_stats_up{{model_name=\"{mn}\",engine=\"0\"}} 0\n"));
+    let stats_opt = st.eng.stats().ok();
+    if let Some(s) = stats_opt.as_ref() {
+        if let Some(cap) = s.get("max_context").and_then(|v| v.as_u64()) {
+            st.max_model_len.store(cap, Ordering::Relaxed);
         }
     }
+    let out = st.metrics.render(stats_opt.as_ref());
     write_http_response(stream, 200, "OK", "text/plain; version=0.0.4; charset=utf-8", out.as_bytes());
 }
 
 fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
     let cfg = match parse_thinking_and_effort(body) {
         Ok(c) => c,
-        Err((code, msg)) => return write_err(stream, code, &msg),
+        Err((code, msg)) => { st.metrics.inc_error(); return write_err(stream, code, &msg); }
     };
     let temp = match parse_temperature(body, cfg.thinking) {
         Ok(t) => t,
-        Err((code, msg)) => return write_err(stream, code, &msg),
+        Err((code, msg)) => { st.metrics.inc_error(); return write_err(stream, code, &msg); }
     };
     let encoded = match encode_chat_request(&st.tk, &st.sp, body, &cfg, st.media.as_ref()) {
         Ok(ep) => ep,
-        Err((code, msg)) => return write_err(stream, code, &msg),
+        Err((code, msg)) => { st.metrics.inc_error(); return write_err(stream, code, &msg); }
     };
     let prompt_ids = encoded.ids;
     let _canvas_guard = if !encoded.mm_positions.is_empty() {
         let items: Vec<_> = encoded.mm_positions.iter().map(|(it, _)| it.clone()).collect();
         match st.media.as_ref().unwrap().store.acquire(items) {
             Ok(g) => Some(g),
-            Err(e) => return write_err(stream, e.status, &e.message),
+            Err(e) => { st.metrics.inc_error(); return write_err(stream, e.status, &e.message); }
         }
     } else {
         None
@@ -374,8 +362,11 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
     }
     let (eng_id, rx) = match st.eng.start_request(req_obj) {
         Ok(pair) => pair,
-        Err(e) => return write_err(stream, 503, &e),
+        Err(e) => { st.metrics.inc_error(); return write_err(stream, 503, &e); }
     };
+    let _inflight = st.metrics.track_inflight();
+    let t_req = Instant::now();
+    let mut last_tok_at: Option<Instant> = None;
 
     let prefilled_dsml = if cfg.require_tool {
         let mut s = format!("<{} calls>\n", super::encoding::DSML_TOK);
@@ -399,11 +390,18 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
 
     if is_stream && write_sse_headers(stream).is_err() {
         st.eng.cancel(eng_id);
+        st.metrics.record_request(&RequestSummary {
+            prompt_tokens: prompt_len as u64, generation_tokens: 0, cached_tokens: 0,
+            rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
+            queue_ms: 0.0, prefill_ms: 0.0, decode_ms: 0.0,
+            e2e_secs: t_req.elapsed().as_secs_f64(), tool_calls: 0, finish_reason: "abort",
+        });
         return;
     }
 
     while let Ok(msg) = rx.recv() {
         if let Some(err) = msg.get("error").and_then(|v| v.as_str()) {
+            st.metrics.inc_error();
             if !is_stream {
                 write_err(stream, 500, err);
             }
@@ -411,6 +409,15 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
         }
         if let Some(dids) = msg.get("delta").and_then(|v| v.as_array()) {
             let ids: Vec<i64> = dids.iter().filter_map(|x| x.as_i64()).collect();
+            if !ids.is_empty() {
+                let now = Instant::now();
+                if let Some(prev) = last_tok_at {
+                    st.metrics.observe_itl(now.duration_since(prev).as_secs_f64() / ids.len() as f64, ids.len() as u64);
+                } else {
+                    st.metrics.observe_ttft(now.duration_since(t_req).as_secs_f64());
+                }
+                last_tok_at = Some(now);
+            }
             completion_tokens += ids.len();
             let was_in_dsml = splitter.in_dsml;
             let (rd, _cd) = splitter.push(&st.tk, &ids);
@@ -457,6 +464,12 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
                 });
                 if write_sse_event(stream, &chunk).is_err() {
                     st.eng.cancel(eng_id);
+                    st.metrics.record_request(&RequestSummary {
+                        prompt_tokens: prompt_len as u64, generation_tokens: completion_tokens as u64, cached_tokens: 0,
+                        rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
+                        queue_ms: 0.0, prefill_ms: 0.0, decode_ms: 0.0,
+                        e2e_secs: t_req.elapsed().as_secs_f64(), tool_calls: 0, finish_reason: "abort",
+                    });
                     return;
                 }
             }
@@ -486,6 +499,31 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
     }
 
     let cached_tokens = last_done.get("prefix_hit_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let rounds = last_done.get("rounds").and_then(|v| v.as_u64()).unwrap_or(0);
+    let drafted_tokens = last_done.get("drafted_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let accepted_drafts = last_done.get("accepted_drafts").and_then(|v| v.as_u64()).unwrap_or(0);
+    let queue_ms = last_done.get("queue_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let prefill_ms = last_done.get("prefill_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let decode_ms = last_done.get("decode_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let metric_reason = if last_done.get("cancelled").and_then(|v| v.as_bool()).unwrap_or(false) && !stop_hit {
+        "abort"
+    } else {
+        finish_reason.as_str()
+    };
+    st.metrics.record_request(&RequestSummary {
+        prompt_tokens: prompt_len as u64,
+        generation_tokens: completion_tokens as u64,
+        cached_tokens,
+        rounds,
+        drafted_tokens,
+        accepted_drafts,
+        queue_ms,
+        prefill_ms,
+        decode_ms,
+        e2e_secs: t_req.elapsed().as_secs_f64(),
+        tool_calls: tool_calls.len() as u64,
+        finish_reason: metric_reason,
+    });
     let usage = json!({
         "prompt_tokens": prompt_len,
         "completion_tokens": completion_tokens,
@@ -607,11 +645,11 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
             ids
         }
         Some(Value::Array(arr)) => arr.iter().filter_map(|v| v.as_i64()).collect(),
-        _ => return write_err(stream, 400, "prompt string or token id array required"),
+        _ => { st.metrics.inc_error(); return write_err(stream, 400, "prompt string or token id array required"); }
     };
     let temp = match parse_temperature(body, false) {
         Ok(t) => t,
-        Err((code, msg)) => return write_err(stream, code, &msg),
+        Err((code, msg)) => { st.metrics.inc_error(); return write_err(stream, code, &msg); }
     };
     let max_new = body.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(256) as usize;
     let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -625,20 +663,46 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
     });
     let (eng_id, rx) = match st.eng.start_request(req_obj) {
         Ok(p) => p,
-        Err(e) => return write_err(stream, 503, &e),
+        Err(e) => { st.metrics.inc_error(); return write_err(stream, 503, &e); }
     };
+    let _inflight = st.metrics.track_inflight();
+    let t_req = Instant::now();
+    let mut last_tok_at: Option<Instant> = None;
     let cmpl_id = gen_req_id("cmpl");
     let created = unix_ts();
     let mut dec = super::bpe::StreamDecoder::default();
     let mut text = String::new();
     let mut ctoks = 0usize;
+    let mut last_done = Value::Null;
     if is_stream && write_sse_headers(stream).is_err() {
         st.eng.cancel(eng_id);
+        st.metrics.record_request(&RequestSummary {
+            prompt_tokens: prompt_ids.len() as u64, generation_tokens: 0, cached_tokens: 0,
+            rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
+            queue_ms: 0.0, prefill_ms: 0.0, decode_ms: 0.0,
+            e2e_secs: t_req.elapsed().as_secs_f64(), tool_calls: 0, finish_reason: "abort",
+        });
         return;
     }
     while let Ok(msg) = rx.recv() {
+        if let Some(err) = msg.get("error").and_then(|v| v.as_str()) {
+            st.metrics.inc_error();
+            if !is_stream {
+                write_err(stream, 500, err);
+            }
+            return;
+        }
         if let Some(dids) = msg.get("delta").and_then(|v| v.as_array()) {
             let ids: Vec<i64> = dids.iter().filter_map(|x| x.as_i64()).collect();
+            if !ids.is_empty() {
+                let now = Instant::now();
+                if let Some(prev) = last_tok_at {
+                    st.metrics.observe_itl(now.duration_since(prev).as_secs_f64() / ids.len() as f64, ids.len() as u64);
+                } else {
+                    st.metrics.observe_ttft(now.duration_since(t_req).as_secs_f64());
+                }
+                last_tok_at = Some(now);
+            }
             ctoks += ids.len();
             let mut piece = String::new();
             for &id in &ids {
@@ -652,15 +716,46 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
                 });
                 if write_sse_event(stream, &chunk).is_err() {
                     st.eng.cancel(eng_id);
+                    st.metrics.record_request(&RequestSummary {
+                        prompt_tokens: prompt_ids.len() as u64, generation_tokens: ctoks as u64, cached_tokens: 0,
+                        rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
+                        queue_ms: 0.0, prefill_ms: 0.0, decode_ms: 0.0,
+                        e2e_secs: t_req.elapsed().as_secs_f64(), tool_calls: 0, finish_reason: "abort",
+                    });
                     return;
                 }
             }
         }
         if msg.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if let Some(tids) = msg.get("token_ids").and_then(|v| v.as_array()) {
+                ctoks = tids.len();
+            }
+            last_done = msg;
             break;
         }
     }
     text.push_str(&dec.flush());
+    let finish_reason = if last_done.get("cancelled").and_then(|v| v.as_bool()).unwrap_or(false) {
+        "abort"
+    } else if ctoks >= max_new {
+        "length"
+    } else {
+        "stop"
+    };
+    st.metrics.record_request(&RequestSummary {
+        prompt_tokens: prompt_ids.len() as u64,
+        generation_tokens: ctoks as u64,
+        cached_tokens: last_done.get("prefix_hit_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+        rounds: last_done.get("rounds").and_then(|v| v.as_u64()).unwrap_or(0),
+        drafted_tokens: last_done.get("drafted_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+        accepted_drafts: last_done.get("accepted_drafts").and_then(|v| v.as_u64()).unwrap_or(0),
+        queue_ms: last_done.get("queue_ms").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        prefill_ms: last_done.get("prefill_ms").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        decode_ms: last_done.get("decode_ms").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        e2e_secs: t_req.elapsed().as_secs_f64(),
+        tool_calls: 0,
+        finish_reason,
+    });
     if is_stream {
         let _ = stream.write_all(b"data: [DONE]\n\n");
         let _ = stream.flush();
@@ -711,11 +806,11 @@ fn handle_client(st: Arc<AppState>, mut stream: TcpStream) {
         ("GET", "/metrics") => handle_metrics(&st, &mut stream),
         ("POST", "/v1/chat/completions") => match serde_json::from_slice::<Value>(&body_bytes) {
             Ok(v) => handle_chat(&st, &v, &mut stream),
-            Err(e) => write_err(&mut stream, 400, &format!("invalid json: {e}")),
+            Err(e) => { st.metrics.inc_error(); write_err(&mut stream, 400, &format!("invalid json: {e}")); }
         },
         ("POST", "/v1/completions") => match serde_json::from_slice::<Value>(&body_bytes) {
             Ok(v) => handle_completions(&st, &v, &mut stream),
-            Err(e) => write_err(&mut stream, 400, &format!("invalid json: {e}")),
+            Err(e) => { st.metrics.inc_error(); write_err(&mut stream, 400, &format!("invalid json: {e}")); }
         },
         _ => write_err(&mut stream, 404, &format!("unknown endpoint: {method} {path}")),
     }
@@ -790,6 +885,7 @@ pub fn run_cli(args: &[String]) {
         sp,
         eng,
         media,
+        metrics: Metrics::new(&model_name),
         model_name: model_name.clone(),
         max_model_len: AtomicU64::new(max_ctx),
     });

@@ -13,6 +13,7 @@ pub const SHARED_SERVE_DEFAULTS: &[(&str, &str)] = &[
     ("SPARK_RDMA_ARN_INIT", "1"),
     ("SPARK_RDMA_AR", "1"),
     ("SPARK_RDMA_ARN_ROWS_PIPE", "12"),
+    ("SPARK_RDMA_ARN_WAIT_SPLIT", "1"),
     ("SPARK_COMM_STREAM_PRIO", "1"),
     ("SPARK_GRAPH_SHARED_WS", "1"),
     ("SPARK_RELEASE_FILE_CACHE", "1"),

@@ -28,7 +28,35 @@ use crate::rtorch::{Device, Kind, Tensor};
 #[inline]
 fn prefill_batch() -> usize {
     static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *B.get_or_init(|| std::env::var("DS41_EXPERT_PF_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(20usize).clamp(8, 64))
+    *B.get_or_init(|| std::env::var("DS41_EXPERT_PF_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(40usize).clamp(8, 64))
+}
+
+#[inline]
+fn uring_max_misses() -> usize {
+    static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("DS41_EXPERT_URING_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(12usize).clamp(0, 64))
+}
+
+#[inline]
+fn adaptive_scan_budget(base_budget: usize, lookups: usize, prec_ema: f32, last_misses: usize) -> usize {
+    if base_budget == 0 || lookups > 24576 {
+        return base_budget;
+    }
+    let mut b = if prec_ema < 0.18 {
+        0
+    } else if prec_ema < 0.30 {
+        (base_budget / 4).max(1)
+    } else if prec_ema < 0.48 {
+        (base_budget / 2).max(1)
+    } else if prec_ema < 0.65 {
+        (base_budget * 3 / 4).max(1)
+    } else {
+        base_budget
+    };
+    if last_misses > 0 {
+        b = b.min(last_misses.saturating_add(4));
+    }
+    b
 }
 
 #[inline]
@@ -154,6 +182,19 @@ mod prefetch_tests {
     }
 
     #[test]
+    fn adaptive_scan_budget_throttles_low_precision_short_prefills_only() {
+        // Large prefill chunks (>24576 lookups) always keep full budget
+        assert_eq!(adaptive_scan_budget(72, 98304, 0.10, 5), 72);
+        // Short/medium prefill throttles smoothly with EMA precision and last_misses
+        assert_eq!(adaptive_scan_budget(28, 6600, 0.12, 50), 0);
+        assert_eq!(adaptive_scan_budget(28, 6600, 0.25, 50), 7);
+        assert_eq!(adaptive_scan_budget(28, 6600, 0.40, 50), 14);
+        assert_eq!(adaptive_scan_budget(28, 6600, 0.60, 50), 21);
+        assert_eq!(adaptive_scan_budget(28, 6600, 0.85, 50), 28);
+        assert_eq!(adaptive_scan_budget(28, 6600, 0.85, 8), 12);
+    }
+
+    #[test]
     fn prior_tracks_persisted_counts() {
         assert_eq!(prior_denominator(&[]), 200.0);
         assert_eq!(prior_denominator(&[0; 384]), 200.0);
@@ -244,6 +285,7 @@ extern "C" {
     fn ds41_uring_open(path: *const std::ffi::c_char, stride_bytes: usize, piece_bytes: usize, sq_entries: i32) -> *mut std::ffi::c_void;
     fn ds41_uring_register_bufs(ctx: *mut std::ffi::c_void, ptrs: *const *mut std::ffi::c_void, n: i32, len: usize) -> i32;
     fn ds41_uring_submit_expert(ctx: *mut std::ffi::c_void, key: u64, buf: *mut std::ffi::c_void, tag: u32) -> i32;
+    fn ds41_uring_cancel_tag(ctx: *mut std::ffi::c_void, tag: u32) -> i32;
     fn ds41_uring_flush(ctx: *mut std::ffi::c_void) -> i32;
     fn ds41_uring_poll(ctx: *mut std::ffi::c_void, out_tags: *mut u32, max_out: i32, wait_min_cqe: i32) -> i32;
     fn ds41_uring_close(ctx: *mut std::ffi::c_void);
@@ -600,6 +642,8 @@ struct UringState {
     ctx: UringCtx,
     in_flight: HashMap<usize, UringReq>,
     buf_key: Vec<Option<usize>>,
+    canceling: Vec<bool>,
+    canceling_count: usize,
     completed: HashMap<usize, usize>,
 }
 
@@ -752,6 +796,8 @@ impl IoCoordinator {
                     ctx: UringCtx(ctx),
                     in_flight: HashMap::new(),
                     buf_key: vec![None; n_stage],
+                    canceling: vec![false; n_stage],
+                    canceling_count: 0,
                     completed: HashMap::new(),
                 })
             } else {
@@ -822,6 +868,13 @@ impl IoCoordinator {
             let n = unsafe { ds41_uring_poll(ur.ctx.0, tags.as_mut_ptr(), 64, wait_min_cqe) };
             for &t in &tags[..(n.max(0) as usize)] {
                 let buf_id = t as usize;
+                if buf_id < ur.canceling.len() && ur.canceling[buf_id] {
+                    ur.canceling[buf_id] = false;
+                    ur.canceling_count = ur.canceling_count.saturating_sub(1);
+                    ur.buf_key[buf_id] = None;
+                    self.pool.push_free(buf_id, None, None);
+                    continue;
+                }
                 if let Some(k) = ur.buf_key[buf_id].take() {
                     if let Some(r) = ur.in_flight.remove(&k) {
                         if r.abandoned {
@@ -1030,25 +1083,32 @@ impl IoCoordinator {
         self.reclaim_abandoned();
         if self.uring.is_some() && !full_throttle {
             let max_pf_inflight = prefetch_max_inflight();
-            let mut cur_pf = self.uring.as_ref().unwrap().in_flight.values().filter(|r| !r.is_demand).count();
+            let cur_pf_init = self.uring.as_ref().unwrap().in_flight.values().filter(|r| !r.is_demand).count();
+            if cur_pf_init >= max_pf_inflight || self.pool.len() <= 8 {
+                return 0;
+            }
+            let cap = (max_pf_inflight - cur_pf_init).min(self.pool.len() - 8);
+            let mut to_submit = Vec::with_capacity(keys.len().min(cap));
+            {
+                let ur = self.uring.as_ref().unwrap();
+                let g = self.state.0.lock().unwrap();
+                for &k in keys {
+                    if to_submit.len() >= cap {
+                        break;
+                    }
+                    if self.pool.has_l2(k)
+                        || ur.in_flight.contains_key(&k)
+                        || ur.completed.contains_key(&k)
+                        || g.reqs.contains_key(&k)
+                        || g.completed.contains_key(&k)
+                    {
+                        continue;
+                    }
+                    to_submit.push(k);
+                }
+            }
             let mut submitted = 0usize;
-            for &k in keys {
-                if cur_pf >= max_pf_inflight {
-                    break;
-                }
-                if self.pool.has_l2(k) {
-                    continue;
-                }
-                {
-                    let ur = self.uring.as_ref().unwrap();
-                    if ur.in_flight.contains_key(&k) || ur.completed.contains_key(&k) {
-                        continue;
-                    }
-                    let g = self.state.0.lock().unwrap();
-                    if g.reqs.contains_key(&k) || g.completed.contains_key(&k) {
-                        continue;
-                    }
-                }
+            for k in to_submit {
                 if self.pool.len() <= 8 {
                     break;
                 }
@@ -1063,7 +1123,6 @@ impl IoCoordinator {
                 ur.in_flight.insert(k, UringReq { buf_id, is_demand: false, abandoned: false });
                 unsafe { ds41_uring_submit_expert(ur.ctx.0, k as u64, ptr, buf_id as u32); }
                 submitted += 1;
-                cur_pf += 1;
             }
             if submitted > 0 {
                 let ur = self.uring.as_ref().unwrap();
@@ -1119,6 +1178,25 @@ impl IoCoordinator {
         let keep_future = |k: usize| -> bool {
             keep_future_layer.map_or(false, |(tl, ne)| k / ne == tl)
         };
+        // Fast O(1) stack bitmap when all `needed` keys lie within a 384-key span (always true for single-layer misses).
+        let bm_base = needed.iter().copied().min().unwrap_or(0);
+        let mut need_bm = [false; 384];
+        let mut ready_bm = [false; 384];
+        let use_bm = !needed.is_empty() && needed.iter().all(|&k| k - bm_base < 384);
+        if use_bm {
+            for &k in needed {
+                need_bm[k - bm_base] = true;
+            }
+        }
+        let is_needed = |k: usize| -> bool {
+            if needed.is_empty() {
+                false
+            } else if use_bm {
+                k >= bm_base && (k - bm_base) < 384 && need_bm[k - bm_base]
+            } else {
+                needed.contains(&k)
+            }
+        };
         let mut ready = Vec::new();
         let mut promoted = 0usize;
         let mut canceled = 0usize;
@@ -1129,25 +1207,45 @@ impl IoCoordinator {
             let ur = self.uring.as_mut().unwrap();
             let comp_keys: Vec<usize> = ur.completed.keys().copied().collect();
             for k in comp_keys {
-                if needed.contains(&k) {
+                if is_needed(k) {
                     let buf_id = ur.completed.remove(&k).unwrap();
                     ready.push((k, buf_id));
+                    if use_bm { ready_bm[k - bm_base] = true; }
                 } else if !keep_future(k) {
                     let buf_id = ur.completed.remove(&k).unwrap();
                     self.pool.push_free(buf_id, Some(k), None);
                     dropped += 1;
                 }
             }
+            let mut ur_cancel: Vec<usize> = Vec::new();
             for (&k, r) in ur.in_flight.iter_mut() {
-                if needed.contains(&k) {
+                if is_needed(k) {
                     if !r.is_demand || r.abandoned {
                         r.is_demand = true;
                         r.abandoned = false;
                         promoted += 1;
                     }
                 } else if !r.is_demand && !r.abandoned && !keep_future(k) {
-                    r.abandoned = true;
-                    abandoned += 1;
+                    ur_cancel.push(k);
+                }
+            }
+            if !ur_cancel.is_empty() {
+                let mut flushed = false;
+                for k in ur_cancel {
+                    if let Some(r) = ur.in_flight.remove(&k) {
+                        let sent = unsafe { ds41_uring_cancel_tag(ur.ctx.0, r.buf_id as u32) };
+                        ur.canceling[r.buf_id] = true;
+                        ur.canceling_count += 1;
+                        if sent > 0 {
+                            canceled += 1;
+                            flushed = true;
+                        } else {
+                            abandoned += 1;
+                        }
+                    }
+                }
+                if flushed {
+                    unsafe { ds41_uring_flush(ur.ctx.0); }
                 }
             }
         }
@@ -1159,9 +1257,10 @@ impl IoCoordinator {
         // 1. Settle completed prefetches
         let comp_keys: Vec<usize> = g.completed.keys().copied().collect();
         for k in comp_keys {
-            if needed.contains(&k) {
+            if is_needed(k) {
                 let buf_id = g.completed.remove(&k).unwrap();
                 ready.push((k, buf_id));
+                if use_bm { ready_bm[k - bm_base] = true; }
             } else if !keep_future(k) {
                 let buf_id = g.completed.remove(&k).unwrap();
                 // Wrong prediction that landed: keep bytes tagged in host staging L2 (0 extra RAM, no GPU pollution!)
@@ -1173,7 +1272,7 @@ impl IoCoordinator {
         let mut to_cancel = Vec::new();
         let mut to_promote = Vec::new();
         for (&k, r) in g.reqs.iter_mut() {
-            if needed.contains(&k) {
+            if is_needed(k) {
                 if !r.is_demand || r.abandoned {
                     r.is_demand = true;
                     r.abandoned = false;
@@ -1207,7 +1306,8 @@ impl IoCoordinator {
         // Check zero-extra-RAM host staging L2 for any remaining needed keys not already ready or in flight
         if staged_l2_on() && !self.pool.staged_l2.is_empty() {
             for &k in needed {
-                if ready.iter().any(|&(rk, _)| rk == k) {
+                let is_ready = if use_bm { ready_bm[k - bm_base] } else { ready.iter().any(|&(rk, _)| rk == k) };
+                if is_ready {
                     continue;
                 }
                 if self.uring.as_ref().is_some_and(|ur| ur.in_flight.contains_key(&k)) {
@@ -1215,6 +1315,7 @@ impl IoCoordinator {
                 }
                 if let Some(buf_id) = self.pool.take_staged_l2(k) {
                     ready.push((k, buf_id));
+                    if use_bm { ready_bm[k - bm_base] = true; }
                 }
             }
         }
@@ -1362,7 +1463,7 @@ impl IoCoordinator {
                 return pending;
             }
         }
-        let use_uring = self.uring.is_some() && new_misses.len() < 12;
+        let use_uring = self.uring.is_some() && new_misses.len() < uring_max_misses();
         if use_uring {
             let mut submitted = 0usize;
             for k in new_misses {
@@ -1378,7 +1479,7 @@ impl IoCoordinator {
                     if !self.pool.is_empty() {
                         continue;
                     }
-                    let uring_busy = !self.uring.as_ref().unwrap().in_flight.is_empty();
+                    let uring_busy = { let ur = self.uring.as_ref().unwrap(); !ur.in_flight.is_empty() || ur.canceling_count > 0 };
                     if uring_busy {
                         let ur = self.uring.as_ref().unwrap();
                         unsafe { ds41_uring_flush(ur.ctx.0); }
@@ -1427,7 +1528,7 @@ impl IoCoordinator {
                 if !self.pool.is_empty() {
                     continue;
                 }
-                if self.uring.as_ref().is_some_and(|ur| !ur.in_flight.is_empty()) {
+                if self.uring.as_ref().is_some_and(|ur| !ur.in_flight.is_empty() || ur.canceling_count > 0) {
                     drop(g);
                     {
                         let ur = self.uring.as_ref().unwrap();
@@ -1490,6 +1591,54 @@ impl IoCoordinator {
                 self.poll_uring(1);
             } else {
                 drop(self.state.2.wait(g).unwrap());
+            }
+        }
+    }
+
+    /// Streaming wait: drains all currently completed experts in `pending` into `already_ready`,
+    /// blocking only until at least one complete expert finishes (eliminating head-of-line wave barriers).
+    fn wait_some_demand(&mut self, pending: &mut Vec<usize>, already_ready: &mut Vec<(usize, usize)>) {
+        let start_len = already_ready.len();
+        while !pending.is_empty() && already_ready.len() == start_len {
+            if self.uring.is_some() {
+                self.poll_uring(0);
+                let ur = self.uring.as_mut().unwrap();
+                let mut i = 0;
+                while i < pending.len() {
+                    let k = pending[i];
+                    if let Some(buf_id) = ur.completed.remove(&k) {
+                        already_ready.push((k, buf_id));
+                        pending.swap_remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            {
+                let mut g = self.state.0.lock().unwrap();
+                for id in g.freed_abandoned.drain(..) {
+                    self.pool.push_free(id, None, None);
+                }
+                let mut i = 0;
+                while i < pending.len() {
+                    let k = pending[i];
+                    if let Some(buf_id) = g.completed.remove(&k) {
+                        already_ready.push((k, buf_id));
+                        pending.swap_remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+                if already_ready.len() > start_len || pending.is_empty() {
+                    break;
+                }
+                let wait_uring = self.uring.as_ref().is_some_and(|ur| pending.iter().any(|k| ur.in_flight.contains_key(k)));
+                if wait_uring {
+                    drop(g);
+                    self.poll_uring(1);
+                } else {
+                    drop(self.state.2.wait(g).unwrap());
+                }
             }
         }
     }
@@ -1764,8 +1913,12 @@ struct CacheInner {
     layer_miss_ema: Vec<f32>,
     mean_miss_ema: f32,
     layer_prot: Vec<f32>,
-    /// ExpertFlow per-layer online prefetch precision EMA
+    /// ExpertFlow per-layer online prefetch precision EMA (decode/verify)
     pf_prec_ema: Vec<f32>,
+    /// Per-layer online prefill scan-prefetch precision EMA
+    pf_scan_prec_ema: Vec<f32>,
+    /// Last layer's prefill miss count (bounds speculative scan prefetch on short/medium chunks)
+    last_scan_misses: usize,
     free_slots: Vec<i32>,
     clock: u64,
     pin_gen: u64,
@@ -1975,8 +2128,8 @@ impl ExpertCache {
             decay_lut.push(d);
             d *= DECAY_BASE;
         }
-        let desc_ring = (0..16).map(|_| PageBuf::new(4096)).collect();
-        let desc_events = (0..16).map(|_| None).collect();
+        let desc_ring = (0..64).map(|_| PageBuf::new(4096)).collect();
+        let desc_events = (0..64).map(|_| None).collect();
         let free_slots: Vec<i32> = (0..slots as i32).rev().collect();
 
         let inner = CacheInner {
@@ -1999,6 +2152,8 @@ impl ExpertCache {
             mean_miss_ema: 0.04f32,
             layer_prot: (0..meta.n_layers).map(|l| match l { 0 => 1.45, 1 => 1.25, 2 => 1.12, _ => 1.0 }).collect(),
             pf_prec_ema: vec![0.45f32; meta.n_layers],
+            pf_scan_prec_ema: vec![0.80f32; meta.n_layers],
+            last_scan_misses: 0,
             free_slots,
             clock: 1,
             pin_gen: 1,
@@ -2663,7 +2818,10 @@ impl ExpertCache {
         let base = next_layer * self.meta.n_experts;
         let mut g = self.inner.lock().unwrap();
         let ranked = scan_pf() && split_prefill_on();
-        let budget = if ranked { scan_budget(g.scan_lookups, max_k) } else { max_k };
+        let mut budget = if ranked { scan_budget(g.scan_lookups, max_k) } else { max_k };
+        if ranked && adapt_pf_on() {
+            budget = adaptive_scan_budget(budget, g.scan_lookups, g.pf_scan_prec_ema[next_layer], g.last_scan_misses);
+        }
         if budget == 0 { return; }
         let mut keys = Vec::with_capacity(max_k.min(self.meta.n_experts));
         for e in 0..self.meta.n_experts {
@@ -2923,36 +3081,55 @@ impl ExpertCache {
             g.io.prioritize_staged(&mut remaining);
             // Flush prefetch hits immediately so their staging buffers return to `free_bufs` before demand submission!
             flush_ready(&mut g, &mut ready, &mut dirty);
-            // Double-buffered pipelined batches (<= 20 each): submit NEXT batch only up to currently free buffers
-            // so NVMe queue depth stays saturated across batches without ever deadlocking on staging buffers!
-            const BATCH: usize = 20;
+            // Pre-allocate slots in ascending key order (100% deterministic TP lockstep), then stream completions per expert!
             if !remaining.is_empty() {
-                let take = remaining.len().min(BATCH);
-                let batch: Vec<usize> = remaining.drain(..take).collect();
-                let mut cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
-                loop {
-                    let next_pending = if !remaining.is_empty() {
+                let mut alloc_keys = remaining.clone();
+                alloc_keys.sort_unstable();
+                let mut slot_map = [-1i32; 384];
+                for k in alloc_keys {
+                    let e = k - base;
+                    let hc = hit_cnt[e];
+                    let (slot, init_s) = Self::alloc_slot_s3(&mut g, k, hc, false, self.main_slots, self.slots, ne);
+                    g.slot_of_key[k] = slot as i32;
+                    g.key_of_slot[slot] = k as i32;
+                    g.slot_score[slot] = init_s;
+                    g.slot_stamp[slot] = clock;
+                    g.pin_stamp[slot] = pin;
+                    g.slot_shadow[layer][e] = slot as i32;
+                    slot_map[e] = slot as i32;
+                    dirty = true;
+                }
+                let max_inflight = prefill_batch();
+                let mut in_flight: Vec<usize> = Vec::with_capacity(max_inflight);
+                while !remaining.is_empty() || !in_flight.is_empty() || !ready.is_empty() {
+                    if !remaining.is_empty() && in_flight.len() < max_inflight {
                         let avail = g.io.free_buf_count();
-                        let take = remaining.len().min(BATCH).min(avail);
-                        if take > 0 {
-                            let nb: Vec<usize> = remaining.drain(..take).collect();
-                            g.io.submit_demand_batch(&nb, &mut ready)
-                        } else {
-                            Vec::new()
+                        let room = (max_inflight - in_flight.len()).min(if in_flight.is_empty() && ready.is_empty() { avail.max(1) } else { avail });
+                        if room > 0 {
+                            let take = remaining.len().min(room);
+                            let batch: Vec<usize> = remaining.drain(..take).collect();
+                            let more = g.io.submit_demand_batch(&batch, &mut ready);
+                            in_flight.extend(more);
                         }
-                    } else {
-                        Vec::new()
-                    };
-                    g.io.wait_demand_batch(cur_pending, &mut ready);
-                    flush_ready(&mut g, &mut ready, &mut dirty);
-                    if !next_pending.is_empty() {
-                        cur_pending = next_pending;
-                    } else if !remaining.is_empty() {
-                        let take = remaining.len().min(BATCH);
-                        let batch: Vec<usize> = remaining.drain(..take).collect();
-                        cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
-                    } else {
-                        break;
+                    }
+                    let need_flush = !ready.is_empty()
+                        && (in_flight.is_empty() || ready.len() >= 8 || g.io.free_buf_count() <= 8);
+                    if need_flush {
+                        let mut copies = Vec::with_capacity(ready.len());
+                        let mut bufs = Vec::with_capacity(ready.len());
+                        for (k, buf_id) in ready.drain(..) {
+                            copies.push((buf_id, slot_map[k - base]));
+                            bufs.push((k, buf_id));
+                        }
+                        self.scatter_batch_locked(&mut g, &copies);
+                        let ev = g.io.record_event();
+                        g.io.release_bufs_tagged(&bufs, ev);
+                        if !remaining.is_empty() && in_flight.len() < max_inflight {
+                            continue;
+                        }
+                    }
+                    if !in_flight.is_empty() {
+                        g.io.wait_some_demand(&mut in_flight, &mut ready);
                     }
                 }
             }
@@ -3075,6 +3252,15 @@ impl ExpertCache {
         g.stats.prefetch_abandoned += abandoned as u64;
         g.stats.prefetch_dropped += dropped as u64;
         g.stats.demand_misses += misses.len() as u64;
+        g.last_scan_misses = misses.len();
+        if adapt_pf_on() {
+            let pf_good = ready.len() + promoted;
+            let pf_bad = canceled + abandoned + dropped;
+            if pf_good + pf_bad > 0 {
+                let prec = pf_good as f32 / (pf_good + pf_bad) as f32;
+                g.pf_scan_prec_ema[layer] = 0.85 * g.pf_scan_prec_ema[layer] + 0.15 * prec;
+            }
+        }
 
         let mut remaining: Vec<usize> = misses.iter().copied().filter(|k| !ready.iter().any(|(rk, _)| rk == k)).collect();
         g.io.prioritize_staged(&mut remaining);
@@ -3102,55 +3288,55 @@ impl ExpertCache {
             g.io.release_bufs(&bufs, ev);
         }
 
-        // If no split is worthwhile, finish synchronously on the normal path
+        // If no split is worthwhile, finish synchronously with per-expert streaming completion
         let pf_batch = prefill_batch();
         if hot_count < 16 || remaining.len() < 16 {
             if !remaining.is_empty() {
-                let take = remaining.len().min(pf_batch).min(g.io.free_buf_count().max(1));
-                let batch: Vec<usize> = remaining.drain(..take).collect();
-                let mut cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
-                loop {
-                    let next_pending = if !remaining.is_empty() {
+                let mut alloc_keys = remaining.clone();
+                alloc_keys.sort_unstable();
+                let mut slot_map = [-1i32; 384];
+                for k in alloc_keys {
+                    let e = k - base;
+                    let (slot, init_s) = Self::alloc_slot_s3(&mut g, k, 1, true, self.main_slots, self.slots, ne);
+                    g.slot_of_key[k] = slot as i32;
+                    g.key_of_slot[slot] = k as i32;
+                    g.slot_score[slot] = init_s;
+                    g.slot_stamp[slot] = clock;
+                    g.pin_stamp[slot] = pin;
+                    g.slot_shadow[layer][e] = slot as i32;
+                    slot_map[e] = slot as i32;
+                    dirty = true;
+                }
+                let mut in_flight: Vec<usize> = Vec::with_capacity(pf_batch);
+                while !remaining.is_empty() || !in_flight.is_empty() || !ready.is_empty() {
+                    if !remaining.is_empty() && in_flight.len() < pf_batch {
                         let avail = g.io.free_buf_count();
-                        let take = remaining.len().min(pf_batch).min(avail);
-                        if take > 0 {
-                            let nb: Vec<usize> = remaining.drain(..take).collect();
-                            g.io.submit_demand_batch(&nb, &mut ready)
-                        } else {
-                            Vec::new()
+                        let room = (pf_batch - in_flight.len()).min(if in_flight.is_empty() && ready.is_empty() { avail.max(1) } else { avail });
+                        if room > 0 {
+                            let take = remaining.len().min(room);
+                            let batch: Vec<usize> = remaining.drain(..take).collect();
+                            let more = g.io.submit_demand_batch(&batch, &mut ready);
+                            in_flight.extend(more);
                         }
-                    } else {
-                        Vec::new()
-                    };
-                    g.io.wait_demand_batch(cur_pending, &mut ready);
-                    if !ready.is_empty() {
-                        ready.sort_unstable_by_key(|&(k, _)| k);
+                    }
+                    let need_flush = !ready.is_empty()
+                        && (in_flight.is_empty() || ready.len() >= 8 || g.io.free_buf_count() <= 8);
+                    if need_flush {
                         let mut copies = Vec::with_capacity(ready.len());
                         let mut bufs = Vec::with_capacity(ready.len());
                         for (k, buf_id) in ready.drain(..) {
-                            let (slot, init_s) = Self::alloc_slot_s3(&mut g, k, 1, true, self.main_slots, self.slots, ne);
-                            g.slot_of_key[k] = slot as i32;
-                            g.key_of_slot[slot] = k as i32;
-                            g.slot_score[slot] = init_s;
-                            g.slot_stamp[slot] = clock;
-                            g.pin_stamp[slot] = pin;
-                            g.slot_shadow[layer][k - base] = slot as i32;
-                            copies.push((buf_id, slot as i32));
+                            copies.push((buf_id, slot_map[k - base]));
                             bufs.push(buf_id);
-                            dirty = true;
                         }
                         self.scatter_batch_locked(&mut g, &copies);
                         let ev = g.io.record_event();
                         g.io.release_bufs(&bufs, ev);
+                        if !remaining.is_empty() && in_flight.len() < pf_batch {
+                            continue;
+                        }
                     }
-                    if !next_pending.is_empty() {
-                        cur_pending = next_pending;
-                    } else if !remaining.is_empty() {
-                        let take = remaining.len().min(pf_batch).min(g.io.free_buf_count().max(1));
-                        let batch: Vec<usize> = remaining.drain(..take).collect();
-                        cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
-                    } else {
-                        break;
+                    if !in_flight.is_empty() {
+                        g.io.wait_some_demand(&mut in_flight, &mut ready);
                     }
                 }
             }
@@ -3193,56 +3379,59 @@ impl ExpertCache {
         let scatter_st = if use_async { self.scatter_st.stream } else { unsafe { rs_current_stream() } };
         let mut any_scattered = false;
         let mut g = self.inner.lock().unwrap();
-        let mut flush_cold = |g: &mut CacheInner, ready: &mut Vec<(usize, usize)>| {
-            if ready.is_empty() {
-                return;
-            }
-            ready.sort_unstable_by_key(|&(k, _)| k);
-            let mut copies = Vec::with_capacity(ready.len());
-            let mut bufs = Vec::with_capacity(ready.len());
-            for (k, buf_id) in ready.drain(..) {
-                let (slot, init_s) = Self::alloc_slot_s3(g, k, 1, true, self.main_slots, self.slots, ne);
-                g.slot_of_key[k] = slot as i32;
-                g.key_of_slot[slot] = k as i32;
-                g.slot_score[slot] = init_s;
-                g.slot_stamp[slot] = sp.clock;
-                g.pin_stamp[slot] = sp.pin;
-                let e = k - base;
-                g.slot_shadow[layer][e] = slot as i32;
-                cold_slots[e] = slot as i32;
-                copies.push((buf_id, slot as i32));
-                bufs.push(buf_id);
-            }
-            self.scatter_batch_locked_on(g, &copies, scatter_st);
-            let ev = g.io.record_event_on(scatter_st);
-            g.io.release_bufs(&bufs, ev);
-            any_scattered = true;
-        };
-        let pf_batch = prefill_batch();
-        let mut cur_pending = sp.cur_pending;
-        loop {
-            let next_pending = if !sp.remaining.is_empty() {
+        // Pre-allocate cache slots for every cold expert in exact ascending key order so TP ranks stay
+        // 100% deterministic lockstep while NVMe completions scatter and recycle buffers per expert!
+        let mut all_cold = Vec::with_capacity(sp.ready.len() + sp.cur_pending.len() + sp.remaining.len());
+        for &(k, _) in &sp.ready { all_cold.push(k); }
+        all_cold.extend_from_slice(&sp.cur_pending);
+        all_cold.extend_from_slice(&sp.remaining);
+        all_cold.sort_unstable();
+        all_cold.dedup();
+        let mut slot_map = [-1i32; 384];
+        for k in all_cold {
+            let e = k - base;
+            let (slot, init_s) = Self::alloc_slot_s3(&mut g, k, 1, true, self.main_slots, self.slots, ne);
+            g.slot_of_key[k] = slot as i32;
+            g.key_of_slot[slot] = k as i32;
+            g.slot_score[slot] = init_s;
+            g.slot_stamp[slot] = sp.clock;
+            g.pin_stamp[slot] = sp.pin;
+            g.slot_shadow[layer][e] = slot as i32;
+            cold_slots[e] = slot as i32;
+            slot_map[e] = slot as i32;
+        }
+        let max_inflight = prefill_batch();
+        let mut in_flight = sp.cur_pending;
+        while !sp.ready.is_empty() || !in_flight.is_empty() || !sp.remaining.is_empty() {
+            if !sp.remaining.is_empty() && in_flight.len() < max_inflight {
                 let avail = g.io.free_buf_count();
-                let take = sp.remaining.len().min(pf_batch).min(avail);
-                if take > 0 {
-                    let nb: Vec<usize> = sp.remaining.drain(..take).collect();
-                    g.io.submit_demand_batch(&nb, &mut sp.ready)
-                } else {
-                    Vec::new()
+                let room = (max_inflight - in_flight.len()).min(if in_flight.is_empty() && sp.ready.is_empty() { avail.max(1) } else { avail });
+                if room > 0 {
+                    let take = sp.remaining.len().min(room);
+                    let batch: Vec<usize> = sp.remaining.drain(..take).collect();
+                    let more = g.io.submit_demand_batch(&batch, &mut sp.ready);
+                    in_flight.extend(more);
                 }
-            } else {
-                Vec::new()
-            };
-            g.io.wait_demand_batch(cur_pending, &mut sp.ready);
-            flush_cold(&mut g, &mut sp.ready);
-            if !next_pending.is_empty() {
-                cur_pending = next_pending;
-            } else if !sp.remaining.is_empty() {
-                let take = sp.remaining.len().min(pf_batch).min(g.io.free_buf_count().max(1));
-                let batch: Vec<usize> = sp.remaining.drain(..take).collect();
-                cur_pending = g.io.submit_demand_batch(&batch, &mut sp.ready);
-            } else {
-                break;
+            }
+            let need_flush = !sp.ready.is_empty()
+                && (in_flight.is_empty() || sp.ready.len() >= 8 || g.io.free_buf_count() <= 8);
+            if need_flush {
+                let mut copies = Vec::with_capacity(sp.ready.len());
+                let mut bufs = Vec::with_capacity(sp.ready.len());
+                for (k, buf_id) in sp.ready.drain(..) {
+                    copies.push((buf_id, slot_map[k - base]));
+                    bufs.push(buf_id);
+                }
+                self.scatter_batch_locked_on(&mut g, &copies, scatter_st);
+                let ev = g.io.record_event_on(scatter_st);
+                g.io.release_bufs(&bufs, ev);
+                any_scattered = true;
+                if !sp.remaining.is_empty() && in_flight.len() < max_inflight {
+                    continue;
+                }
+            }
+            if !in_flight.is_empty() {
+                g.io.wait_some_demand(&mut in_flight, &mut sp.ready);
             }
         }
         if use_async && any_scattered {
@@ -3504,55 +3693,56 @@ impl ExpertCache {
         let base = layer * ne;
         let mut cold_slots = vec![-1i32; ne];
         let mut g = self.inner.lock().unwrap();
-        let mut flush_cold = |g: &mut CacheInner, ready: &mut Vec<(usize, usize)>| {
-            if ready.is_empty() {
-                return;
-            }
-            ready.sort_unstable_by_key(|&(k, _)| k);
-            let mut copies = Vec::with_capacity(ready.len());
-            let mut bufs = Vec::with_capacity(ready.len());
-            for (k, buf_id) in ready.drain(..) {
-                let e = k - base;
-                let (slot, init_s) = Self::alloc_slot_s3(g, k, sv.hit_cnt[e], false, self.main_slots, self.slots, ne);
-                g.slot_of_key[k] = slot as i32;
-                g.key_of_slot[slot] = k as i32;
-                g.slot_score[slot] = init_s;
-                g.slot_stamp[slot] = sv.clock;
-                g.pin_stamp[slot] = sv.pin;
-                g.slot_shadow[layer][e] = slot as i32;
-                cold_slots[e] = slot as i32;
-                copies.push((buf_id, slot as i32));
-                bufs.push((k, buf_id));
-            }
-            self.scatter_batch_locked(g, &copies);
-            let ev = g.io.record_event();
-            g.io.release_bufs_tagged(&bufs, ev);
-        };
-        const BATCH: usize = 20;
-        let mut cur_pending = sv.cur_pending;
-        loop {
-            let next_pending = if !sv.remaining.is_empty() {
+        let mut all_cold = Vec::with_capacity(sv.ready.len() + sv.cur_pending.len() + sv.remaining.len());
+        for &(k, _) in &sv.ready { all_cold.push(k); }
+        all_cold.extend_from_slice(&sv.cur_pending);
+        all_cold.extend_from_slice(&sv.remaining);
+        all_cold.sort_unstable();
+        all_cold.dedup();
+        let mut slot_map = [-1i32; 384];
+        for k in all_cold {
+            let e = k - base;
+            let (slot, init_s) = Self::alloc_slot_s3(&mut g, k, sv.hit_cnt[e], false, self.main_slots, self.slots, ne);
+            g.slot_of_key[k] = slot as i32;
+            g.key_of_slot[slot] = k as i32;
+            g.slot_score[slot] = init_s;
+            g.slot_stamp[slot] = sv.clock;
+            g.pin_stamp[slot] = sv.pin;
+            g.slot_shadow[layer][e] = slot as i32;
+            cold_slots[e] = slot as i32;
+            slot_map[e] = slot as i32;
+        }
+        let max_inflight = prefill_batch();
+        let mut in_flight = sv.cur_pending;
+        while !sv.ready.is_empty() || !in_flight.is_empty() || !sv.remaining.is_empty() {
+            if !sv.remaining.is_empty() && in_flight.len() < max_inflight {
                 let avail = g.io.free_buf_count();
-                let take = sv.remaining.len().min(BATCH).min(avail);
-                if take > 0 {
-                    let nb: Vec<usize> = sv.remaining.drain(..take).collect();
-                    g.io.submit_demand_batch(&nb, &mut sv.ready)
-                } else {
-                    Vec::new()
+                let room = (max_inflight - in_flight.len()).min(if in_flight.is_empty() && sv.ready.is_empty() { avail.max(1) } else { avail });
+                if room > 0 {
+                    let take = sv.remaining.len().min(room);
+                    let batch: Vec<usize> = sv.remaining.drain(..take).collect();
+                    let more = g.io.submit_demand_batch(&batch, &mut sv.ready);
+                    in_flight.extend(more);
                 }
-            } else {
-                Vec::new()
-            };
-            g.io.wait_demand_batch(cur_pending, &mut sv.ready);
-            flush_cold(&mut g, &mut sv.ready);
-            if !next_pending.is_empty() {
-                cur_pending = next_pending;
-            } else if !sv.remaining.is_empty() {
-                let take = sv.remaining.len().min(BATCH);
-                let batch: Vec<usize> = sv.remaining.drain(..take).collect();
-                cur_pending = g.io.submit_demand_batch(&batch, &mut sv.ready);
-            } else {
-                break;
+            }
+            let need_flush = !sv.ready.is_empty()
+                && (in_flight.is_empty() || sv.ready.len() >= 8 || g.io.free_buf_count() <= 8);
+            if need_flush {
+                let mut copies = Vec::with_capacity(sv.ready.len());
+                let mut bufs = Vec::with_capacity(sv.ready.len());
+                for (k, buf_id) in sv.ready.drain(..) {
+                    copies.push((buf_id, slot_map[k - base]));
+                    bufs.push((k, buf_id));
+                }
+                self.scatter_batch_locked(&mut g, &copies);
+                let ev = g.io.record_event();
+                g.io.release_bufs_tagged(&bufs, ev);
+                if !sv.remaining.is_empty() && in_flight.len() < max_inflight {
+                    continue;
+                }
+            }
+            if !in_flight.is_empty() {
+                g.io.wait_some_demand(&mut in_flight, &mut sv.ready);
             }
         }
         self.upload_aux_slots_locked(&mut g, 1, &cold_slots);

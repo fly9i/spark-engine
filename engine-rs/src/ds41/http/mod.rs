@@ -2,6 +2,7 @@
 
 pub mod bpe;
 pub mod encoding;
+pub mod metrics;
 pub mod mm;
 pub mod server;
 

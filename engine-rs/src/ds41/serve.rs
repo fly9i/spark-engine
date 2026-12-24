@@ -1834,7 +1834,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                     "kv_active_tokens": held, "kv_budget_tokens": rows, "kv_pressure": kv_pressure,
                     "kv_pressure_events": kv_pressure_events, "kv_preemptions": kv_preemptions, "kv_aborts": kv_aborts,
                     "batch": false, "pcache": pc.as_ref().map_or(Value::Null, |p| p.stats()),
-                    "inv_over_calls": INV_OVER.load(std::sync::atomic::Ordering::Relaxed), "inv_rows": inv_rows(), "clients": conns.count()}}));
+                    "inv_over_calls": INV_OVER.load(std::sync::atomic::Ordering::Relaxed), "inv_rows": inv_rows(), "clients": conns.count(), "max_context": cap}}));
                 continue;
             }
             let ids: Vec<i64> = v["prompt_ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();

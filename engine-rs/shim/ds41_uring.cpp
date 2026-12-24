@@ -48,10 +48,14 @@ static inline int sys_io_uring_register(int fd, unsigned opcode, void* arg, unsi
     return (int)syscall(__NR_io_uring_register, fd, opcode, arg, nr_args);
 }
 
+static constexpr uint64_t CANCEL_UD_BIT = (1ULL << 63);
+
 struct TagTrack {
     uint64_t key = 0;
     uint8_t* buf = nullptr;
     int remaining = 0;
+    bool canceled = false;
+    uint32_t done_mask = 0;
 };
 
 struct Ds41Uring {
@@ -85,6 +89,7 @@ struct Ds41Uring {
 
     uint32_t pending_sq = 0;
     int in_flight_sqes = 0;
+    uint32_t max_tag_seen = 0;
     std::vector<TagTrack> tags;
 
     int flush_sq() {
@@ -95,6 +100,40 @@ struct Ds41Uring {
         return r;
     }
 
+    struct io_uring_sqe* acquire_sqe() {
+        while (true) {
+            uint32_t head = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+            uint32_t tail = *sq_tail;
+            if ((tail - head) < sq_entries) {
+                uint32_t idx = tail & *sq_mask;
+                return &sqes[idx];
+            }
+            flush_sq();
+        }
+    }
+
+    void commit_sqe() {
+        uint32_t tail = *sq_tail;
+        uint32_t idx = tail & *sq_mask;
+        sq_arr[idx] = idx;
+        __atomic_store_n(sq_tail, tail + 1, __ATOMIC_RELEASE);
+        pending_sq++;
+        in_flight_sqes++;
+    }
+
+    int min_active_remaining() const {
+        int best = 0;
+        uint32_t lim = max_tag_seen < tags.size() ? max_tag_seen : (uint32_t)tags.size();
+        for (uint32_t i = 0; i < lim; ++i) {
+            int rem = tags[i].remaining;
+            if (rem > 0 && (best == 0 || rem < best)) {
+                best = rem;
+                if (best == 1) break;
+            }
+        }
+        return best > 0 ? best : 1;
+    }
+
     int drain_cq(uint32_t* out_tags, int max_out) {
         int out_n = 0;
         uint32_t h = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
@@ -103,27 +142,35 @@ struct Ds41Uring {
         while (h != t && out_n < max_out) {
             struct io_uring_cqe* cqe = &cqes[h & mask];
             uint64_t ud = cqe->user_data;
-            uint32_t tag = (uint32_t)(ud >> 16);
-            int pc = (int)(ud & 0xFFFFu);
             int res = cqe->res;
             h++;
             in_flight_sqes--;
+            if (ud & CANCEL_UD_BIT) {
+                continue;
+            }
+            uint32_t tag = (uint32_t)(ud >> 16);
+            int pc = (int)(ud & 0xFFFFu);
             if (tag < tags.size()) {
                 TagTrack& tr = tags[tag];
-                size_t off = (size_t)pc * piece;
-                size_t expect = (stride - off < piece) ? (stride - off) : piece;
-                if (res != (int)expect) {
-                    // Fallback synchronous pread for any partial/retry read so data is always 100% intact
-                    size_t done = (res > 0) ? (size_t)res : 0;
-                    uint64_t foff = tr.key * (uint64_t)stride + (uint64_t)off;
-                    while (done < expect) {
-                        ssize_t n = pread(fd, tr.buf + off + done, expect - done, (off_t)(foff + done));
-                        if (n <= 0) {
-                            fprintf(stderr, "[ds41-uring] fatal pread fallback key=%llu pc=%d err=%d\n",
-                                    (unsigned long long)tr.key, pc, errno);
-                            abort();
+                if (pc >= 0 && pc < 32) {
+                    tr.done_mask |= (1u << pc);
+                }
+                if (!tr.canceled) {
+                    size_t off = (size_t)pc * piece;
+                    size_t expect = (stride - off < piece) ? (stride - off) : piece;
+                    if (res != (int)expect) {
+                        // Fallback synchronous pread for any partial/retry read so data is always 100% intact
+                        size_t done = (res > 0) ? (size_t)res : 0;
+                        uint64_t foff = tr.key * (uint64_t)stride + (uint64_t)off;
+                        while (done < expect) {
+                            ssize_t n = pread(fd, tr.buf + off + done, expect - done, (off_t)(foff + done));
+                            if (n <= 0) {
+                                fprintf(stderr, "[ds41-uring] fatal pread fallback key=%llu pc=%d err=%d\n",
+                                        (unsigned long long)tr.key, pc, errno);
+                                abort();
+                            }
+                            done += (size_t)n;
                         }
-                        done += (size_t)n;
                     }
                 }
                 tr.remaining--;
@@ -138,20 +185,12 @@ struct Ds41Uring {
 
     int submit_expert(uint64_t key, void* buf, uint32_t tag) {
         if (tag >= tags.size()) tags.resize((size_t)tag + 16);
-        tags[tag] = TagTrack{key, (uint8_t*)buf, n_pieces};
+        if (tag + 1 > max_tag_seen) max_tag_seen = tag + 1;
+        tags[tag] = TagTrack{key, (uint8_t*)buf, n_pieces, false, 0};
         for (int pc = 0; pc < n_pieces; ++pc) {
-            // Ensure room in SQ ring
-            while (true) {
-                uint32_t head = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
-                uint32_t tail = *sq_tail;
-                if ((tail - head) < sq_entries) break;
-                flush_sq();
-            }
+            struct io_uring_sqe* sqe = acquire_sqe();
             size_t off = (size_t)pc * piece;
             size_t len = (stride - off < piece) ? (stride - off) : piece;
-            uint32_t tail = *sq_tail;
-            uint32_t idx = tail & *sq_mask;
-            struct io_uring_sqe* sqe = &sqes[idx];
             memset(sqe, 0, sizeof(*sqe));
             if (fixed_bufs && (int)tag < fixed_buf_count) {
                 sqe->opcode = IORING_OP_READ_FIXED;
@@ -165,12 +204,28 @@ struct Ds41Uring {
             sqe->addr = (uint64_t)((uint8_t*)buf + off);
             sqe->len = (uint32_t)len;
             sqe->user_data = ((uint64_t)tag << 16) | (uint64_t)pc;
-            sq_arr[idx] = idx;
-            __atomic_store_n(sq_tail, tail + 1, __ATOMIC_RELEASE);
-            pending_sq++;
-            in_flight_sqes++;
+            commit_sqe();
         }
         return 0;
+    }
+
+    int cancel_tag(uint32_t tag) {
+        if (tag >= tags.size()) return 0;
+        TagTrack& tr = tags[tag];
+        if (tr.remaining <= 0 || tr.canceled) return 0;
+        tr.canceled = true;
+        int sent = 0;
+        for (int pc = 0; pc < n_pieces; ++pc) {
+            if (pc < 32 && (tr.done_mask & (1u << pc))) continue;
+            struct io_uring_sqe* sqe = acquire_sqe();
+            memset(sqe, 0, sizeof(*sqe));
+            sqe->opcode = IORING_OP_ASYNC_CANCEL;
+            sqe->addr = ((uint64_t)tag << 16) | (uint64_t)pc;
+            sqe->user_data = CANCEL_UD_BIT;
+            commit_sqe();
+            sent++;
+        }
+        return sent;
     }
 };
 
@@ -272,6 +327,11 @@ int ds41_uring_submit_expert(void* ctx, uint64_t key, void* buf, uint32_t tag) {
     return static_cast<Ds41Uring*>(ctx)->submit_expert(key, buf, tag);
 }
 
+int ds41_uring_cancel_tag(void* ctx, uint32_t tag) {
+    if (!ctx) return 0;
+    return static_cast<Ds41Uring*>(ctx)->cancel_tag(tag);
+}
+
 int ds41_uring_flush(void* ctx) {
     return static_cast<Ds41Uring*>(ctx)->flush_sq();
 }
@@ -290,13 +350,20 @@ int ds41_uring_poll(void* ctx, uint32_t* out_tags, int max_out, int wait_min_cqe
         if (u->pending_sq > 0) u->flush_sq();
         return n;
     }
-    int mw = wait_min_cqe < u->in_flight_sqes ? wait_min_cqe : u->in_flight_sqes;
-    uint32_t to_sub = u->pending_sq;
-    int r = sys_io_uring_enter(u->rfd, to_sub, (unsigned)mw, IORING_ENTER_GETEVENTS);
-    if (r > 0 && to_sub > 0) {
-        u->pending_sq = (uint32_t)r >= u->pending_sq ? 0 : (u->pending_sq - (uint32_t)r);
+    // Sleep until at least one complete expert finishes (avoiding waking on every single 1 MiB piece CQE).
+    while (n == 0 && u->in_flight_sqes > 0) {
+        int want = u->min_active_remaining();
+        if (wait_min_cqe > want) want = wait_min_cqe;
+        int mw = want < u->in_flight_sqes ? want : u->in_flight_sqes;
+        uint32_t to_sub = u->pending_sq;
+        int r = sys_io_uring_enter(u->rfd, to_sub, (unsigned)mw, IORING_ENTER_GETEVENTS);
+        if (r > 0 && to_sub > 0) {
+            u->pending_sq = (uint32_t)r >= u->pending_sq ? 0 : (u->pending_sq - (uint32_t)r);
+        }
+        n = u->drain_cq(out_tags, max_out);
+        if (r < 0 && n == 0) break;
     }
-    return u->drain_cq(out_tags, max_out);
+    return n;
 }
 
 int ds41_uring_in_flight(void* ctx) {
