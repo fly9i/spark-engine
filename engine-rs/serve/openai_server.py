@@ -187,6 +187,10 @@ class Metrics:
 
 
 # ----------------------------------------------------------------------------- engine client
+ALIVE_CHECK_INTERVAL = 1.0
+SSE_KEEPALIVE_INTERVAL = 5.0
+
+
 class Engine:
     """One Unix-socket connection multiplexed by request id. The engine runs up to
     GLM53_SERVE_MAX_SEQS sequences concurrently and queues the rest; a reader thread routes
@@ -263,7 +267,7 @@ class Engine:
 
     def generate(self, ids, max_new, stop_token_ids, on_delta=None, alive=None, sampling=None, mm=None):
         """Runs one sequence. on_delta(list[int]) -> bool (True = cancel); alive() -> False cancels
-        (checked every second, so a client that disconnects during a long prefill is cancelled too)."""
+        (checked on a bounded monotonic schedule both while waiting and during busy delta streams)."""
         rid = uuid.uuid4().hex
         q = queue.Queue()
         try:
@@ -279,19 +283,42 @@ class Engine:
             cancelled = False
             cancel_at = None
             seen_ids = []
-            while True:
+            last_alive = time.monotonic()
+
+            def _cancel(now):
+                nonlocal cancelled, cancel_at
+                if cancelled:
+                    return
+                cancelled = True
+                cancel_at = now
                 try:
-                    msg = q.get(timeout=1.0)
+                    self._send({"cancel": rid})
+                except OSError:
+                    pass
+
+            def _check_alive(now):
+                nonlocal last_alive
+                last_alive = now
+                if not cancelled and alive is not None and not alive():
+                    _cancel(now)
+
+            while True:
+                wait_s = ALIVE_CHECK_INTERVAL
+                if not cancelled and alive is not None:
+                    now = time.monotonic()
+                    rem = ALIVE_CHECK_INTERVAL - (now - last_alive)
+                    if rem <= 0:
+                        _check_alive(now)
+                        continue
+                    wait_s = min(ALIVE_CHECK_INTERVAL, rem)
+                try:
+                    msg = q.get(timeout=wait_s)
                 except queue.Empty:
-                    if cancelled and cancel_at is not None and time.monotonic() - cancel_at > 30.0:
+                    now = time.monotonic()
+                    if cancelled and cancel_at is not None and now - cancel_at > 30.0:
                         return {"id": rid, "done": True, "cancelled": True, "token_ids": seen_ids}
-                    if not cancelled and alive is not None and not alive():
-                        cancelled = True
-                        cancel_at = time.monotonic()
-                        try:
-                            self._send({"cancel": rid})
-                        except OSError:
-                            pass
+                    if not cancelled and alive is not None:
+                        _check_alive(now)
                     continue
                 if msg.get("done"):
                     if msg.get("lost"):
@@ -305,12 +332,11 @@ class Engine:
                 if "delta" in msg:
                     seen_ids.extend(msg["delta"])
                     if on_delta is not None and not cancelled and on_delta(msg["delta"]):
-                        cancelled = True
-                        cancel_at = time.monotonic()
-                        try:
-                            self._send({"cancel": rid})
-                        except OSError:
-                            pass
+                        _cancel(time.monotonic())
+                    if not cancelled and alive is not None:
+                        now = time.monotonic()
+                        if now - last_alive >= ALIVE_CHECK_INTERVAL:
+                            _check_alive(now)
         finally:
             with self.mlock:
                 self.waiters.pop(rid, None)
@@ -1071,13 +1097,13 @@ def make_handler(app):
             self._cors()
             self.end_headers()
             self.close_connection = True
-            self._sse_open, self._last_write = True, time.time()
+            self._sse_open, self._last_write = True, time.monotonic()
 
         def _sse(self, obj):
             payload = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
             self.wfile.write(f"data: {payload}\n\n".encode())
             self.wfile.flush()
-            self._last_write = time.time()
+            self._last_write = time.monotonic()
 
         def _alive(self):
             """False once the client closed its side (peek returns EOF) or a keepalive write fails."""
@@ -1092,11 +1118,11 @@ def make_handler(app):
                         return False
             except OSError:
                 return False
-            if getattr(self, "_sse_open", False) and time.time() - getattr(self, "_last_write", 0) > 5:
+            if getattr(self, "_sse_open", False) and time.monotonic() - getattr(self, "_last_write", 0.0) >= SSE_KEEPALIVE_INTERVAL:
                 try:
                     self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
-                    self._last_write = time.time()
+                    self._last_write = time.monotonic()
                 except OSError:
                     return False
             return True

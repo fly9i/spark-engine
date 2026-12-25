@@ -8,7 +8,7 @@
        no image encoded again);
     3. two images in one message (the card and a second card): the model must read both codes in order;
     4. a real chart (optional path): free-form description, printed for a look;
-    5. a video part: rejected with 400.
+    5. a video part: rejected with 400 when SPARK_MM_STRICT=1, or gracefully omitted with 200 by default.
   boundary: also an image after about 3.7K / 4.8K tokens of new random text (each run its own, so nothing comes from the
   prefix cache of an earlier run), the same prefix asked three times.
 """
@@ -36,6 +36,7 @@ def card(code, color, size=(900, 500)):
 
 
 def ask(content, max_tokens=200, expect=200, history=()):
+    allowed = (expect,) if isinstance(expect, int) else tuple(expect)
     body = {"model": "x", "messages": [*history, {"role": "user", "content": content}], "max_tokens": max_tokens, "temperature": 0,
             "reasoning_effort": "none"}
     req = urllib.request.Request(base + "/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
@@ -44,9 +45,9 @@ def ask(content, max_tokens=200, expect=200, history=()):
         with urllib.request.urlopen(req, timeout=600) as r:
             out = json.loads(r.read())
     except urllib.error.HTTPError as e:
-        assert e.code == expect, (e.code, e.read()[:300])
+        assert e.code in allowed, (e.code, e.read()[:300])
         return None, e.code, time.time() - t0
-    assert expect == 200, f"expected {expect}"
+    assert 200 in allowed, f"expected {expect}"
     return out, 200, time.time() - t0
 
 
@@ -95,8 +96,10 @@ def main():
         out, _, dt = ask([{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "Describe this chart: title, axes, and the main numbers."}], 400)
         print(f"[4] {dt:.1f}s chart: {text(out)!r}")
 
-    _, code, _ = ask([{"type": "video_url", "video_url": {"url": img1}}, {"type": "text", "text": "hi"}], expect=400)
-    print(f"[5] video part -> {code} PASS")
+    out5, code, _ = ask([{"type": "video_url", "video_url": {"url": img1}}, {"type": "text", "text": "hi"}], expect=(200, 400))
+    r5 = (code == 400) or (code == 200 and bool(text(out5).strip()))
+    ok &= r5
+    print(f"[5] video part -> {code} ({'strict reject' if code == 400 else 'graceful degrade'}) {'PASS' if r5 else 'FAIL'}")
     return ok
 
 

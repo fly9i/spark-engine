@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -190,6 +191,141 @@ fn write_sse_event(stream: &mut TcpStream, v: &Value) -> std::io::Result<()> {
     stream.write_all(s.as_bytes())?;
     stream.write_all(b"\n\n")?;
     stream.flush()
+}
+
+const SSE_LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+fn tcp_fd_alive(fd: i32) -> bool {
+    const POLLIN: i16 = 0x0001;
+    const POLLERR: i16 = 0x0008;
+    const POLLHUP: i16 = 0x0010;
+    const POLLNVAL: i16 = 0x0020;
+    const MSG_PEEK: i32 = 0x02;
+    const MSG_DONTWAIT: i32 = 0x40;
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+        fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
+    }
+    let mut pfd = PollFd { fd, events: POLLIN, revents: 0 };
+    let rc = unsafe { poll(&mut pfd, 1, 0) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        return err.kind() == std::io::ErrorKind::Interrupted;
+    }
+    if rc == 0 {
+        return true;
+    }
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+        return false;
+    }
+    if (pfd.revents & POLLIN) != 0 {
+        let mut byte = 0u8;
+        let n = unsafe { recv(fd, &mut byte, 1, MSG_PEEK | MSG_DONTWAIT) };
+        if n == 0 {
+            return false;
+        }
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            return matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            );
+        }
+    }
+    true
+}
+
+fn tcp_peer_alive(stream: &TcpStream) -> bool {
+    tcp_fd_alive(stream.as_raw_fd())
+}
+
+fn write_sse_ping(stream: &mut TcpStream) -> std::io::Result<()> {
+    stream.write_all(b": ping\n\n")?;
+    stream.flush()
+}
+
+struct KeepaliveState {
+    is_stream: bool,
+    check_interval: Duration,
+    ping_interval: Duration,
+    last_check: Instant,
+    last_write: Instant,
+}
+
+impl KeepaliveState {
+    fn new(is_stream: bool, now: Instant) -> Self {
+        Self::with_intervals(is_stream, now, SSE_LIVENESS_INTERVAL, SSE_KEEPALIVE_INTERVAL)
+    }
+
+    fn with_intervals(
+        is_stream: bool,
+        now: Instant,
+        check_interval: Duration,
+        ping_interval: Duration,
+    ) -> Self {
+        Self { is_stream, check_interval, ping_interval, last_check: now, last_write: now }
+    }
+
+    fn note_write(&mut self, now: Instant) {
+        self.last_write = now;
+    }
+
+    fn next_wait(&self, now: Instant) -> Duration {
+        let until_check = self
+            .check_interval
+            .saturating_sub(now.saturating_duration_since(self.last_check));
+        let wait = if self.is_stream {
+            let until_ping = self
+                .ping_interval
+                .saturating_sub(now.saturating_duration_since(self.last_write));
+            until_check.min(until_ping)
+        } else {
+            until_check
+        };
+        wait.max(Duration::from_millis(1))
+    }
+
+    fn check_if_due<FAlive, FPing>(
+        &mut self,
+        now: Instant,
+        force: bool,
+        is_alive: FAlive,
+        send_ping: FPing,
+    ) -> bool
+    where
+        FAlive: FnOnce() -> bool,
+        FPing: FnOnce() -> std::io::Result<()>,
+    {
+        let check_due = force || now.saturating_duration_since(self.last_check) >= self.check_interval;
+        let ping_due = self.is_stream && now.saturating_duration_since(self.last_write) >= self.ping_interval;
+        if !check_due && !ping_due {
+            return true;
+        }
+        self.last_check = now;
+        if !is_alive() {
+            return false;
+        }
+        if ping_due {
+            if send_ping().is_err() {
+                return false;
+            }
+            self.last_write = now;
+        }
+        true
+    }
+
+    fn check_tcp(&mut self, stream: &mut TcpStream, now: Instant, force: bool) -> bool {
+        let fd = stream.as_raw_fd();
+        self.check_if_due(now, force, || tcp_fd_alive(fd), || write_sse_ping(stream))
+    }
 }
 
 fn parse_http_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>), String> {
@@ -388,8 +524,17 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
     let mut emitted_content_len = 0usize;
     let max_stop_len = stops.iter().map(|s| s.len()).max().unwrap_or(0);
 
+    let mut keepalive = KeepaliveState::new(is_stream, Instant::now());
+    let mut cancelled = false;
+    let mut cancel_once = || {
+        if !cancelled {
+            cancelled = true;
+            st.eng.cancel(eng_id);
+        }
+    };
+
     if is_stream && write_sse_headers(stream).is_err() {
-        st.eng.cancel(eng_id);
+        cancel_once();
         st.metrics.record_request(&RequestSummary {
             prompt_tokens: prompt_len as u64, generation_tokens: 0, cached_tokens: 0,
             rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
@@ -398,8 +543,28 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
         });
         return;
     }
+    if is_stream {
+        keepalive.note_write(Instant::now());
+    }
 
-    while let Ok(msg) = rx.recv() {
+    loop {
+        let msg = match rx.recv_timeout(keepalive.next_wait(Instant::now())) {
+            Ok(m) => m,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !keepalive.check_tcp(stream, Instant::now(), true) {
+                    cancel_once();
+                    st.metrics.record_request(&RequestSummary {
+                        prompt_tokens: prompt_len as u64, generation_tokens: completion_tokens as u64, cached_tokens: 0,
+                        rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
+                        queue_ms: 0.0, prefill_ms: 0.0, decode_ms: 0.0,
+                        e2e_secs: t_req.elapsed().as_secs_f64(), tool_calls: 0, finish_reason: "abort",
+                    });
+                    return;
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         if let Some(err) = msg.get("error").and_then(|v| v.as_str()) {
             st.metrics.inc_error();
             if !is_stream {
@@ -431,7 +596,7 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
                     }
                     stop_hit = true;
                     finish_reason = "stop".into();
-                    st.eng.cancel(eng_id);
+                    cancel_once();
                 } else {
                     let stop_hold = if !splitter.in_dsml && max_stop_len > 1 { max_stop_len - 1 } else { 0 };
                     let dsml_safe = splitter.safe_content_len();
@@ -463,7 +628,7 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
                     "choices": [{"index": 0, "delta": Value::Object(delta), "finish_reason": Value::Null}],
                 });
                 if write_sse_event(stream, &chunk).is_err() {
-                    st.eng.cancel(eng_id);
+                    cancel_once();
                     st.metrics.record_request(&RequestSummary {
                         prompt_tokens: prompt_len as u64, generation_tokens: completion_tokens as u64, cached_tokens: 0,
                         rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
@@ -472,9 +637,20 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
                     });
                     return;
                 }
+                keepalive.note_write(Instant::now());
             }
             if stop_hit {
                 break;
+            }
+            if !keepalive.check_tcp(stream, Instant::now(), false) {
+                cancel_once();
+                st.metrics.record_request(&RequestSummary {
+                    prompt_tokens: prompt_len as u64, generation_tokens: completion_tokens as u64, cached_tokens: 0,
+                    rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
+                    queue_ms: 0.0, prefill_ms: 0.0, decode_ms: 0.0,
+                    e2e_secs: t_req.elapsed().as_secs_f64(), tool_calls: 0, finish_reason: "abort",
+                });
+                return;
             }
         }
         if msg.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -674,8 +850,16 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
     let mut text = String::new();
     let mut ctoks = 0usize;
     let mut last_done = Value::Null;
+    let mut keepalive = KeepaliveState::new(is_stream, Instant::now());
+    let mut cancelled = false;
+    let mut cancel_once = || {
+        if !cancelled {
+            cancelled = true;
+            st.eng.cancel(eng_id);
+        }
+    };
     if is_stream && write_sse_headers(stream).is_err() {
-        st.eng.cancel(eng_id);
+        cancel_once();
         st.metrics.record_request(&RequestSummary {
             prompt_tokens: prompt_ids.len() as u64, generation_tokens: 0, cached_tokens: 0,
             rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
@@ -684,7 +868,27 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
         });
         return;
     }
-    while let Ok(msg) = rx.recv() {
+    if is_stream {
+        keepalive.note_write(Instant::now());
+    }
+    loop {
+        let msg = match rx.recv_timeout(keepalive.next_wait(Instant::now())) {
+            Ok(m) => m,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !keepalive.check_tcp(stream, Instant::now(), true) {
+                    cancel_once();
+                    st.metrics.record_request(&RequestSummary {
+                        prompt_tokens: prompt_ids.len() as u64, generation_tokens: ctoks as u64, cached_tokens: 0,
+                        rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
+                        queue_ms: 0.0, prefill_ms: 0.0, decode_ms: 0.0,
+                        e2e_secs: t_req.elapsed().as_secs_f64(), tool_calls: 0, finish_reason: "abort",
+                    });
+                    return;
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         if let Some(err) = msg.get("error").and_then(|v| v.as_str()) {
             st.metrics.inc_error();
             if !is_stream {
@@ -715,7 +919,7 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
                     "choices": [{"index": 0, "text": piece, "finish_reason": Value::Null}],
                 });
                 if write_sse_event(stream, &chunk).is_err() {
-                    st.eng.cancel(eng_id);
+                    cancel_once();
                     st.metrics.record_request(&RequestSummary {
                         prompt_tokens: prompt_ids.len() as u64, generation_tokens: ctoks as u64, cached_tokens: 0,
                         rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
@@ -724,6 +928,17 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
                     });
                     return;
                 }
+                keepalive.note_write(Instant::now());
+            }
+            if !keepalive.check_tcp(stream, Instant::now(), false) {
+                cancel_once();
+                st.metrics.record_request(&RequestSummary {
+                    prompt_tokens: prompt_ids.len() as u64, generation_tokens: ctoks as u64, cached_tokens: 0,
+                    rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
+                    queue_ms: 0.0, prefill_ms: 0.0, decode_ms: 0.0,
+                    e2e_secs: t_req.elapsed().as_secs_f64(), tool_calls: 0, finish_reason: "abort",
+                });
+                return;
             }
         }
         if msg.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -900,5 +1115,166 @@ pub fn run_cli(args: &[String]) {
             let st = state.clone();
             std::thread::spawn(move || handle_client(st, stream));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keepalive_pings_during_long_buffered_tool_call() {
+        let base = Instant::now();
+        let mut ka = KeepaliveState::new(true, base);
+        let mut alive_checks = 0usize;
+        let mut ping_times_ms = Vec::new();
+        // Simulate 160 deltas at 100 ms each (16.0 s) while DSML tool arguments are buffered (0 content writes).
+        for step in 1..=160u64 {
+            let now = base + Duration::from_millis(step * 100);
+            let ok = ka.check_if_due(
+                now,
+                false,
+                || {
+                    alive_checks += 1;
+                    true
+                },
+                || {
+                    ping_times_ms.push(step * 100);
+                    Ok(())
+                },
+            );
+            assert!(ok);
+        }
+        assert_eq!(alive_checks, 16);
+        assert_eq!(ping_times_ms, vec![5_000, 10_000, 15_000]);
+    }
+
+    #[test]
+    fn keepalive_cancels_once_on_disconnect_during_busy_deltas() {
+        let base = Instant::now();
+        let mut ka = KeepaliveState::new(true, base);
+        let mut cancels = 0usize;
+        let mut cancelled = false;
+        let mut pings = 0usize;
+        for step in 1..=100u64 {
+            let now = base + Duration::from_millis(step * 100);
+            if !cancelled {
+                let peer_open = step < 35; // client drops at 3.5 s
+                let ok = ka.check_if_due(
+                    now,
+                    false,
+                    || peer_open,
+                    || {
+                        pings += 1;
+                        Ok(())
+                    },
+                );
+                if !ok {
+                    cancelled = true;
+                    cancels += 1;
+                }
+            }
+        }
+        assert!(cancelled);
+        assert_eq!(cancels, 1);
+        assert_eq!(pings, 0);
+    }
+
+    #[test]
+    fn keepalive_quiet_prefill_pings_and_disconnect() {
+        let base = Instant::now();
+        let mut ka = KeepaliveState::new(true, base);
+        let mut pings = Vec::new();
+        for sec in 1..=11u64 {
+            let now = base + Duration::from_secs(sec);
+            let peer_open = sec < 11;
+            let ok = ka.check_if_due(
+                now,
+                true,
+                || peer_open,
+                || {
+                    pings.push(sec);
+                    Ok(())
+                },
+            );
+            if sec < 11 {
+                assert!(ok);
+            } else {
+                assert!(!ok);
+            }
+        }
+        assert_eq!(pings, vec![5, 10]);
+    }
+
+    #[test]
+    fn keepalive_ordinary_text_streaming_skips_pings() {
+        let base = Instant::now();
+        let mut ka = KeepaliveState::new(true, base);
+        let mut alive_checks = 0usize;
+        let mut pings = 0usize;
+        for step in 1..=120u64 {
+            let now = base + Duration::from_millis(step * 100);
+            ka.note_write(now);
+            let ok = ka.check_if_due(
+                now,
+                false,
+                || {
+                    alive_checks += 1;
+                    true
+                },
+                || {
+                    pings += 1;
+                    Ok(())
+                },
+            );
+            assert!(ok);
+        }
+        assert_eq!(alive_checks, 12);
+        assert_eq!(pings, 0);
+    }
+
+    #[test]
+    fn keepalive_non_stream_never_pings_but_detects_disconnect() {
+        let base = Instant::now();
+        let mut ka = KeepaliveState::new(false, base);
+        let mut pings = 0usize;
+        for sec in 1..=7u64 {
+            let now = base + Duration::from_secs(sec);
+            let ok = ka.check_if_due(
+                now,
+                true,
+                || sec < 7,
+                || {
+                    pings += 1;
+                    Ok(())
+                },
+            );
+            assert_eq!(ok, sec < 7);
+        }
+        assert_eq!(pings, 0);
+    }
+
+    #[test]
+    fn tcp_peer_alive_and_sse_ping_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).expect("connect loopback");
+        let (mut server, _) = listener.accept().expect("accept loopback");
+        assert!(tcp_peer_alive(&server));
+        write_sse_ping(&mut server).expect("write sse ping");
+        let mut buf = [0u8; 8];
+        client.read_exact(&mut buf).expect("read sse ping");
+        assert_eq!(&buf, b": ping\n\n");
+        drop(client);
+        // Wait briefly for kernel FIN delivery on loopback.
+        let mut dead = false;
+        for _ in 0..50 {
+            if !tcp_peer_alive(&server) {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(dead, "expected tcp_peer_alive to return false after peer close");
     }
 }
