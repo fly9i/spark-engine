@@ -829,6 +829,11 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
     };
     let max_new = body.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(256) as usize;
     let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let inc_usage = body
+        .get("stream_options")
+        .and_then(|v| v.get("include_usage"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let seed = body.get("seed").and_then(|v| v.as_u64()).unwrap_or(1);
     let req_obj = json!({
         "prompt_ids": prompt_ids,
@@ -949,7 +954,8 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
             break;
         }
     }
-    text.push_str(&dec.flush());
+    let tail = dec.flush();
+    text.push_str(&tail);
     let finish_reason = if last_done.get("cancelled").and_then(|v| v.as_bool()).unwrap_or(false) {
         "abort"
     } else if ctoks >= max_new {
@@ -957,10 +963,11 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
     } else {
         "stop"
     };
+    let cached_tokens = last_done.get("prefix_hit_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
     st.metrics.record_request(&RequestSummary {
         prompt_tokens: prompt_ids.len() as u64,
         generation_tokens: ctoks as u64,
-        cached_tokens: last_done.get("prefix_hit_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+        cached_tokens,
         rounds: last_done.get("rounds").and_then(|v| v.as_u64()).unwrap_or(0),
         drafted_tokens: last_done.get("drafted_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
         accepted_drafts: last_done.get("accepted_drafts").and_then(|v| v.as_u64()).unwrap_or(0),
@@ -971,7 +978,33 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
         tool_calls: 0,
         finish_reason,
     });
+    let usage = json!({
+        "prompt_tokens": prompt_ids.len(),
+        "completion_tokens": ctoks,
+        "total_tokens": prompt_ids.len() + ctoks,
+        "prompt_tokens_details": {"cached_tokens": cached_tokens},
+    });
     if is_stream {
+        if !tail.is_empty() {
+            let chunk = json!({
+                "id": cmpl_id, "object": "text_completion", "created": created, "model": st.model_name,
+                "choices": [{"index": 0, "text": tail, "finish_reason": Value::Null}],
+            });
+            let _ = write_sse_event(stream, &chunk);
+        }
+        let fin = json!({
+            "id": cmpl_id, "object": "text_completion", "created": created, "model": st.model_name,
+            "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
+        });
+        let _ = write_sse_event(stream, &fin);
+        if inc_usage {
+            let uch = json!({
+                "id": cmpl_id, "object": "text_completion", "created": created, "model": st.model_name,
+                "choices": [],
+                "usage": usage,
+            });
+            let _ = write_sse_event(stream, &uch);
+        }
         let _ = stream.write_all(b"data: [DONE]\n\n");
         let _ = stream.flush();
     } else {
@@ -980,8 +1013,8 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
             200,
             &json!({
                 "id": cmpl_id, "object": "text_completion", "created": created, "model": st.model_name,
-                "choices": [{"index": 0, "text": text, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": prompt_ids.len(), "completion_tokens": ctoks, "total_tokens": prompt_ids.len() + ctoks},
+                "choices": [{"index": 0, "text": text, "finish_reason": finish_reason}],
+                "usage": usage,
             }),
         );
     }
@@ -1031,9 +1064,39 @@ fn handle_client(st: Arc<AppState>, mut stream: TcpStream) {
     }
 }
 
+fn should_print_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-h" || a == "--help")
+}
+
+fn ds41_http_usage() -> &'static str {
+    "Usage: spark-engine ds41-http [OPTIONS]\n\n\
+     Options:\n  \
+       --socket <path>                   ds41-serve Unix domain socket (default: /tmp/ds41-serve.sock)\n  \
+       --model-dir <dir>                 Model directory containing tokenizer.json\n  \
+       --host <addr>                     HTTP bind address (default: 0.0.0.0)\n  \
+       --port <port>                     HTTP listen port (default: 8888)\n  \
+       --model-name <name>               Served model name (default: DeepSeek-V4.1-Flash-1214)\n  \
+       --ready-file <path>               Wait for engine ready file before listening\n  \
+       --vision <on|off>                 Enable multimodal image input (default: on)\n  \
+       --canvas-dir <dir>                Canvas staging directory (default: /dev/shm/ds41-mm)\n  \
+       --canvas-cache-mb <mb>            Decoded canvas LRU budget in MiB (default: 2048)\n  \
+       --allowed-local-media-path <dir>  Allow local media files below directory\n  \
+       --media-deny-private              Reject private-network remote media URLs\n  \
+       --allowed-media-domains <csv>     Comma-separated allowed remote media domains\n  \
+       --media-timeout <secs>            Remote media fetch timeout in seconds (default: 30)\n  \
+       --image-max-bytes <bytes>         Max image payload size in bytes (default: 67108864)\n  \
+       --max-image-tokens <n>            Max image tokens per image\n  \
+       -h, --help                        Print this help message and exit\n"
+}
+
 pub fn run_cli(args: &[String]) {
+    if should_print_help(args) {
+        print!("{}", ds41_http_usage());
+        return;
+    }
     let mut socket = String::from("/tmp/ds41-serve.sock");
     let mut model_dir = String::from("/models/DeepSeek-V4.1-Flash-1214");
+    let mut host = String::from("0.0.0.0");
     let mut port: u16 = 8888;
     let mut model_name = String::from("DeepSeek-V4.1-Flash-1214");
     let mut ready_file: Option<String> = None;
@@ -1048,6 +1111,7 @@ pub fn run_cli(args: &[String]) {
         match args[i].as_str() {
             "--socket" if i + 1 < args.len() => { socket = args[i + 1].clone(); i += 2; }
             "--model-dir" if i + 1 < args.len() => { model_dir = args[i + 1].clone(); i += 2; }
+            "--host" if i + 1 < args.len() => { host = args[i + 1].clone(); i += 2; }
             "--port" if i + 1 < args.len() => { port = args[i + 1].parse().expect("port"); i += 2; }
             "--model-name" if i + 1 < args.len() => { model_name = args[i + 1].clone(); i += 2; }
             "--ready-file" if i + 1 < args.len() => { ready_file = Some(args[i + 1].clone()); i += 2; }
@@ -1092,6 +1156,7 @@ pub fn run_cli(args: &[String]) {
         }
     }
 
+    let listener = TcpListener::bind((host.as_str(), port)).expect("bind http port");
     let eng = EngineClient::new(PathBuf::from(&socket));
     let _ = eng.ensure_connected();
     let media = vision.then(|| MediaLoader::new(PathBuf::from(&canvas_dir), canvas_cache_mb, pol, opts));
@@ -1105,9 +1170,8 @@ pub fn run_cli(args: &[String]) {
         max_model_len: AtomicU64::new(max_ctx),
     });
 
-    let listener = TcpListener::bind(("0.0.0.0", port)).expect("bind http port");
     eprintln!(
-        "[ds41-http] listening on http://0.0.0.0:{port}/v1 (model={model_name}, max_context={max_ctx}, vision={}, ZERO Python)",
+        "[ds41-http] listening on http://{host}:{port}/v1 (model={model_name}, max_context={max_ctx}, vision={}, ZERO Python)",
         if vision { "on" } else { "off" }
     );
     for conn in listener.incoming() {
@@ -1276,5 +1340,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(dead, "expected tcp_peer_alive to return false after peer close");
+    }
+
+    #[test]
+    fn cli_help_exits_early_without_connecting_or_binding() {
+        assert!(should_print_help(&["--help".to_string()]));
+        assert!(should_print_help(&["--port".to_string(), "18888".to_string(), "-h".to_string()]));
+        assert!(!should_print_help(&["--port".to_string(), "18888".to_string()]));
+        let usage = ds41_http_usage();
+        assert!(usage.contains("--socket"));
+        assert!(usage.contains("--host"));
+        assert!(usage.contains("--port"));
+        assert!(usage.contains("--help"));
+        // Calling run_cli with --help must return cleanly without reading tokenizer or binding a port.
+        run_cli(&["--help".to_string()]);
     }
 }
