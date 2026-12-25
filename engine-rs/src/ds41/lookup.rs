@@ -8,29 +8,32 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-/// Zero-overhead identity hasher for already-mixed `u64` n-gram keys (`hash3`/`hash6` already apply `mix64`).
+/// Zero-overhead identity hasher for already-mixed `u32` n-gram keys (`hash3`/`hash6` already apply `mix64`).
 /// Eliminates SipHash overhead on 50K–1M token `HistoryIndex::sync` and every decode lookup (100% deterministic).
+/// Replicates the 32-bit key across both halves in `finish()` so hashbrown's top-7-bit H2 SIMD tag and low-bit
+/// H1 bucket index both retain full entropy (a zero-extended `u32 as u64` would collide every H2 tag to 0).
 #[derive(Default)]
-struct IdentityU64Hasher(u64);
-impl Hasher for IdentityU64Hasher {
+struct IdentityU32Hasher(u32);
+impl Hasher for IdentityU32Hasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut v = 0u64;
+        let mut v = 0u32;
         for &b in bytes {
-            v = v.rotate_left(8) ^ (b as u64);
+            v = v.rotate_left(8) ^ (b as u32);
         }
         self.0 = v;
     }
     #[inline]
-    fn write_u64(&mut self, i: u64) {
+    fn write_u32(&mut self, i: u32) {
         self.0 = i;
     }
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        let x = self.0 as u64;
+        x | (x << 32)
     }
 }
-type FastU64Map<V> = HashMap<u64, V, BuildHasherDefault<IdentityU64Hasher>>;
+type FastU32Map<V> = HashMap<u32, V, BuildHasherDefault<IdentityU32Hasher>>;
 
 pub fn prompt_lookup_on() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -136,24 +139,28 @@ fn head_fingerprint(h: &[i64]) -> u64 {
     acc
 }
 
-const MAX_POSTINGS_3: usize = 64;
-const KEEP_POSTINGS_3: usize = 32;
-const MAX_POSTINGS_6: usize = 16;
-const KEEP_POSTINGS_6: usize = 8;
+const MAX_SCAN_3: usize = 64;
+const MAX_SCAN_6: usize = 16;
 
 /// Incremental dual 3-gram + 6-gram hash index over a store's full token history.
 ///
-/// - `map6` locates rare/unique code & tool-call phrases anywhere in a 200K–1M token context in O(1),
-///   even when common 3-grams like `\n    ` have rolled out of `map3`.
-/// - `map3` handles shorter 3..5-gram matches in O(1).
+/// - Uses flat intrusive posting chains (`head3`/`head6` mapping each n-gram hash to its latest `end`, linked
+///   backward through `prev3[end]`/`prev6[end]`) so indexing a 1M-token history makes zero per-key `Vec` heap
+///   allocations while preserving 100% full-history O(1) recall.
+/// - `head6` locates rare/unique code & tool-call phrases anywhere in a 200K–1M token context in O(1),
+///   even when common 3-grams like `\n    ` have deep chains in `head3`.
+/// - `head3` handles shorter 3..5-gram matches in O(1).
+/// - `clear()` drops all backing allocations immediately so idle/evicted stores retain 0 bytes.
 /// - Also tracks rank-0 fast-path streak & cooldown for `temp > 0` adaptive gating.
 #[derive(Default)]
 pub struct HistoryIndex {
     indexed: usize,
     head_sig: u64,
     last_tok: i64,
-    map3: FastU64Map<Vec<u32>>,
-    map6: FastU64Map<Vec<u32>>,
+    head3: FastU32Map<u32>,
+    head6: FastU32Map<u32>,
+    prev3: Vec<u32>,
+    prev6: Vec<u32>,
     /// Rank-0 adaptive fast-path state (only mutated/read on rank 0 before broadcasting `fastpath` in `sdraft`).
     pub fp_streak: u8,
     pub fp_cooldown: u8,
@@ -164,8 +171,10 @@ impl HistoryIndex {
         self.indexed = 0;
         self.head_sig = 0;
         self.last_tok = 0;
-        self.map3.clear();
-        self.map6.clear();
+        self.head3 = FastU32Map::default();
+        self.head6 = FastU32Map::default();
+        self.prev3 = Vec::new();
+        self.prev6 = Vec::new();
         self.fp_streak = 0;
         self.fp_cooldown = 0;
     }
@@ -173,48 +182,66 @@ impl HistoryIndex {
     /// Incrementally index any newly committed tokens in `history` (rebuilds cleanly if truncated or replaced).
     pub fn sync(&mut self, history: &[i64]) {
         if history.is_empty() {
-            if self.indexed > 0 {
+            if self.indexed > 0 || self.prev3.capacity() > 0 {
                 self.clear();
             }
             return;
         }
+        debug_assert!(history.len() <= u32::MAX as usize);
         let sig = head_fingerprint(history);
         let stale = history.len() < self.indexed
             || (self.indexed > 0 && (sig != self.head_sig || history[self.indexed - 1] != self.last_tok));
         if stale {
             self.indexed = 0;
-            self.map3.clear();
-            self.map6.clear();
+            // Reclaim oversized buffers when a store switches from a huge context (e.g. 1M) to a small one,
+            // while reusing allocations in place for fixed-size rings like `GlobalLookupRing` (64K).
+            let shrink_thresh = history.len().max(4096).saturating_mul(4);
+            if self.prev3.capacity() > shrink_thresh {
+                self.head3 = FastU32Map::default();
+                self.head6 = FastU32Map::default();
+                self.prev3 = Vec::new();
+                self.prev6 = Vec::new();
+            } else {
+                self.head3.clear();
+                self.head6.clear();
+                self.prev3.clear();
+                self.prev6.clear();
+            }
         }
         if self.indexed == history.len() {
             return;
         }
         let start = self.indexed;
+        self.prev3.resize(history.len(), 0);
+        self.prev6.resize(history.len(), 0);
         // An end position `end` represents a match ending at `history[end - 1]` with continuation at `history[end]`.
-        // We index `end` once `history[end]` exists (i.e. `end < history.len()`).
-        // When growing from `start` to `history.len()`, newly valid `end` values are `max(3, start.saturating_sub(0))..history.len()`
-        // where previously `end == start` did not yet have `history[end]`.
-        let lo3 = if start == 0 { 3 } else { start.max(3) };
+        // Valid `end` values are >= 3 (so `0u32` is an unambiguous end-of-chain sentinel) and `< history.len()`.
+        // Each `prev[end]` points strictly earlier (`prev[end] < end`), guaranteeing acyclic newest-first traversal.
+        let lo3 = start.max(3);
         for end in lo3..history.len() {
-            let k3 = hash3(history[end - 3], history[end - 2], history[end - 1]);
-            let v = self.map3.entry(k3).or_default();
-            if v.len() >= MAX_POSTINGS_3 {
-                v.drain(..MAX_POSTINGS_3 - KEEP_POSTINGS_3);
+            let k3 = hash3(history[end - 3], history[end - 2], history[end - 1]) as u32;
+            if let Some(prev_end) = self.head3.insert(k3, end as u32) {
+                self.prev3[end] = prev_end;
             }
-            v.push(end as u32);
         }
-        let lo6 = if start == 0 { 6 } else { start.max(6) };
+        let lo6 = start.max(6);
         for end in lo6..history.len() {
-            let k6 = hash6(&history[end - 6..end]);
-            let v = self.map6.entry(k6).or_default();
-            if v.len() >= MAX_POSTINGS_6 {
-                v.drain(..MAX_POSTINGS_6 - KEEP_POSTINGS_6);
+            let k6 = hash6(&history[end - 6..end]) as u32;
+            if let Some(prev_end) = self.head6.insert(k6, end as u32) {
+                self.prev6[end] = prev_end;
             }
-            v.push(end as u32);
         }
         self.indexed = history.len();
         self.head_sig = sig;
         self.last_tok = history[history.len() - 1];
+    }
+
+    #[cfg(test)]
+    fn approx_heap_bytes(&self) -> usize {
+        // Hashbrown stores `(u32, u32)` (8 B) + 1 B control byte per bucket slot (power-of-two table).
+        let map_bytes = (self.head3.capacity() + self.head6.capacity()) * 9;
+        let vec_bytes = (self.prev3.capacity() + self.prev6.capacity()) * std::mem::size_of::<u32>();
+        map_bytes + vec_bytes
     }
 
     /// Record rank-0 fast-path verification outcome to adapt streak/cooldown at `T > 0` and `T == 0`.
@@ -263,37 +290,43 @@ impl HistoryIndex {
         let mut best_n = 0usize;
         let mut best_end = 0usize;
 
-        let scan_postings = |posts: &[u32], best_n: &mut usize, best_end: &mut usize| {
-            for &end_u32 in posts.iter().rev() {
+        let scan_chain = |mut end_u32: u32, prev: &[u32], max_scan: usize, best_n: &mut usize, best_end: &mut usize| {
+            let mut steps = 0usize;
+            while end_u32 != 0 && steps < max_scan {
                 let end = end_u32 as usize;
-                if end < lo || end >= hlen {
-                    continue;
+                if end < lo {
+                    // Chain links are strictly decreasing in `end`, so no earlier node can satisfy `end >= lo`.
+                    break;
                 }
-                let lim = max_n.min(end);
-                let mut n = 0usize;
-                while n < lim && history[end - 1 - n] == query[qlen - 1 - n] {
-                    n += 1;
-                }
-                if n >= min_n && (n > *best_n || (n == *best_n && end > *best_end)) {
-                    *best_n = n;
-                    *best_end = end;
-                    if *best_n == max_n {
-                        break;
+                if end < hlen {
+                    let lim = max_n.min(end);
+                    let mut n = 0usize;
+                    while n < lim && history[end - 1 - n] == query[qlen - 1 - n] {
+                        n += 1;
+                    }
+                    if n >= min_n && (n > *best_n || (n == *best_n && end > *best_end)) {
+                        *best_n = n;
+                        *best_end = end;
+                        if *best_n == max_n {
+                            break;
+                        }
                     }
                 }
+                end_u32 = prev[end];
+                steps += 1;
             }
         };
 
         if qlen >= 6 && max_n >= 6 {
-            let k6 = hash6(&query[qlen - 6..qlen]);
-            if let Some(posts) = self.map6.get(&k6) {
-                scan_postings(posts, &mut best_n, &mut best_end);
+            let k6 = hash6(&query[qlen - 6..qlen]) as u32;
+            if let Some(&head) = self.head6.get(&k6) {
+                scan_chain(head, &self.prev6, MAX_SCAN_6, &mut best_n, &mut best_end);
             }
         }
         if best_n < max_n && qlen >= 3 {
-            let k3 = hash3(query[qlen - 3], query[qlen - 2], query[qlen - 1]);
-            if let Some(posts) = self.map3.get(&k3) {
-                scan_postings(posts, &mut best_n, &mut best_end);
+            let k3 = hash3(query[qlen - 3], query[qlen - 2], query[qlen - 1]) as u32;
+            if let Some(&head) = self.head3.get(&k3) {
+                scan_chain(head, &self.prev3, MAX_SCAN_3, &mut best_n, &mut best_end);
             }
         }
         if best_n == 0 {
@@ -686,5 +719,91 @@ mod tests {
         idx.tick_non_fastpath();
         idx.tick_non_fastpath();
         assert!(fastpath_draft_indexed(&mut idx, &h, 1011, 31, 1.0).is_some());
+    }
+
+    #[test]
+    fn flat_chain_1m_full_recall_incremental_sync_and_clear_reclaim() {
+        // 1M-token diverse history with a rare 12-gram planted at token 0 and repeated 3-grams throughout.
+        let mut h: Vec<i64> = (1000..1048).collect();
+        h.reserve(1_000_000);
+        for i in 0..999_952u64 {
+            // Mix unique tokens with periodic common 3-grams to exercise both deep head3 chains and ~1M unique 6-grams.
+            let t = if i % 16 < 3 {
+                50_000 + (i % 16) as i64
+            } else {
+                (mix64(i ^ 0x1234_5678) & 0x1_ffff) as i64
+            };
+            h.push(t);
+        }
+        let mut idx = HistoryIndex::default();
+        let t0 = std::time::Instant::now();
+        idx.sync(&h);
+        let sync_1m_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let bytes_1m = idx.approx_heap_bytes();
+        // Flat hash-chain uses ~30 MiB for 1M diverse tokens (vs ~140+ MiB for HashMap<u64, Vec<u32>>).
+        assert!(
+            bytes_1m < 45 * 1024 * 1024,
+            "1M HistoryIndex footprint too high: {:.1} MiB",
+            bytes_1m as f64 / (1024.0 * 1024.0)
+        );
+
+        // Full-history 1M recall: match phrase planted at offset 0 (999K tokens back!)
+        let q: Vec<i64> = (1000..1012).collect();
+        let (n, cont) = idx
+            .find_continuation(&h, &q, 6, 12, 16, 0)
+            .expect("1M full-history 12-gram recall must succeed");
+        assert_eq!(n, 12);
+        assert_eq!(cont, (1012..1028).collect::<Vec<i64>>());
+
+        // Windowed lookup respects `window` early-exit (phrase at offset 0 is outside trailing 64K).
+        assert!(idx.find_continuation(&h, &q, 6, 12, 16, 65_536).is_none());
+
+        // Incremental 1-token append matches bulk sync bit-for-bit.
+        let base_len = h.len();
+        h.extend(1000..1015);
+        for k in 1..=15 {
+            idx.sync(&h[..base_len + k]);
+        }
+        let (n_inc, cont_inc) = idx
+            .find_continuation(&h, &q, 6, 12, 16, 0)
+            .expect("incremental append match");
+        assert_eq!(n_inc, 12);
+        // Most recent occurrence of 1000..1012 is now at the appended tail (continuing with 1012..1015).
+        assert_eq!(cont_inc, vec![1012, 1013, 1014]);
+
+        // Stale transition from 1M -> small 256-token prompt must reclaim oversized tables.
+        let small: Vec<i64> = (500..756).collect();
+        idx.sync(&small);
+        assert!(
+            idx.approx_heap_bytes() < 512 * 1024,
+            "stale 1M->256 shrink failed: {} B",
+            idx.approx_heap_bytes()
+        );
+        assert_eq!(
+            idx.find_continuation(&small, &[510, 511, 512, 513], 3, 8, 4, 0),
+            Some((4, vec![514, 515, 516, 517]))
+        );
+
+        // Steady-size ring rebuild (`stale` at same size, like GlobalLookupRing) reuses buffers in place.
+        let mut ring1: Vec<i64> = (0..8192).collect();
+        idx.sync(&ring1);
+        let cap_before = idx.prev3.capacity();
+        ring1.drain(..32);
+        ring1.extend(8192..8224);
+        idx.sync(&ring1);
+        assert_eq!(idx.prev3.capacity(), cap_before);
+
+        // `clear()` must drop every backing allocation (0 bytes retained on idle/evicted stores).
+        idx.clear();
+        assert_eq!(idx.approx_heap_bytes(), 0);
+        assert_eq!(idx.head3.capacity(), 0);
+        assert_eq!(idx.head6.capacity(), 0);
+        assert_eq!(idx.prev3.capacity(), 0);
+        assert_eq!(idx.prev6.capacity(), 0);
+
+        eprintln!(
+            "[lookup-1m] sync_1m={sync_1m_ms:.2}ms | heap_1m={:.2} MiB | post_clear=0 B",
+            bytes_1m as f64 / (1024.0 * 1024.0)
+        );
     }
 }
