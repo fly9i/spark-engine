@@ -312,8 +312,57 @@ impl HistoryIndex {
         self.indexed = 0;
         self.head_sig = 0;
         self.last_tok = 0;
-        self.map3.clear();
-        self.map6.clear();
+        // Release oversized backing tables after long-context (e.g. 500K-1M) sessions so host anon
+        // does not stay inflated across unrelated short requests.
+        if self.map3.capacity() > 65536 {
+            self.map3 = FastU64Map::default();
+        } else {
+            self.map3.clear();
+        }
+        if self.map6.capacity() > 65536 {
+            self.map6 = FastU64Map::default();
+        } else {
+            self.map6.clear();
+        }
+        self.fp_streak = 0;
+        self.fp_cooldown = 0;
+    }
+
+    /// Preserve already-indexed postings across a `pcache` incremental prefix restore (`keep_len` tokens
+    /// verified identical to the previous store prefix). Avoids rebuilding a 500K-token hash index
+    /// (~80-90 ms spike) on the first decode round after every restored turn.
+    pub fn retain_prefix(&mut self, history: &[i64], keep_len: usize) {
+        if self.indexed == 0 || keep_len == 0 || history.is_empty() {
+            self.clear();
+            return;
+        }
+        let sig = head_fingerprint(history);
+        if sig != self.head_sig {
+            self.clear();
+            return;
+        }
+        if self.indexed <= history.len() && history[self.indexed - 1] == self.last_tok {
+            // Exact continuation of the already-indexed history: keep as-is, zero work.
+            self.fp_streak = 0;
+            self.fp_cooldown = 0;
+            return;
+        }
+        let new_idx = self.indexed.min(keep_len).min(history.len());
+        if new_idx < 4096 {
+            self.clear();
+            return;
+        }
+        let lim = new_idx as u32;
+        self.map3.retain(|_, v| {
+            v.retain(|&e| e <= lim);
+            !v.is_empty()
+        });
+        self.map6.retain(|_, v| {
+            v.retain(|&e| e <= lim);
+            !v.is_empty()
+        });
+        self.indexed = new_idx;
+        self.last_tok = history[new_idx - 1];
         self.fp_streak = 0;
         self.fp_cooldown = 0;
     }
@@ -908,5 +957,53 @@ mod tests {
                 find_ngram_continuation(win_slice, q, 4, 12, 8, GLOBAL_RING_CAP)
             );
         }
+    }
+
+    #[test]
+    fn history_index_retain_prefix_and_shrink_on_clear() {
+        // Simulate a 100K-token restored session: retain_prefix preserves the shared prefix without
+        // rebuilding all 100K entries, produces bit-exact matches after a tail fork, and clear()
+        // releases oversized maps.
+        let n = 100_000usize;
+        let mut h: Vec<i64> = (0..n as i64)
+            .map(|i| (i.wrapping_mul(2654435761) >> 12) & 262143)
+            .collect();
+        let mut idx = HistoryIndex::default();
+        idx.sync(&h);
+        assert_eq!(idx.indexed, n);
+        assert!(idx.map3.capacity() > 65536);
+
+        // Case 1: exact continuation after pcache restore (zero rebuild)
+        h.extend_from_slice(&[888_001, 888_002, 888_003, 888_004, 888_005, 888_006, 888_007]);
+        let t0 = std::time::Instant::now();
+        idx.retain_prefix(&h, n);
+        idx.sync(&h);
+        let cont_us = t0.elapsed().as_secs_f64() * 1e6;
+        assert!(cont_us < 500.0, "exact continuation retain_prefix+sync too slow: {cont_us:.1} us");
+        assert_eq!(
+            idx.find_continuation(&h, &[888_001, 888_002, 888_003, 888_004, 888_005, 888_006], 4, 12, 4, 0),
+            Some((6, vec![888_007]))
+        );
+
+        // Case 2: forked restore keeping first 96,000 tokens
+        let mut h_fork = h[..96_000].to_vec();
+        h_fork.extend_from_slice(&[777_001, 777_002, 777_003, 777_004, 777_005, 777_006, 777_007]);
+        idx.retain_prefix(&h_fork, 96_000);
+        assert_eq!(idx.indexed, 96_000);
+        assert!(idx.find_continuation(&h_fork, &[888_001, 888_002, 888_003, 888_004, 888_005, 888_006], 4, 12, 4, 0).is_none());
+        assert_eq!(
+            idx.find_continuation(&h_fork, &[777_001, 777_002, 777_003, 777_004, 777_005, 777_006], 4, 12, 4, 0),
+            Some((6, vec![777_007]))
+        );
+        let mid_q = &h_fork[50_000..50_006];
+        assert_eq!(
+            idx.find_continuation(&h_fork, mid_q, 4, 12, 4, 0),
+            find_ngram_continuation(&h_fork, mid_q, 4, 12, 4, 0)
+        );
+
+        // Case 3: clear() shrinks oversized backing tables
+        idx.clear();
+        assert_eq!(idx.map3.capacity(), 0);
+        assert_eq!(idx.map6.capacity(), 0);
     }
 }

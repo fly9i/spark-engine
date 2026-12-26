@@ -330,6 +330,23 @@ impl Metrics {
             push_u64(&mut out, "glm53_kv_pressure_events_total", "Cumulative KV pressure episodes entered under concurrent load.", "counter", u("kv_pressure_events"));
             push_u64(&mut out, "glm53_kv_preemptions_total", "Cumulative prefilling requests preempted back to the queue under KV pressure.", "counter", u("kv_preemptions"));
             push_u64(&mut out, "glm53_kv_aborts_total", "Cumulative sequences aborted to break an all-blocked KV pool deadlock.", "counter", u("kv_aborts"));
+
+            let f = |k: &str| s.get(k).and_then(|v| v.as_f64()).filter(|x| x.is_finite()).unwrap_or(0.0);
+            push_u64(&mut out, "spark_decode_rounds_total", "Total speculative decode verification rounds executed by the engine.", "counter", u("decode_rounds"));
+            push_f64(&mut out, "spark_decode_round_seconds_total", "Cumulative wall-clock seconds spent in decode verification rounds.", "counter", f("decode_round_seconds_total"));
+            push_f64(&mut out, "spark_decode_round_ewma_ms", "Exponentially weighted moving average decode round latency in milliseconds.", "gauge", f("decode_round_ewma_ms"));
+            push_f64(&mut out, "spark_decode_plan_host_seconds_total", "Cumulative host CPU seconds spent in plan_verify_trees (lookup + spec tree planning).", "counter", f("decode_plan_host_seconds_total"));
+            push_f64(&mut out, "spark_decode_plan_host_ewma_ms", "EWMA host CPU time of plan_verify_trees in milliseconds (healthy < 0.5 ms).", "gauge", f("decode_plan_host_ewma_ms"));
+            push_f64(&mut out, "spark_decode_plan_host_max_ms", "Peak observed host CPU time of plan_verify_trees in milliseconds.", "gauge", f("decode_plan_host_max_ms"));
+
+            if let Some(ed) = s.get("engram_dist").and_then(|v| v.as_object()) {
+                let eu = |k: &str| ed.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+                push_u64(&mut out, "spark_engram_dist_zero_rpc_calls_total", "Decode/verify Engram gathers completed locally without any peer RPC.", "counter", eu("zero_rpc_calls"));
+                push_u64(&mut out, "spark_engram_dist_hot_decode_hits_total", "Engram rows served from the per-node 64 MiB hot-decode replica.", "counter", eu("hot_decode_hits"));
+                push_u64(&mut out, "spark_engram_dist_mincore_hits_total", "Engram rows served via mincore-guarded local OS page-cache bypass.", "counter", eu("mincore_hits"));
+                push_u64(&mut out, "spark_engram_dist_remote_rows_total", "Engram rows fetched over peer TCP RPC.", "counter", eu("remote_rows"));
+                push_u64(&mut out, "spark_engram_dist_remote_fallbacks_total", "Engram rows fallen back to local NVMe due to peer RPC errors.", "counter", eu("remote_fallbacks"));
+            }
         }
         out
     }
@@ -378,11 +395,30 @@ mod tests {
                 "kv_preemptions": 4,
                 "kv_aborts": 1,
                 "batch": false,
+                "decode_rounds": 120,
+                "decode_round_seconds_total": 4.86,
+                "decode_round_ewma_ms": 40.5,
+                "decode_plan_host_seconds_total": 0.018,
+                "decode_plan_host_ewma_ms": 0.15,
+                "decode_plan_host_max_ms": 0.42,
+                "engram_dist": {
+                    "zero_rpc_calls": 200,
+                    "hot_decode_hits": 1500,
+                    "mincore_hits": 80,
+                    "remote_rows": 12,
+                    "remote_fallbacks": 0
+                },
                 "max_context": 1048576
             }
         });
         let text = m.render(Some(&wrapped));
         let lab = r#"model_name="DeepSeek-V4.1-Flash-1214",engine="0""#;
+        assert!(text.contains(&format!("spark_decode_rounds_total{{{lab}}} 120\n")));
+        assert!(text.contains(&format!("spark_decode_round_ewma_ms{{{lab}}} 40.5\n")));
+        assert!(text.contains(&format!("spark_decode_plan_host_ewma_ms{{{lab}}} 0.15\n")));
+        assert!(text.contains(&format!("spark_decode_plan_host_max_ms{{{lab}}} 0.42\n")));
+        assert!(text.contains(&format!("spark_engram_dist_zero_rpc_calls_total{{{lab}}} 200\n")));
+        assert!(text.contains(&format!("spark_engram_dist_remote_rows_total{{{lab}}} 12\n")));
         assert!(text.contains(&format!("vllm:num_requests_running{{{lab}}} 2\n")));
         assert!(text.contains(&format!("vllm:num_requests_waiting{{{lab}}} 1\n")));
         assert!(text.contains(&format!("vllm:kv_cache_usage_perc{{{lab}}} 0.25\n")));

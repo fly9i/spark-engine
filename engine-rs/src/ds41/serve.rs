@@ -1124,7 +1124,9 @@ fn pc_restore_begin(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut
     pc_fence(pc, stores, s);
     m.reset_seq_keeping_prefix(&mut stores[s].seq, keep_tokens);
     stores[s].history.clear();
-    stores[s].lookup_idx.clear();
+    if keep_tokens == 0 {
+        stores[s].lookup_idx.clear();
+    }
     stores[s].segs.clear();
     let Some(p) = pc.as_mut() else { return pcache_core::Loading::failed("prefix cache off"); };
     let rows = m.pcache_rows(&stores[s].seq);
@@ -1135,6 +1137,7 @@ fn pc_restore_begin(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut
 /// install the state, agree across ranks and keep/drop the store state. Returns true when every rank restored.
 fn pc_restore_finish(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], s: usize, ld: pcache_core::Loading, id: u64, ids: &[i64], t0: Instant) -> bool {
     let skipped = ld.skipped_segs;
+    let keep_tokens = pc.as_ref().map_or(0usize, |p| skipped.saturating_mul(p.seg_tokens().max(0) as usize));
     let read_mib = ld.read_bytes() as f64 / (1024.0 * 1024.0);
     let segs = if let Some(p) = pc.as_mut() {
         let seq = &mut stores[s].seq;
@@ -1148,6 +1151,7 @@ fn pc_restore_finish(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mu
         let segs_v = segs.unwrap();
         let total_segs = segs_v.len();
         stores[s].history = ids.to_vec();
+        stores[s].lookup_idx.retain_prefix(&stores[s].history, keep_tokens);
         stores[s].segs = segs_v;
         eprintln!("[ds41-serve] pcache restore of {} tokens into store {s} in {:.0} ms (reused {skipped}/{total_segs} segs, {read_mib:.1} MiB read)", ids.len(), t0.elapsed().as_secs_f64() * 1e3);
     } else {
@@ -1778,6 +1782,12 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     let mut last_restore_tick: Option<Instant> = None;
     let mut kv_pressure = false;
     let (mut kv_pressure_events, mut kv_preemptions, mut kv_aborts) = (0u64, 0u64, 0u64);
+    // Always-on lightweight decode hot-path observability (zero-syscall Instant::now on aarch64):
+    // exposes per-round wall latency and pure-CPU `plan_verify_trees` latency via `stats` -> `/metrics`
+    // so stateful/aging CPU regressions are caught immediately by Prometheus/alerts instead of manually.
+    let mut decode_rounds_total = 0u64;
+    let (mut decode_round_secs_total, mut decode_plan_host_secs_total) = (0.0f64, 0.0f64);
+    let (mut decode_plan_host_max_ms, mut decode_plan_host_ewma_ms, mut decode_round_ewma_ms) = (0.0f64, 0.0f64, 0.0f64);
     // One JSON line per sequence per round for bench/ds41/spec_calib.py and bench/ds41/spec_rounds.py.
     let spec_log_path = std::env::var("DS41_SPEC_LOG").ok();
     let mut spec_log_file = None;
@@ -1834,6 +1844,13 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                     "kv_active_tokens": held, "kv_budget_tokens": rows, "kv_pressure": kv_pressure,
                     "kv_pressure_events": kv_pressure_events, "kv_preemptions": kv_preemptions, "kv_aborts": kv_aborts,
                     "batch": false, "pcache": pc.as_ref().map_or(Value::Null, |p| p.stats()),
+                    "decode_rounds": decode_rounds_total,
+                    "decode_round_seconds_total": decode_round_secs_total,
+                    "decode_round_ewma_ms": decode_round_ewma_ms,
+                    "decode_plan_host_seconds_total": decode_plan_host_secs_total,
+                    "decode_plan_host_ewma_ms": decode_plan_host_ewma_ms,
+                    "decode_plan_host_max_ms": decode_plan_host_max_ms,
+                    "engram_dist": super::engram_dist::stats_snapshot().unwrap_or(Value::Null),
                     "inv_over_calls": INV_OVER.load(std::sync::atomic::Ordering::Relaxed), "inv_rows": inv_rows(), "clients": conns.count(), "max_context": cap}}));
                 continue;
             }
@@ -2339,9 +2356,10 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             ctrl.send(&msg);
             let mut draft_timing = t_round.map(|_| SpecDraftTiming::default());
             let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds, fastpath, draft_timing.as_mut());
-            let t_plan = t_round.map(|_| Instant::now());
+            let t_plan_wall = Instant::now();
             let trees = plan_verify_trees(&mut stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps, m.c.vocab, is_fastpath, cost_override);
-            let plan_host_ms = t_plan.map(|t| t.elapsed().as_secs_f64() * 1e3);
+            let plan_host_ms_val = t_plan_wall.elapsed().as_secs_f64() * 1e3;
+            let plan_host_ms = t_round.map(|_| plan_host_ms_val);
             if !local || ctrl_check_on() {
                 let rows: Vec<&Vec<i64>> = trees.iter().map(|t| &t.ids).collect();
                 let parents: Vec<&Vec<i32>> = trees.iter().map(|t| &t.parents).collect();
@@ -2355,7 +2373,21 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             let nr: Vec<usize> = trees.iter().map(|t| t.len()).collect();
             let yv = verify_split_on().then(|| verify_tokens(&m, &lg_loc, &sp, &nr, &temps, &seeds));
             // Preserve the legacy `ms` boundary used by bench/ds41/spec_rounds.py.
-            let round_ms = t_round.map(|t| t.elapsed().as_secs_f64() * 1e3);
+            let round_ms_val = t_round_wall.elapsed().as_secs_f64() * 1e3;
+            let round_ms = t_round.map(|_| round_ms_val);
+            decode_rounds_total += 1;
+            decode_round_secs_total += round_ms_val * 1e-3;
+            decode_plan_host_secs_total += plan_host_ms_val * 1e-3;
+            if plan_host_ms_val > decode_plan_host_max_ms {
+                decode_plan_host_max_ms = plan_host_ms_val;
+            }
+            if decode_rounds_total == 1 {
+                decode_round_ewma_ms = round_ms_val;
+                decode_plan_host_ewma_ms = plan_host_ms_val;
+            } else {
+                decode_round_ewma_ms = decode_round_ewma_ms * 0.95 + round_ms_val * 0.05;
+                decode_plan_host_ewma_ms = decode_plan_host_ewma_ms * 0.95 + plan_host_ms_val * 0.05;
+            }
             let nrows: usize = nr.iter().sum();
             inv_rows_check(nrows);
             let mut keep = Vec::new();

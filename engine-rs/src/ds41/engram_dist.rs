@@ -524,6 +524,23 @@ pub fn active() -> bool {
     DIST.get().is_some()
 }
 
+/// Lock-free snapshot of distributed Engram cache counters for `/metrics` observability.
+pub fn stats_snapshot() -> Option<serde_json::Value> {
+    let dc = DIST.get()?;
+    let s = &dc.stats;
+    Some(serde_json::json!({
+        "zero_rpc_calls": s.zero_rpc_calls.load(Ordering::Relaxed),
+        "hot_decode_hits": s.hot_decode_hits.load(Ordering::Relaxed),
+        "mincore_hits": s.mincore_hits.load(Ordering::Relaxed),
+        "local_hits": s.local_hits.load(Ordering::Relaxed),
+        "local_misses": s.local_misses.load(Ordering::Relaxed),
+        "remote_rows": s.remote_rows.load(Ordering::Relaxed),
+        "remote_fallbacks": s.remote_fallbacks.load(Ordering::Relaxed),
+        "server_hits": s.server_hits.load(Ordering::Relaxed),
+        "server_misses": s.server_misses.load(Ordering::Relaxed),
+    }))
+}
+
 pub fn free_floor_gb() -> f64 {
     std::env::var("DS41_ENGRAM_FREE_FLOOR_GB")
         .ok()
