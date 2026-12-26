@@ -359,8 +359,11 @@ fn chain2_conf_bias() -> &'static [f32] {
 }
     /// L2 fast-path decision (computed once on rank 0 and carried in `sdraft` so all TP ranks stay 100% lockstep).
     /// Rejects continuations containing out-of-vocab multimodal image placeholder IDs so follower ranks never fail validation.
+    /// On solo greedy streams (`B == 1`, `temp <= 0`, no expert cache, not `DS41_BATCH_INVARIANT`), allows
+    /// `HistoryIndex::wide_cap` to ramp `31 -> 63 -> 127 -> 255 -> 511` (`<= min(DS41_LOOKUP_FAST_MAX, window - 1)`).
+    #[allow(clippy::too_many_arguments)]
     fn try_lookup_fastpath(
-        stores: &mut [Store], sidx: &[usize], toks: &[i64], temps: &[f32], vocab: i64, has_expert_cache: bool,
+        stores: &mut [Store], sidx: &[usize], toks: &[i64], rooms: &[usize], temps: &[f32], vocab: i64, window: usize, has_expert_cache: bool,
     ) -> Option<(Vec<Vec<i64>>, Vec<Vec<f32>>)> {
         let diag = super::spec::rs_on() || super::spec::stats_on() || super::spec::ranks_on();
         if diag || sidx.len() > 2 || !super::lookup::fastpath_on() {
@@ -368,7 +371,13 @@ fn chain2_conf_bias() -> &'static [f32] {
         }
         let max_single = if has_expert_cache { 23 } else { 31 };
         let fast_cap = if sidx.len() == 1 {
-            super::lookup::lookup_fast_max().min(spec_max_rows().saturating_sub(1)).min(max_single)
+            let cfg_cap = super::lookup::lookup_fast_max();
+            if !has_expert_cache && !super::kern::batch_inv_on() && temps[0] <= 0.0 && cfg_cap > 31 && spec_max_rows() >= 32 {
+                let wide_lim = cfg_cap.min(window.saturating_sub(1)).min(511);
+                (stores[sidx[0]].lookup_idx.wide_cap as usize).max(31).min(wide_lim)
+            } else {
+                cfg_cap.min(spec_max_rows().saturating_sub(1)).min(max_single)
+            }
         } else {
             8
         };
@@ -376,8 +385,7 @@ fn chain2_conf_bias() -> &'static [f32] {
         let mut fast_c: Vec<Vec<f32>> = Vec::with_capacity(sidx.len());
         for b in 0..sidx.len() {
             let st = &mut stores[sidx[b]];
-            let room = (st.seq.cap - st.seq.pos - 1).max(0) as usize;
-            let (d, c) = super::lookup::fastpath_draft_indexed(&mut st.lookup_idx, &st.history, toks[b], fast_cap.min(room), temps[b])?;
+            let (d, c) = super::lookup::fastpath_draft_indexed(&mut st.lookup_idx, &st.history, toks[b], fast_cap.min(rooms[b]), temps[b])?;
             if d.is_empty() || d.iter().any(|&tok| tok < 0 || tok >= vocab) || c.iter().any(|cf| !cf.is_finite()) {
                 return None;
             }
@@ -468,14 +476,27 @@ fn chain2_conf_bias() -> &'static [f32] {
     (drafts, confs, branches)
 }
 /// Apply deterministic Prompt Lookup extension/override (identical on every rank) and build verification trees.
+/// For solo wide verbatim fastpaths (`> 31` drafts, `<= window - 1`, not `DS41_BATCH_INVARIANT`), returns the full
+/// chain directly for eager prefill-backed verification (`Model::forward`).
 #[allow(clippy::too_many_arguments)]
 fn plan_verify_trees(
     stores: &mut [Store], sidx: &[usize], toks: &[i64],
     drafts: &mut [Vec<i64>], confs: &mut [Vec<f32>], branches: &mut [Option<super::tree::DraftBranch>],
-    rooms: &[usize], temps: &[f32], vocab: i64,
+    rooms: &[usize], temps: &[f32], vocab: i64, window: usize,
     is_fastpath: bool, cost_override: Option<(f64, f64, f64)>,
 ) -> Vec<super::tree::VerifyTree> {
     let diag = super::spec::rs_on() || super::spec::stats_on() || super::spec::ranks_on();
+    static FIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let fixed = *FIXED.get_or_init(|| std::env::var("DS41_SPEC_MIN_P").is_ok());
+    if is_fastpath && !diag && !fixed && !super::kern::batch_inv_on() && sidx.len() == 1 && drafts[0].len() > 31 {
+        let take = drafts[0].len().min(rooms[0]).min(window.saturating_sub(1));
+        if take > 31 {
+            let mut ids = Vec::with_capacity(take + 1);
+            ids.push(toks[0]);
+            ids.extend_from_slice(&drafts[0][..take]);
+            return vec![super::tree::VerifyTree::chain(ids)];
+        }
+    }
     if !diag && !is_fastpath {
         // Keep total rows within pre-warmed row graphs to avoid mid-request CUDA graph capture stalls at c4.
         let lcap = match sidx.len() {
@@ -512,8 +533,7 @@ fn plan_verify_trees(
     } else {
         for br in branches.iter_mut() { *br = None; }
     }
-    static FIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *FIXED.get_or_init(|| std::env::var("DS41_SPEC_MIN_P").is_ok()) || diag {
+    if fixed || diag {
         let maxd: Vec<usize> = (0..sidx.len()).map(|b| drafts[b].len().min(rooms[b])).collect();
         let rows = verify_rows(toks, drafts, &choose_drafts(confs, &maxd, temps));
         return rows.into_iter().map(super::tree::VerifyTree::chain).collect();
@@ -543,7 +563,18 @@ fn spec_verify_trees(m: &Model, stores: &mut [Store], sidx: &[usize], trees: &[s
     }).collect();
     let p0: Vec<i64> = sidx.iter().map(|&i| stores[i].seq.pos).collect();
     let hlen: Vec<usize> = sidx.iter().map(|&i| stores[i].history.len()).collect();
-    let (lg, hid, tstates) = {
+    let wide_prefill = sidx.len() == 1
+        && trees[0].is_chain()
+        && trees[0].len() > 32
+        && (trees[0].len() as i64) <= m.c.window;
+    let (lg, hid, tstates) = if wide_prefill {
+        // Wide prefill-backed copy verification (33..=512 rows <= c.window): runs eager prefill GEMM/MoE
+        // (`Model::forward`) with zero extra CUDA graph capture and exact coarse-to-fine head verification.
+        let x = m.forward(&mut stores[sidx[0]].seq, &trees[0].ids, None);
+        let lg = if use_coarse_verify(m) { x } else { m.logits_local(&x) };
+        let hid = m.last_hidden.borrow_mut().take();
+        (lg, hid, vec![None])
+    } else {
         let mut seqs = seqs_of(stores, sidx);
         if use_coarse_verify(m) {
             m.with_skip_head(|| m.forward_trees_local(&mut seqs, trees))
@@ -1651,7 +1682,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                         let stops: Vec<Vec<i64>> = v["stops"].as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect()).collect();
                         assert_eq!(rooms.len(), sidx.len(), "sdraft rooms batch mismatch");
                         assert_eq!(stops.len(), sidx.len(), "sdraft stops batch mismatch");
-                        let trees = plan_verify_trees(&mut stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps, m.c.vocab, is_fastpath, cost_override);
+                        let trees = plan_verify_trees(&mut stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps, m.c.vocab, m.c.window as usize, is_fastpath, cost_override);
                         if ctrl_check_on() {
                             let w = ctrl.recv();
                             let theirs: Vec<Vec<i64>> = w["rows"].as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect()).collect();
@@ -2333,7 +2364,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             let t_round = spec_log_path.as_ref().map(|_| t_round_wall);
             let local = ctrl_local_on();
             let t_lookup = t_round.map(|_| Instant::now());
-            let fastpath = try_lookup_fastpath(&mut stores, &sidx, &toks, &temps, m.c.vocab, m.expert_cache.is_some());
+            let fastpath = try_lookup_fastpath(&mut stores, &sidx, &toks, &rooms, &temps, m.c.vocab, m.c.window as usize, m.expert_cache.is_some());
             let is_fastpath = fastpath.is_some();
             let lookup_fastpath_host_ms = t_lookup.map(|t| t.elapsed().as_secs_f64() * 1e3);
             let cost_override = if super::tree::spec_phys().is_none() && spec_cost_online_on() && !(sidx.len() == 1 && spec_cost_b1().is_some()) {
@@ -2357,7 +2388,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             let mut draft_timing = t_round.map(|_| SpecDraftTiming::default());
             let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds, fastpath, draft_timing.as_mut());
             let t_plan_wall = Instant::now();
-            let trees = plan_verify_trees(&mut stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps, m.c.vocab, is_fastpath, cost_override);
+            let trees = plan_verify_trees(&mut stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps, m.c.vocab, m.c.window as usize, is_fastpath, cost_override);
             let plan_host_ms_val = t_plan_wall.elapsed().as_secs_f64() * 1e3;
             let plan_host_ms = t_round.map(|_| plan_host_ms_val);
             if !local || ctrl_check_on() {
