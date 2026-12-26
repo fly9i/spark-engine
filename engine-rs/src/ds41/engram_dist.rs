@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use rayon::prelude::*;
 use std::time::{Duration, Instant};
 
@@ -369,6 +369,114 @@ impl DistStats {
     }
 }
 
+type PeerRpcJob = (u8, Vec<u32>, mpsc::SyncSender<std::io::Result<(Vec<u8>, Vec<u8>)>>);
+
+/// Spawn a single persistent RPC dispatcher thread per remote peer so decode cold misses
+/// never pay `clone3` / `pthread_create` overhead on `std::thread::scope`.
+fn spawn_peer_worker(my_rank: usize, peer_rank: usize, peer: Arc<PeerClient>) -> Mutex<mpsc::Sender<PeerRpcJob>> {
+    let (tx, rx) = mpsc::channel::<PeerRpcJob>();
+    std::thread::Builder::new()
+        .name(format!("ds41-eng-rpc-r{my_rank}p{peer_rank}"))
+        .spawn(move || {
+            while let Ok((li, ids, reply)) = rx.recv() {
+                let res = peer.fetch(li, &ids);
+                let _ = reply.send(res);
+            }
+        })
+        .expect("spawn engram peer rpc worker");
+    Mutex::new(tx)
+}
+
+fn local_fallback_gather(dc: &DistCache, li: u8, ids: &[u32], allow_uring: bool) -> (Vec<u8>, Vec<u8>) {
+    dc.stats.remote_fallbacks.fetch_add(ids.len() as u64, Ordering::Relaxed);
+    let backing = &dc.layers[li as usize];
+    let rows_i64: Vec<i64> = ids.iter().map(|&x| x as i64).collect();
+    if allow_uring && ids.len() > 256 {
+        if let Some(tbl) = &backing.io_table {
+            return tbl.gather(&rows_i64, WB as i64);
+        }
+    }
+    engram::gather(backing.w_mmap, backing.s_mmap, &rows_i64, WB as i64)
+}
+
+/// Fetch local + remote shards in parallel using persistent per-peer RPC workers (zero OS thread spawns).
+fn fetch_shards_parallel(
+    dc: &DistCache,
+    li: u8,
+    by_owner: &[Vec<u32>],
+    allow_uring_fallback: bool,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let world = dc.world;
+    let mut shard_res: Vec<(Vec<u8>, Vec<u8>)> = (0..world).map(|_| (Vec::new(), Vec::new())).collect();
+    let local_nonempty = !by_owner[dc.rank].is_empty();
+    let mut remote_peers: Vec<usize> = Vec::with_capacity(world);
+    for p in 0..world {
+        if p != dc.rank && !by_owner[p].is_empty() {
+            remote_peers.push(p);
+        }
+    }
+
+    // Fast path: only 1 remote peer and no local shard -> call inline with zero channel/thread wakeup.
+    if !local_nonempty && remote_peers.len() == 1 {
+        let p = remote_peers[0];
+        let ids = &by_owner[p];
+        if let Some(ref peer) = dc.peers[p] {
+            if let Ok(res) = peer.fetch(li, ids) {
+                dc.stats.remote_rows.fetch_add(ids.len() as u64, Ordering::Relaxed);
+                shard_res[p] = res;
+                return shard_res;
+            }
+        }
+        shard_res[p] = local_fallback_gather(dc, li, ids, allow_uring_fallback);
+        return shard_res;
+    }
+
+    let mut pending: Vec<(usize, mpsc::Receiver<std::io::Result<(Vec<u8>, Vec<u8>)>>)> =
+        Vec::with_capacity(remote_peers.len());
+    let mut inline_fallback_peers: Vec<usize> = Vec::new();
+    for p in remote_peers {
+        if let Some(ref tx_m) = dc.peer_workers[p] {
+            let (rtx, rrx) = mpsc::sync_channel(1);
+            if tx_m.lock().unwrap().send((li, by_owner[p].clone(), rtx)).is_ok() {
+                pending.push((p, rrx));
+                continue;
+            }
+        }
+        inline_fallback_peers.push(p);
+    }
+
+    // Local shard on current thread while peer RPCs fly over 200G QSFP!
+    if local_nonempty {
+        shard_res[dc.rank] = serve_local_shard(dc, li, &by_owner[dc.rank], false);
+    }
+
+    for p in inline_fallback_peers {
+        let ids = &by_owner[p];
+        if let Some(ref peer) = dc.peers[p] {
+            if let Ok(res) = peer.fetch(li, ids) {
+                dc.stats.remote_rows.fetch_add(ids.len() as u64, Ordering::Relaxed);
+                shard_res[p] = res;
+                continue;
+            }
+        }
+        shard_res[p] = local_fallback_gather(dc, li, ids, allow_uring_fallback);
+    }
+
+    for (p, rrx) in pending {
+        let ids = &by_owner[p];
+        match rrx.recv() {
+            Ok(Ok(res)) => {
+                dc.stats.remote_rows.fetch_add(ids.len() as u64, Ordering::Relaxed);
+                shard_res[p] = res;
+            }
+            _ => {
+                shard_res[p] = local_fallback_gather(dc, li, ids, allow_uring_fallback);
+            }
+        }
+    }
+    shard_res
+}
+
 struct DistCache {
     rank: usize,
     world: usize,
@@ -379,6 +487,7 @@ struct DistCache {
     layers: Vec<LayerBacking>,
     layer_to_idx: HashMap<usize, u8>,
     peers: Vec<Option<Arc<PeerClient>>>, // indexed by peer rank 0..world
+    peer_workers: Vec<Option<Mutex<mpsc::Sender<PeerRpcJob>>>>, // persistent RPC workers indexed by peer rank
     stats: DistStats,
 }
 
@@ -799,6 +908,10 @@ pub fn init(
         }
     }
 
+    let peer_workers: Vec<Option<Mutex<mpsc::Sender<PeerRpcJob>>>> = (0..world)
+        .map(|p| peers[p].as_ref().map(|cli| spawn_peer_worker(rank, p, cli.clone())))
+        .collect();
+
     let dc = Arc::new(DistCache {
         rank,
         world,
@@ -807,6 +920,7 @@ pub fn init(
         layers,
         layer_to_idx,
         peers,
+        peer_workers,
         stats: DistStats::new(),
     });
     if let Some(l) = listener {
@@ -949,39 +1063,7 @@ pub fn gather(layer: usize, rows: &[i64], head_dim: i64) -> Option<(Vec<u8>, Vec
             });
             remap.push((pos, packed));
         }
-        let mut shard_res: Vec<(Vec<u8>, Vec<u8>)> = (0..world).map(|_| (Vec::new(), Vec::new())).collect();
-        std::thread::scope(|sc| {
-            let mut handles = Vec::new();
-            for p in 0..world {
-                if p == dc.rank || by_owner[p].is_empty() {
-                    continue;
-                }
-                let ids = &by_owner[p];
-                let peer_opt = dc.peers[p].clone();
-                let dc_ref = dc;
-                handles.push((
-                    p,
-                    sc.spawn(move || -> (Vec<u8>, Vec<u8>) {
-                        if let Some(peer) = peer_opt {
-                            if let Ok(res) = peer.fetch(li, ids) {
-                                dc_ref.stats.remote_rows.fetch_add(ids.len() as u64, Ordering::Relaxed);
-                                return res;
-                            }
-                        }
-                        dc_ref.stats.remote_fallbacks.fetch_add(ids.len() as u64, Ordering::Relaxed);
-                        let bk = &dc_ref.layers[li as usize];
-                        let rows_i64: Vec<i64> = ids.iter().map(|&x| x as i64).collect();
-                        engram::gather(bk.w_mmap, bk.s_mmap, &rows_i64, WB as i64)
-                    }),
-                ));
-            }
-            if !by_owner[dc.rank].is_empty() {
-                shard_res[dc.rank] = serve_local_shard(dc, li, &by_owner[dc.rank], false);
-            }
-            for (p, h) in handles {
-                shard_res[p] = h.join().expect("engram peer thread");
-            }
-        });
+        let shard_res = fetch_shards_parallel(dc, li, &by_owner, false);
         if let Some(ref hd) = dc.hot_decode {
             for own in 0..world {
                 let ids = &by_owner[own];
@@ -1035,49 +1117,8 @@ pub fn gather(layer: usize, rows: &[i64], head_dim: i64) -> Option<(Vec<u8>, Vec
         }
     }
 
-    // 2. Execute local shard + remote peer RPCs in parallel.
-    let mut shard_res: Vec<(Vec<u8>, Vec<u8>)> = (0..world).map(|_| (Vec::new(), Vec::new())).collect();
-    std::thread::scope(|sc| {
-        let mut handles = Vec::new();
-        for p in 0..world {
-            if p == dc.rank || by_owner[p].is_empty() {
-                continue;
-            }
-            let ids = &by_owner[p];
-            let peer_opt = dc.peers[p].clone();
-            let dc_ref = dc;
-            handles.push((
-                p,
-                sc.spawn(move || -> (Vec<u8>, Vec<u8>) {
-                    if let Some(peer) = peer_opt {
-                        if let Ok(res) = peer.fetch(li, ids) {
-                            dc_ref.stats.remote_rows.fetch_add(ids.len() as u64, Ordering::Relaxed);
-                            return res;
-                        }
-                    }
-                    // Transparent local NVMe fallback on peer disconnect/error (never hangs or panics).
-                    dc_ref.stats.remote_fallbacks.fetch_add(ids.len() as u64, Ordering::Relaxed);
-                    let backing = &dc_ref.layers[li as usize];
-                    let rows_i64: Vec<i64> = ids.iter().map(|&x| x as i64).collect();
-                    if ids.len() > 256 {
-                        if let Some(tbl) = &backing.io_table {
-                            return tbl.gather(&rows_i64, WB as i64);
-                        }
-                    }
-                    engram::gather(backing.w_mmap, backing.s_mmap, &rows_i64, WB as i64)
-                }),
-            ));
-        }
-
-        // Local shard on current thread while peer RPCs fly over 200G QSFP!
-        if !by_owner[dc.rank].is_empty() {
-            shard_res[dc.rank] = serve_local_shard(dc, li, &by_owner[dc.rank], false);
-        }
-
-        for (p, h) in handles {
-            shard_res[p] = h.join().expect("engram peer thread");
-        }
-    });
+    // 2. Execute local shard + remote peer RPCs in parallel (zero OS thread spawns).
+    let shard_res = fetch_shards_parallel(dc, li, &by_owner, true);
 
     // 3. Scatter unique shard buffers into output buffers (parallelized for prefill-sized chunks).
     if n <= 1024 {
@@ -1292,6 +1333,7 @@ mod tests {
             }],
             layer_to_idx: l2i,
             peers: vec![None, None, None],
+            peer_workers: vec![None, None, None],
             stats: DistStats::new(),
         });
         let (listener, port) = bind_listener().unwrap();
@@ -1314,5 +1356,37 @@ mod tests {
             }
         }
         assert!(dc.stats.server_hits.load(Ordering::Relaxed) >= 700);
+
+        // Also exercise persistent peer_worker + fetch_shards_parallel (local + remote in parallel, zero spawns).
+        let cli_arc = Arc::new(cli);
+        let client_dc = DistCache {
+            rank: 0,
+            world: 3,
+            slab: CompactSlab::with_budget_bytes(1 << 20).unwrap(),
+            hot_decode: None,
+            layers: vec![LayerBacking {
+                layer_id: 1,
+                w_mmap: w_raw,
+                s_mmap: s_raw,
+                _keep: Arc::new(Vec::new()),
+                io_table: None,
+                miss_fill_lock: Mutex::new(()),
+            }],
+            layer_to_idx: dc.layer_to_idx.clone(),
+            peers: vec![None, Some(cli_arc.clone()), None],
+            peer_workers: vec![None, Some(spawn_peer_worker(0, 1, cli_arc)), None],
+            stats: DistStats::new(),
+        };
+        let by_owner = vec![vec![0u32, 1, 2, 3], vec![16u32, 17, 18, 19], vec![]];
+        let res = fetch_shards_parallel(&client_dc, 0, &by_owner, false);
+        assert_eq!(res[0].0.len(), 4 * WB);
+        assert_eq!(res[1].0.len(), 4 * WB);
+        for (i, &r) in by_owner[0].iter().enumerate() {
+            assert_eq!(&res[0].0[i * WB..(i + 1) * WB], &w_raw[r as usize * WB..(r as usize + 1) * WB]);
+        }
+        for (i, &r) in by_owner[1].iter().enumerate() {
+            assert_eq!(&res[1].0[i * WB..(i + 1) * WB], &w_raw[r as usize * WB..(r as usize + 1) * WB]);
+        }
+        assert_eq!(client_dc.stats.remote_rows.load(Ordering::Relaxed), 4);
     }
 }

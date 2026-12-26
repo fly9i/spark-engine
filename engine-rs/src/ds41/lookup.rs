@@ -45,16 +45,168 @@ pub fn global_lookup_on() -> bool {
 }
 
 const GLOBAL_RING_CAP: usize = 65536;
+/// Compact lazily once the rolling buffer reaches 2× the active window so `record_global_tokens`
+/// never shifts indices on every decode step (which previously invalidated `head_fingerprint` and
+/// forced a full 65,536-token HashMap clear + rebuild on every single round once full).
+const GLOBAL_RING_COMPACT_CAP: usize = GLOBAL_RING_CAP * 2;
+
 struct GlobalLookupRing {
+    /// Rolling token buffer: `ring[i]` lives at monotonic absolute coordinate `base + i as u64`.
+    /// Queries always search the exact trailing `GLOBAL_RING_CAP` window `[win_lo, total_end)`.
     ring: Vec<i64>,
-    idx: HistoryIndex,
+    base: u64,
+    indexed_abs: u64,
+    map3: FastU64Map<Vec<u64>>,
+    map6: FastU64Map<Vec<u64>>,
 }
+
+impl GlobalLookupRing {
+    fn new() -> Self {
+        Self {
+            ring: Vec::with_capacity(GLOBAL_RING_COMPACT_CAP),
+            base: 0,
+            indexed_abs: 0,
+            map3: FastU64Map::default(),
+            map6: FastU64Map::default(),
+        }
+    }
+
+    fn record(&mut self, tokens: &[i64]) {
+        if tokens.is_empty() {
+            return;
+        }
+        if tokens.len() >= GLOBAL_RING_CAP {
+            let new_total = self.base + self.ring.len() as u64 + tokens.len() as u64;
+            let keep = &tokens[tokens.len() - GLOBAL_RING_CAP..];
+            self.ring.clear();
+            self.ring.extend_from_slice(keep);
+            self.base = new_total - GLOBAL_RING_CAP as u64;
+            self.indexed_abs = self.base;
+            self.map3.clear();
+            self.map6.clear();
+            return;
+        }
+        self.ring.extend_from_slice(tokens);
+        if self.ring.len() > GLOBAL_RING_COMPACT_CAP {
+            let drop_n = self.ring.len() - GLOBAL_RING_CAP;
+            self.ring.drain(..drop_n);
+            self.base += drop_n as u64;
+            if self.indexed_abs < self.base {
+                self.indexed_abs = self.base;
+            }
+            let min_end3 = self.base + 3;
+            self.map3.retain(|_, v| {
+                v.retain(|&end| end >= min_end3);
+                !v.is_empty()
+            });
+            let min_end6 = self.base + 6;
+            self.map6.retain(|_, v| {
+                v.retain(|&end| end >= min_end6);
+                !v.is_empty()
+            });
+        }
+    }
+
+    fn sync_incremental(&mut self) {
+        let total_end = self.base + self.ring.len() as u64;
+        if self.indexed_abs >= total_end {
+            return;
+        }
+        let lo3 = self.indexed_abs.max(self.base + 3);
+        for end in lo3..total_end {
+            let r = (end - self.base) as usize;
+            let k3 = hash3(self.ring[r - 3], self.ring[r - 2], self.ring[r - 1]);
+            let v = self.map3.entry(k3).or_default();
+            if v.len() >= MAX_POSTINGS_3 {
+                v.drain(..MAX_POSTINGS_3 - KEEP_POSTINGS_3);
+            }
+            v.push(end);
+        }
+        let lo6 = self.indexed_abs.max(self.base + 6);
+        for end in lo6..total_end {
+            let r = (end - self.base) as usize;
+            let k6 = hash6(&self.ring[r - 6..r]);
+            let v = self.map6.entry(k6).or_default();
+            if v.len() >= MAX_POSTINGS_6 {
+                v.drain(..MAX_POSTINGS_6 - KEEP_POSTINGS_6);
+            }
+            v.push(end);
+        }
+        self.indexed_abs = total_end;
+    }
+
+    /// O(1) incremental lookup over the trailing `GLOBAL_RING_CAP` tokens, bit-identical to scanning
+    /// the last `GLOBAL_RING_CAP` tokens without ever rebuilding on rolling updates.
+    fn find_continuation(
+        &mut self,
+        query: &[i64],
+        min_n: usize,
+        max_n: usize,
+        max_ext: usize,
+    ) -> Option<(usize, Vec<i64>)> {
+        let qlen = query.len();
+        let total_end = self.base + self.ring.len() as u64;
+        let win_lo = total_end.saturating_sub(GLOBAL_RING_CAP as u64);
+        let win_len = (total_end - win_lo) as usize;
+        if max_ext == 0 || min_n < 3 || qlen < min_n || win_len <= min_n {
+            return None;
+        }
+        self.sync_incremental();
+        let max_n = max_n.min(qlen).min(win_len - 1);
+        let lo_abs = win_lo + min_n as u64;
+        let mut best_n = 0usize;
+        let mut best_end = 0u64;
+        let ring = &self.ring;
+        let base = self.base;
+
+        let scan_postings = |posts: &[u64], best_n: &mut usize, best_end: &mut u64| {
+            for &end in posts.iter().rev() {
+                if end < lo_abs {
+                    break;
+                }
+                if end >= total_end {
+                    continue;
+                }
+                let r = (end - base) as usize;
+                let lim = max_n.min((end - win_lo) as usize);
+                let mut n = 0usize;
+                while n < lim && ring[r - 1 - n] == query[qlen - 1 - n] {
+                    n += 1;
+                }
+                if n >= min_n && (n > *best_n || (n == *best_n && end > *best_end)) {
+                    *best_n = n;
+                    *best_end = end;
+                    if *best_n == max_n {
+                        break;
+                    }
+                }
+            }
+        };
+
+        if qlen >= 6 && max_n >= 6 {
+            let k6 = hash6(&query[qlen - 6..qlen]);
+            if let Some(posts) = self.map6.get(&k6) {
+                scan_postings(posts, &mut best_n, &mut best_end);
+            }
+        }
+        if best_n < max_n && qlen >= 3 {
+            let k3 = hash3(query[qlen - 3], query[qlen - 2], query[qlen - 1]);
+            if let Some(posts) = self.map3.get(&k3) {
+                scan_postings(posts, &mut best_n, &mut best_end);
+            }
+        }
+        if best_n == 0 {
+            return None;
+        }
+        let r = (best_end - base) as usize;
+        let take = max_ext.min(ring.len() - r);
+        Some((best_n, ring[r..r + take].to_vec()))
+    }
+}
+
 static GLOBAL_RING: std::sync::OnceLock<std::sync::Mutex<GlobalLookupRing>> = std::sync::OnceLock::new();
 fn global_ring() -> &'static std::sync::Mutex<GlobalLookupRing> {
-    GLOBAL_RING.get_or_init(|| std::sync::Mutex::new(GlobalLookupRing {
-        ring: Vec::with_capacity(GLOBAL_RING_CAP),
-        idx: HistoryIndex::default(),
-    }))
+    GLOBAL_RING.get_or_init(|| std::sync::Mutex::new(GlobalLookupRing::new()))
 }
 
 /// Append committed tokens (identical on every TP rank under DS41_CTRL_LOCAL) to the rolling cross-request ring.
@@ -63,11 +215,7 @@ pub fn record_global_tokens(tokens: &[i64]) {
         return;
     }
     let mut g = global_ring().lock().unwrap();
-    g.ring.extend_from_slice(tokens);
-    if g.ring.len() > GLOBAL_RING_CAP {
-        let drop_n = g.ring.len() - GLOBAL_RING_CAP;
-        g.ring.drain(..drop_n);
-    }
+    g.record(tokens);
 }
 
 pub fn lookup_max() -> usize {
@@ -463,8 +611,7 @@ pub fn apply_lookup_indexed(
             return None;
         }
         let mut g = global_ring().lock().unwrap();
-        let GlobalLookupRing { ref ring, ref mut idx } = *g;
-        idx.find_continuation(ring, &q, 4, 12, max_total - drafts.len(), GLOBAL_RING_CAP)
+        g.find_continuation(&q, 4, 12, max_total - drafts.len())
     });
     if let Some((n, cont)) = m {
         let base_p = if temp > 0.0 {
@@ -571,8 +718,7 @@ pub fn find_lookup_branch_indexed(
             return None;
         }
         let mut g = global_ring().lock().unwrap();
-        let GlobalLookupRing { ref ring, ref mut idx } = *g;
-        idx.find_continuation(ring, &q, min_n, 12, max_ext, GLOBAL_RING_CAP)
+        g.find_continuation(&q, min_n, 12, max_ext)
     });
     let (n, cont) = hit?;
     if cont.is_empty() || cont[0] == drafts[0] {
@@ -686,5 +832,81 @@ mod tests {
         idx.tick_non_fastpath();
         idx.tick_non_fastpath();
         assert!(fastpath_draft_indexed(&mut idx, &h, 1011, 31, 1.0).is_some());
+    }
+
+    #[test]
+    fn global_lookup_ring_rolling_full_window_is_exact_and_o1() {
+        // Fill past GLOBAL_RING_CAP (65536) and past GLOBAL_RING_COMPACT_CAP (131072) in small
+        // decode-sized chunks, verifying bit-exact equivalence against naive scanning of the
+        // trailing 65,536 tokens and ensuring O(1) incremental latency (no full rebuild per round).
+        let mut g = GlobalLookupRing::new();
+        let mut flat: Vec<i64> = Vec::with_capacity(GLOBAL_RING_COMPACT_CAP + 4096);
+        let init: Vec<i64> = (0..GLOBAL_RING_CAP as i64)
+            .map(|i| (i.wrapping_mul(2654435761) >> 14) & 131071)
+            .collect();
+        g.record(&init);
+        flat.extend_from_slice(&init);
+        // Trigger initial indexing once (simulates steady-state full ring)
+        let miss_q = vec![999_991i64, 999_992, 999_993, 999_994, 999_995, 999_996];
+        assert!(g.find_continuation(&miss_q, 4, 12, 8).is_none());
+
+        // Inject a distinctive pattern that starts inside the active window and later ages out.
+        let pattern: Vec<i64> = vec![700_001, 700_002, 700_003, 700_004, 700_005, 700_006, 700_007, 700_008];
+        g.record(&pattern);
+        flat.extend_from_slice(&pattern);
+        let q_pat = &pattern[..6];
+        assert_eq!(
+            g.find_continuation(q_pat, 4, 12, 8),
+            Some((6, vec![700_007, 700_008]))
+        );
+
+        // Measure 500 rolling decode commits + miss queries AFTER the ring is full (65,536+ tokens).
+        let t0 = std::time::Instant::now();
+        for step in 0..500i64 {
+            let chunk = [
+                200_000 + step * 4,
+                200_000 + step * 4 + 1,
+                200_000 + step * 4 + 2,
+                200_000 + step * 4 + 3,
+            ];
+            g.record(&chunk);
+            flat.extend_from_slice(&chunk);
+            assert!(g.find_continuation(&miss_q, 4, 12, 8).is_none());
+        }
+        let avg_us = t0.elapsed().as_secs_f64() * 1e6 / 500.0;
+        eprintln!("[lookup-ring-bench] 500 full-ring rolling rounds: avg={avg_us:.2}us/rd");
+        assert!(
+            avg_us < 200.0,
+            "full-ring rolling update regressed to rebuild (avg {avg_us:.1} us/rd)"
+        );
+
+        // Exact check against trailing 65,536 slice right before and after lazy compaction.
+        let win_slice = &flat[flat.len() - GLOBAL_RING_CAP..];
+        for off in [10usize, 12345, GLOBAL_RING_CAP - 100] {
+            let q = &win_slice[off..off + 6];
+            assert_eq!(
+                g.find_continuation(q, 4, 12, 8),
+                find_ngram_continuation(win_slice, q, 4, 12, 8, GLOBAL_RING_CAP)
+            );
+        }
+
+        // Push another 66,000 tokens to force lazy compaction past GLOBAL_RING_COMPACT_CAP and age out `pattern`.
+        for blk in 0..660i64 {
+            let chunk: Vec<i64> = (0..100i64)
+                .map(|j| ((blk * 100 + j).wrapping_mul(1103515245).wrapping_add(12345) >> 12) & 131071)
+                .collect();
+            g.record(&chunk);
+            flat.extend_from_slice(&chunk);
+        }
+        assert!(g.ring.len() <= GLOBAL_RING_COMPACT_CAP);
+        assert!(g.find_continuation(q_pat, 4, 12, 8).is_none(), "aged-out pattern must not match");
+        let win_slice = &flat[flat.len() - GLOBAL_RING_CAP..];
+        for off in [6usize, 20000, GLOBAL_RING_CAP - 32] {
+            let q = &win_slice[off..off + 6];
+            assert_eq!(
+                g.find_continuation(q, 4, 12, 8),
+                find_ngram_continuation(win_slice, q, 4, 12, 8, GLOBAL_RING_CAP)
+            );
+        }
     }
 }
