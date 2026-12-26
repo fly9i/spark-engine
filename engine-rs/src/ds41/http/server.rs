@@ -180,7 +180,7 @@ fn write_err(stream: &mut TcpStream, status: u16, msg: &str) {
 
 fn write_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.write_all(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
     )?;
     stream.flush()
 }
@@ -328,22 +328,27 @@ impl KeepaliveState {
     }
 }
 
-fn parse_http_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>), String> {
-    let mut r = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+const MAX_HTTP_BODY_BYTES: usize = 256 << 20;
+
+fn parse_http_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>), (Option<u16>, String)> {
+    let mut r = BufReader::new(stream.try_clone().map_err(|e| (None, e.to_string()))?);
     let mut req_line = String::new();
-    if r.read_line(&mut req_line).map_err(|e| e.to_string())? == 0 {
-        return Err("eof".into());
+    if r.read_line(&mut req_line).map_err(|e| (None, e.to_string()))? == 0 {
+        return Err((None, "eof".into()));
     }
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("/").split('?').next().unwrap_or("/").to_string();
+    let version = parts.next().unwrap_or("HTTP/1.1");
+    let is_http_10 = version.eq_ignore_ascii_case("HTTP/1.0");
 
     let mut content_len: usize = 0;
     let mut chunked = false;
+    let mut expect_continue = false;
     let mut line = String::new();
     loop {
         line.clear();
-        if r.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+        if r.read_line(&mut line).map_err(|e| (None, e.to_string()))? == 0 {
             break;
         }
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
@@ -352,36 +357,55 @@ fn parse_http_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
+                content_len = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| (Some(400), "invalid Content-Length".into()))?;
             } else if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
                 chunked = true;
+            } else if k.eq_ignore_ascii_case("expect") && v.to_ascii_lowercase().contains("100-continue") {
+                expect_continue = true;
             }
         }
+    }
+
+    if !chunked && content_len > MAX_HTTP_BODY_BYTES {
+        return Err((Some(413), "payload too large".into()));
+    }
+    // RFC 9110 §10.1.1: reply 100 Continue for HTTP/1.1+ requests with a pending body
+    // only after size validation passes and when body bytes are not already buffered.
+    if expect_continue && !is_http_10 && (chunked || content_len > 0) && r.buffer().is_empty() {
+        stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .and_then(|_| stream.flush())
+            .map_err(|e| (None, e.to_string()))?;
     }
 
     let mut body = Vec::new();
     if chunked {
         loop {
             line.clear();
-            if r.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+            if r.read_line(&mut line).map_err(|e| (None, e.to_string()))? == 0 {
                 break;
             }
-            let sz = usize::from_str_radix(line.trim().split(';').next().unwrap_or("0"), 16).unwrap_or(0);
+            let sz_str = line.trim().split(';').next().unwrap_or("0").trim();
+            let sz = usize::from_str_radix(sz_str, 16)
+                .map_err(|_| (Some(400), "invalid chunk size".into()))?;
             if sz == 0 {
                 break;
             }
-            let mut buf = vec![0u8; sz];
-            r.read_exact(&mut buf).map_err(|e| e.to_string())?;
-            body.extend_from_slice(&buf);
+            if body.len().saturating_add(sz) > MAX_HTTP_BODY_BYTES {
+                return Err((Some(413), "payload too large".into()));
+            }
+            let prev = body.len();
+            body.resize(prev + sz, 0);
+            r.read_exact(&mut body[prev..]).map_err(|e| (None, e.to_string()))?;
             line.clear();
             let _ = r.read_line(&mut line); // trailing CRLF
         }
     } else if content_len > 0 {
-        if content_len > (256 << 20) {
-            return Err("payload too large".into());
-        }
         body.resize(content_len, 0);
-        r.read_exact(&mut body).map_err(|e| e.to_string())?;
+        r.read_exact(&mut body).map_err(|e| (None, e.to_string()))?;
     }
     Ok((method, path, body))
 }
@@ -397,8 +421,22 @@ fn parse_stops(body: &Value) -> Vec<String> {
     }
 }
 
+fn find_earliest_stop_from(text: &str, stops: &[String], from_byte: usize) -> Option<usize> {
+    if stops.is_empty() {
+        return None;
+    }
+    let mut start = from_byte.min(text.len());
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    stops
+        .iter()
+        .filter_map(|st| text[start..].find(st.as_str()).map(|p| start + p))
+        .min()
+}
+
 fn find_earliest_stop(text: &str, stops: &[String]) -> Option<usize> {
-    stops.iter().filter_map(|st| text.find(st.as_str())).min()
+    find_earliest_stop_from(text, stops, 0)
 }
 
 fn parse_temperature(body: &Value, thinking: bool) -> Result<f64, (u16, String)> {
@@ -588,7 +626,8 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
             let (rd, _cd) = splitter.push(&st.tk, &ids);
             let mut safe_cd = String::new();
             if !was_in_dsml {
-                if let Some(cut) = find_earliest_stop(&splitter.content_full, &stops) {
+                let stop_scan_from = emitted_content_len.saturating_sub(max_stop_len);
+                if let Some(cut) = find_earliest_stop_from(&splitter.content_full, &stops, stop_scan_from) {
                     splitter.content_full.truncate(cut);
                     if cut > emitted_content_len {
                         safe_cd.push_str(&splitter.content_full[emitted_content_len..cut]);
@@ -1020,12 +1059,75 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
     }
 }
 
+fn tokenize_request_body(
+    tk: &BpeTokenizer,
+    sp: &SpecialIds,
+    media: Option<&MediaLoader>,
+    max_model_len: u64,
+    body: &Value,
+) -> Result<Value, (u16, String)> {
+    let add_special = body
+        .get("add_special_tokens")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let return_strs = body
+        .get("return_token_strs")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let ids: Vec<i64> = if body.get("messages").is_some_and(|v| !v.is_null()) {
+        let cfg = parse_thinking_and_effort(body)?;
+        encode_chat_request(tk, sp, body, &cfg, media)?.ids
+    } else if let Some(s) = body
+        .get("prompt")
+        .or_else(|| body.get("text"))
+        .and_then(|v| v.as_str())
+    {
+        let mut v = Vec::new();
+        if add_special {
+            v.push(sp.bos);
+        }
+        tk.encode_literal(s, &mut v);
+        v
+    } else {
+        return Err((400, "prompt, text, or messages field required".into()));
+    };
+    let mut resp = json!({
+        "count": ids.len(),
+        "tokens": ids,
+        "max_model_len": max_model_len,
+    });
+    if return_strs {
+        let strs: Vec<String> = ids
+            .iter()
+            .map(|&id| String::from_utf8_lossy(tk.decode_bytes(id, false)).into_owned())
+            .collect();
+        resp["token_strs"] = json!(strs);
+    }
+    Ok(resp)
+}
+
+fn handle_tokenize(st: &AppState, body: &Value, stream: &mut TcpStream) {
+    let cap = st.max_model_len.load(Ordering::Relaxed);
+    match tokenize_request_body(&st.tk, &st.sp, st.media.as_ref(), cap, body) {
+        Ok(resp) => write_json(stream, 200, &resp),
+        Err((code, msg)) => {
+            st.metrics.inc_error();
+            write_err(stream, code, &msg);
+        }
+    }
+}
+
 fn handle_client(st: Arc<AppState>, mut stream: TcpStream) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let (method, path, body_bytes) = match parse_http_request(&mut stream) {
         Ok(r) => r,
-        Err(_) => return,
+        Err((Some(code), msg)) => {
+            st.metrics.inc_error();
+            write_err(&mut stream, code, &msg);
+            return;
+        }
+        Err((None, _)) => return,
     };
     let _ = stream.set_read_timeout(None);
 
@@ -1058,6 +1160,10 @@ fn handle_client(st: Arc<AppState>, mut stream: TcpStream) {
         },
         ("POST", "/v1/completions") => match serde_json::from_slice::<Value>(&body_bytes) {
             Ok(v) => handle_completions(&st, &v, &mut stream),
+            Err(e) => { st.metrics.inc_error(); write_err(&mut stream, 400, &format!("invalid json: {e}")); }
+        },
+        ("POST", "/tokenize") | ("POST", "/v1/tokenize") => match serde_json::from_slice::<Value>(&body_bytes) {
+            Ok(v) => handle_tokenize(&st, &v, &mut stream),
             Err(e) => { st.metrics.inc_error(); write_err(&mut stream, 400, &format!("invalid json: {e}")); }
         },
         _ => write_err(&mut stream, 404, &format!("unknown endpoint: {method} {path}")),
@@ -1354,5 +1460,160 @@ mod tests {
         assert!(usage.contains("--help"));
         // Calling run_cli with --help must return cleanly without reading tokenizer or binding a port.
         run_cli(&["--help".to_string()]);
+    }
+
+    #[test]
+    fn http_expect_100_continue_and_size_guards() {
+        // 1) Normal HTTP/1.1 Expect: 100-continue receives immediate 100 Continue before sending body.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let body = b"{\"prompt\":\"hello\"}";
+        let th = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).expect("connect");
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let hdr = format!(
+                "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            c.write_all(hdr.as_bytes()).unwrap();
+            c.flush().unwrap();
+            let mut resp = [0u8; 25];
+            c.read_exact(&mut resp).expect("must receive 100 Continue");
+            assert_eq!(&resp, b"HTTP/1.1 100 Continue\r\n\r\n");
+            c.write_all(body).unwrap();
+            c.flush().unwrap();
+        });
+        let (mut srv, _) = listener.accept().expect("accept");
+        let (method, path, got_body) = parse_http_request(&mut srv).expect("parse request");
+        th.join().unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/tokenize");
+        assert_eq!(got_body, body);
+
+        // 2) Oversized Content-Length with Expect: 100-continue returns 413 WITHOUT emitting 100 Continue.
+        let th2 = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).expect("connect");
+            let hdr = format!(
+                "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+                MAX_HTTP_BODY_BYTES + 1
+            );
+            c.write_all(hdr.as_bytes()).unwrap();
+            c.flush().unwrap();
+            let mut buf = Vec::new();
+            let _ = c.read_to_end(&mut buf);
+            buf
+        });
+        let (mut srv2, _) = listener.accept().expect("accept");
+        let err = parse_http_request(&mut srv2).unwrap_err();
+        assert_eq!(err.0, Some(413));
+        drop(srv2);
+        let wire = th2.join().unwrap();
+        assert!(wire.is_empty(), "must not emit 100 Continue when Content-Length exceeds cap");
+
+        // 3) Oversized Transfer-Encoding: chunked rejects with 413 before allocating chunk buffer.
+        let th3 = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).expect("connect");
+            let req = format!(
+                "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                MAX_HTTP_BODY_BYTES + 1
+            );
+            c.write_all(req.as_bytes()).unwrap();
+            c.flush().unwrap();
+        });
+        let (mut srv3, _) = listener.accept().expect("accept");
+        let err3 = parse_http_request(&mut srv3).unwrap_err();
+        th3.join().unwrap();
+        assert_eq!(err3.0, Some(413));
+
+        // 4) Pipelined body bytes with Expect: 100-continue skip 100 Continue per RFC 9110 §10.1.1.
+        let th4 = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).expect("connect");
+            let req = format!(
+                "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                std::str::from_utf8(body).unwrap()
+            );
+            c.write_all(req.as_bytes()).unwrap();
+            c.flush().unwrap();
+            let _ = c.shutdown(std::net::Shutdown::Write);
+            let mut resp = Vec::new();
+            let _ = c.read_to_end(&mut resp);
+            resp
+        });
+        let (mut srv4, _) = listener.accept().expect("accept");
+        let (_, _, got4) = parse_http_request(&mut srv4).expect("pipelined request");
+        drop(srv4);
+        let resp4 = th4.join().unwrap();
+        assert_eq!(got4, body);
+        assert!(resp4.is_empty(), "pipelined body should omit redundant 100 Continue");
+    }
+
+    #[test]
+    fn incremental_stop_scan_matches_full_scan_and_utf8_boundaries() {
+        let stops = vec!["<STOP>".to_string(), "结束".to_string(), "END".to_string()];
+        let s = "你好世界 abcdef <STOP> tail END";
+        let expected = find_earliest_stop(s, &stops);
+        assert!(expected.is_some());
+        // Test every byte offset (including mid-UTF-8 multibyte character offsets!) up to expected.
+        for from in 0..=expected.unwrap() {
+            assert_eq!(find_earliest_stop_from(s, &stops, from), expected);
+        }
+        // Multi-byte UTF-8 stop sequence crossing scan start boundary.
+        let s2 = "前缀文本结束后缀";
+        let exp2 = find_earliest_stop(s2, &stops);
+        assert!(exp2.is_some());
+        for from in 0..=exp2.unwrap() {
+            assert_eq!(find_earliest_stop_from(s2, &stops, from), exp2);
+        }
+    }
+
+    #[test]
+    fn tokenize_endpoint_prompt_and_messages_parity() {
+        let env_p = std::env::var("DS41_CKPT").ok().map(|d| PathBuf::from(d).join("tokenizer.json"));
+        let p = env_p
+            .into_iter()
+            .chain([PathBuf::from("/models/DeepSeek-V4.1-Flash-1214/tokenizer.json")])
+            .find(|p| p.exists());
+        let Some(p) = p else { return; };
+        let tk = BpeTokenizer::from_file(&p).expect("load tokenizer");
+        let sp = SpecialIds::resolve(&tk).expect("resolve special ids");
+
+        // 1) prompt with default add_special_tokens=true matches /v1/completions BOS + encode_literal
+        let r1 = tokenize_request_body(&tk, &sp, None, 1_048_576, &json!({"prompt": "Hello world!"})).unwrap();
+        let mut expected = vec![sp.bos];
+        tk.encode_literal("Hello world!", &mut expected);
+        assert_eq!(r1["count"], json!(expected.len()));
+        assert_eq!(r1["tokens"], json!(expected));
+        assert_eq!(r1["max_model_len"], json!(1_048_576));
+        assert!(r1.get("token_strs").is_none());
+
+        // 2) add_special_tokens=false + return_token_strs=true + messages:null fallback
+        let r2 = tokenize_request_body(
+            &tk,
+            &sp,
+            None,
+            1_048_576,
+            &json!({"messages": null, "prompt": "Hello", "add_special_tokens": false, "return_token_strs": true}),
+        )
+        .unwrap();
+        let toks2 = r2["tokens"].as_array().unwrap();
+        let strs2 = r2["token_strs"].as_array().unwrap();
+        assert_eq!(toks2.len(), strs2.len());
+        assert_ne!(toks2[0].as_i64().unwrap(), sp.bos);
+
+        // 3) messages matches encode_chat_request bit-for-bit
+        let chat_body = json!({
+            "messages": [{"role": "user", "content": "1+1=?"}],
+            "reasoning_effort": "none"
+        });
+        let r3 = tokenize_request_body(&tk, &sp, None, 1_048_576, &chat_body).unwrap();
+        let cfg = parse_thinking_and_effort(&chat_body).unwrap();
+        let ep = encode_chat_request(&tk, &sp, &chat_body, &cfg, None).unwrap();
+        assert_eq!(r3["count"], json!(ep.ids.len()));
+        assert_eq!(r3["tokens"], json!(ep.ids));
+
+        // 4) missing prompt/text/messages returns 400
+        let err = tokenize_request_body(&tk, &sp, None, 1_048_576, &json!({})).unwrap_err();
+        assert_eq!(err.0, 400);
     }
 }
