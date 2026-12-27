@@ -249,10 +249,12 @@ pub fn lookup_max() -> usize {
     *N.get_or_init(|| std::env::var("DS41_LOOKUP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(15))
 }
 
-/// Maximum fast-path draft length for single-stream long verbatim matches (DS41_LOOKUP_FAST_MAX, default 31 -> 32 verify rows).
+/// Maximum fast-path draft length for single-stream long verbatim matches (DS41_LOOKUP_FAST_MAX, default 511;
+/// adaptive ramp starts at <=31 inside the pre-warmed CUDA Graph and unlocks 63->127->255->511 only on sustained
+/// solo greedy 100%-accepted verbatim streaks). Setting `DS41_LOOKUP_FAST_MAX=31` keeps the legacy 32-row cap.
 pub fn lookup_fast_max() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("DS41_LOOKUP_FAST_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(31))
+    *N.get_or_init(|| std::env::var("DS41_LOOKUP_FAST_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(511))
 }
 
 /// Search window in tokens (`0` = full history via O(1) incremental hash index; explicit >0 restricts to trailing N tokens).
@@ -339,6 +341,8 @@ pub struct HistoryIndex {
     /// Rank-0 adaptive fast-path state (only mutated/read on rank 0 before broadcasting `fastpath` in `sdraft`).
     pub fp_streak: u8,
     pub fp_cooldown: u8,
+    /// Adaptive solo greedy wide-copy cap (`0` = <=31; ramps 63 -> 127 -> 255 -> 511 on sustained 100% accepts).
+    pub wide_cap: u16,
 }
 
 impl HistoryIndex {
@@ -352,6 +356,7 @@ impl HistoryIndex {
         self.prev6 = Vec::new();
         self.fp_streak = 0;
         self.fp_cooldown = 0;
+        self.wide_cap = 0;
     }
 
     /// Preserve already-indexed flat-chain postings across a `pcache` incremental prefix restore (`keep_len` tokens
@@ -371,6 +376,7 @@ impl HistoryIndex {
             // Exact continuation of the already-indexed history: keep as-is, zero work.
             self.fp_streak = 0;
             self.fp_cooldown = 0;
+            self.wide_cap = 0;
             return;
         }
         let new_idx = self.indexed.min(keep_len).min(history.len());
@@ -399,6 +405,7 @@ impl HistoryIndex {
         self.last_tok = history[new_idx - 1];
         self.fp_streak = 0;
         self.fp_cooldown = 0;
+        self.wide_cap = 0;
     }
 
     /// Incrementally index any newly committed tokens in `history` (rebuilds cleanly if truncated or replaced).
@@ -415,6 +422,7 @@ impl HistoryIndex {
             || (self.indexed > 0 && (sig != self.head_sig || history[self.indexed - 1] != self.last_tok));
         if stale {
             self.indexed = 0;
+            self.wide_cap = 0;
             let shrink_thresh = history.len().max(4096).saturating_mul(4);
             if self.prev3.capacity() > shrink_thresh {
                 self.head3 = FastU32Map::default();
@@ -462,7 +470,7 @@ impl HistoryIndex {
         map_bytes + vec_bytes
     }
 
-    /// Record rank-0 fast-path verification outcome to adapt streak/cooldown at `T > 0` and `T == 0`.
+    /// Record rank-0 fast-path verification outcome to adapt streak/cooldown and solo greedy wide-copy ramp.
     pub fn observe_fastpath(&mut self, accepted_drafts: usize, sent_drafts: usize, temp: f32) {
         if accepted_drafts >= 4 || (sent_drafts > 0 && accepted_drafts * 2 >= sent_drafts) {
             self.fp_streak = self.fp_streak.saturating_add(1).min(16);
@@ -473,6 +481,27 @@ impl HistoryIndex {
         } else {
             self.fp_streak = 0;
         }
+        if temp > 0.0 {
+            self.wide_cap = 0;
+            return;
+        }
+        // Require strict 100% acceptance of >=12 drafts on 2+ consecutive fast-path rounds before unlocking >31 drafts
+        // so short repeating templates (JSON/code) never trigger an unnecessary eager prefill pass.
+        let full_accept = sent_drafts >= 12 && accepted_drafts == sent_drafts;
+        let strong_wide = sent_drafts > 31 && accepted_drafts >= 28 && accepted_drafts * 10 >= sent_drafts * 7;
+        if (full_accept && self.fp_streak >= 2) || strong_wide {
+            self.wide_cap = match self.wide_cap {
+                0..=31 => 63,
+                32..=63 => 127,
+                64..=127 => 255,
+                _ => 511,
+            };
+        } else if sent_drafts > 31 && accepted_drafts >= 24 {
+            // Partial accept on a wide chunk (e.g. a localized edit inside a long verbatim copy): gentle backoff.
+            self.wide_cap = (self.wide_cap / 2).max(63);
+        } else {
+            self.wide_cap = 0;
+        }
     }
 
     pub fn tick_non_fastpath(&mut self) {
@@ -480,6 +509,7 @@ impl HistoryIndex {
             self.fp_cooldown -= 1;
         }
         self.fp_streak = 0;
+        self.wide_cap = 0;
     }
 
     /// O(1) lookup for the longest suffix of `query` (in `min_n..=max_n`) occurring anywhere in `history`
@@ -611,14 +641,22 @@ fn build_query(history: &[i64], tok: i64, prefix: &[i64], cap: usize) -> Vec<i64
     q
 }
 
-/// Snap long single-stream lookup drafts to discrete total-row tiers (`<=13, 16, 24, 32` rows, i.e., `<=12, 15, 23, 31` drafts)
-/// so CUDA Graph capture reuses already-warmed row graphs instead of fragmenting VRAM across every integer length.
-fn snap_fastpath_len(n: usize, avail: usize, cap: usize, streak: u8, temp: f32) -> usize {
+/// Snap long single-stream lookup drafts to discrete total-row tiers (`<=13, 16, 24, 32` rows for CUDA Graph
+/// verification, plus `64, 128, 256, 512` rows for eager prefill-backed wide verbatim copy verification at `T == 0`).
+fn snap_fastpath_len(n: usize, avail: usize, cap: usize, streak: u8, wide_cap: u16, temp: f32) -> usize {
     let lim = avail.min(cap);
     if lim <= 12 {
         return lim;
     }
     if temp <= 0.0 {
+        if wide_cap > 31 && n >= 8 && lim > 31 {
+            let wlim = lim.min(wide_cap as usize);
+            for &tier in &[511usize, 255, 127, 63, 31] {
+                if wlim >= tier {
+                    return tier;
+                }
+            }
+        }
         if n >= 12 && (streak >= 1 || lim >= 31) && lim >= 31 {
             31
         } else if n >= 10 && lim >= 23 {
@@ -769,14 +807,17 @@ pub fn fastpath_draft_indexed(
     if cont.len() < min_cont {
         return None;
     }
-    let snapped = snap_fastpath_len(n, cont.len(), max_ext, idx.fp_streak, temp);
+    let snapped = snap_fastpath_len(n, cont.len(), max_ext, idx.fp_streak, idx.wide_cap, temp);
     cont.truncate(snapped);
+    let wide_sustained = temp <= 0.0 && idx.wide_cap > 31 && n >= 8;
     let base_p = if temp > 0.0 {
         if n >= 12 && idx.fp_streak >= 1 { 0.982f32 }
         else if n >= 12 { 0.972f32 }
         else if n >= 10 { 0.955f32 }
         else if n >= 8 { 0.92f32 }
         else { 0.86f32 }
+    } else if wide_sustained {
+        0.9985f32
     } else if n >= 12 {
         0.988f32
     } else if n >= 10 {
@@ -786,9 +827,18 @@ pub fn fastpath_draft_indexed(
     } else {
         0.90f32
     };
-    let decay = if n >= 12 { 0.9985f32 } else if n >= 10 { 0.994f32 } else { 0.982f32 };
+    let decay = if wide_sustained {
+        0.9998f32
+    } else if n >= 12 {
+        0.9985f32
+    } else if n >= 10 {
+        0.994f32
+    } else {
+        0.982f32
+    };
+    let hi_p = if wide_sustained { 0.999f32 } else { 0.992f32 };
     let confs: Vec<f32> = (0..cont.len())
-        .map(|i| logit((base_p * decay.powi(i as i32)).clamp(0.55, 0.992)))
+        .map(|i| logit((base_p * decay.powi(i as i32)).clamp(0.55, hi_p)))
         .collect();
     Some((cont, confs))
 }
@@ -1119,5 +1169,60 @@ mod tests {
             "[lookup-1m] sync_1m={sync_1m_ms:.2}ms | heap_1m={:.2} MiB | post_clear=0 B",
             bytes_1m as f64 / (1024.0 * 1024.0)
         );
+    }
+
+    #[test]
+    fn wide_copy_adaptive_ramp_and_backoff() {
+        let mut h: Vec<i64> = (10_000..12_048).collect();
+        h.extend_from_slice(&[999, 998, 997, 996, 995, 994]);
+        h.extend(10_100..10_111);
+        let mut idx = HistoryIndex::default();
+
+        // 1. Initial verbatim hit stays within the 32-row CUDA Graph (<= 31 drafts).
+        let (d0, _) = fastpath_draft_indexed(&mut idx, &h, 10_111, 511, 0.0).expect("initial hit");
+        assert_eq!(d0.len(), 31);
+        assert_eq!(d0[0], 10_112);
+        assert_eq!(idx.wide_cap, 0);
+
+        // 2. Imperfect accept (even 14/15) must NOT unlock wide_cap.
+        idx.observe_fastpath(15, 15, 0.0);
+        assert_eq!(idx.wide_cap, 0, "single round must not unlock wide_cap");
+        idx.observe_fastpath(14, 15, 0.0);
+        assert_eq!(idx.wide_cap, 0, "imperfect accept (last draft rejected) must not unlock wide_cap");
+
+        // 3. Two consecutive 100%-accepted fastpath rounds (>= 12 drafts) unlock sustained verbatim confidence
+        //    (fills the 32-row CUDA Graph under DS41_BATCH_INVARIANT=1, and ramps 63->127->255->511 when BI=0).
+        idx.tick_non_fastpath();
+        idx.observe_fastpath(15, 15, 0.0);
+        assert_eq!(idx.wide_cap, 0);
+        let mut cur = 10_112i64;
+        h.extend(cur - 1..cur + 14);
+        let tok1 = cur + 14;
+        let _ = fastpath_draft_indexed(&mut idx, &h, tok1, 511, 0.0).expect("second fastpath hit");
+        cur = tok1 + 1;
+        for expected in [63usize, 127, 255, 511] {
+            let prev_len = if expected == 63 { 15 } else { expected / 2 };
+            idx.observe_fastpath(prev_len, prev_len, 0.0);
+            assert_eq!(idx.wide_cap as usize, expected);
+            h.extend(cur - 1..cur + prev_len as i64 - 1);
+            let tok = cur + prev_len as i64 - 1;
+            // Under DS41_BATCH_INVARIANT=1 (`max_ext=31`), drafts stay <=31 with elevated confidence.
+            let (d31, c31) = fastpath_draft_indexed(&mut idx, &h, tok, 31, 0.0).expect("bi1 31-draft hit");
+            assert_eq!(d31.len(), 31);
+            assert!(sigmoid(c31[0]) > 0.998, "sustained verbatim confidence should exceed 0.998");
+            // Under DS41_BATCH_INVARIANT=0 (`max_ext=511`), drafts ramp up to `wide_cap`.
+            let (dw, _) = fastpath_draft_indexed(&mut idx, &h, tok, 511, 0.0).expect("wide hit");
+            assert_eq!(dw.len(), expected);
+            assert_eq!(dw[0], tok + 1);
+            cur = tok + 1;
+        }
+
+        // 4. Partial wide accept (localized edit) backs off smoothly; low accept / non-fastpath / T>0 reset to 0.
+        idx.observe_fastpath(100, 511, 0.0);
+        assert_eq!(idx.wide_cap, 255);
+        idx.observe_fastpath(10, 255, 0.0);
+        assert_eq!(idx.wide_cap, 0);
+        idx.observe_fastpath(31, 31, 0.7);
+        assert_eq!(idx.wide_cap, 0);
     }
 }
