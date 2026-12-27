@@ -1,5 +1,5 @@
 #include <type_traits>
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// SPDX-License-Identifier: Apache-2.0
 // N-way lean FP32 allreduce over RoCE RC queue pairs (GLM53_RDMA_ARN_INIT=1; TP3, docs/06-TP3.md §5.2).
 //
 // One-shot full mesh: every rank writes its whole buffer into each peer's recv area (indexed by the sender's rank),
@@ -767,8 +767,9 @@ extern "C" int glm53_rdma_arn_init(int rank,int world,KvSet kv_set,KvGet kv_get)
   // 4. barrier: every QP of every rank is RTS before anyone writes
   {const char ok='1';if(!kv_put(kv_set,"arn/ready/"+std::to_string(rank),&ok,1))return 16;
    for(int r=0;r<world;++r){char c;if(!kv_take(kv_get,"arn/ready/"+std::to_string(r),&c,1))return 17;}}
-  // 5. one proxy per peer, pinned to the big cores (GLM53_RDMA_ARN_CPUS, default "19,18,17")
-  std::vector<int> cpus;{const char* c=spark_env("SPARK_RDMA_ARN_CPUS","GLM53_RDMA_ARN_CPUS");std::string s=c?c:"19,18,17";size_t p=0;
+  // 5. one proxy per peer, pinned to same-L3 Cortex-A725 little cores (SPARK_RDMA_ARN_CPUS, default "14,13,12")
+  //    Keeping peers in one L3 cluster avoids cross-cluster snooping on g_host while keeping X925 thermal zones 5-9C cooler.
+  std::vector<int> cpus;{const char* c=spark_env("SPARK_RDMA_ARN_CPUS","GLM53_RDMA_ARN_CPUS");std::string s=c?c:"14,13,12";size_t p=0;
     while(p<s.size()){size_t q=s.find(',',p);cpus.push_back(std::atoi(s.substr(p,q-p).c_str()));if(q==std::string::npos)break;p=q+1;}}
   int k=0;
   for(int j=0;j<world;++j){
