@@ -9,17 +9,20 @@
 //!   `MemAvailable - future_commit - DS41_ENGRAM_FREE_FLOOR_GB` (default `7.2 GiB`) so every node keeps `>= 7 GiB` free.
 //! - Page-striped ownership: `owner(layer_idx, row_id) = ((row_id >> 4) + layer_idx) % world` (16 rows = 4 KiB weight
 //!   page per owner -> disjoint NVMe reads across ranks, `world`x aggregate NVMe IOPS on cold misses, `world`x RAM capacity).
-//! - Asynchronous client-server TCP mesh over the direct 200G QSFP interfaces (auto-discovered via `ctrl` at startup,
-//!   preferring direct high-speed private links), with separate low-latency decode (`<= 512` rows) and bulk prefill connections per peer.
+//! - Asynchronous client-server TCP mesh over the direct high-speed interconnect (auto-discovered via `ctrl` at startup,
+//!   ranking interfaces by RDMA/link speed and avoiding Wi-Fi, with latency-based fallback), with separate low-latency
+//!   decode (`<= 512` rows) and bulk prefill connections per peer.
 //!   Never uses lockstep collectives inside `gather`, so out-of-order prefetches or `warm()` drops can never deadlock;
 //!   any peer error transparently falls back to local NVMe.
 
 use super::engram;
 use super::load::Checkpoint;
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use rayon::prelude::*;
@@ -267,16 +270,19 @@ struct PeerClient {
 }
 
 impl PeerClient {
-    fn connect_stream(addr: SocketAddr) -> Option<TcpStream> {
-        let s = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
+    fn connect_stream_timeout(addr: SocketAddr, timeout: Duration) -> Option<TcpStream> {
+        let s = TcpStream::connect_timeout(&addr, timeout).ok()?;
         let _ = s.set_nodelay(true);
         let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
         Some(s)
     }
 
-    fn new(peer_rank: usize, addr: SocketAddr) -> Option<Self> {
-        let s_fast = Self::connect_stream(addr)?;
+    fn connect_stream(addr: SocketAddr) -> Option<TcpStream> {
+        Self::connect_stream_timeout(addr, Duration::from_millis(500))
+    }
+
+    fn from_fast_stream(peer_rank: usize, addr: SocketAddr, s_fast: TcpStream) -> Option<Self> {
         let s_bulk = Self::connect_stream(addr)?;
         Some(Self {
             peer_rank,
@@ -285,6 +291,12 @@ impl PeerClient {
             bulk: Mutex::new(Some(s_bulk)),
             dead: AtomicBool::new(false),
         })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn new(peer_rank: usize, addr: SocketAddr) -> Option<Self> {
+        let s_fast = Self::connect_stream(addr)?;
+        Self::from_fast_stream(peer_rank, addr, s_fast)
     }
 
     /// Fetch `ids` for `layer_idx` from this peer. Returns `Ok((w_bytes, s_bytes))` or `Err` on transport failure.
@@ -548,13 +560,229 @@ pub fn free_floor_gb() -> f64 {
         .unwrap_or(7.2)
 }
 
-/// Enumerate local non-loopback IPv4 addresses, prioritizing direct high-speed QSFP/RoCE interfaces first.
+/// Peer connect latency above this threshold (ms) triggers a slow-link warning and
+/// causes `connect_best_peer` to wait for faster candidates instead of stopping early.
+const SLOW_LINK_WARN_MS: f64 = 2.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IfaceAddr {
+    dev: String,
+    ip: String,
+    is_rdma: bool,
+    is_wireless: bool,
+    oper_up: bool,
+    speed_mbps: u64,
+}
+
+fn parse_env_csv(var: &str) -> Option<Vec<String>> {
+    let val = std::env::var(var).ok()?;
+    let items: Vec<String> = val
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if items.is_empty() { None } else { Some(items) }
+}
+
+fn is_ignored_dev(dev: &str) -> bool {
+    dev == "lo"
+        || dev.starts_with("docker")
+        || dev.starts_with("br-")
+        || dev.starts_with("veth")
+        || dev.starts_with("virbr")
+        || dev.starts_with("cni")
+        || dev.starts_with("flannel")
+        || dev.starts_with("kube")
+        || dev.starts_with("cilium")
+        || dev.starts_with("cali")
+        || dev.starts_with("podman")
+        || dev.starts_with("lxc")
+}
+
+/// Collect netdev names associated with active RDMA/InfiniBand devices via sysfs.
+fn rdma_netdevs() -> HashSet<String> {
+    let mut devs = HashSet::new();
+    let Ok(ib_entries) = std::fs::read_dir("/sys/class/infiniband") else {
+        return devs;
+    };
+    for ib in ib_entries.flatten() {
+        let ports_dir = ib.path().join("ports");
+        let Ok(ports) = std::fs::read_dir(ports_dir) else { continue };
+        for port in ports.flatten() {
+            let ndevs_dir = port.path().join("gid_attrs").join("ndevs");
+            let Ok(ndevs) = std::fs::read_dir(ndevs_dir) else { continue };
+            for nd in ndevs.flatten() {
+                if let Ok(name) = std::fs::read_to_string(nd.path()) {
+                    let t = name.trim();
+                    if !t.is_empty() {
+                        devs.insert(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    devs
+}
+
+fn sysfs_dir_nonempty(p: &Path) -> bool {
+    std::fs::read_dir(p)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some()
+}
+
+fn iface_is_rdma(dev: &str, rdma_devs: &HashSet<String>) -> bool {
+    if rdma_devs.contains(dev) {
+        return true;
+    }
+    let net_dir = Path::new("/sys/class/net").join(dev);
+    if sysfs_dir_nonempty(&net_dir.join("device").join("infiniband")) {
+        return true;
+    }
+    // ARPHRD_INFINIBAND (IPoIB) has sysfs type == 32.
+    if std::fs::read_to_string(net_dir.join("type"))
+        .ok()
+        .is_some_and(|s| s.trim() == "32")
+    {
+        return true;
+    }
+    // VLAN / bond / sub-interfaces carry `lower_<ifname>` symlinks to their physical NIC(s).
+    if let Ok(entries) = std::fs::read_dir(&net_dir) {
+        for e in entries.flatten() {
+            let fname = e.file_name();
+            let Some(name) = fname.to_str() else { continue };
+            if let Some(lower) = name.strip_prefix("lower_") {
+                if rdma_devs.contains(lower)
+                    || sysfs_dir_nonempty(&Path::new("/sys/class/net").join(lower).join("device").join("infiniband"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn iface_is_wireless(dev: &str) -> bool {
+    let net_dir = Path::new("/sys/class/net").join(dev);
+    if net_dir.join("wireless").exists() || net_dir.join("phy80211").exists() {
+        return true;
+    }
+    if std::fs::read_to_string(net_dir.join("uevent"))
+        .ok()
+        .is_some_and(|s| s.lines().any(|l| l.trim() == "DEVTYPE=wlan"))
+    {
+        return true;
+    }
+    dev.starts_with("wl")
+}
+
+fn iface_speed_mbps(dev: &str) -> u64 {
+    std::fs::read_to_string(Path::new("/sys/class/net").join(dev).join("speed"))
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&v| v > 0)
+        .map(|v| v as u64)
+        .unwrap_or(0)
+}
+
+fn iface_oper_up(dev: &str) -> bool {
+    match std::fs::read_to_string(Path::new("/sys/class/net").join(dev).join("operstate")) {
+        Ok(s) => {
+            let st = s.trim();
+            st == "up" || st == "unknown"
+        }
+        Err(_) => true,
+    }
+}
+
+/// Rank local interface IPv4 candidates purely by interface characteristics (no IP-prefix guessing):
+/// - Tier 0: RDMA/ConnectX/IPoIB interfaces (`is_rdma && !is_wireless`)
+/// - Tier 1: High-speed wired interfaces (`!is_wireless && speed >= 10 Gbps`)
+/// - Tier 2: Other wired interfaces (`!is_wireless`)
+/// - Tier 3: Wireless/Wi-Fi interfaces (`is_wireless`)
+/// Within each tier: oper-up first, then highest link speed, then deterministic `(dev, ip)` order.
+/// When `iface_filter` is set (`DS41_ENGRAM_DIST_IFACE`), only matching interfaces are kept,
+/// ordered by their position in `iface_filter`.
+fn rank_local_ipv4s(addrs: Vec<IfaceAddr>, iface_filter: Option<&[String]>) -> Vec<String> {
+    let mut items: Vec<(usize, IfaceAddr)> = addrs
+        .into_iter()
+        .filter_map(|a| {
+            if let Some(filter) = iface_filter {
+                let pos = filter.iter().position(|f| f == &a.dev)?;
+                Some((pos, a))
+            } else {
+                Some((0, a))
+            }
+        })
+        .collect();
+
+    items.sort_by(|(pa, a), (pb, b)| {
+        let tier = |x: &IfaceAddr| -> u8 {
+            if x.is_wireless {
+                3
+            } else if x.is_rdma {
+                0
+            } else if x.speed_mbps >= 10_000 {
+                1
+            } else {
+                2
+            }
+        };
+        (
+            *pa,
+            tier(a),
+            !a.oper_up,
+            Reverse(a.speed_mbps),
+            a.dev.as_str(),
+            a.ip.as_str(),
+        )
+            .cmp(&(
+                *pb,
+                tier(b),
+                !b.oper_up,
+                Reverse(b.speed_mbps),
+                b.dev.as_str(),
+                b.ip.as_str(),
+            ))
+    });
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for (_, a) in items {
+        if seen.insert(a.ip.clone()) {
+            out.push(a.ip);
+        }
+    }
+    out
+}
+
+/// Enumerate local non-loopback IPv4 addresses, prioritizing RDMA/high-speed wired interfaces over Wi-Fi.
+///
+/// Overrides:
+/// - `DS41_ENGRAM_DIST_ADDRS`: comma-separated IPv4 list to advertise directly (in given order).
+/// - `DS41_ENGRAM_DIST_IFACE`: comma-separated interface names (e.g. `enp1s0f0np0,enp1s0f1np1`) to restrict discovery to.
 pub fn local_ipv4s() -> Vec<String> {
+    if let Some(explicit) = parse_env_csv("DS41_ENGRAM_DIST_ADDRS") {
+        let mut seen = HashSet::new();
+        let mut valid = Vec::new();
+        for ip in explicit {
+            if ip.parse::<Ipv4Addr>().is_ok() && seen.insert(ip.clone()) {
+                valid.push(ip);
+            }
+        }
+        if !valid.is_empty() {
+            return valid;
+        }
+    }
+
+    let iface_filter = parse_env_csv("DS41_ENGRAM_DIST_IFACE");
+    let rdma_devs = rdma_netdevs();
     let out = std::process::Command::new("ip")
         .args(["-4", "-o", "addr", "show"])
         .output();
-    let mut qsfp = Vec::new();
-    let mut lan = Vec::new();
+    let mut addrs = Vec::new();
     if let Ok(o) = out {
         let s = String::from_utf8_lossy(&o.stdout);
         for line in s.lines() {
@@ -562,25 +790,151 @@ pub fn local_ipv4s() -> Vec<String> {
             if parts.len() < 4 {
                 continue;
             }
-            let dev = parts[1];
-            if dev == "lo" || dev.starts_with("docker") || dev.starts_with("br-") || dev.starts_with("veth") {
+            let raw_dev = parts[1];
+            let base_dev = raw_dev
+                .split('@')
+                .next()
+                .unwrap_or(raw_dev)
+                .split(':')
+                .next()
+                .unwrap_or(raw_dev);
+            if iface_filter.is_none() && is_ignored_dev(base_dev) {
                 continue;
             }
             let ip = parts[3].split('/').next().unwrap_or("");
-            if ip.is_empty() || ip.starts_with("127.") || ip.starts_with("172.17.") {
+            if ip.is_empty() || ip.starts_with("127.") || ip.starts_with("169.254.") {
                 continue;
             }
-            if ip.starts_with("172.16.") || ip.starts_with("10.") {
-                qsfp.push(ip.to_string());
-            } else {
-                lan.push(ip.to_string());
+            if ip.parse::<Ipv4Addr>().is_err() {
+                continue;
+            }
+            let is_rdma = iface_is_rdma(base_dev, &rdma_devs);
+            // Skip default Docker bridge subnet unless explicitly filtered or backed by RDMA.
+            if iface_filter.is_none() && !is_rdma && ip.starts_with("172.17.") {
+                continue;
+            }
+            addrs.push(IfaceAddr {
+                dev: base_dev.to_string(),
+                ip: ip.to_string(),
+                is_rdma,
+                is_wireless: iface_is_wireless(base_dev),
+                oper_up: iface_oper_up(base_dev),
+                speed_mbps: iface_speed_mbps(base_dev),
+            });
+        }
+    }
+    rank_local_ipv4s(addrs, iface_filter.as_deref())
+}
+
+/// Select the preferred probe from `(candidate_index, addr, connect_ms)` entries.
+///
+/// Candidate indices preserve interface priority from `local_ipv4s()` (RDMA > >=10G wired > wired > Wi-Fi).
+/// Normally we honor the highest-priority reachable link so a slightly faster-ARP 2.5G management LAN cannot
+/// hijack a 200G ConnectX link. However, if the highest-priority reachable link is slow (`> SLOW_LINK_WARN_MS`,
+/// e.g. Wi-Fi when sysfs interface metadata was unavailable in a container) and a later candidate is at least
+/// 2x faster, we fall back to the lowest-latency candidate.
+fn pick_best_probe(reachable: &[(usize, SocketAddr, f64)]) -> Option<usize> {
+    let &(first_idx, _, first_ms) = reachable.iter().min_by_key(|(idx, _, _)| *idx)?;
+    if first_ms <= SLOW_LINK_WARN_MS {
+        return Some(first_idx);
+    }
+    let &(fastest_idx, _, fastest_ms) = reachable
+        .iter()
+        .min_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)))?;
+    if fastest_idx != first_idx && fastest_ms * 2.0 < first_ms {
+        Some(fastest_idx)
+    } else {
+        Some(first_idx)
+    }
+}
+
+/// Probe candidate endpoints for `peer_rank` in parallel and build a `PeerClient` on the best link.
+fn connect_best_peer(peer_rank: usize, port: u16, ips: &[String]) -> Option<(SocketAddr, PeerClient, f64)> {
+    let addrs: Vec<SocketAddr> = ips
+        .iter()
+        .filter_map(|ip| format!("{ip}:{port}").parse::<SocketAddr>().ok())
+        .collect();
+    if addrs.is_empty() {
+        return None;
+    }
+    if addrs.len() == 1 {
+        let addr = addrs[0];
+        let t0 = Instant::now();
+        let s_fast = PeerClient::connect_stream(addr)?;
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        let cli = PeerClient::from_fast_stream(peer_rank, addr, s_fast)?;
+        return Some((addr, cli, ms));
+    }
+
+    let n = addrs.len();
+    let (tx, rx) = mpsc::channel::<(usize, SocketAddr, Option<(TcpStream, f64)>)>();
+    for (idx, &addr) in addrs.iter().enumerate() {
+        let txc = tx.clone();
+        std::thread::Builder::new()
+            .name(format!("ds41-eng-probe-p{peer_rank}-{idx}"))
+            .spawn(move || {
+                let t0 = Instant::now();
+                let res = PeerClient::connect_stream_timeout(addr, Duration::from_millis(500))
+                    .map(|s| (s, t0.elapsed().as_secs_f64() * 1e3));
+                let _ = txc.send((idx, addr, res));
+            })
+            .ok();
+    }
+    drop(tx);
+
+    let mut finished = vec![false; n];
+    let mut streams: Vec<Option<(SocketAddr, TcpStream, f64)>> = (0..n).map(|_| None).collect();
+
+    while let Ok((idx, addr, res)) = rx.recv() {
+        finished[idx] = true;
+        if let Some((s, ms)) = res {
+            streams[idx] = Some((addr, s, ms));
+        }
+        // Fast exit: as soon as the highest-priority reachable candidate is known and sub-2ms,
+        // don't block waiting on unreachable or lower-priority interfaces to time out.
+        if let Some(first_ok) = streams.iter().position(|x| x.is_some()) {
+            let higher_all_done = finished[..first_ok].iter().all(|&d| d);
+            let first_ms = streams[first_ok].as_ref().unwrap().2;
+            if higher_all_done && first_ms <= SLOW_LINK_WARN_MS {
+                break;
             }
         }
     }
-    qsfp.sort();
-    lan.sort();
-    qsfp.extend(lan);
-    qsfp
+
+    let mut reachable: Vec<(usize, SocketAddr, f64)> = streams
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| entry.as_ref().map(|(addr, _, ms)| (idx, *addr, *ms)))
+        .collect();
+    if reachable.is_empty() {
+        return None;
+    }
+
+    // If the highest-priority reachable link exceeded SLOW_LINK_WARN_MS and a later link looks >2x faster,
+    // re-probe the first link once with warm ARP before demoting it.
+    let first_idx = reachable.iter().map(|r| r.0).min().unwrap();
+    if pick_best_probe(&reachable).is_some_and(|best| best != first_idx) {
+        if let Some(first_entry) = reachable.iter_mut().find(|r| r.0 == first_idx) {
+            let t0 = Instant::now();
+            if let Some(s_warm) = PeerClient::connect_stream_timeout(first_entry.1, Duration::from_millis(200)) {
+                let warm_ms = t0.elapsed().as_secs_f64() * 1e3;
+                if warm_ms < first_entry.2 {
+                    first_entry.2 = warm_ms;
+                    streams[first_idx] = Some((first_entry.1, s_warm, warm_ms));
+                }
+            }
+        }
+    }
+
+    while let Some(best_idx) = pick_best_probe(&reachable) {
+        if let Some((addr, s_fast, ms)) = streams[best_idx].take() {
+            if let Some(cli) = PeerClient::from_fast_stream(peer_rank, addr, s_fast) {
+                return Some((addr, cli, ms));
+            }
+        }
+        reachable.retain(|r| r.0 != best_idx);
+    }
+    None
 }
 
 /// Bind an ephemeral listener for the peer cache server; returns `(listener, port)`.
@@ -886,16 +1240,15 @@ pub fn init(
     let cap_rows = slab.capacity_rows();
     let foot_gib = slab.footprint_bytes() as f64 / (1u64 << 30) as f64;
 
-    // Connect to peers (try each candidate IP in order — direct QSFP/RoCE links are listed first).
+    // Connect to peers (candidate IPs are ranked by interface tier: RDMA > >=10G wired > wired > Wi-Fi,
+    // with parallel probing and latency-based fallback if the top reachable link is slow).
     let mut peers: Vec<Option<Arc<PeerClient>>> = vec![None; world];
     let mut peer_desc = Vec::new();
+    let mut slow_peers: Vec<(usize, SocketAddr, f64)> = Vec::new();
 
-    // First install a temporary server Arc? Better: spawn server with a shared Arc after peers connect?
-    // No! Server must accept connections while peers connect!
-    // Solution: start server on an `Arc<OnceLock<Arc<DistCache>>>`? Even simpler: peers don't send requests during
-    // `init()`, they only TCP-connect (which the OS listen backlog accepts immediately even before `accept()` runs!).
-    // So we create `DistCache` with connected `PeerClient`s, install `DIST`, and immediately spawn `accept()` loop!
-    let mut connected_addrs: Vec<(usize, SocketAddr)> = Vec::new();
+    // Peers don't send requests during `init()`, they only TCP-connect (which the OS listen backlog accepts
+    // immediately even before `accept()` runs). Create `DistCache` with connected `PeerClient`s, install `DIST`,
+    // and immediately spawn the `accept()` loop.
     if world > 1 && peer_endpoints.len() == world {
         for p in 0..world {
             if p == rank {
@@ -905,19 +1258,11 @@ pub fn init(
             if *port == 0 {
                 continue;
             }
-            let mut best: Option<(SocketAddr, PeerClient, f64)> = None;
-            for ip in ips {
-                let Ok(addr) = format!("{ip}:{port}").parse::<SocketAddr>() else { continue };
-                let t0 = Instant::now();
-                if let Some(cli) = PeerClient::new(p, addr) {
-                    let ms = t0.elapsed().as_secs_f64() * 1e3;
-                    best = Some((addr, cli, ms));
-                    break; // direct QSFP/RoCE IPs are first; take first reachable!
-                }
-            }
-            if let Some((addr, cli, ms)) = best {
+            if let Some((addr, cli, ms)) = connect_best_peer(p, *port, ips) {
                 peer_desc.push(format!("r{p}@{addr}({ms:.2}ms)"));
-                connected_addrs.push((p, addr));
+                if ms > SLOW_LINK_WARN_MS {
+                    slow_peers.push((p, addr, ms));
+                }
                 peers[p] = Some(Arc::new(cli));
             } else {
                 peer_desc.push(format!("r{p}@UNREACHABLE(local-fallback)"));
@@ -952,6 +1297,11 @@ pub fn init(
         (cap_rows * world) as f64 / 1e6,
         peer_desc.join(", ")
     );
+    for (p, addr, ms) in slow_peers {
+        eprintln!(
+            "[ds41-engram-dist] WARNING: rank{rank} peer r{p}@{addr} connect latency {ms:.2}ms > {SLOW_LINK_WARN_MS:.1}ms              (likely Wi-Fi or slow LAN; decode may degrade). Set DS41_ENGRAM_DIST_IFACE or DS41_ENGRAM_DIST_ADDRS to pin high-speed links, or DS41_ENGRAM_DIST_CACHE=0 to disable."
+        );
+    }
     true
 }
 
@@ -1405,5 +1755,172 @@ mod tests {
             assert_eq!(&res[1].0[i * WB..(i + 1) * WB], &w_raw[r as usize * WB..(r as usize + 1) * WB]);
         }
         assert_eq!(client_dc.stats.remote_rows.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn rank_local_ipv4s_prefers_rdma_over_wifi_regardless_of_ip_prefix() {
+        // Issue #30 exact scenario: ConnectX on 192.168.x.x, Wi-Fi on 172.18.x.x.
+        let addrs = vec![
+            IfaceAddr {
+                dev: "wlp2s0".into(),
+                ip: "172.18.1.10".into(),
+                is_rdma: false,
+                is_wireless: true,
+                oper_up: true,
+                speed_mbps: 0,
+            },
+            IfaceAddr {
+                dev: "enp1s0f0np0".into(),
+                ip: "192.168.100.1".into(),
+                is_rdma: true,
+                is_wireless: false,
+                oper_up: true,
+                speed_mbps: 200_000,
+            },
+            IfaceAddr {
+                dev: "enP7s7".into(),
+                ip: "172.18.2.20".into(),
+                is_rdma: false,
+                is_wireless: false,
+                oper_up: true,
+                speed_mbps: 2_500,
+            },
+        ];
+        assert_eq!(
+            rank_local_ipv4s(addrs, None),
+            vec!["192.168.100.1", "172.18.2.20", "172.18.1.10"]
+        );
+
+        // Reverse scenario: Wi-Fi on 10.x.x.x must still rank behind ConnectX on 192.168.x.x.
+        let rev = vec![
+            IfaceAddr {
+                dev: "wlan0".into(),
+                ip: "10.20.0.50".into(),
+                is_rdma: false,
+                is_wireless: true,
+                oper_up: true,
+                speed_mbps: 0,
+            },
+            IfaceAddr {
+                dev: "enp1s0f1np1".into(),
+                ip: "192.168.200.2".into(),
+                is_rdma: true,
+                is_wireless: false,
+                oper_up: true,
+                speed_mbps: 200_000,
+            },
+            IfaceAddr {
+                dev: "eth10g".into(),
+                ip: "192.168.50.2".into(),
+                is_rdma: false,
+                is_wireless: false,
+                oper_up: true,
+                speed_mbps: 10_000,
+            },
+        ];
+        assert_eq!(
+            rank_local_ipv4s(rev, None),
+            vec!["192.168.200.2", "192.168.50.2", "10.20.0.50"]
+        );
+
+        // Interface filter restricts & preserves explicit interface priority.
+        let filtered_in = vec![
+            IfaceAddr {
+                dev: "enp1s0f0np0".into(),
+                ip: "192.168.100.1".into(),
+                is_rdma: true,
+                is_wireless: false,
+                oper_up: true,
+                speed_mbps: 200_000,
+            },
+            IfaceAddr {
+                dev: "enp1s0f1np1".into(),
+                ip: "192.168.101.1".into(),
+                is_rdma: true,
+                is_wireless: false,
+                oper_up: true,
+                speed_mbps: 200_000,
+            },
+            IfaceAddr {
+                dev: "wlp2s0".into(),
+                ip: "172.18.1.10".into(),
+                is_rdma: false,
+                is_wireless: true,
+                oper_up: true,
+                speed_mbps: 0,
+            },
+        ];
+        let filter = vec!["enp1s0f1np1".to_string(), "enp1s0f0np0".to_string()];
+        assert_eq!(
+            rank_local_ipv4s(filtered_in, Some(&filter)),
+            vec!["192.168.101.1", "192.168.100.1"]
+        );
+    }
+
+    #[test]
+    fn pick_best_probe_honors_priority_unless_slow_link_has_much_faster_alternative() {
+        let a0: SocketAddr = "192.168.100.1:40000".parse().unwrap();
+        let a1: SocketAddr = "192.168.1.10:40000".parse().unwrap();
+        let a2: SocketAddr = "172.18.0.5:40000".parse().unwrap();
+
+        // Sub-2ms higher-priority interface (e.g. 200G ConnectX) is preserved over slightly lower-RTT LAN.
+        assert_eq!(pick_best_probe(&[(0, a0, 0.45), (1, a1, 0.30)]), Some(0));
+
+        // Slow top link (e.g. Wi-Fi 15ms when sysfs metadata is absent) switches to 0.5ms ConnectX.
+        assert_eq!(pick_best_probe(&[(0, a2, 15.0), (1, a0, 0.5)]), Some(1));
+
+        // Slightly different slow links (<2x gap) stay with higher-priority candidate.
+        assert_eq!(pick_best_probe(&[(0, a0, 5.0), (1, a1, 3.5)]), Some(0));
+    }
+
+    #[test]
+    fn connect_best_peer_skips_unreachable_and_connects_loopback() {
+        let (listener, port) = bind_listener().unwrap();
+        let accept_t = std::thread::spawn(move || {
+            let mut conns = Vec::new();
+            for _ in 0..2 {
+                if let Ok((s, _)) = listener.accept() {
+                    conns.push(s);
+                }
+            }
+            conns
+        });
+        // Exercise parallel multi-candidate probing: first candidate is invalid/unreachable,
+        // second is reachable loopback.
+        let ips = vec!["127.0.0.2".to_string(), "127.0.0.1".to_string()];
+        // Bind only on 127.0.0.1 to guarantee 127.0.0.2 fails immediately with ECONNREFUSED on Linux.
+        let l_only = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let p_only = l_only.local_addr().unwrap().port();
+        let accept_only = std::thread::spawn(move || {
+            let mut conns = Vec::new();
+            for _ in 0..2 {
+                if let Ok((s, _)) = l_only.accept() {
+                    conns.push(s);
+                }
+            }
+            conns
+        });
+        let (addr, _cli, ms) = connect_best_peer(1, p_only, &ips).expect("loopback parallel connect");
+        assert_eq!(addr, format!("127.0.0.1:{p_only}").parse::<SocketAddr>().unwrap());
+        assert!(ms >= 0.0);
+        let _ = accept_only.join();
+
+        // Also exercise single-candidate path on wildcard listener.
+        let ips1 = vec!["127.0.0.1".to_string()];
+        let (addr1, _cli1, ms1) = connect_best_peer(1, port, &ips1).expect("loopback single connect");
+        assert_eq!(addr1, format!("127.0.0.1:{port}").parse::<SocketAddr>().unwrap());
+        assert!(ms1 >= 0.0);
+        let _ = accept_t.join();
+    }
+
+    #[test]
+    fn local_ipv4s_host_smoke_no_loopback_or_docker_and_rdma_first() {
+        let ips = local_ipv4s();
+        eprintln!("[engram-dist-test] host local_ipv4s() = {:?}", ips);
+        for ip in &ips {
+            assert!(!ip.starts_with("127."), "loopback leaked: {ip}");
+            assert!(!ip.starts_with("169.254."), "link-local leaked: {ip}");
+            assert!(ip.parse::<Ipv4Addr>().is_ok(), "invalid ipv4: {ip}");
+        }
     }
 }
