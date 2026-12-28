@@ -77,6 +77,8 @@ pub(crate) struct Config {
     pub log:bool,
     /// log prefix, e.g. "[pcache]"
     pub tag:&'static str,
+    /// true when every rank saves byte-identical regions/metadata (skips save-time TP size broadcast + D2H sync)
+    pub uniform_ranks:bool,
     /// tests only: slow every staged read down
     pub test_delay_ms:Option<u64>,
 }
@@ -271,7 +273,7 @@ struct Seg {refs:u32,bytes:u64,path:PathBuf,state:Arc<AtomicU8>,cancel:Arc<Atomi
 struct Pending {tag:u64,done:Arc<AtomicBool>}
 #[derive(Default)] struct Stats {saves:u64,skipped_dup:u64,skipped_budget:u64,evicted:u64,restores:u64,restore_fail:u64,restored_tokens:u64,restore_ms:f64,written_bytes:u64}
 pub(crate) struct Cache {
-    rank:usize,dir:PathBuf,identity:String,binary:String,cap:u64,min:usize,seg:i64,log:bool,tag:&'static str,test_delay_ms:Option<u64>,
+    rank:usize,dir:PathBuf,identity:String,binary:String,cap:u64,min:usize,seg:i64,log:bool,tag:&'static str,uniform_ranks:bool,test_delay_ms:Option<u64>,
     entries:Vec<Entry>,segs:HashMap<u64,Seg>,next_id:u64,next_seg:u64,clock:u64,total:u64,
     tx:mpsc::Sender<Job>,back:mpsc::Receiver<Vec<Tensor>>,pending:Vec<Pending>,
     stage:Arc<Stage>,reader_threads:usize,loads:Vec<std::sync::Weak<LoadShared>>,stats:Stats,
@@ -354,7 +356,7 @@ pub(crate) fn open(rank:usize,cfg:Config,identity:String,binary:String,link:Link
     std::thread::Builder::new().name("pcache-writer".into()).spawn(move||writer.run(rx,btx)).unwrap();
     let slots=(cfg.stage_mb as usize).div_ceil(CHUNK>>20).max(2);
     let stage=Arc::new(Stage{slots:(0..slots).map(|_|Pinned::new(CHUNK)).collect(),free:std::sync::Mutex::new((0..slots).collect()),cv:std::sync::Condvar::new()});
-    let mut pc=Cache{rank,dir:dir.clone(),identity,binary,cap:cap_mine,min,seg,log:cfg.log,tag,test_delay_ms:cfg.test_delay_ms,entries:Vec::new(),segs:HashMap::new(),next_id:0,
+    let mut pc=Cache{rank,dir:dir.clone(),identity,binary,cap:cap_mine,min,seg,log:cfg.log,tag,uniform_ranks:cfg.uniform_ranks,test_delay_ms:cfg.test_delay_ms,entries:Vec::new(),segs:HashMap::new(),next_id:0,
         next_seg:plan["next_seg"].as_u64().unwrap(),clock:0,total:0,tx,back:brx,pending:Vec::new(),stage,reader_threads:cfg.readers.clamp(1,16),loads:Vec::new(),stats:Stats::default()};
     let seg_bytes:HashMap<u64,u64>=plan["seg_bytes"].as_array().unwrap().iter().map(|v|(v[0].as_u64().unwrap(),v[1].as_u64().unwrap())).collect();
     let kept:std::collections::HashSet<String>=plan["entries"].as_array().unwrap().iter().map(|e|e["name"].as_str().unwrap().to_string()).collect();
@@ -479,7 +481,8 @@ impl Cache {
         let (head,size)=layout(&mut regions,&fixed);bytes+=size;
         // Replicated budget accounting across ranks (matches `plan()` which uses rank 0's sizes, preventing TP3
         // uneven-shard eviction/segment-ID divergence while keeping each rank's local FilePlan.size for headroom checks).
-        let (acc_segs,acc_size,acc_bytes):(Vec<u64>,u64,u64)=if crate::tp::is_tp() {
+        // When `uniform_ranks` is set, every rank produces identical region/header sizes locally, so skip the GPU allreduce + D2H sync.
+        let (acc_segs,acc_size,acc_bytes):(Vec<u64>,u64,u64)=if crate::tp::is_tp() && !pc.uniform_ranks {
             let n=files.len()+1;let mut v=vec![0f32;n*2];
             if pc.rank==0 {
                 for (i,f) in files.iter().enumerate() {v[2*i]=(f.size&0xFFFFF) as f32;v[2*i+1]=(f.size>>20) as f32;}

@@ -988,6 +988,26 @@ impl Ctrl {
     fn recv_raw(&mut self, n: usize) -> Vec<u8> {
         match self { Ctrl::Follow(r) => { let mut b = vec![0u8; n]; r.read_exact(&mut b).expect("ctrl recv_raw"); b } _ => unreachable!() }
     }
+    /// Host-side 1-byte readiness gather to rank 0 over the existing TCP_NODELAY control channel (replaces GPU
+    /// allreduce + host stream sync on `restore_tick` so active decode streams never stall).
+    fn agree_lead(&mut self, local_ready: bool) -> bool {
+        match self {
+            Ctrl::Solo => local_ready,
+            Ctrl::Lead(ps) => {
+                let mut ok = local_ready;
+                for p in ps.iter_mut() {
+                    let mut b = [0u8; 1];
+                    p.read_exact(&mut b).expect("ctrl agree read");
+                    ok &= b[0] != 0;
+                }
+                ok
+            }
+            Ctrl::Follow(r) => {
+                r.get_mut().write_all(&[local_ready as u8]).expect("ctrl agree write");
+                local_ready
+            }
+        }
+    }
     /// Startup all-to-all JSON gather-broadcast across ranks (used for peer mesh endpoint discovery).
     fn gather_broadcast(&mut self, my_val: &Value) -> Vec<Value> {
         match self {
@@ -1234,7 +1254,32 @@ fn pc_open(rank: usize, world: usize, ctrl: &mut Ctrl, ckpt: &Path, hash: &Path)
     }
 }
 
+/// Raise Linux soft `RLIMIT_NOFILE` up to `min(rlim_max, 65536)` so concurrent long-context serving
+/// with NVMe prefix-cache segment restores (which open one O_DIRECT fd per 4K segment) never hits
+/// Docker's default 1024-FD soft limit (`EMFILE`). No-op if already >= 65536 or on non-Linux hosts.
+fn raise_nofile_limit() {
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct Rlimit { rlim_cur: u64, rlim_max: u64 }
+        extern "C" {
+            fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32;
+            fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
+        }
+        const RLIMIT_NOFILE: i32 = 7;
+        let mut rl = Rlimit { rlim_cur: 0, rlim_max: 0 };
+        if unsafe { getrlimit(RLIMIT_NOFILE, &mut rl) } == 0 {
+            let target = rl.rlim_max.min(65536);
+            if rl.rlim_cur < target {
+                rl.rlim_cur = target;
+                let _ = unsafe { setrlimit(RLIMIT_NOFILE, &rl) };
+            }
+        }
+    }
+}
+
 pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
+    raise_nofile_limit();
     super::profile::apply_serve_defaults();
     let _g = crate::rtorch::no_grad_guard();
     let tp = crate::tp::init_from_env();
@@ -1744,7 +1789,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 Some("restore_tick") => {
                     if let Some(p) = pc.as_mut() { p.poll(); }
                     let local_ready = f_restore.as_ref().map_or(true, |r| r.2.ready());
-                    let _ = pcache_core::agree(local_ready, m.dev);
+                    let _ = ctrl.agree_lead(local_ready);
                 }
                 Some("restore_finish") => {
                     let sidx = v["store"].as_u64().unwrap() as usize;
@@ -2076,9 +2121,9 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             }
         }
         if active.is_empty() { continue; }
-        // ---- asynchronous NVMe prefix-cache restores: tick every rank (poll staged chunks + one readiness allreduce)
-        // at most every 2 ms and finish on all ranks once every loading rank's readers are done. A restoring sequence
-        // is never scheduled for prefill/decode, so decoding streams keep running while the restore reads.
+        // ---- asynchronous NVMe prefix-cache restores: tick every rank (poll staged chunks + 1-byte TCP readiness
+        // gather) at most every 2 ms and finish on all ranks once every loading rank's readers are done. A restoring
+        // sequence is never scheduled for prefill/decode, so decoding streams keep running while the restore reads.
         if active.iter().any(|a| a.restore.is_some()) {
             let only_restoring = active.iter().all(|a| a.restore.is_some() || a.cancelled);
             let tick_iv = std::time::Duration::from_millis(if only_restoring { 2 } else { restore_tick_ms });
@@ -2088,7 +2133,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 ctrl.send(&json!({"op": "restore_tick"}));
                 if let Some(p) = pc.as_mut() { p.poll(); }
                 let local_ready = active.iter().filter_map(|a| a.restore.as_ref()).all(|(_, ld, _, _)| ld.ready());
-                let all_ready = pcache_core::agree(local_ready, m.dev);
+                let all_ready = ctrl.agree_lead(local_ready);
                 if all_ready {
                     let idx = active.iter().position(|a| a.restore.is_some()).unwrap();
                     let store = active[idx].store;
@@ -2733,5 +2778,49 @@ mod admission_tests {
         let needs = [50, 100];
         let p = pick_admission(&waits, &needs, 2000.0, |_| vec![0], fit_caps(&[1000])).unwrap();
         assert_eq!(p, AdmissionPlan { queue_idx: 0, store: 0, need: 50, evictions: vec![] });
+    }
+
+    #[test]
+    fn ctrl_agree_lead_interleaved_with_json_and_nofile() {
+        raise_nofile_limit();
+        assert!(Ctrl::Solo.agree_lead(true));
+        assert!(!Ctrl::Solo.agree_lead(false));
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let cases = [(true, true, true, true), (true, true, false, false), (true, false, true, false), (false, true, true, false)];
+        let f1 = std::thread::spawn(move || {
+            let s = TcpStream::connect(addr).unwrap();
+            s.set_nodelay(true).unwrap();
+            let mut c = Ctrl::Follow(BufReader::new(s));
+            for (i, &(_, r1, _, _)) in cases.iter().enumerate() {
+                assert_eq!(c.recv(), json!({"op": "restore_tick", "i": i}));
+                assert_eq!(c.agree_lead(r1), r1);
+                assert_eq!(c.recv(), json!({"op": "after", "i": i}));
+            }
+        });
+        let f2 = std::thread::spawn(move || {
+            let s = TcpStream::connect(addr).unwrap();
+            s.set_nodelay(true).unwrap();
+            let mut c = Ctrl::Follow(BufReader::new(s));
+            for (i, &(_, _, r2, _)) in cases.iter().enumerate() {
+                assert_eq!(c.recv(), json!({"op": "restore_tick", "i": i}));
+                assert_eq!(c.agree_lead(r2), r2);
+                assert_eq!(c.recv(), json!({"op": "after", "i": i}));
+            }
+        });
+        let (s1, _) = listener.accept().unwrap();
+        let (s2, _) = listener.accept().unwrap();
+        s1.set_nodelay(true).unwrap();
+        s2.set_nodelay(true).unwrap();
+        // Order of the two followers does not matter for symmetric (r1, r2) cases, and we accept both before running.
+        let mut lead = Ctrl::Lead(vec![s1, s2]);
+        for (i, &(r0, _, _, expect)) in cases.iter().enumerate() {
+            lead.send(&json!({"op": "restore_tick", "i": i}));
+            assert_eq!(lead.agree_lead(r0), expect, "case {i}");
+            lead.send(&json!({"op": "after", "i": i}));
+        }
+        f1.join().unwrap();
+        f2.join().unwrap();
     }
 }

@@ -44,7 +44,7 @@ fn snap<'a>(ids: &'a [i64], which: usize, s: &State) -> Snapshot<'a> {
 fn make_cfg(root: PathBuf) -> Config {
     Config {
         root, seg: 64, cap: 1u64 << 30, min: 16, free_margin: 0,
-        stage_mb: 32, readers: 2, log: false, tag: "[pcache-golden]", test_delay_ms: None,
+        stage_mb: 32, readers: 2, log: false, tag: "[pcache-golden]", uniform_ranks: false, test_delay_ms: None,
     }
 }
 

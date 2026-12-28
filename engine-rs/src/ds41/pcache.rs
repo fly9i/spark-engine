@@ -88,7 +88,9 @@ pub fn open(rank: usize, world: usize, ckpt: &Path, hash: &Path, link: Link) -> 
         cap: env_u64("DS41_PCACHE_GB", 100) << 30, min: min_tokens(), free_margin: env_u64("DS41_PCACHE_FREE_GB", 20) << 30,
         // (unified memory: the staging ring is pinned host memory taken from the GPU's budget)
         stage_mb: env_u64("DS41_PCACHE_STAGE_MB", 128), readers: env_u64("DS41_PCACHE_READERS", 4) as usize,
-        log: std::env::var("DS41_PCACHE_LOG").as_deref() == Ok("1"), tag: "[ds41-pcache]", test_delay_ms: None,
+        log: std::env::var("DS41_PCACHE_LOG").as_deref() == Ok("1"), tag: "[ds41-pcache]",
+        // DS41 checkpoints are fully replicated across ranks unless TP2 expert_cache adds per-rank `hot_experts` metadata.
+        uniform_ranks: !super::expert_cache::enabled(), test_delay_ms: None,
     };
     let binary = core::binary_sha256();
     let id = identity(&binary, ckpt, hash, world, seg);
