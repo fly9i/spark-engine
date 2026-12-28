@@ -39,6 +39,7 @@ pub struct Mtp {
     markov_fp4: Option<(Tensor, Tensor)>, // optional L2 MXFP4 [v1 - v0, 128] + [v1 - v0, 8]
     conf: Tensor,           // [dim + rank] FP32
     wkv_all: Option<Fp8W>,  // stacked [n_mtp * head_dim, dim] FP8 for single-launch mtp_seed
+    noise_embed: std::cell::OnceCell<Tensor>, // cached [1, dim] BF16 embedding of dspark_noise (constant across all rounds)
 }
 
 impl Mtp {
@@ -94,6 +95,7 @@ impl Mtp {
             markov_fp4,
             conf: ck.get(&format!("mtp.{last}.confidence_head.proj.weight"), Kind::Float).view(-1),
             wkv_all,
+            noise_embed: std::cell::OnceCell::new(),
         }
     }
 }
@@ -307,24 +309,37 @@ impl Model {
     /// main_proj.mm(hidden) with the output rows split over the ranks (DS41_MTP_SEED_SPLIT, default on; 0: every rank
     /// all of them): rank r computes 32-row blocks [r B / w, (r + 1) B / w) (each output row's GEMV is the same alone:
     /// bitwise) and one all-gather assembles them -- a third of the 79 MB weight read per round at TP3.
-    fn mtp_main_proj(&self, w: &super::model::Fp8W, hidden: &Tensor) -> Tensor {
+    fn mtp_main_proj(&self, w: &super::model::Fp8W, hidden: &Tensor, force_mx: bool) -> Tensor {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let (world, rank) = (self.sp.world as i64, self.sp.rank as i64);
         let n = hidden.size()[0];
-        if !*ON.get_or_init(|| std::env::var("DS41_MTP_SEED_SPLIT").map_or(true, |v| v != "0")) || world < 2 || n > super::kern::wide_rows() || crate::tp::graph::capturing() {
-            return w.mm(hidden);
+        let proj = |mat: &super::model::Fp8W| {
+            if force_mx { mat.mm_mx_bf16(hidden).unwrap_or_else(|| mat.mm(hidden)) } else { mat.mm(hidden) }
+        };
+        let split_lim = if force_mx { 64 } else { super::kern::wide_rows() };
+        if !*ON.get_or_init(|| std::env::var("DS41_MTP_SEED_SPLIT").map_or(true, |v| v != "0")) || world < 2 || n > split_lim || crate::tp::graph::capturing() {
+            return proj(w);
         }
         let blocks = w.n() / 32;
         let b0 = |r: i64| blocks * r / world;
         let bmax = (0..world).map(|r| b0(r + 1) - b0(r)).max().unwrap();
         let mine = match self.mtp.as_ref().and_then(|mt| mt.main_proj_mine.as_ref()) {
-            Some(m) => m.mm(hidden),
-            None => w.rows(b0(rank) * 32, (b0(rank + 1) - b0(rank)) * 32).mm(hidden),
+            Some(m) => proj(m),
+            None => { let sub = w.rows(b0(rank) * 32, (b0(rank + 1) - b0(rank)) * 32); proj(&sub) }
         };           // [n, my rows] BF16
-        let pad = Tensor::zeros([n, bmax * 32], (Kind::BFloat16, self.dev));
-        let _ = pad.narrow(1, 0, mine.size()[1]).copy_(&mine);
+        let pad = if mine.size()[1] == bmax * 32 {
+            mine.contiguous()
+        } else {
+            let pad = Tensor::zeros([n, bmax * 32], (Kind::BFloat16, self.dev));
+            let _ = pad.narrow(1, 0, mine.size()[1]).copy_(&mine);
+            pad
+        };
         let all = super::model::sp_ag_pub(&pad, world * n).view([world, n, bmax * 32]);
-        Tensor::cat(&(0..world).map(|r| all.select(0, r).narrow(1, 0, (b0(r + 1) - b0(r)) * 32)).collect::<Vec<_>>(), 1)
+        if blocks % world == 0 && n == 1 {
+            all.view([1, w.n()])
+        } else {
+            Tensor::cat(&(0..world).map(|r| all.select(0, r).narrow(1, 0, (b0(r + 1) - b0(r)) * 32)).collect::<Vec<_>>(), 1)
+        }
     }
     /// The DSpark stages' window KV for main positions [pos0, pos0 + n) from their target hidden rows [n, 3 dim].
     pub fn mtp_seed(&self, seq: &mut Seq, hidden: &Tensor, pos0: i64) {
@@ -333,19 +348,24 @@ impl Model {
         let n = hidden.size()[0];
         let keep = n.min(c.window);
         let (hidden, pos0) = (hidden.narrow(0, n - keep, keep), pos0 + n - keep);
-        let mp = self.mtp_main_proj(&mt.main_proj, &hidden);
-        let (main_x, main_q8) = if super::model::decode_norm_q8_on() && keep <= 32 {
-            match super::kern::rms_norm_cl_q8(&mp, &mt.main_norm, c.norm_eps, None, keep, true) {
-                Some((Some(y), q, s)) => (y, Some((q, s))),
-                _ => (rmsn(&mp, &mt.main_norm, c.norm_eps), None),
+        let mp = self.mtp_main_proj(&mt.main_proj, &hidden, false);
+        let q8_direct = super::model::decode_norm_q8_on()
+            && keep <= 64
+            && mt.wkv_all.as_ref().is_some_and(|w| w.mm_bf16_q_ok(keep, mp.size()[1]));
+        let (main_x, kv_all) = if q8_direct {
+            match super::kern::rms_norm_cl_q8(&mp, &mt.main_norm, c.norm_eps, None, keep, false) {
+                Some((_, q, s)) => (None, mt.wkv_all.as_ref().and_then(|w| w.mm_bf16_q(&q, &s))),
+                None => {
+                    let y = rmsn(&mp, &mt.main_norm, c.norm_eps);
+                    let kv = mt.wkv_all.as_ref().map(|w| w.mm(&y));
+                    (Some(y), kv)
+                }
             }
         } else {
-            (rmsn(&mp, &mt.main_norm, c.norm_eps), None)
+            let y = rmsn(&mp, &mt.main_norm, c.norm_eps);
+            let kv = mt.wkv_all.as_ref().map(|w| w.mm(&y));
+            (Some(y), kv)
         };
-        let kv_all = mt.wkv_all.as_ref().map(|w| match &main_q8 {
-            Some((q, s)) => w.mm_bf16_q(q, s).unwrap_or_else(|| w.mm(&main_x)),
-            None => w.mm(&main_x),
-        });
         if let Some(all) = &kv_all {
             if super::model::decode_norm_q8_on() && mt.layers.iter().all(|l| l.attn.wkv.n() == c.head_dim) {
                 let ws: Vec<&Tensor> = mt.layers.iter().map(|l| &l.attn.kv_norm).collect();
@@ -363,7 +383,7 @@ impl Model {
             let a = &layer.attn;
             let proj = match &kv_all {
                 Some(all) => { let d = a.wkv.n(); let s = all.narrow(1, off_col, d); off_col += d; s }
-                None => a.wkv.mm(&main_x),
+                None => a.wkv.mm(main_x.as_ref().unwrap()),
             };
             let kv = if super::model::decode_norm_q8_on() {
                 super::kern::rmsn_rope_act_quant_strided(&proj, &a.kv_norm, c.norm_eps, &pos, a.rope.freqs(), c.rope_dim, false)
@@ -377,7 +397,7 @@ impl Model {
 
     /// Batched `mtp_seed` across multiple sequences (DS41_MTP_SEED_BATCH, default on): reads `main_proj` and
     /// `mtp.{0..2}.attn.wkv` once (and runs one RDMA all-gather) instead of once per sequence. Bit-identical to
-    /// calling `mtp_seed` per sequence whenever total rows <= `wide_rows()` (up to 32 under DS41_BATCH_INVARIANT).
+    /// calling `mtp_seed` per sequence up to 64 total rows via chunked MX GEMV (`mm_mx_bf16` / `mm_mx_bf16_q`).
     pub fn mtp_seed_batch(&self, seqs: &mut [&mut Seq], hids: &[Tensor], pos0s: &[i64]) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| std::env::var("DS41_MTP_SEED_BATCH").map_or(true, |v| v != "0"));
@@ -403,34 +423,58 @@ impl Model {
         let tot: i64 = keeps.iter().sum();
         if tot == 0 { return; }
         let _wide = super::kern::WideScope::new();
-        if tot > super::kern::wide_rows() {
+        let hid_k = hids[0].size()[1];
+        let can_mx64 = tot <= 64
+            && mt.main_proj_mine.as_ref().unwrap_or(&mt.main_proj).mm_mx_bf16_ok(tot, hid_k)
+            && mt.main_proj.mm_mx_bf16_ok(tot, hid_k)
+            && mt.wkv_all.as_ref().map_or_else(
+                || mt.layers.iter().all(|l| l.attn.wkv.mm_mx_bf16_ok(tot, c.dim)),
+                |w| w.mm_mx_bf16_ok(tot, c.dim),
+            );
+        if tot > super::kern::wide_rows() && !can_mx64 {
             for ((s, h), &p0) in seqs.iter_mut().zip(hids).zip(pos0s) {
                 self.mtp_seed(s, h, p0);
             }
             return;
         }
+        let force_mx = tot > super::kern::wide_rows();
         let hid_cat = Tensor::cat(&slices, 0);
         let pos = super::kern::upload_i64(&posv, self.dev);
-        let mp = self.mtp_main_proj(&mt.main_proj, &hid_cat);
-        let (main_x, main_q8) = if super::model::decode_norm_q8_on() && tot <= 32 {
-            match super::kern::rms_norm_cl_q8(&mp, &mt.main_norm, c.norm_eps, None, tot, true) {
-                Some((Some(y), q, sc)) => (y, Some((q, sc))),
-                _ => (rmsn(&mp, &mt.main_norm, c.norm_eps), None),
+        let mp = self.mtp_main_proj(&mt.main_proj, &hid_cat, force_mx);
+        let q8_direct = super::model::decode_norm_q8_on()
+            && tot <= 64
+            && mt.wkv_all.as_ref().is_some_and(|w| {
+                if force_mx { w.mm_mx_bf16_ok(tot, mp.size()[1]) } else { w.mm_bf16_q_ok(tot, mp.size()[1]) }
+            });
+        let (main_x, kv_all) = if q8_direct {
+            match super::kern::rms_norm_cl_q8(&mp, &mt.main_norm, c.norm_eps, None, tot, false) {
+                Some((_, q, sc)) => {
+                    let kv = mt.wkv_all.as_ref().and_then(|w| {
+                        if force_mx { w.mm_mx_bf16_q(&q, &sc) } else { w.mm_bf16_q(&q, &sc) }
+                    });
+                    (None, kv)
+                }
+                None => {
+                    let y = rmsn(&mp, &mt.main_norm, c.norm_eps);
+                    let kv = mt.wkv_all.as_ref().map(|w| if force_mx { w.mm_mx_bf16(&y).unwrap_or_else(|| w.mm(&y)) } else { w.mm(&y) });
+                    (Some(y), kv)
+                }
             }
         } else {
-            (rmsn(&mp, &mt.main_norm, c.norm_eps), None)
+            let y = rmsn(&mp, &mt.main_norm, c.norm_eps);
+            let kv = mt.wkv_all.as_ref().map(|w| if force_mx { w.mm_mx_bf16(&y).unwrap_or_else(|| w.mm(&y)) } else { w.mm(&y) });
+            (Some(y), kv)
         };
         let slot_all = pos.remainder(c.window);
-        let kv_all = mt.wkv_all.as_ref().map(|w| match &main_q8 {
-            Some((q, sc)) => w.mm_bf16_q(q, sc).unwrap_or_else(|| w.mm(&main_x)),
-            None => w.mm(&main_x),
-        });
         let mut off_col = 0i64;
         for (i, layer) in mt.layers.iter().enumerate() {
             let a = &layer.attn;
             let proj = match &kv_all {
                 Some(all) => { let d = a.wkv.n(); let s = all.narrow(1, off_col, d); off_col += d; s }
-                None => a.wkv.mm(&main_x),
+                None => {
+                    let mx = main_x.as_ref().unwrap();
+                    if force_mx { a.wkv.mm_mx_bf16(mx).unwrap_or_else(|| a.wkv.mm(mx)) } else { a.wkv.mm(mx) }
+                }
             };
             let kv = if super::model::decode_norm_q8_on() {
                 super::kern::rmsn_rope_act_quant_strided(&proj, &a.kv_norm, c.norm_eps, &pos, a.rope.freqs(), c.rope_dim, false)
@@ -454,6 +498,15 @@ impl Model {
         (d, cf)
     }
 
+    /// Cached `[1, dim]` BF16 embedding of `c.dspark_noise` (computed once in lockstep across all ranks).
+    fn mtp_noise_embed(&self) -> &Tensor {
+        let mt = self.mtp.as_ref().unwrap();
+        mt.noise_embed.get_or_init(|| {
+            let id = super::kern::upload_i64(&[self.c.dspark_noise], self.dev);
+            self.embed(&id).contiguous()
+        })
+    }
+
     /// Drafts plus optional top-2 branch candidates (DS41_SPEC_TREE) for each sequence.
     pub fn mtp_draft_branches(&self, seqs: &[&mut Seq], toks: &[i64], temps: &[f32], seeds: &[u64]) -> (Vec<Vec<i64>>, Vec<Vec<f32>>, Vec<Option<super::tree::DraftBranch>>) {
         let _g = crate::rtorch::no_grad_guard();
@@ -463,17 +516,17 @@ impl Model {
         let c = &self.c;
         let dev = self.dev;
         let blk = c.dspark_block;
-        let mut ids = Vec::new();
-        let mut posv = Vec::new();
-        for (s, &t) in seqs.iter().zip(toks) {
-            ids.push(t);
-            ids.extend(std::iter::repeat(c.dspark_noise).take(blk as usize - 1));
+        let mut posv = Vec::with_capacity(seqs.len() * blk as usize);
+        for s in seqs {
             posv.extend(s.pos..s.pos + blk);
         }
         let pos = super::kern::upload_i64(&posv, dev);
-        let e = self.embed(&super::kern::upload_i64(&ids, dev));                        // [R, dim]
+        // Embed only the B live tokens (5x smaller RDMA AR); noise slots [1..blk) use the cached noise_embed
+        // and stay permanently populated inside MtpGraph::h0 across replays.
+        let tok_e = self.embed(&super::kern::upload_i64(toks, dev));                     // [B, dim]
+        let noise_e = self.mtp_noise_embed();                                            // [1, dim]
         if graph_on() && draft_graph_on() && self.draft_debug.borrow().is_none() {
-            let out = self.mtp_draft_graph(seqs, &e, &pos, toks, temps, seeds);
+            let out = self.mtp_draft_graph(seqs, &tok_e, &pos, toks, temps, seeds);
             static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *CHECK.get_or_init(|| std::env::var("DS41_DRAFT_GRAPH_CHECK").as_deref() == Ok("1")) {
                 // the eager loop on the same head logits (the body graph's outputs, untouched by the Markov graph)
@@ -493,7 +546,17 @@ impl Model {
             }
             return out;
         }
-        let (xf, logits) = if graph_on() { self.mtp_body_graph(seqs, &e, &pos, true) } else { self.mtp_body(seqs, &e, &pos, None) };
+        let (xf, logits) = if graph_on() {
+            self.mtp_body_graph(seqs, &tok_e, &pos, true)
+        } else {
+            let bsz = seqs.len() as i64;
+            let e = Tensor::empty([bsz, blk, c.dim], (Kind::BFloat16, dev));
+            let _ = e.select(1, 0).copy_(&tok_e);
+            if blk > 1 {
+                let _ = e.narrow(1, 1, blk - 1).copy_(&noise_e.unsqueeze(0).expand([bsz, blk - 1, c.dim], false));
+            }
+            self.mtp_body(seqs, &e.view([bsz * blk, c.dim]), &pos, None)
+        };
         let (d, cf) = self.markov_eager(seqs, &xf, &logits, toks, temps, seeds);
         (d, cf, vec![None; seqs.len()])
     }
@@ -987,14 +1050,16 @@ impl Model {
     }
 
     /// The draft body through the per-B graphs (captured on first use).
+    /// `tok_e` is `[B, dim]` (the live pending tokens only); noise slots `1..blk` stay permanently populated in `g.h0`.
     /// `copy_out` false: the graph's own output tensors (valid until its next replay).
-    fn mtp_body_graph(&self, seqs: &[&mut Seq], e: &Tensor, pos_now: &Tensor, copy_out: bool) -> (Tensor, Tensor) {
+    fn mtp_body_graph(&self, seqs: &[&mut Seq], tok_e: &Tensor, pos_now: &Tensor, copy_out: bool) -> (Tensor, Tensor) {
         use crate::tp::graph::{begin_pool, end, Owned};
         let _wide = super::kern::WideScope::new();
         let mt = self.mtp.as_ref().unwrap();
         let c = &self.c;
         let bsz = seqs.len();
-        let r = e.size()[0];
+        let blk = c.dspark_block;
+        let r = bsz as i64 * blk;
         let mut graphs = self.mtp_graphs.borrow_mut();
         if let Some(g) = graphs.get_mut(&bsz) {
             if let Some(sg) = &g.single {
@@ -1009,13 +1074,15 @@ impl Model {
                 super::kern::h2d(sg.desc_dev.data_ptr(), buf);
                 sg.fence[cur].record();
                 let _ = g.pos.copy_(pos_now);
-                let _ = g.h0.copy_(&e.unsqueeze(1).expand([r, c.hc, c.dim], false));
+                let _ = g.h0.view([bsz as i64, blk, c.hc, c.dim]).select(1, 0)
+                    .copy_(&tok_e.unsqueeze(1).expand([bsz as i64, c.hc, c.dim], false));
                 sg.g.replay();
                 sg.calls.set(sg.calls.get() + 1);
                 return if copy_out { (g.xf.copy(), g.logits.copy()) } else { (g.xf.shallow_clone(), g.logits.shallow_clone()) };
             }
             let _ = g.pos.copy_(pos_now);
-            let _ = g.h0.copy_(&e.unsqueeze(1).expand([r, c.hc, c.dim], false));
+            let _ = g.h0.view([bsz as i64, blk, c.hc, c.dim]).select(1, 0)
+                .copy_(&tok_e.unsqueeze(1).expand([bsz as i64, c.hc, c.dim], false));
             for (i, layer) in mt.layers.iter().enumerate() {
                 g.s1[i].replay();
                 let [q, kv] = &g.mid[i];
@@ -1026,9 +1093,16 @@ impl Model {
             g.fin.as_ref().unwrap().replay();
             return if copy_out { (g.xf.copy(), g.logits.copy()) } else { (g.xf.shallow_clone(), g.logits.shallow_clone()) };
         }
+        let noise_e = self.mtp_noise_embed();
         super::mem::release();
         let pos = pos_now.copy();
-        let h0 = e.unsqueeze(1).repeat([1, c.hc, 1]).contiguous();
+        let h0_4d = Tensor::empty([bsz as i64, blk, c.hc, c.dim], (Kind::BFloat16, self.dev));
+        let _ = h0_4d.select(1, 0).copy_(&tok_e.unsqueeze(1).expand([bsz as i64, c.hc, c.dim], false));
+        if blk > 1 {
+            let _ = h0_4d.narrow(1, 1, blk - 1)
+                .copy_(&noise_e.view([1, 1, 1, c.dim]).expand([bsz as i64, blk - 1, c.hc, c.dim], false));
+        }
+        let h0 = h0_4d.view([r, c.hc, c.dim]);
         let pre0 = Tensor::zeros([r, c.hc], (Kind::Float, self.dev));
         let _ = pre0.narrow(1, 0, 1).fill_(1.0);
         let mut keep = vec![pre0.shallow_clone()];
@@ -1175,19 +1249,20 @@ impl Model {
         let gkey = (bsz, steps);
         let scaled: Vec<f32> = temps.iter().map(|&t| t * draft_tscale()).collect();
         let temps = &scaled[..];
-        let mut ids = Vec::with_capacity(bsz * blk2);
+        let live = blk + 1;
+        let mut ids = Vec::with_capacity(bsz * live);
         let mut posv = Vec::with_capacity(bsz * blk2);
         let mut prev_d5 = Vec::with_capacity(bsz);
         for b in 0..bsz {
             assert!(d1[b].len() >= blk, "chain2 requires full block-1 drafts");
             ids.push(toks[b]);
             ids.extend_from_slice(&d1[b][..blk]);
-            ids.extend(std::iter::repeat(c.dspark_noise).take(blk - 1));
             posv.extend(seqs[b].pos..seqs[b].pos + blk2 as i64);
             prev_d5.push(d1[b][blk - 1]);
         }
         let pos_now = super::kern::upload_i64(&posv, dev);
-        let e = self.embed(&super::kern::upload_i64(&ids, dev));
+        let live_e = self.embed(&super::kern::upload_i64(&ids, dev)).view([bsz as i64, live as i64, c.dim]);
+        let noise_e = self.mtp_noise_embed();
         let r = (bsz * blk2) as i64;
 
         let prefix: i32 = match std::env::var("DS41_CHAIN2_MASK").as_deref() {
@@ -1210,13 +1285,21 @@ impl Model {
             super::kern::h2d(sg.desc_dev.data_ptr(), buf);
             sg.fence[cur].record();
             let _ = g.pos.copy_(&pos_now);
-            let _ = g.h0.copy_(&e.unsqueeze(1).expand([r, c.hc, c.dim], false));
+            let _ = g.h0.view([bsz as i64, blk2 as i64, c.hc, c.dim]).narrow(1, 0, live as i64)
+                .copy_(&live_e.unsqueeze(2).expand([bsz as i64, live as i64, c.hc, c.dim], false));
             sg.g.replay();
             sg.calls.set(sg.calls.get() + 1);
         } else {
             super::mem::release();
             let pos = pos_now.copy();
-            let h0 = e.unsqueeze(1).repeat([1, c.hc, 1]).contiguous();
+            let h0_4d = Tensor::empty([bsz as i64, blk2 as i64, c.hc, c.dim], (Kind::BFloat16, dev));
+            let _ = h0_4d.narrow(1, 0, live as i64)
+                .copy_(&live_e.unsqueeze(2).expand([bsz as i64, live as i64, c.hc, c.dim], false));
+            if blk > 1 {
+                let _ = h0_4d.narrow(1, live as i64, (blk - 1) as i64)
+                    .copy_(&noise_e.view([1, 1, 1, c.dim]).expand([bsz as i64, (blk - 1) as i64, c.hc, c.dim], false));
+            }
+            let h0 = h0_4d.view([r, c.hc, c.dim]);
             let pre0 = Tensor::zeros([r, c.hc], (Kind::Float, dev));
             let _ = pre0.narrow(1, 0, 1).fill_(1.0);
             let mut keep = vec![pre0.shallow_clone()];
@@ -1254,10 +1337,25 @@ impl Model {
                 let (x, x_q8) = super::model::site_z_q8_opt(&layer.attn_norm, &x_pre, c.norm_eps);
                 let (_qr, q, kv) = self.attn_in_with_q8(layer, &x, x_q8.as_ref(), &pos);
                 assert!(super::kern::hc_jobs_done(), "mHC mix jobs left after chain2 MTP attn_in");
-                let o = Tensor::empty_like(&q);
                 let desc_i = unsafe { (desc_dev.data_ptr() as *const u8).add(i * slot) }.cast();
-                assert!(super::kern::mtp_window_attn_causal_dev(&q, &kv, desc_i, &layer.attn.sink, &o, bsz as i64, blk2 as i64, c.window, scale, ws.as_ref(), prefix), "mtp_window_attn_causal_dev");
-                let y = self.attn_out(layer, &o, &pos);
+                static MTP_RAQ_C2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let use_mtp_raq = *MTP_RAQ_C2.get_or_init(|| std::env::var("DS41_MTP_RAQ_Q8").map_or(true, |v| v != "0"));
+                let y = if use_mtp_raq && self.woa_direct_q8_ok(r) {
+                    let h_heads = q.size()[1];
+                    let oq = Tensor::empty([r, h_heads * c.head_dim], (Kind::Uint8, dev));
+                    let os = Tensor::empty([r, h_heads * c.head_dim / 32], (Kind::Uint8, dev));
+                    if super::kern::mtp_window_attn_causal_raq_q8_dev(&q, &kv, desc_i, &pos, &layer.attn.sink, layer.attn.rope.freqs(), &oq, &os, bsz as i64, blk2 as i64, c.window, scale, ws.as_ref(), prefix) {
+                        self.attn_out_from_q8(layer, &oq, &os)
+                    } else {
+                        let o = Tensor::empty_like(&q);
+                        assert!(super::kern::mtp_window_attn_causal_dev(&q, &kv, desc_i, &layer.attn.sink, &o, bsz as i64, blk2 as i64, c.window, scale, ws.as_ref(), prefix), "mtp_window_attn_causal_dev");
+                        self.attn_out(layer, &o, &pos)
+                    }
+                } else {
+                    let o = Tensor::empty_like(&q);
+                    assert!(super::kern::mtp_window_attn_causal_dev(&q, &kv, desc_i, &layer.attn.sink, &o, bsz as i64, blk2 as i64, c.window, scale, ws.as_ref(), prefix), "mtp_window_attn_causal_dev");
+                    self.attn_out(layer, &o, &pos)
+                };
                 let (h2, h2_pre) = Self::hc_post_pre(&y, &h, &a_post, &a_comb, &a_pre);
                 let (f_pre, f_post, f_comb) = self.hc_mixes_jobs(&h2, &layer.hc.ffn_fn, &layer.hc.ffn_scale, &layer.hc.ffn_base);
                 let (x2, x2_q8) = super::model::site_z_q8_opt(&layer.ffn_norm, &h2_pre, c.norm_eps);

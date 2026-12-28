@@ -698,6 +698,46 @@ impl Fp8W {
         (m > 64 && moe_mx_on() && k % 64 == 0)
             .then(|| super::kern::fp8_gemm_mx_q(xq, xs, &self.w, &self.s))
     }
+    /// True iff `mm_bf16_q` will accept pre-quantized MXFP8 input `[m, k]` directly without falling back to BF16.
+    pub fn mm_bf16_q_ok(&self, m: i64, k: i64) -> bool {
+        if !gemv_on() || m < 1 { return false; }
+        if let Some(q4) = &self.fp4 {
+            return k == q4.k && (q4.k & 127) == 0 && (q4.n & 7) == 0;
+        }
+        mx_gemv_ok(m, k, self.n()) || (m > 64 && moe_mx_on() && k % 64 == 0)
+    }
+    /// True iff chunked MX GEMV (<= 32-row exact tiles, up to 64 rows) can project `[m, k]` bit-identically to m<=16.
+    pub fn mm_mx_bf16_ok(&self, m: i64, k: i64) -> bool {
+        if !gemv_on() || !moe_mx_on() || m < 1 || m > 64 { return false; }
+        if let Some(q4) = &self.fp4 {
+            return k == q4.k && (q4.k & 127) == 0 && (q4.n & 7) == 0 && (m <= 16 || super::kern::gemv_preq_rows() <= 17);
+        }
+        k % 64 == 0 && self.n() % 8 == 0 && (m <= 16 || super::kern::gemv_preq_rows() <= 17)
+    }
+    /// Chunked MX GEMV -> BF16 for 1..=64 rows (0-ULP identical to per-row m<=16 `mm`).
+    pub fn mm_mx_bf16(&self, x: &Tensor) -> Option<Tensor> {
+        let k = *x.size().last().unwrap();
+        let x2 = x.reshape([-1, k]).to_kind(Kind::BFloat16);
+        let m = x2.size()[0];
+        if !self.mm_mx_bf16_ok(m, k) { return None; }
+        let y = if let Some(q4) = &self.fp4 {
+            super::kern::mxfp4_gemv_mx_bf16(&x2, &q4.w, &q4.s, q4.n, q4.k)
+        } else {
+            super::kern::fp8_gemv_mx_bf16(&x2, &self.w, &self.s)
+        };
+        let mut shape = x.size();
+        *shape.last_mut().unwrap() = self.n();
+        Some(y.reshape(shape.as_slice()))
+    }
+    /// Chunked MX GEMV from pre-quantized MXFP8 `(xq, xs)` -> BF16 for 1..=64 rows (0-ULP identical to m<=16 `mm_bf16_q`).
+    pub fn mm_mx_bf16_q(&self, xq: &Tensor, xs: &Tensor) -> Option<Tensor> {
+        let (m, k) = (xq.size()[0], xq.size()[1]);
+        if !self.mm_mx_bf16_ok(m, k) { return None; }
+        if self.fp4.is_some() {
+            return self.mm_bf16_q(xq, xs);
+        }
+        Some(super::kern::fp8_gemv_mx_q(xq, xs, &self.w, &self.s, true))
+    }
     /// `mm_f32_q` rounded to BF16 in the GEMM's epilogue (bitwise bf16(mm_f32_q)): no FP32 rows written and read back.
     pub fn mm_bf16_q(&self, xq: &Tensor, xs: &Tensor) -> Option<Tensor> {
         if !gemv_on() { return None; }

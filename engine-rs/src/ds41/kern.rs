@@ -1300,6 +1300,10 @@ extern "C" {
     fn ds41_mtp_window_attn_raq_q8(q: *const std::ffi::c_void, kv: *const std::ffi::c_void, desc_dev: *const std::ffi::c_void, pos: *const i64, sink: *const f32,
                                    freqs: *const f32, oq: *mut std::ffi::c_void, os: *mut std::ffi::c_void, bsz: i32, blk: i32, h: i32, w: i32, scale: f32,
                                    ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn ds41_mtp_window_attn_causal_raq_q8(q: *const std::ffi::c_void, kv: *const std::ffi::c_void, desc_dev: *const std::ffi::c_void, pos: *const i64, sink: *const f32,
+                                          freqs: *const f32, oq: *mut std::ffi::c_void, os: *mut std::ffi::c_void, bsz: i32, blk: i32, h: i32, w: i32, scale: f32,
+                                          ws: *mut std::ffi::c_void, prefix: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_h2d(dst: *mut std::ffi::c_void, src: *const std::ffi::c_void, n: usize, st: *mut std::ffi::c_void) -> i32;
     fn ds41_event_new() -> *mut std::ffi::c_void;
     fn ds41_event_record(e: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
@@ -1345,8 +1349,8 @@ pub fn mtp_window_attn_dev(q: &Tensor, kv: &Tensor, desc_dev: *const std::ffi::c
     mtp_window_attn_causal_dev(q, kv, desc_dev, sink, out, bsz, blk, w, scale, ws, 0)
 }
 #[allow(clippy::too_many_arguments)]
-pub fn mtp_window_attn_raq_q8_dev(q: &Tensor, kv: &Tensor, desc_dev: *const std::ffi::c_void, pos: &Tensor, sink: &Tensor, freqs: &Tensor,
-                                  oq: &Tensor, os: &Tensor, bsz: i64, blk: i64, w: i64, scale: f64, ws: Option<&Tensor>) -> bool {
+pub fn mtp_window_attn_causal_raq_q8_dev(q: &Tensor, kv: &Tensor, desc_dev: *const std::ffi::c_void, pos: &Tensor, sink: &Tensor, freqs: &Tensor,
+                                         oq: &Tensor, os: &Tensor, bsz: i64, blk: i64, w: i64, scale: f64, ws: Option<&Tensor>, prefix: i32) -> bool {
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
     if t != bsz * blk || d != 512 || h > 32 || !q.is_contiguous() || q.kind() != Kind::BFloat16 || !kv.is_contiguous() || kv.kind() != Kind::BFloat16 {
         return false;
@@ -1356,13 +1360,24 @@ pub fn mtp_window_attn_raq_q8_dev(q: &Tensor, kv: &Tensor, desc_dev: *const std:
     let freqs = freqs.to_kind(Kind::Float).contiguous();
     let wsp = ws.map_or(std::ptr::null_mut(), |w| w.data_ptr());
     let rc = unsafe {
-        ds41_mtp_window_attn_raq_q8(q.data_ptr(), kv.data_ptr(), desc_dev, pos.data_ptr() as *const i64, sink.data_ptr() as *const f32,
-                                    freqs.data_ptr() as *const f32, oq.data_ptr(), os.data_ptr(), bsz as i32, blk as i32, h as i32, w as i32,
-                                    scale as f32, wsp, rs_current_stream())
+        if prefix == 0 {
+            ds41_mtp_window_attn_raq_q8(q.data_ptr(), kv.data_ptr(), desc_dev, pos.data_ptr() as *const i64, sink.data_ptr() as *const f32,
+                                        freqs.data_ptr() as *const f32, oq.data_ptr(), os.data_ptr(), bsz as i32, blk as i32, h as i32, w as i32,
+                                        scale as f32, wsp, rs_current_stream())
+        } else {
+            ds41_mtp_window_attn_causal_raq_q8(q.data_ptr(), kv.data_ptr(), desc_dev, pos.data_ptr() as *const i64, sink.data_ptr() as *const f32,
+                                               freqs.data_ptr() as *const f32, oq.data_ptr(), os.data_ptr(), bsz as i32, blk as i32, h as i32, w as i32,
+                                               scale as f32, wsp, prefix, rs_current_stream())
+        }
     };
     if rc == 2 { return false; }
-    assert_eq!(rc, 0, "ds41_mtp_window_attn_raq_q8");
+    assert_eq!(rc, 0, "ds41_mtp_window_attn_causal_raq_q8");
     true
+}
+#[allow(clippy::too_many_arguments)]
+pub fn mtp_window_attn_raq_q8_dev(q: &Tensor, kv: &Tensor, desc_dev: *const std::ffi::c_void, pos: &Tensor, sink: &Tensor, freqs: &Tensor,
+                                  oq: &Tensor, os: &Tensor, bsz: i64, blk: i64, w: i64, scale: f64, ws: Option<&Tensor>) -> bool {
+    mtp_window_attn_causal_raq_q8_dev(q, kv, desc_dev, pos, sink, freqs, oq, os, bsz, blk, w, scale, ws, 0)
 }
 #[allow(clippy::too_many_arguments)]
 pub fn markov_step_fin(packet: &Tensor, world: i64, b: i64, emb: &Tensor, conf_m: &Tensor, cf_x: &Tensor, blk: i64, j: i64, next_out: &Tensor, out_j: &Tensor) {
@@ -4602,6 +4617,49 @@ mod pf_l1_tests {
             let (hq, hs) = swiglu_quant_fp8(&gu, 10.0);
             fp8_gemm_mx_q_into(&hq, &hs, &w2, &s2, &y1);
             assert!(bits(&y0, &y1), "sh_q8 mismatch m={m} inter={inter}");
+        }
+    }
+
+    #[test]
+    fn mtp_window_attn_causal_raq_q8_0ulp() {
+        let _g = crate::rtorch::no_grad_guard();
+        let dev = Device::Cuda(0);
+        crate::rtorch::manual_seed(37);
+        let bits = |a: &Tensor, b: &Tensor| a.contiguous().view_dtype(Kind::Uint8).equal(&b.contiguous().view_dtype(Kind::Uint8));
+        let w_win = 128i64;
+        let scale = (512.0f64).powf(-0.5);
+        let freqs = Tensor::randn([32], (Kind::Float, dev));
+        for &(bsz, blk) in &[(1i64, 10i64), (2, 10), (4, 5), (4, 10)] {
+            let t = bsz * blk;
+            let wins: Vec<Tensor> = (0..bsz).map(|_| Tensor::randn([w_win, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16)).collect();
+            let win_refs: Vec<&Tensor> = wins.iter().collect();
+            let nwins: Vec<i32> = (0..bsz).map(|b| (64 + b * 17).min(w_win) as i32).collect();
+            let mut desc_h = vec![0u8; mtp_mid_desc_bytes()];
+            mtp_mid_desc_fill(&win_refs, &nwins, &mut desc_h);
+            let desc_d = staged_upload(&desc_h, dev);
+            let pos = Tensor::arange_start(200, 200 + t, (Kind::Int64, dev));
+            let kv = Tensor::randn([t, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+            let p_half = (blk / 2) as i32;
+            for h in [16i64, 24] {
+                let q = Tensor::randn([t, h, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+                let sink = Tensor::randn([h], (Kind::Float, dev));
+                let wsb = mtp_window_attn_ws_bytes(bsz, blk, h, w_win);
+                let ws = (wsb > 0).then(|| Tensor::empty([wsb], (Kind::Uint8, dev)));
+                for prefix in [0i32, p_half, -p_half] {
+                    let o_bf = Tensor::empty_like(&q);
+                    assert!(mtp_window_attn_causal_dev(&q, &kv, desc_d.data_ptr(), &sink, &o_bf, bsz, blk, w_win, scale, ws.as_ref(), prefix));
+                    let (ref_q, ref_s) = rope_act_quant_q8(&o_bf, &pos, &freqs, 64, true);
+                    let got_q = Tensor::empty([t, h * 512], (Kind::Uint8, dev));
+                    let got_s = Tensor::empty([t, h * 16], (Kind::Uint8, dev));
+                    let ok = mtp_window_attn_causal_raq_q8_dev(&q, &kv, desc_d.data_ptr(), &pos, &sink, &freqs, &got_q, &got_s, bsz, blk, w_win, scale, ws.as_ref(), prefix);
+                    if t <= 20 {
+                        assert!(ok, "mtp_window_attn_causal_raq_q8 expected fused bsz={bsz} blk={blk} H={h} prefix={prefix}");
+                        assert!(bits(&got_q, &ref_q) && bits(&got_s, &ref_s), "mtp_window_attn_causal_raq_q8 0-ULP mismatch bsz={bsz} blk={blk} H={h} prefix={prefix}");
+                    } else if ok {
+                        assert!(bits(&got_q, &ref_q) && bits(&got_s, &ref_s), "mtp_window_attn_causal_raq_q8 0-ULP mismatch bsz={bsz} blk={blk} H={h} prefix={prefix}");
+                    }
+                }
+            }
         }
     }
 }

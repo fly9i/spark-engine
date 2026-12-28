@@ -643,8 +643,14 @@ fn spec_commit_paths(m: &Model, stores: &mut [Store], sp: SpecPending, paths: &[
             stores[i].history.truncate(sp.hlen[b]);
             stores[i].history.extend_from_slice(&acc_ids);
             super::lookup::record_global_tokens(&acc_ids);
-            let g_rows: Vec<i64> = path.iter().map(|&u| sp.offs[b] + u as i64).collect();
-            seed_hids.push(sp.hid.index_select(0, &super::kern::upload_i64(&g_rows, m.dev)));
+            let is_contig = path.is_empty() || path.windows(2).all(|w| w[1] == w[0] + 1);
+            if is_contig {
+                let off0 = path.first().copied().unwrap_or(0) as i64;
+                seed_hids.push(sp.hid.narrow(0, sp.offs[b] + off0, path.len() as i64));
+            } else {
+                let g_rows: Vec<i64> = path.iter().map(|&u| sp.offs[b] + u as i64).collect();
+                seed_hids.push(sp.hid.index_select(0, &super::kern::upload_i64(&g_rows, m.dev)));
+            }
         } else {
             let k = path.len() as i64;
             m.spec_rollback(&mut stores[i].seq, rb, k);

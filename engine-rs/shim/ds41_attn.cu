@@ -2515,6 +2515,10 @@ extern "C" int ds41_mtp_window_attn_raq_q8(const void* q, const void* kv, const 
                                            const float* freqs, void* oq, void* os, int bsz, int blk, int H, int W, float scale, void* ws, cudaStream_t st) {
   return mtp_window_attn_causal_impl(q, kv, desc_dev, sink, nullptr, bsz, blk, H, W, scale, ws, 0, pos, freqs, oq, os, st);
 }
+extern "C" int ds41_mtp_window_attn_causal_raq_q8(const void* q, const void* kv, const void* desc_dev, const int64_t* pos, const float* sink,
+                                                  const float* freqs, void* oq, void* os, int bsz, int blk, int H, int W, float scale, void* ws, int prefix, cudaStream_t st) {
+  return mtp_window_attn_causal_impl(q, kv, desc_dev, sink, nullptr, bsz, blk, H, W, scale, ws, prefix, pos, freqs, oq, os, st);
+}
 extern "C" int ds41_h2d(void* dst, const void* src, size_t n, cudaStream_t st) { return (int)cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, st); }
 // staging-buffer fences (DS41_MID_GRAPH): an event recorded after a call's uploads; the host waits on it before
 // rewriting that buffer (the uploads read pinned memory when they run, not when issued)
