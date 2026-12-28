@@ -53,7 +53,14 @@ impl Hash {
     /// `at`, appended to `out[layer]` (prefill: a chunk's hash ids without allocations per position).
     pub fn at_into(&self, hist: &[i64], out: &mut [Vec<i64>]) {
         let n = self.max_ngram;
-        let mut toks = vec![self.pad; n];
+        let mut stack_toks = [self.pad; 16];
+        let mut heap_toks = Vec::new();
+        let toks: &mut [i64] = if n <= stack_toks.len() {
+            &mut stack_toks[..n]
+        } else {
+            heap_toks.resize(n, self.pad);
+            &mut heap_toks[..]
+        };
         let mut blocked = false;
         for (shift, t) in toks.iter_mut().enumerate() {
             let src = if shift < hist.len() { hist[hist.len() - 1 - shift] } else { DEAD };
@@ -120,14 +127,19 @@ fn stats(rows: usize, t: std::time::Instant) {
     if a.0 == 200 { eprintln!("[ds41-engram] {} gathers: mean {:.1} rows, {:.3} ms", a.0, a.1 as f64 / 200.0, a.2 / 200.0); *a = (0, 0, 0.0); }
 }
 
-pub fn rows(ck: &Checkpoint, layer: usize, rows: &[i64], head_dim: i64) -> Tensor {
-    // rows a background read already has (the next chunk's, read while this one ran); otherwise distributed compact
-    // RAM cache (when active) or the mmap
-    let (wbuf, sbuf) = match io::take(ck, layer, rows) {
+/// Host gather of table rows via prefetch, distributed RAM cache, or mmap: returns `(wbuf, sbuf)`.
+pub fn gather_raw(ck: &Checkpoint, layer: usize, rows: &[i64], head_dim: i64) -> (Vec<u8>, Vec<u8>) {
+    match io::take(ck, layer, rows) {
         Some(h) => h.join().expect("engram prefetch thread"),
         None => super::engram_dist::gather(layer, rows, head_dim)
             .unwrap_or_else(|| { let (w, s) = tables(ck, layer); gather(w, s, rows, head_dim) }),
-    };
+    }
+}
+
+pub fn rows(ck: &Checkpoint, layer: usize, rows: &[i64], head_dim: i64) -> Tensor {
+    // rows a background read already has (the next chunk's, read while this one ran); otherwise distributed compact
+    // RAM cache (when active) or the mmap
+    let (wbuf, sbuf) = gather_raw(ck, layer, rows, head_dim);
     upload(wbuf, sbuf, rows.len() as i64, head_dim, ck.dev)
 }
 
@@ -152,7 +164,7 @@ pub fn warm(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) {
         let (tx, rx) = std::sync::mpsc::sync_channel::<WarmMsg>(8);
         std::thread::Builder::new().name("ds41-engram-warm".into()).spawn(move || {
             while let Ok((_keep, l, w, s, rows, hd)) = rx.recv() {
-                if !super::engram_dist::warm_local_shard(l, &rows) {
+                if !super::engram_dist::warm_decode(l, &rows) {
                     let _ = gather(w, s, &rows, hd);
                 }
             }
@@ -224,19 +236,18 @@ pub fn rows_async(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) 
 
 /// `rows` as the act_quant operands of their BF16 values (E4M3 bytes [n, head_dim], UE8M0 bytes [n, head_dim / 32]).
 pub fn rows_q(ck: &Checkpoint, layer: usize, rows: &[i64], head_dim: i64) -> (Tensor, Tensor) {
-    let (wbuf, sbuf) = match io::take(ck, layer, rows) {
-        Some(h) => h.join().expect("engram prefetch thread"),
-        None => super::engram_dist::gather(layer, rows, head_dim)
-            .unwrap_or_else(|| { let (w, s) = tables(ck, layer); gather(w, s, rows, head_dim) }),
-    };
+    let (wbuf, sbuf) = gather_raw(ck, layer, rows, head_dim);
     upload_q(wbuf, sbuf, ck.dev)
 }
 
 /// The gathered bytes uploaded and requantized on the device (kern::requant_fp8): the bytes act_quant gives `upload`'s
 /// BF16 rows, with no FP32 / BF16 copy of them; the buffers go back to the pool.
 pub fn upload_q(wbuf: Vec<u8>, sbuf: Vec<u8>, dev: crate::rtorch::Device) -> (Tensor, Tensor) {
-    let dev_bytes = |b: &Vec<u8>| super::kern::staged_upload_big(b, dev);
-    let (wd, sd) = (dev_bytes(&wbuf), dev_bytes(&sbuf));
+    let (wd, sd) = if wbuf.len() + sbuf.len() + 16 <= (1 << 20) && dev.is_cuda() && !crate::tp::graph::capturing() {
+        super::kern::staged_upload_pair(&wbuf, &sbuf, dev)
+    } else {
+        (super::kern::staged_upload_big(&wbuf, dev), super::kern::staged_upload_big(&sbuf, dev))
+    };
     give(wbuf);
     give(sbuf);
     super::kern::requant_fp8(&wd, &sd)
@@ -252,14 +263,16 @@ pub fn dequant(q: &Tensor, s: &Tensor) -> Tensor {
 /// Rows as BF16 [n, head_dim] on `dev` from the gathered FP8 bytes and E8M0 scales; the buffers go back to the pool.
 pub fn upload(wbuf: Vec<u8>, sbuf: Vec<u8>, n: i64, head_dim: i64, dev: crate::rtorch::Device) -> Tensor {
     // large (prefill): straight from the buffers, a blocking copy from pageable memory, so the buffers are free again
-    // when it returns. Small (decode): staged in pinned memory and copied without blocking -- a blocking copy waits for
-    // everything queued before it (the layers before the engram layer, ~6 ms of a verify step), and the GPU then waits
-    // for the host to queue the rest (kern::staged_upload: reused pinned slots, each rewritten after its copy ran)
-    let dev_bytes = |b: &Vec<u8>| {
-        if b.len() <= 1 << 20 { return super::kern::staged_upload(b, dev); }
-        unsafe { Tensor::from_blob(b.as_ptr(), &[b.len() as i64], &[], Kind::Uint8, crate::rtorch::Device::Cpu) }.to_device(dev)
+    // when it returns. Small (decode): pack (wbuf, sbuf) into ONE pinned staged slot and ONE async h2d.
+    let (wd, sd) = if wbuf.len() + sbuf.len() + 16 <= (1 << 20) && dev.is_cuda() && !crate::tp::graph::capturing() {
+        super::kern::staged_upload_pair(&wbuf, &sbuf, dev)
+    } else {
+        let dev_bytes = |b: &Vec<u8>| {
+            if b.len() <= 1 << 20 && dev.is_cuda() { return super::kern::staged_upload(b, dev); }
+            unsafe { Tensor::from_blob(b.as_ptr(), &[b.len() as i64], &[], Kind::Uint8, crate::rtorch::Device::Cpu) }.to_device(dev)
+        };
+        (dev_bytes(&wbuf), dev_bytes(&sbuf))
     };
-    let (wd, sd) = (dev_bytes(&wbuf), dev_bytes(&sbuf));
     give(wbuf);
     give(sbuf);
     let wt = wd.view_dtype(Kind::Float8e4m3fn).to_kind(Kind::Float).view([n, head_dim / 32, 32]);

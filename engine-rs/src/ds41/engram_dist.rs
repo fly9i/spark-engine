@@ -63,11 +63,13 @@ fn mix64(mut x: u64) -> u64 {
 
 /// Striped 4-way set-associative compact row slab (zero runtime heap growth).
 struct SlabStorage {
-    tags: UnsafeCell<Vec<u64>>,
+    tags: UnsafeCell<Vec<AtomicU64>>,
     data: UnsafeCell<Vec<u8>>,
 }
 // SAFETY: Every access to set `s` (indices `s*4..s*4+4` in `tags` and corresponding byte slice in `data`)
 // holds `stripes[s & (STRIPE_CNT - 1)]` (shared read lock for reads, exclusive write lock for writes).
+// Under shared read locks, `get_and_touch()` / `contains_and_touch()` only perform relaxed monotonic score
+// stores on `tags` without modifying `TAG_VALID` or `KEY_MASK`.
 unsafe impl Sync for SlabStorage {}
 
 pub struct CompactSlab {
@@ -85,7 +87,7 @@ impl CompactSlab {
             return None;
         }
         let slots = n_sets * WAYS;
-        let mut tags = vec![0u64; slots];
+        let mut tags: Vec<AtomicU64> = (0..slots).map(|_| AtomicU64::new(0)).collect();
         let mut data = vec![0u8; slots * ROW_BYTES];
         // Hint 2 MiB THP (cuts random-probe TLB misses 512x) and pre-fault all physical pages ONCE at startup
         // so MemAvailable reflects true physical consumption immediately and serving pays 0 minor page faults.
@@ -146,12 +148,33 @@ impl CompactSlab {
         // SAFETY: read lock held on stripe owning `set`.
         let tags = unsafe { &*self.storage.tags.get() };
         for w in 0..WAYS {
-            let t = tags[base + w];
+            let t = tags[base + w].load(Ordering::Relaxed);
             if (t & TAG_VALID) != 0 && (t & KEY_MASK) == key {
                 let off = (base + w) * ROW_BYTES;
                 let data = unsafe { &*self.storage.data.get() };
                 w_out.copy_from_slice(&data[off..off + WB]);
                 s_out.copy_from_slice(&data[off + WB..off + ROW_BYTES]);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Fast tag-only membership check (touches LFU score on hit without copying 264 B payload).
+    #[inline]
+    pub fn contains_and_touch(&self, layer_idx: u8, row_id: u32) -> bool {
+        let key = make_key(layer_idx, row_id);
+        let set = self.set_of(key);
+        let _g = self.stripes[set & (STRIPE_CNT - 1)].read().unwrap();
+        let base = set * WAYS;
+        let tags = unsafe { &*self.storage.tags.get() };
+        for w in 0..WAYS {
+            let t = tags[base + w].load(Ordering::Relaxed);
+            if (t & TAG_VALID) != 0 && (t & KEY_MASK) == key {
+                let sc = (t & SCORE_MASK) >> SCORE_SHIFT;
+                if sc < 127 {
+                    tags[base + w].store(TAG_VALID | ((sc + 1) << SCORE_SHIFT) | key, Ordering::Relaxed);
+                }
                 return true;
             }
         }
@@ -172,7 +195,7 @@ impl CompactSlab {
         let mut victim = 0usize;
         let mut min_score = u64::MAX;
         for w in 0..WAYS {
-            let t = tags[base + w];
+            let t = *tags[base + w].get_mut();
             if (t & TAG_VALID) == 0 {
                 victim = w;
                 min_score = 0;
@@ -180,7 +203,7 @@ impl CompactSlab {
             }
             if (t & KEY_MASK) == key {
                 let sc = (((t & SCORE_MASK) >> SCORE_SHIFT) + 2).min(127);
-                tags[base + w] = TAG_VALID | (sc << SCORE_SHIFT) | key;
+                *tags[base + w].get_mut() = TAG_VALID | (sc << SCORE_SHIFT) | key;
                 return;
             }
             let sc = (t & SCORE_MASK) >> SCORE_SHIFT;
@@ -195,17 +218,17 @@ impl CompactSlab {
                 if w == victim {
                     continue;
                 }
-                let t = tags[base + w];
+                let t = *tags[base + w].get_mut();
                 if (t & TAG_VALID) != 0 {
                     let sc = ((t & SCORE_MASK) >> SCORE_SHIFT).saturating_sub(1).max(1);
-                    tags[base + w] = TAG_VALID | (sc << SCORE_SHIFT) | (t & KEY_MASK);
+                    *tags[base + w].get_mut() = TAG_VALID | (sc << SCORE_SHIFT) | (t & KEY_MASK);
                 }
             }
         }
         let off = (base + victim) * ROW_BYTES;
         data[off..off + WB].copy_from_slice(w_in);
         data[off + WB..off + ROW_BYTES].copy_from_slice(s_in);
-        tags[base + victim] = TAG_VALID | (2u64 << SCORE_SHIFT) | key;
+        *tags[base + victim].get_mut() = TAG_VALID | (2u64 << SCORE_SHIFT) | key;
     }
 
     /// Software prefetch the 4-way tag cache line for `(layer_idx, row_id)` into L1d (ARMv9 `prfm pldl1keep`).
@@ -224,7 +247,8 @@ impl CompactSlab {
         let _ = base;
     }
 
-    /// Touch score on hit (optional batched upgrade; called on local hit when cheap).
+    /// Read hit and bump saturating LFU score (`2..127`) lock-free under stripe read lock.
+    /// Once a hot entry reaches 127, zero further stores occur (zero cache-line dirtying).
     #[inline]
     pub fn get_and_touch(&self, layer_idx: u8, row_id: u32, w_out: &mut [u8], s_out: &mut [u8]) -> bool {
         let key = make_key(layer_idx, row_id);
@@ -233,14 +257,16 @@ impl CompactSlab {
         let base = set * WAYS;
         let tags = unsafe { &*self.storage.tags.get() };
         for w in 0..WAYS {
-            let t = tags[base + w];
+            let t = tags[base + w].load(Ordering::Relaxed);
             if (t & TAG_VALID) != 0 && (t & KEY_MASK) == key {
                 let off = (base + w) * ROW_BYTES;
                 let data = unsafe { &*self.storage.data.get() };
                 w_out.copy_from_slice(&data[off..off + WB]);
                 s_out.copy_from_slice(&data[off + WB..off + ROW_BYTES]);
-                // Benign lock-free score bump is skipped under read lock; frequency is maintained on inserts/re-inserts
-                // and atomic-free read lock gives maximum multi-thread read throughput.
+                let sc = (t & SCORE_MASK) >> SCORE_SHIFT;
+                if sc < 127 {
+                    tags[base + w].store(TAG_VALID | ((sc + 1) << SCORE_SHIFT) | key, Ordering::Relaxed);
+                }
                 return true;
             }
         }
@@ -1206,7 +1232,7 @@ pub fn init(
         return false;
     }
     let hot_budget = if world > 1 && budget_bytes >= (256 << 20) {
-        (64 << 20).min(budget_bytes / 8)
+        (128 << 20).min(budget_bytes / 8)
     } else {
         0
     };
@@ -1323,6 +1349,56 @@ pub fn warm_local_shard(layer: usize, rows: &[i64]) -> bool {
     true
 }
 
+/// All-owner decode early prefetch (`DS41_ENGRAM_EARLY=1`): warms missed owned rows into `dc.slab`
+/// AND fetches missed remote rows in parallel over 200GbE into `dc.hot_decode` while MTP draft runs,
+/// so `verify` hits local RAM with zero TCP RTT on Layer 1.
+pub fn warm_decode(layer: usize, rows: &[i64]) -> bool {
+    let Some(dc) = DIST.get() else { return false };
+    let Some(&li) = dc.layer_to_idx.get(&layer) else { return false };
+    if rows.len() > 2048 {
+        return warm_local_shard(layer, rows);
+    }
+    let world = dc.world;
+    let mut by_owner: Vec<Vec<u32>> = (0..world).map(|_| Vec::new()).collect();
+    let mut seen: HashSet<u32> = HashSet::with_capacity(rows.len());
+    for &r in rows {
+        let ru = r as u32;
+        if !seen.insert(ru) {
+            continue;
+        }
+        let own = owner_of(li, ru, world);
+        if own == dc.rank {
+            if !dc.slab.contains_and_touch(li, ru) {
+                by_owner[own].push(ru);
+            }
+        } else if let Some(ref hd) = dc.hot_decode {
+            if !hd.contains_and_touch(li, ru) {
+                by_owner[own].push(ru);
+            }
+        }
+    }
+    if by_owner.iter().all(|v| v.is_empty()) {
+        return true;
+    }
+    let shard_res = fetch_shards_parallel(dc, li, &by_owner, false);
+    if let Some(ref hd) = dc.hot_decode {
+        for own in 0..world {
+            if own == dc.rank {
+                continue;
+            }
+            let ids = &by_owner[own];
+            if ids.is_empty() {
+                continue;
+            }
+            let (ref sw, ref ss) = shard_res[own];
+            for (u, &ru) in ids.iter().enumerate() {
+                hd.put(li, ru, &sw[u * WB..(u + 1) * WB], &ss[u * SB..(u + 1) * SB]);
+            }
+        }
+    }
+    true
+}
+
 /// Distributed gather of `rows` for `layer`:
 /// 1. Deduplicates `rows` (2x-4x reduction on repeated n-grams).
 /// 2. Splits unique row IDs across `owner ∈ 0..world`.
@@ -1342,12 +1418,16 @@ pub fn gather(layer: usize, rows: &[i64], head_dim: i64) -> Option<(Vec<u8>, Vec
         return Some((wbuf, sbuf));
     }
 
-    // 0. Fast zero-RPC decode/verify path (`n <= 1024`):
-    //    Check local `hot_decode` (all-owner 64 MiB replica) -> local-owner `slab` -> `mincore`-guarded zero-fault
-    //    local OS page-cache read. Only genuinely cold rows trigger 200G QSFP peer RPC (and promote into `hot_decode`).
-    if n <= 1024 {
+    // 0. Fast zero-RPC decode/verify path (`n <= 2048`, covers up to 85 rows x 24 cols at B=8):
+    //    - `owner == rank`: probe multi-GiB `dc.slab` directly (never duplicates into `hot_decode`).
+    //    - `owner != rank`: probe dedicated remote-only `hot_decode` (128 MiB -> ~493K hot remote rows).
+    //    - Skips pointless `mincore()` syscalls when `DS41_ENGRAM_IO=direct` (`io_table.is_some()`), avoiding
+    //      `mmap_read_lock` contention across workers before Peer RPC even starts.
+    if n <= 2048 {
         let backing = &dc.layers[li as usize];
         let (wm, sm) = (backing.w_mmap, backing.s_mmap);
+        let world = dc.world;
+        let use_mincore = backing.io_table.is_none();
         let mut miss_pos: Vec<usize> = Vec::new();
         let mut hot_hits = 0u64;
         let mut mc_hits = 0u64;
@@ -1355,39 +1435,35 @@ pub fn gather(layer: usize, rows: &[i64], head_dim: i64) -> Option<(Vec<u8>, Vec
             let ru = r as u32;
             let wo = &mut wbuf[i * WB..(i + 1) * WB];
             let so = &mut sbuf[i * SB..(i + 1) * SB];
-            if let Some(ref hd) = dc.hot_decode {
+            let own = owner_of(li, ru, world);
+            if own == dc.rank {
+                if dc.slab.get_and_touch(li, ru, wo, so) {
+                    hot_hits += 1;
+                    continue;
+                }
+                if use_mincore {
+                    let ru_sz = ru as usize;
+                    let w_off = ru_sz * WB;
+                    let s_off = ru_sz * SB;
+                    if w_off + WB <= wm.len()
+                        && s_off + SB <= sm.len()
+                        && pages_resident_local(unsafe { wm.as_ptr().add(w_off) }, WB)
+                        && pages_resident_local(unsafe { sm.as_ptr().add(s_off) }, SB)
+                    {
+                        let ws = &wm[w_off..w_off + WB];
+                        let ss = &sm[s_off..s_off + SB];
+                        wo.copy_from_slice(ws);
+                        so.copy_from_slice(ss);
+                        dc.slab.put(li, ru, ws, ss);
+                        mc_hits += 1;
+                        continue;
+                    }
+                }
+            } else if let Some(ref hd) = dc.hot_decode {
                 if hd.get_and_touch(li, ru, wo, so) {
                     hot_hits += 1;
                     continue;
                 }
-            }
-            if owner_of(li, ru, dc.world) == dc.rank && dc.slab.get_and_touch(li, ru, wo, so) {
-                if let Some(ref hd) = dc.hot_decode {
-                    hd.put(li, ru, wo, so);
-                }
-                hot_hits += 1;
-                continue;
-            }
-            let ru_sz = ru as usize;
-            let w_off = ru_sz * WB;
-            let s_off = ru_sz * SB;
-            if w_off + WB <= wm.len()
-                && s_off + SB <= sm.len()
-                && pages_resident_local(unsafe { wm.as_ptr().add(w_off) }, WB)
-                && pages_resident_local(unsafe { sm.as_ptr().add(s_off) }, SB)
-            {
-                let ws = &wm[w_off..w_off + WB];
-                let ss = &sm[s_off..s_off + SB];
-                wo.copy_from_slice(ws);
-                so.copy_from_slice(ss);
-                if let Some(ref hd) = dc.hot_decode {
-                    hd.put(li, ru, ws, ss);
-                }
-                if owner_of(li, ru, dc.world) == dc.rank {
-                    dc.slab.put(li, ru, ws, ss);
-                }
-                mc_hits += 1;
-                continue;
             }
             miss_pos.push(i);
         }
@@ -1397,10 +1473,11 @@ pub fn gather(layer: usize, rows: &[i64], head_dim: i64) -> Option<(Vec<u8>, Vec
         if mc_hits > 0 {
             dc.stats.mincore_hits.fetch_add(mc_hits, Ordering::Relaxed);
         }
+        static STATS_ON: OnceLock<bool> = OnceLock::new();
+        let stats_on = *STATS_ON.get_or_init(|| std::env::var("DS41_ENGRAM_STATS").is_ok_and(|v| v == "1"));
         if miss_pos.is_empty() {
             dc.stats.zero_rpc_calls.fetch_add(1, Ordering::Relaxed);
-            static STATS_ON: OnceLock<bool> = OnceLock::new();
-            if *STATS_ON.get_or_init(|| std::env::var("DS41_ENGRAM_STATS").is_ok_and(|v| v == "1")) {
+            if stats_on {
                 let c = dc.stats.calls.fetch_add(1, Ordering::Relaxed) + 1;
                 if c % 200 == 0 {
                     let ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -1416,7 +1493,6 @@ pub fn gather(layer: usize, rows: &[i64], head_dim: i64) -> Option<(Vec<u8>, Vec
             }
             return Some((wbuf, sbuf));
         }
-        let world = dc.world;
         let mut by_owner: Vec<Vec<u32>> = (0..world).map(|_| Vec::new()).collect();
         let mut remap: Vec<(usize, u32)> = Vec::with_capacity(miss_pos.len());
         let mut seen: HashMap<u32, u32> = HashMap::with_capacity(miss_pos.len());
@@ -1433,6 +1509,7 @@ pub fn gather(layer: usize, rows: &[i64], head_dim: i64) -> Option<(Vec<u8>, Vec
         let shard_res = fetch_shards_parallel(dc, li, &by_owner, false);
         if let Some(ref hd) = dc.hot_decode {
             for own in 0..world {
+                if own == dc.rank { continue; }
                 let ids = &by_owner[own];
                 if ids.is_empty() { continue; }
                 let (ref sw, ref ss) = shard_res[own];
@@ -1447,6 +1524,21 @@ pub fn gather(layer: usize, rows: &[i64], head_dim: i64) -> Option<(Vec<u8>, Vec
             let (ref sw, ref ss) = shard_res[own];
             wbuf[pos * WB..(pos + 1) * WB].copy_from_slice(&sw[u * WB..(u + 1) * WB]);
             sbuf[pos * SB..(pos + 1) * SB].copy_from_slice(&ss[u * SB..(u + 1) * SB]);
+        }
+        if stats_on {
+            let c = dc.stats.calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if c % 200 == 0 {
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                eprintln!(
+                    "[ds41-engram-dist] r{} L{layer} gather {n} rows (miss={}): {ms:.3} ms | zero_rpc={} | hot={} | mincore={} | remote={}",
+                    dc.rank,
+                    miss_pos.len(),
+                    dc.stats.zero_rpc_calls.load(Ordering::Relaxed),
+                    dc.stats.hot_decode_hits.load(Ordering::Relaxed),
+                    dc.stats.mincore_hits.load(Ordering::Relaxed),
+                    dc.stats.remote_rows.load(Ordering::Relaxed),
+                );
+            }
         }
         return Some((wbuf, sbuf));
     }
@@ -1922,5 +2014,34 @@ mod tests {
             assert!(!ip.starts_with("169.254."), "link-local leaked: {ip}");
             assert!(ip.parse::<Ipv4Addr>().is_ok(), "invalid ipv4: {ip}");
         }
+    }
+
+    #[test]
+    fn compact_slab_lfu_hit_scoring() {
+        let slab = CompactSlab::with_budget_bytes(1 << 20).expect("slab");
+        let w = [0x5Au8; WB];
+        let s = [0xA5u8; SB];
+        slab.put(0, 42, &w, &s);
+
+        let mut wo = [0u8; WB];
+        let mut so = [0u8; SB];
+        for _ in 0..10 {
+            assert!(slab.get_and_touch(0, 42, &mut wo, &mut so));
+            assert_eq!(wo, w);
+            assert_eq!(so, s);
+        }
+        for _ in 0..5 {
+            assert!(slab.contains_and_touch(0, 42));
+        }
+        let key = make_key(0, 42);
+        let base = slab.set_of(key) * WAYS;
+        let tags = unsafe { &*slab.storage.tags.get() };
+        let score = (0..WAYS)
+            .map(|way| tags[base + way].load(Ordering::Relaxed))
+            .find(|&t| (t & TAG_VALID) != 0 && (t & KEY_MASK) == key)
+            .map(|t| (t & SCORE_MASK) >> SCORE_SHIFT)
+            .expect("row 42 tag present");
+        // Initial score 2 + 10 get_and_touch + 5 contains_and_touch = 17.
+        assert_eq!(score, 17, "get_and_touch/contains_and_touch must increment LFU score");
     }
 }

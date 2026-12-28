@@ -953,7 +953,7 @@ pub struct CacheGraph {
 pub struct DecodeGraph {
     mg: Option<MidGraph>,
     cg: Option<CacheGraph>,
-    pos: Tensor, h0: Tensor, rows: HashMap<usize, Tensor>,
+    pos: Tensor, h0: Tensor, rows: HashMap<usize, Tensor>, rows_raw: HashMap<usize, Tensor>,
     s1: Vec<crate::tp::graph::Owned>, s3: Vec<crate::tp::graph::Owned>,
     fin_x: crate::tp::graph::Owned, fin_head: crate::tp::graph::Owned,
     mid: Vec<[Tensor; 4]>,   // S1 outputs read by the middle: x, qr, q, kv
@@ -1938,9 +1938,37 @@ impl Model {
             h.push(hs.compress(t));
             hs.at_into(&h, &mut rows);
         }
+        // When engram_dist is active, warm ONLY the first Engram layer (L1) during MTP draft so warm_decode
+        // finishes well before verify starts (zero peer-TCP contention with verify; L14 already overlaps L1..L13 ~10-15ms).
+        let dist_on = super::engram_dist::active();
         for (li, &l) in hs.layer_ids.iter().enumerate() {
+            if dist_on && li > 0 { break; }
             if self.layers.iter().any(|x| x.id == l) { engram::warm(&self.tables, l, std::mem::take(&mut rows[li]), hs.head_dim); }
         }
+    }
+
+    /// Warm Layer-1 Engram rows for `[tok, d1..dk]` asynchronously during `mtp_draft_chain2` (~3 ms GPU overlap),
+    /// populating `hot_decode` for remote 2/3 rows before verify starts so L1 hits local RAM with zero TCP RTT.
+    pub(super) fn engram_early_drafts(&self, seqs: &[&mut Seq], toks: &[i64], drafts: &[Vec<i64>]) {
+        static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*E.get_or_init(|| std::env::var("DS41_ENGRAM_EARLY").is_ok_and(|v| v == "1")) { return; }
+        if !super::engram_dist::active() { return; }
+        let Some(hs) = &self.hash else { return };
+        let Some(&l0) = hs.layer_ids.first() else { return };
+        if !self.layers.iter().any(|x| x.id == l0) { return; }
+        let mut rows = vec![Vec::new(); hs.layer_ids.len()];
+        for ((s, &t), d1) in seqs.iter().zip(toks).zip(drafts) {
+            let n = s.hist.len();
+            let mut h: Vec<i64> = s.hist[n.saturating_sub(hs.max_ngram() - 1)..].to_vec();
+            h.push(hs.compress(t));
+            hs.at_into(&h, &mut rows);
+            for &dt in d1 {
+                h.push(hs.compress(dt));
+                let len = h.len();
+                hs.at_into(&h[len.saturating_sub(hs.max_ngram())..], &mut rows);
+            }
+        }
+        engram::warm(&self.tables, l0, std::mem::take(&mut rows[0]), hs.head_dim);
     }
 
     /// Appends `ids` to the sequence's n-gram history; the engram hash ids [engram layer][T * cols].
@@ -2208,16 +2236,24 @@ impl Model {
         // one by one on this thread (service ABBA: some runs -15..-25%), so the default stays the background gather.
         static EA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let eng_async = *EA.get_or_init(|| std::env::var("DS41_ENGRAM_ASYNC").map_or(true, |v| v != "0"));
-        if let (Some(hs), true) = (&self.hash, engram_jit_on() && total <= 32 && eng_async) {
-            for (li, &l) in engram_layers.iter().enumerate() {
-                let all: Vec<i64> = hashes.iter().flat_map(|h| h[li].iter().copied()).collect();
-                let hd = engram::rows_async(&self.tables, l, all, hs.head_dim);
-                ENGRAM_PENDING.with(|p| p.borrow_mut().insert(l, hd));
+        let eng_async_max = super::kern::inv_rows().max(32);
+        // Staged L1 -> L14 async dispatch: launch ONLY L1 before Layer 0 so L14 never head-of-line blocks L1 on
+        // the single per-peer TCP worker; L14 dispatches immediately after L1 uploads (overlapping L1..L13 ~10-15ms).
+        let start_engram_async = |li: usize| {
+            if let (Some(hs), true) = (&self.hash, engram_jit_on() && total <= eng_async_max && eng_async) {
+                if let Some(&l) = engram_layers.get(li) {
+                    let all: Vec<i64> = hashes.iter().flat_map(|h| h[li].iter().copied()).collect();
+                    let hd = engram::rows_async(&self.tables, l, all, hs.head_dim);
+                    ENGRAM_PENDING.with(|p| p.borrow_mut().insert(l, hd));
+                }
             }
-        }
+        };
+        start_engram_async(0);
         let rows_now = |li: usize, l: usize| -> Tensor {
             let all: Vec<i64> = hashes.iter().flat_map(|h| h[li].iter().copied()).collect();
-            self.engram_rows(l, &all, total)
+            let t = self.engram_rows(l, &all, total);
+            start_engram_async(li + 1);
+            t
         };
         let posv: Vec<i64> = starts.iter().zip(&key).flat_map(|(&s, &n)| s..s + n as i64).collect();
         let pos_now = super::kern::upload_i64(&posv, dev);
@@ -2352,21 +2388,27 @@ impl Model {
             // uploaded right before its S1, so the fetch overlaps the GPU running the layers before it (same rows,
             // same stream order before their only reader)
             let jit = engram_jit_on();
-            let upload = |l: usize, rows: &mut HashMap<usize, Tensor>| {
+            let upload = |l: usize, rows: &mut HashMap<usize, Tensor>, rows_raw: &HashMap<usize, Tensor>| {
                 if let Some(li) = engram_layers.iter().position(|x| *x == l) {
-                    if let Some(r) = rows.get_mut(&l) { let _ = r.copy_(&prof("engram", || rows_now(li, l))); }
+                    if let Some(raw) = rows_raw.get(&l) {
+                        let all: Vec<i64> = hashes.iter().flat_map(|h| h[li].iter().copied()).collect();
+                        prof("engram", || self.engram_upload_raw_into(l, &all, raw));
+                        start_engram_async(li + 1);
+                    } else if let Some(r) = rows.get_mut(&l) {
+                        let _ = r.copy_(&prof("engram", || rows_now(li, l)));
+                    }
                 }
             };
-            if !jit { for &l in &engram_layers { upload(l, &mut g.rows); } }
+            if !jit { for &l in &engram_layers { upload(l, &mut g.rows, &g.rows_raw); } }
             let mut sh: Vec<Shared> = (0..seqs.len()).map(|_| Shared::default()).collect();
             if g.mg.is_some() {
-                let DecodeGraph { mg, rows, mid, pos, obuf, obuf_q8, hs, .. } = &mut *g;
+                let DecodeGraph { mg, rows, rows_raw, mid, pos, obuf, obuf_q8, hs, .. } = &mut *g;
                 let mg = mg.as_ref().unwrap();
                 // this call's staging buffer: the call two back uploaded from it, wait until those copies ran
                 let cur = mg.calls.get() % 2;
                 mg.fence[cur].sync();
                 for k in 0..mg.segs.len() {
-                    if jit { for &l in &mg.seg_eng[k] { upload(l, rows); } }
+                    if jit { for &l in &mg.seg_eng[k] { upload(l, rows, rows_raw); } }
                     if let (Some(&f), Some(&last)) = (mg.seg_layers[k].first(), mg.seg_layers[k].last()) {
                         let buf = pinned_bytes(&mg.host[cur]);
                         for &i in &mg.seg_layers[k] {
@@ -2394,7 +2436,7 @@ impl Model {
                 return (if skip { g.x_out.copy() } else { g.logits.copy() }, g.hid.as_ref().map(|h| h.copy()));
             }
             if g.cg.is_some() {
-                let DecodeGraph { cg, rows, mid, pos, obuf, obuf_q8, hs, .. } = &mut *g;
+                let DecodeGraph { cg, rows, rows_raw, mid, pos, obuf, obuf_q8, hs, .. } = &mut *g;
                 let cg = cg.as_ref().unwrap();
                 let cache = self.expert_cache.as_ref().unwrap();
                 let n_idx = (cg.total_rows * cg.topk) as usize;
@@ -2404,7 +2446,7 @@ impl Model {
                 let cur = cg.mg_calls.get() % 2;
                 if let Some(fence) = &cg.mg_fence { fence[cur].sync(); }
                 for (i, layer) in self.layers.iter().enumerate() {
-                    if jit { upload(layer.id, rows); }
+                    if jit { upload(layer.id, rows, rows_raw); }
                     if let Some(g13a) = &cg.s13a[i] {
                         let buf = pinned_bytes(&cg.mg_host.as_ref().unwrap()[cur]);
                         let slot = cg.mg_slot;
@@ -2470,7 +2512,7 @@ impl Model {
                 }
             } else {
                 for (i, layer) in self.layers.iter().enumerate() {
-                    if jit { upload(layer.id, &mut g.rows); }
+                    if jit { upload(layer.id, &mut g.rows, &g.rows_raw); }
                     prof("graph.s1", || g.s1[i].replay());
                     if let Some((oq, os)) = &g.obuf_q8[i] { let _ = run_mid_q8(layer, &g.mid[i], &g.pos, Some((oq, os)), &mut sh, seqs); }
                     else { let _ = run_mid(layer, &g.mid[i], &g.pos, Some(&g.obuf[i]), &mut sh, seqs); }
@@ -2496,8 +2538,39 @@ impl Model {
         super::mem::release();
         let pos = pos_now;
         let h0 = e.unsqueeze(1).repeat([1, c.hc, 1]).contiguous();
+        let use_eng_raw = self.engram_decode_q_ok(total);
         let mut rows = HashMap::new();
-        for (li, l) in engram_layers.iter().enumerate() { rows.insert(*l, rows_now(li, *l).contiguous()); }
+        let mut rows_raw = HashMap::new();
+        for (li, &l) in engram_layers.iter().enumerate() {
+            if use_eng_raw {
+                let hs = self.hash.as_ref().unwrap();
+                let la = total * hs.cols() as i64 * hs.head_dim;
+                let lb = la / 32;
+                let tot_b = ((la + 15) & !15) + lb;
+                let raw = Tensor::empty([tot_b], (Kind::Uint8, dev));
+                let all: Vec<i64> = hashes.iter().flat_map(|h| h[li].iter().copied()).collect();
+                self.engram_upload_raw_into(l, &all, &raw);
+                start_engram_async(li + 1);
+                rows_raw.insert(l, raw);
+            } else {
+                rows.insert(l, rows_now(li, l).contiguous());
+            }
+        }
+        let apply_engram = |l: usize, en: Option<&Engram>, h_in: &Tensor| -> Tensor {
+            match (en, rows_raw.get(&l), rows.get(&l)) {
+                (Some(en), Some(raw), _) => {
+                    let hs = self.hash.as_ref().unwrap();
+                    let w = hs.cols() as i64 * hs.head_dim;
+                    let la = total * w;
+                    let lb = la / 32;
+                    let off_b = (la + 15) & !15;
+                    let (eq, es) = super::kern::requant_fp8(&raw.narrow(0, 0, la), &raw.narrow(0, off_b, lb));
+                    self.engram_q(en, h_in, &ERows::Q(eq.view([total, w]), es.view([total, w / 32])))
+                }
+                (Some(en), None, Some(r)) => self.engram(en, h_in, r),
+                _ => h_in.shallow_clone(),
+            }
+        };
         let pre0 = Tensor::zeros([total, c.hc], (Kind::Float, dev));
         let _ = pre0.narrow(1, 0, 1).fill_(1.0);
         let mut keep = vec![pre0.shallow_clone()];
@@ -2535,9 +2608,9 @@ impl Model {
             begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
             for (i, layer) in self.layers.iter().enumerate() {
                 let l = layer.id;
-                // the first segment ends before an engram layer: its rows' upload (waiting for their gather) then
-                // overlaps the layers before it on the GPU
-                if engram_jit_on() && engram_layers.contains(&l) && segs.is_empty() && i > 0 {
+                // End the open segment right before every Engram layer (L1 and L14) when non-empty, so each
+                // Engram upload waits right before its layer (overlapping L0 for L1, and full L1..L13 for L14).
+                if engram_jit_on() && engram_layers.contains(&l) && i > 0 && (segs.is_empty() || !seg_layers.last().unwrap().is_empty()) {
                     close(&mut segs, seg_layers.last().unwrap(), host, &mid, seqs);
                     eager.push(None);
                     seg_layers.push(Vec::new());
@@ -2545,7 +2618,7 @@ impl Model {
                     begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
                 }
                 if engram_layers.contains(&l) { seg_eng.last_mut().unwrap().push(l); }
-                let hh = match (&layer.engram, rows.get(&l)) { (Some(en), Some(r)) => self.engram(en, &h, r), _ => h.shallow_clone() };
+                let hh = apply_engram(l, layer.engram.as_ref(), &h);
                 if want_hid && c.dspark_targets.contains(&l) { hid_parts.push(hh.mean_dim([1].as_slice(), false, Kind::BFloat16)); }
                 let (a_pre, a_post, a_comb) = self.hc_mixes_jobs(&hh, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base);
                 let x_pre = match next_x_pre.take() { Some(p) if !engram_layers.contains(&l) => p, _ => Self::hc_pre(&hh, &pre_mix) };
@@ -2650,7 +2723,7 @@ impl Model {
             let fence = [super::kern::Event::new(), super::kern::Event::new()];
             fence[0].record();
             let mg = MidGraph { eager, segs, seg_layers, seg_eng, desc, slot, rings_at, fence, host: pinned, calls: std::cell::Cell::new(1) };
-            graphs.insert(gkey, DecodeGraph { mg: Some(mg), cg: None, pos, h0, rows, s1: Vec::new(), s3: Vec::new(), fin_x, fin_head, mid, obuf, obuf_q8, hs, x_out: x, logits, hid, used: self.graph_clock.get(), _keep: keep });
+            graphs.insert(gkey, DecodeGraph { mg: Some(mg), cg: None, pos, h0, rows, rows_raw, s1: Vec::new(), s3: Vec::new(), fin_x, fin_head, mid, obuf, obuf_q8, hs, x_out: x, logits, hid, used: self.graph_clock.get(), _keep: keep });
             super::mem::occupy();
             return out;
         }
@@ -2702,7 +2775,7 @@ impl Model {
             let p2w_h = (has_ec && pf_s2).then(|| super::kern::HostBuf::new(n_idx * 4));
             let ev_s1 = (has_ec && pf_s2).then(super::kern::Event::new);
             begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
-            let hh = match (&layer.engram, rows.get(&l)) { (Some(en), Some(r)) => self.engram(en, &h, r), _ => h.shallow_clone() };
+            let hh = apply_engram(l, layer.engram.as_ref(), &h);
             if want_hid && c.dspark_targets.contains(&l) { hid_parts.push(hh.mean_dim([1].as_slice(), false, Kind::BFloat16)); }
             // the attention input reads the previous mixes (pre_mix); this sublayer's mixes are first read by its hc_post
             // after the attention, so with DS41_HC_JOBS they run inside the joint q / kv projection's grid (partial sums)
@@ -3080,7 +3153,7 @@ impl Model {
         if dbg { keep.extend(hid_parts); }
         for (s, &n) in seqs.iter_mut().zip(&key) { s.advance(n as i64); }
         let out = (if skip { x.copy() } else { logits.copy() }, hid.as_ref().map(|h| h.copy()));
-        graphs.insert(gkey, DecodeGraph { mg: None, cg, pos, h0, rows, s1, s3, fin_x, fin_head, mid, obuf, obuf_q8, hs, x_out: x, logits, hid, used: self.graph_clock.get(), _keep: keep });
+        graphs.insert(gkey, DecodeGraph { mg: None, cg, pos, h0, rows, rows_raw, s1, s3, fin_x, fin_head, mid, obuf, obuf_q8, hs, x_out: x, logits, hid, used: self.graph_clock.get(), _keep: keep });
         super::mem::occupy();
         out
     }
@@ -3168,16 +3241,22 @@ impl Model {
         let engram_layers: Vec<usize> = self.hash.as_ref().map_or(vec![], |h| h.layer_ids.iter().copied().filter(|l| self.layers.iter().any(|x| x.id == *l)).collect());
         static EA_TREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let eng_async = *EA_TREE.get_or_init(|| std::env::var("DS41_ENGRAM_ASYNC").map_or(true, |v| v != "0"));
-        if let (Some(hs), true) = (&self.hash, engram_jit_on() && total <= 32 && eng_async) {
-            for (li, &l) in engram_layers.iter().enumerate() {
-                let all: Vec<i64> = hashes.iter().flat_map(|h| h[li].iter().copied()).collect();
-                let hd = engram::rows_async(&self.tables, l, all, hs.head_dim);
-                ENGRAM_PENDING.with(|p| p.borrow_mut().insert(l, hd));
+        let eng_async_max = super::kern::inv_rows().max(32);
+        let start_engram_async = |li: usize| {
+            if let (Some(hs), true) = (&self.hash, engram_jit_on() && total <= eng_async_max && eng_async) {
+                if let Some(&l) = engram_layers.get(li) {
+                    let all: Vec<i64> = hashes.iter().flat_map(|h| h[li].iter().copied()).collect();
+                    let hd = engram::rows_async(&self.tables, l, all, hs.head_dim);
+                    ENGRAM_PENDING.with(|p| p.borrow_mut().insert(l, hd));
+                }
             }
-        }
+        };
+        start_engram_async(0);
         let rows_now = |li: usize, l: usize| -> Tensor {
             let all: Vec<i64> = hashes.iter().flat_map(|h| h[li].iter().copied()).collect();
-            self.engram_rows(l, &all, total)
+            let t = self.engram_rows(l, &all, total);
+            start_engram_async(li + 1);
+            t
         };
         let posv: Vec<i64> = starts.iter().zip(trees).flat_map(|(&st, t)| t.depths.iter().map(move |&d| st + d as i64)).collect();
         let pos_now = super::kern::upload_i64(&posv, dev);
@@ -3249,19 +3328,25 @@ impl Model {
                 let _ = g.pos.copy_(&pos_now);
                 let _ = g.h0.copy_(&e.unsqueeze(1).expand([total, c.hc, c.dim], false));
                 let jit = engram_jit_on();
-                let upload = |l: usize, rows: &mut HashMap<usize, Tensor>| {
+                let upload = |l: usize, rows: &mut HashMap<usize, Tensor>, rows_raw: &HashMap<usize, Tensor>| {
                     if let Some(li) = engram_layers.iter().position(|x| *x == l) {
-                        if let Some(r) = rows.get_mut(&l) { let _ = r.copy_(&prof("engram", || rows_now(li, l))); }
+                        if let Some(raw) = rows_raw.get(&l) {
+                            let all: Vec<i64> = hashes.iter().flat_map(|h| h[li].iter().copied()).collect();
+                            prof("engram", || self.engram_upload_raw_into(l, &all, raw));
+                            start_engram_async(li + 1);
+                        } else if let Some(r) = rows.get_mut(&l) {
+                            let _ = r.copy_(&prof("engram", || rows_now(li, l)));
+                        }
                     }
                 };
-                if !jit { for &l in &engram_layers { upload(l, &mut g.rows); } }
+                if !jit { for &l in &engram_layers { upload(l, &mut g.rows, &g.rows_raw); } }
                 if g.mg.is_some() {
-                    let DecodeGraph { mg, rows, mid, pos, obuf, obuf_q8, .. } = &mut *g;
+                    let DecodeGraph { mg, rows, rows_raw, mid, pos, obuf, obuf_q8, .. } = &mut *g;
                     let mg = mg.as_ref().unwrap();
                     let cur = mg.calls.get() % 2;
                     mg.fence[cur].sync();
                     for k in 0..mg.segs.len() {
-                        if jit { for &l in &mg.seg_eng[k] { upload(l, rows); } }
+                        if jit { for &l in &mg.seg_eng[k] { upload(l, rows, rows_raw); } }
                         if let (Some(&f), Some(&last)) = (mg.seg_layers[k].first(), mg.seg_layers[k].last()) {
                             let buf = pinned_bytes(&mg.host[cur]);
                             for &i in &mg.seg_layers[k] {
@@ -3282,7 +3367,7 @@ impl Model {
                     prof("graph.fin_x", || g.fin_x.replay());
                     if !skip_head() { prof("graph.fin", || g.fin_head.replay()); }
                 } else if g.cg.is_some() {
-                    let DecodeGraph { cg, rows, mid, pos, obuf, obuf_q8, .. } = &mut *g;
+                    let DecodeGraph { cg, rows, rows_raw, mid, pos, obuf, obuf_q8, .. } = &mut *g;
                     let cg = cg.as_ref().unwrap();
                     let cache = self.expert_cache.as_ref().unwrap();
                     let n_idx = (cg.total_rows * cg.topk) as usize;
@@ -3292,7 +3377,7 @@ impl Model {
                     let cur = cg.mg_calls.get() % 2;
                     if let Some(fence) = &cg.mg_fence { fence[cur].sync(); }
                     for (i, layer) in self.layers.iter().enumerate() {
-                        if jit { upload(layer.id, rows); }
+                        if jit { upload(layer.id, rows, rows_raw); }
                         if let Some(g13a) = &cg.s13a[i] {
                             let buf = pinned_bytes(&cg.mg_host.as_ref().unwrap()[cur]);
                             let slot = cg.mg_slot;
@@ -3357,7 +3442,7 @@ impl Model {
                     if !skip_head() { prof("graph.fin", || g.fin_head.replay()); }
                 } else {
                     for (i, layer) in self.layers.iter().enumerate() {
-                        if jit { upload(layer.id, &mut g.rows); }
+                        if jit { upload(layer.id, &mut g.rows, &g.rows_raw); }
                         prof("graph.s1", || g.s1[i].replay());
                         if let Some((oq, os)) = &g.obuf_q8[i] { run_mid_tree_q8(layer, &g.mid[i], &g.pos, (oq, os), &mut sh, seqs, &mut tstates); }
                         else { let _ = run_mid_tree(layer, &g.mid[i], &g.pos, Some(&g.obuf[i]), &mut sh, seqs, &mut tstates); }
@@ -5104,12 +5189,55 @@ impl Model {
         };
         self.engram_part(e, h, part)
     }
+    /// True iff decode graphs can upload raw packed `(wbuf | sbuf)` into `DecodeGraph::rows_raw` and run
+    /// `kern::requant_fp8` + `engram_q` inside the captured CUDA graph (eliminates BF16 dequant + 2nd H2D, 0-ULP).
+    fn engram_decode_q_ok(&self, total: i64) -> bool {
+        let Some(hs) = &self.hash else { return false };
+        if !engram_q_on() || !gemv_on() || !ops_fused() || parity() || !self.dev.is_cuda() { return false; }
+        let k = hs.cols() as i64 * hs.head_dim;
+        let mut any = false;
+        for &l in &hs.layer_ids {
+            if let Some(layer) = self.layers.iter().find(|x| x.id == l) {
+                let Some(en) = &layer.engram else { return false };
+                if en.wkv.fp4.is_some() || !mx_gemv_ok(total, k, en.wkv.n()) { return false; }
+                any = true;
+            }
+        }
+        any
+    }
+    /// Gather raw `(wbuf, sbuf)` for layer `l` (taking any pending async gather) and upload into `dst` in 1 async h2d.
+    pub(super) fn engram_upload_raw_into(&self, l: usize, hashes: &[i64], dst: &Tensor) {
+        let hs = self.hash.as_ref().unwrap();
+        let want_w = hashes.len() * hs.head_dim as usize;
+        let (wbuf, sbuf) = match ENGRAM_PENDING.with(|p| p.borrow_mut().remove(&l)) {
+            Some(h) => {
+                let (w, s) = h.join().expect("engram gather thread");
+                if w.len() == want_w {
+                    (w, s)
+                } else {
+                    engram::give(w);
+                    engram::give(s);
+                    engram::gather_raw(&self.tables, l, hashes, hs.head_dim)
+                }
+            }
+            None => engram::gather_raw(&self.tables, l, hashes, hs.head_dim),
+        };
+        super::kern::staged_upload_pair_into(dst, &wbuf, &sbuf);
+        engram::give(wbuf);
+        engram::give(sbuf);
+    }
     /// `engram` of the act_quant operands of the rows (ERows::Q) where the projection takes them directly.
     pub(super) fn engram_q(&self, e: &Engram, h: &Tensor, rows: &ERows) -> Tensor {
         match rows {
             ERows::Bf16(r) => self.engram(e, h, r),
             ERows::Q(q, s) => {
-                let part = e.wkv.mm_f32_q(q, s).unwrap_or_else(|| e.wkv.mm_f32(&engram::dequant(q, s)));
+                static AG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let ag_on = *AG.get_or_init(|| std::env::var("DS41_ENGRAM_AG").map_or(true, |v| v != "0"));
+                let part = if ag_on && Self::rdma_arn_on() && self.sp.world > 1 && h.size()[0] <= 60 {
+                    e.wkv.mm_bf16_q(q, s).unwrap_or_else(|| e.wkv.mm(&engram::dequant(q, s)))
+                } else {
+                    e.wkv.mm_f32_q(q, s).unwrap_or_else(|| e.wkv.mm_f32(&engram::dequant(q, s)))
+                };
                 self.engram_part(e, h, part)
             }
         }

@@ -460,6 +460,7 @@ fn chain2_conf_bias() -> &'static [f32] {
             let sub_temps: Vec<f32> = chunk.iter().map(|&b| temps[b]).collect();
             let sub_seeds: Vec<u64> = chunk.iter().map(|&b| seeds[b]).collect();
             let sub_seqs = seqs_of(stores, &sub_sidx);
+            m.engram_early_drafts(&sub_seqs, &sub_toks, &sub_d1);
             let t_chain2 = timing.is_some().then(Instant::now);
             let (d2, c2) = m.mtp_draft_chain2(&sub_seqs, &sub_toks, &sub_d1, &sub_temps, &sub_seeds, max_extra);
             if let (Some(timing), Some(t)) = (timing.as_deref_mut(), t_chain2) {

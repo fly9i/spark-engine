@@ -18,8 +18,8 @@ pub fn log2_ceil(x: &Tensor) -> Tensor {
 /// UE8M0 scale of a block: 2^ceil(log2(amax * max_inv)).
 fn round_scale(amax: &Tensor, max_inv: f32) -> Tensor { pow2(&log2_ceil(&(amax * max_inv as f64))) }
 
-/// E8M0 scale bytes (Uint8) -> FP32 2^(b-127).
-pub fn e8m0(s: &Tensor) -> Tensor { pow2(&(s.to_kind(Kind::Int) - 127)) }
+/// E8M0 scale bytes (Uint8) -> FP32 2^(b-127) directly via IEEE-754 exponent shift (exact for all 256 bytes).
+pub fn e8m0(s: &Tensor) -> Tensor { s.to_kind(Kind::Int).bitwise_left_shift_tensor_scalar(23).view_dtype(Kind::Float) }
 
 /// FP8 E4M3 activation quantization with UE8M0 scales per `block` along the last dim, returned dequantized in the
 /// input dtype (act_quant inplace / the operand an FP8 GEMM sees).

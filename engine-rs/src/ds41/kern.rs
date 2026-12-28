@@ -1558,6 +1558,56 @@ pub fn staged_upload(src: &[u8], dev: crate::rtorch::Device) -> Tensor {
     });
     dst
 }
+/// Pack two small host byte slices `(a, b)` into ONE 16B-aligned pinned slot and ONE async h2d.
+pub fn staged_upload_pair(a: &[u8], b: &[u8], dev: crate::rtorch::Device) -> (Tensor, Tensor) {
+    let la = a.len();
+    let lb = b.len();
+    let off_b = (la + 15) & !15;
+    let tot = off_b + lb;
+    if tot == 0 {
+        return (Tensor::empty([0], (Kind::Uint8, dev)), Tensor::empty([0], (Kind::Uint8, dev)));
+    }
+    let dst = Tensor::empty([tot as i64], (Kind::Uint8, dev));
+    staged_upload_pair_into(&dst, a, b);
+    (dst.narrow(0, 0, la as i64), dst.narrow(0, off_b as i64, lb as i64))
+}
+/// Pack two small host byte slices `(a, b)` into a pre-allocated contiguous Uint8 device tensor `dst`
+/// (`dst.numel() == ((a.len() + 15) & !15) + b.len()`) via ONE async pinned h2d.
+pub fn staged_upload_pair_into(dst: &Tensor, a: &[u8], b: &[u8]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let la = a.len();
+    let lb = b.len();
+    let off_b = (la + 15) & !15;
+    let tot = off_b + lb;
+    assert!(dst.is_contiguous() && dst.kind() == Kind::Uint8 && dst.numel() == tot, "staged_upload_pair_into");
+    if tot == 0 { return; }
+    if !*ON.get_or_init(|| std::env::var("DS41_STAGED_SMALL").map_or(true, |v| v != "0"))
+        || !dst.device().is_cuda()
+        || crate::tp::graph::capturing()
+        || tot > (1 << 20)
+    {
+        let mut tmp = vec![0u8; tot];
+        tmp[..la].copy_from_slice(a);
+        tmp[off_b..tot].copy_from_slice(b);
+        let _ = dst.shallow_clone().copy_(&Tensor::from_slice(&tmp));
+        return;
+    }
+    STAGED.with(|s| {
+        let mut s = s.borrow_mut();
+        let i = s.0;
+        s.0 = (i + 1) % 8;
+        while s.1.len() <= i { s.1.push((HostBuf::new(1 << 16), Event::new())); }
+        let (buf, ev) = &mut s.1[i];
+        ev.sync();
+        if buf.len() < tot { *buf = HostBuf::new(tot.next_power_of_two()); }
+        let out = buf.as_mut();
+        out[..la].copy_from_slice(a);
+        if off_b > la { out[la..off_b].fill(0); }
+        out[off_b..tot].copy_from_slice(b);
+        h2d(dst.data_ptr(), &out[..tot]);
+        ev.record();
+    });
+}
 /// i64 values -> a device Int64 tensor through `staged_upload` (no host-blocking pageable copy; DS41_STAGED_SMALL=0:
 /// the blocking copy). Decode / verify / draft rounds upload their token ids and positions this way.
 pub fn upload_i64(v: &[i64], dev: crate::rtorch::Device) -> Tensor {
@@ -4603,5 +4653,41 @@ mod pf_l1_tests {
             fp8_gemm_mx_q_into(&hq, &hs, &w2, &s2, &y1);
             assert!(bits(&y0, &y1), "sh_q8 mismatch m={m} inter={inter}");
         }
+    }
+
+    #[test]
+    fn engram_e8m0_pair_upload_and_requant_0ulp() {
+        let _g = crate::rtorch::no_grad_guard();
+        let dev = Device::Cuda(0);
+        let bits = |a: &Tensor, b: &Tensor| a.contiguous().view_dtype(Kind::Uint8).equal(&b.contiguous().view_dtype(Kind::Uint8));
+
+        // 1. ops::e8m0 direct shift exact for all 256 byte values vs pow2(b - 127)
+        let all_u8: Vec<u8> = (0..=255u8).collect();
+        let s_u8 = Tensor::from_slice(&all_u8).to_device(dev);
+        let got_e = crate::ds41::ops::e8m0(&s_u8);
+        let ref_e = crate::ds41::ops::pow2(&(s_u8.to_kind(Kind::Int) - 127));
+        assert!(bits(&got_e, &ref_e), "ops::e8m0 mismatch across 0..=255");
+
+        // 2. staged_upload_pair / staged_upload_pair_into exactness with unaligned la
+        let a: Vec<u8> = (0..1027usize).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        let b: Vec<u8> = (0..73usize).map(|i| ((i * 53 + 7) & 0xFF) as u8).collect();
+        let (da, db) = staged_upload_pair(&a, &b, dev);
+        assert_eq!(Vec::<u8>::try_from(da.to_device(Device::Cpu)).unwrap(), a);
+        assert_eq!(Vec::<u8>::try_from(db.to_device(Device::Cpu)).unwrap(), b);
+
+        // 3. requant_fp8 on raw (wbuf, sbuf) == act_quant_fp8(dequant(wbuf, sbuf)) bitwise (0-ULP)
+        let n_rows = 32 * 24usize; // 32 tokens x 24 cols
+        let wbuf: Vec<u8> = (0..n_rows * 256).map(|i| ((i * 131 + 17) & 0x7E) as u8).collect();
+        let sbuf: Vec<u8> = (0..n_rows * 8).map(|i| (115 + (i % 24)) as u8).collect();
+        let la = wbuf.len() as i64;
+        let lb = sbuf.len() as i64;
+        let off_b = (la + 15) & !15;
+        let raw = Tensor::empty([off_b + lb], (Kind::Uint8, dev));
+        staged_upload_pair_into(&raw, &wbuf, &sbuf);
+        let (rq, rs) = requant_fp8(&raw.narrow(0, 0, la), &raw.narrow(0, off_b, lb));
+        let bf16_ref = crate::ds41::engram::upload(wbuf, sbuf, n_rows as i64, 256, dev).view([32, 24 * 256]);
+        let (aq, as_) = act_quant_fp8(&bf16_ref);
+        assert!(bits(&rq.view([32, 24 * 256]), &aq), "requant_fp8 q mismatch vs act_quant_fp8(upload)");
+        assert!(bits(&rs.view([32, 24 * 8]), &as_), "requant_fp8 s mismatch vs act_quant_fp8(upload)");
     }
 }
