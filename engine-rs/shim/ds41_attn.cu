@@ -1101,17 +1101,20 @@ __global__ __launch_bounds__(256, 2) void index_score_cand_compact_mxf4_kernel(
     const uint8_t* __restrict__ q_pack, const uint8_t* __restrict__ k_pack,
     const __nv_bfloat16* __restrict__ w, const int64_t* __restrict__ pos, int ratio,
     const int32_t* __restrict__ cand_blocks, int M, int blk_sz,
-    __nv_bfloat16* __restrict__ out_compact, int Tc) {
+    __nv_bfloat16* __restrict__ out_compact, int Tc, int cb_ks) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   constexpr int NH = 32;
   __shared__ __align__(16) uint8_t kp[2][CB_TILE * IKV_PACKED_BYTES];
-  __shared__ int32_t key_ids[2][CB_TILE];
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int g = lane >> 2, qd = lane & 3;
-  const int t = blockIdx.y;
+  // Dispatch T along blockIdx.x so all T rows hit the same candidate slice concurrently in L2.
+  const int t = blockIdx.x;
   const int Nc = M * blk_sz;
-  const int kb = blockIdx.x * CB_KS, ke = min(Nc, kb + CB_KS);
+  const int kb = blockIdx.y * cb_ks, ke = min(Nc, kb + cb_ks);
   const int ntiles = (ke - kb + CB_TILE - 1) / CB_TILE;
+  const bool pow2_blk = (blk_sz & (blk_sz - 1)) == 0;
+  const int blk_shift = pow2_blk ? (__ffs(blk_sz) - 1) : 0;
+  const int blk_mask = blk_sz - 1;
   uint32_t bq[2][4][2];
   uint32_t sbq[4];
 #pragma unroll
@@ -1130,25 +1133,22 @@ __global__ __launch_bounds__(256, 2) void index_score_cand_compact_mxf4_kernel(
       wv[n][c] = __bfloat162float(w[(long long)t * NH + n * 8 + 2 * qd + c]);
   const long long lens = (pos[t] + 1) / ratio;
   const int32_t* cb_row = cand_blocks + (long long)t * M;
+  auto get_gid = [&](int cj) -> int32_t {
+    if (cj >= ke) return -1;
+    const int bi = pow2_blk ? (cj >> blk_shift) : (cj / blk_sz);
+    const int bo = pow2_blk ? (cj & blk_mask) : (cj % blk_sz);
+    const int32_t bid = __ldg(cb_row + bi);
+    if (bid < 0) return -1;
+    const long long k_idx = (long long)bid * blk_sz + bo;
+    return (k_idx < (long long)Tc && k_idx < lens) ? (int32_t)k_idx : -1;
+  };
   auto load = [&](int tl, int buf) {
-    if (threadIdx.x < CB_TILE) {
-      const int cj = kb + tl * CB_TILE + threadIdx.x;
-      int32_t gid = -1;
-      if (cj < ke) {
-        const int32_t bid = cb_row[cj / blk_sz];
-        if (bid >= 0) {
-          const long long k_idx = (long long)bid * blk_sz + (cj % blk_sz);
-          if (k_idx < (long long)Tc && k_idx < lens) gid = (int32_t)k_idx;
-        }
-      }
-      key_ids[buf][threadIdx.x] = gid;
-    }
-    __syncthreads();
     uint8_t* dst = kp[buf];
     constexpr int N16 = IKV_PACKED_BYTES / 16;
+    const int base_cj = kb + tl * CB_TILE;
     for (int i = threadIdx.x; i < CB_TILE * N16; i += blockDim.x) {
       const int r = i / N16, c16 = (i % N16) * 16;
-      const int32_t kr = key_ids[buf][r];
+      const int32_t kr = get_gid(base_cj + r);
       cp16(dst + r * IKV_PACKED_BYTES + c16, k_pack + (long long)(kr >= 0 ? kr : 0) * IKV_PACKED_BYTES + c16, kr >= 0);
     }
     asm volatile("cp.async.commit_group;\n" ::: "memory");
@@ -1199,7 +1199,7 @@ __global__ __launch_bounds__(256, 2) void index_score_cand_compact_mxf4_kernel(
       for (int hh = 0; hh < 2; ++hh) {
         const int r = m * 16 + g + hh * 8;
         const int cj = kb + tl * CB_TILE + r;
-        if (cj < ke) out_compact[(long long)t * Nc + cj] = key_ids[buf][r] < 0 ? __float2bfloat16(-INFINITY) : __float2bfloat16(sum[hh]);
+        if (cj < ke) out_compact[(long long)t * Nc + cj] = get_gid(cj) < 0 ? __float2bfloat16(-INFINITY) : __float2bfloat16(sum[hh]);
       }
     }
     __syncthreads();
@@ -1216,9 +1216,22 @@ __global__ void block_max_bf16_kernel(const __nv_bfloat16* __restrict__ score, i
   const int c0 = b * blk, c1 = min(Tc, c0 + blk);
   const __nv_bfloat16* row = score + (long long)t * Tc;
   float mx = -INFINITY;
-  for (int c = c0; c < c1; ++c) {
-    const float v = __bfloat162float(row[c]);
-    if (v > mx) mx = v;
+  if ((blk & 7) == 0 && (Tc & 7) == 0 && (((uintptr_t)score & 15u) == 0)) {
+    for (int c = c0; c < c1; c += 8) {
+      const uint4 u = *reinterpret_cast<const uint4*>(row + c);
+      const unsigned w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[e]));
+        if (f.x > mx) mx = f.x;
+        if (f.y > mx) mx = f.y;
+      }
+    }
+  } else {
+    for (int c = c0; c < c1; ++c) {
+      const float v = __bfloat162float(row[c]);
+      if (v > mx) mx = v;
+    }
   }
   out[idx] = __float2bfloat16(mx);
 }
@@ -2625,10 +2638,11 @@ __global__ __launch_bounds__(TKW_NT) void tkw_write_kernel(const __nv_bfloat16* 
 // workspace of the wide path (eager only: grown with cudaMalloc, never during a graph capture)
 static int g_tkw_force = -1;   // (ds41-kernel-test: 0 off, 1 on, -1 DS41_TOPK_WIDE_MIN)
 extern "C" void ds41_topk_wide_force(int v) { g_tkw_force = v; }
+constexpr int TKW_MAX_T = 48;
 static unsigned* g_tkw_hist = nullptr; static TkwRow* g_tkw_st = nullptr; static int2* g_tkw_cnt = nullptr; static size_t g_tkw_cap = 0;
 static bool tkw_run(const __nv_bfloat16* score, const int64_t* pos, int ratio, int T, int Tc, int k, long long offset, int64_t* out, cudaStream_t st) {
   static const int wide_min = std::getenv("DS41_TOPK_WIDE_MIN") ? std::atoi(std::getenv("DS41_TOPK_WIDE_MIN")) : 65536;
-  if (g_tkw_force == 0 || (g_tkw_force < 0 && (wide_min <= 0 || Tc < wide_min)) || T > 16) return false;
+  if (g_tkw_force == 0 || (g_tkw_force < 0 && (wide_min <= 0 || Tc < wide_min)) || T > TKW_MAX_T) return false;
   cudaStreamCaptureStatus cs;
   if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) return false;
   const int P = (Tc + TKW_SL - 1) / TKW_SL;
@@ -2639,14 +2653,14 @@ static bool tkw_run(const __nv_bfloat16* score, const int64_t* pos, int ratio, i
     cudaFree(g_tkw_st); g_tkw_st = nullptr;
     cudaFree(g_tkw_cnt); g_tkw_cnt = nullptr;
     g_tkw_cap = 0;
-    const size_t cap = need_cap > 16 * 128 ? need_cap : 16 * 128;   // 16 rows of up to 2M keys
-    if (cudaMalloc(&g_tkw_hist, 16 * 256 * sizeof(unsigned)) || cudaMalloc(&g_tkw_st, 16 * sizeof(TkwRow)) || cudaMalloc(&g_tkw_cnt, cap * sizeof(int2))) {
+    const size_t cap = need_cap > 16 * 128 ? need_cap : 16 * 128;   // up to TKW_MAX_T rows
+    if (cudaMalloc(&g_tkw_hist, TKW_MAX_T * 256 * sizeof(unsigned)) || cudaMalloc(&g_tkw_st, TKW_MAX_T * sizeof(TkwRow)) || cudaMalloc(&g_tkw_cnt, cap * sizeof(int2))) {
       cudaFree(g_tkw_hist); g_tkw_hist = nullptr;
       cudaFree(g_tkw_st); g_tkw_st = nullptr;
       cudaFree(g_tkw_cnt); g_tkw_cnt = nullptr;
       g_tkw_cap = 0; return false;
     }
-    cudaMemset(g_tkw_hist, 0, 16 * 256 * sizeof(unsigned));   // the digit kernel leaves it zeroed after each pass
+    cudaMemset(g_tkw_hist, 0, TKW_MAX_T * 256 * sizeof(unsigned));   // the digit kernel leaves it zeroed after each pass
     g_tkw_cap = cap;
   }
   const dim3 g(P, T);
@@ -2732,7 +2746,9 @@ extern "C" int ds41_index_score_mxf4(const void* q_pack, const void* k_pack, con
   if (!ds41_mxf4_indexer_supported()) return 2;
   const auto qp = (const uint8_t*)q_pack; const auto kp = (const uint8_t*)k_pack;
   const auto wq = (const __nv_bfloat16*)w; const auto oq = (__nv_bfloat16*)out;
-  const int ks = (T <= 16 && Tc < 65536) ? 256 : 2048;
+  const int gx = T <= 4 ? 1 : (T + 7) / 8;
+  int ks = 2048;
+  while (ks > 256 && (long long)gx * ((Tc + ks - 1) / ks) < 192) ks >>= 1;
   const int gy = (Tc + ks - 1) / ks;
   if (T == 1) {
     index_score_tiled_mxf4_kernel<1, 128><<<dim3(1, gy), 256, 0, st>>>(qp, kp, wq, pos, ratio, oq, T, Tc, ks);
@@ -2741,7 +2757,7 @@ extern "C" int ds41_index_score_mxf4(const void* q_pack, const void* k_pack, con
   } else if (T <= 4) {
     index_score_tiled_mxf4_kernel<4, 64><<<dim3(1, gy), 256, 0, st>>>(qp, kp, wq, pos, ratio, oq, T, Tc, ks);
   } else {
-    index_score_tiled_mxf4_kernel<8, 64><<<dim3((T + 7) / 8, gy), 256, 0, st>>>(qp, kp, wq, pos, ratio, oq, T, Tc, ks);
+    index_score_tiled_mxf4_kernel<8, 64><<<dim3(gx, gy), 256, 0, st>>>(qp, kp, wq, pos, ratio, oq, T, Tc, ks);
   }
   return (int)cudaGetLastError();
 }
@@ -2750,8 +2766,9 @@ extern "C" int ds41_index_score_cand_blocks_mxf4(const void* q_pack, const void*
   if (T < 1 || M < 1 || blk_sz < 1) return 0;
   if (!ds41_mxf4_indexer_supported()) return 2;
   const int Nc = M * blk_sz;
-  index_score_cand_compact_mxf4_kernel<<<dim3((Nc + CB_KS - 1) / CB_KS, T), 256, 0, st>>>(
-      (const uint8_t*)q_pack, (const uint8_t*)k_pack, (const __nv_bfloat16*)w, pos, ratio, cand_blocks, M, blk_sz, (__nv_bfloat16*)out_compact, Tc);
+  const int cb_ks = T <= 2 ? 256 : CB_KS;
+  index_score_cand_compact_mxf4_kernel<<<dim3(T, (Nc + cb_ks - 1) / cb_ks), 256, 0, st>>>(
+      (const uint8_t*)q_pack, (const uint8_t*)k_pack, (const __nv_bfloat16*)w, pos, ratio, cand_blocks, M, blk_sz, (__nv_bfloat16*)out_compact, Tc, cb_ks);
   return (int)cudaGetLastError();
 }
 extern "C" int ds41_block_max_bf16(const void* score, int T, int Tc, int blk, void* out, cudaStream_t st) {

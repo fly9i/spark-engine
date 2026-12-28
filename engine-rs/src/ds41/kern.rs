@@ -1690,13 +1690,12 @@ pub fn select_cand_blocks(bs: &Tensor, lens: &Tensor, topk_blocks: i64, blk: i64
     topk_idx(&bs_w, &pos_blk, 1, m, 0).to_kind(Kind::Int)
 }
 
-/// Compact candidate scoring + Top-K selection for packed MXFP4 Q/K and Int32 `cand_blocks [T, M]` -> [T, k_top] Int64.
+/// Compact candidate scoring for packed MXFP4 Q/K and Int32 `cand_blocks [T, M]` -> [T, M * blk_sz] BF16.
 #[allow(clippy::too_many_arguments)]
-pub fn index_cand_compact_topk(q_pack: &Tensor, k_pack: &Tensor, w: &Tensor, pos: &Tensor, ratio: i64, cand_blocks: &Tensor, blk_sz: i64, k_top: i64, offset: i64) -> Tensor {
+pub fn index_score_cand_blocks_mxf4(q_pack: &Tensor, k_pack: &Tensor, w: &Tensor, pos: &Tensor, ratio: i64, cand_blocks: &Tensor, blk_sz: i64) -> Tensor {
     let (t, tc) = (q_pack.size()[0], k_pack.size()[0]);
     let m = cand_blocks.size()[1];
     let nc = m * blk_sz;
-    assert!(k_top <= nc, "index_cand_compact_topk: k_top ({k_top}) > compact width ({nc})");
     let q_pack = q_pack.contiguous();
     let k_pack = k_pack.contiguous();
     let w = w.to_kind(Kind::BFloat16).contiguous();
@@ -1704,11 +1703,33 @@ pub fn index_cand_compact_topk(q_pack: &Tensor, k_pack: &Tensor, w: &Tensor, pos
     let cand_blocks = cand_blocks.to_kind(Kind::Int).contiguous();
     let score_c = Tensor::empty([t, nc], (Kind::BFloat16, q_pack.device()));
     assert_eq!(unsafe { ds41_index_score_cand_blocks_mxf4(q_pack.data_ptr(), k_pack.data_ptr(), w.data_ptr(), pos.data_ptr() as *const i64, ratio as i32, cand_blocks.data_ptr() as *const i32, m as i32, blk_sz as i32, score_c.data_ptr(), t as i32, tc as i32, rs_current_stream()) }, 0, "ds41_index_score_cand_blocks_mxf4");
-    let pos_all = Tensor::full([t], nc - 1, (Kind::Int64, q_pack.device()));
-    let sel = topk_idx(&score_c, &pos_all, 1, k_top, 0);
-    let out = Tensor::empty([t, k_top], (Kind::Int64, q_pack.device()));
+    score_c
+}
+
+/// Map compact candidate selection indices [T, k_top] back to pool indices -> [T, k_top] Int64.
+#[allow(clippy::too_many_arguments)]
+pub fn cand_map_idx(sel: &Tensor, cand_blocks: &Tensor, pos: &Tensor, ratio: i64, blk_sz: i64, tc: i64, k_top: i64, offset: i64) -> Tensor {
+    let t = sel.size()[0];
+    let m = cand_blocks.size()[1];
+    let sel = sel.to_kind(Kind::Int64).contiguous();
+    let cand_blocks = cand_blocks.to_kind(Kind::Int).contiguous();
+    let pos = pos.to_kind(Kind::Int64).contiguous();
+    let out = Tensor::empty([t, k_top], (Kind::Int64, sel.device()));
     assert_eq!(unsafe { ds41_cand_map_idx(sel.data_ptr() as *const i64, cand_blocks.data_ptr() as *const i32, pos.data_ptr() as *const i64, ratio as i32, t as i32, m as i32, blk_sz as i32, tc as i32, k_top as i32, offset, out.data_ptr() as *mut i64, rs_current_stream()) }, 0, "ds41_cand_map_idx");
     out
+}
+
+/// Compact candidate scoring + Top-K selection for packed MXFP4 Q/K and Int32 `cand_blocks [T, M]` -> [T, k_top] Int64.
+#[allow(clippy::too_many_arguments)]
+pub fn index_cand_compact_topk(q_pack: &Tensor, k_pack: &Tensor, w: &Tensor, pos: &Tensor, ratio: i64, cand_blocks: &Tensor, blk_sz: i64, k_top: i64, offset: i64) -> Tensor {
+    let (t, tc) = (q_pack.size()[0], k_pack.size()[0]);
+    let m = cand_blocks.size()[1];
+    let nc = m * blk_sz;
+    assert!(k_top <= nc, "index_cand_compact_topk: k_top ({k_top}) > compact width ({nc})");
+    let score_c = index_score_cand_blocks_mxf4(q_pack, k_pack, w, pos, ratio, cand_blocks, blk_sz);
+    let pos_all = Tensor::full([t], nc - 1, (Kind::Int64, q_pack.device()));
+    let sel = topk_idx(&score_c, &pos_all, 1, k_top, 0);
+    cand_map_idx(&sel, cand_blocks, pos, ratio, blk_sz, tc, k_top, offset)
 }
 
 /// Key-split indexer steps (model.rs index_key_split): pack this rank's top k (local indices `loc` [T, k] into the
@@ -4602,6 +4623,64 @@ mod pf_l1_tests {
             let (hq, hs) = swiglu_quant_fp8(&gu, 10.0);
             fp8_gemm_mx_q_into(&hq, &hs, &w2, &s2, &y1);
             assert!(bits(&y0, &y1), "sh_q8 mismatch m={m} inter={inter}");
+        }
+    }
+
+    #[test]
+    fn indexer_dynamic_ks_block_max_tkw_cand_0ulp() {
+        extern "C" { fn ds41_topk_wide_force(v: i32); }
+        let _g = crate::rtorch::no_grad_guard();
+        let dev = Device::Cuda(0);
+        crate::rtorch::manual_seed(31);
+        let bits = |a: &Tensor, b: &Tensor| a.contiguous().view_dtype(Kind::Uint8).equal(&b.contiguous().view_dtype(Kind::Uint8));
+
+        if mxf4_indexer_supported() {
+            let tc = 16384i64;
+            let k_pk = fp4_pack(&Tensor::randn([tc, 128], (Kind::Float, dev)).to_kind(Kind::BFloat16), 32, false, IKV_PACKED_BYTES);
+            let q48 = fp4_pack(&Tensor::randn([48 * 32, 128], (Kind::Float, dev)).to_kind(Kind::BFloat16), 32, false, IKV_PACKED_BYTES).view([48, 32, IKV_PACKED_BYTES]);
+            let w48 = Tensor::randn([48, 32], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+            let pos48 = Tensor::full([48], tc - 1, (Kind::Int64, dev));
+            let s1_ref: Vec<Tensor> = (0..48i64).map(|r| index_score(&q48.narrow(0, r, 1), &k_pk, &w48.narrow(0, r, 1), &pos48.narrow(0, r, 1), 1)).collect();
+            let s_ref = Tensor::cat(&s1_ref, 0);
+            for t in [1i64, 2, 4, 6, 17, 24, 48] {
+                let st = index_score(&q48.narrow(0, 0, t), &k_pk, &w48.narrow(0, 0, t), &pos48.narrow(0, 0, t), 1);
+                assert!(bits(&st, &s_ref.narrow(0, 0, t)), "index_score_mxf4 dynamic ks 0-ULP mismatch T={t}");
+            }
+            for (tc_b, blk) in [(16384i64, 8i64), (16384, 16), (1029, 8)] {
+                let s = s_ref.narrow(0, 0, 8).narrow(1, 0, tc_b).contiguous();
+                let got = block_max_bf16(&s, blk);
+                let nb = (tc_b + blk - 1) / blk;
+                let pad = nb * blk - tc_b;
+                let sp = if pad > 0 { Tensor::cat(&[s.to_kind(Kind::Float), Tensor::full([8, pad], f64::NEG_INFINITY, (Kind::Float, dev))], 1) } else { s.to_kind(Kind::Float) };
+                let exp = sp.view([8, nb, blk]).amax(&[2], false).to_kind(Kind::BFloat16);
+                assert!(bits(&got, &exp), "block_max_bf16 uint4 0-ULP mismatch Tc={tc_b} blk={blk}");
+            }
+            for &(t, m_blk, blk_sz) in &[(1i64, 128i64, 8i64), (2, 128, 8), (6, 64, 8), (24, 64, 8), (2, 64, 6)] {
+                let nblks = tc / blk_sz;
+                let mut cb_v = Vec::with_capacity((t * m_blk) as usize);
+                for row in 0..t {
+                    for j in 0..m_blk {
+                        cb_v.push(if j == m_blk - 1 { -1 } else { ((j * 7 + row * 3) % nblks) as i32 });
+                    }
+                }
+                let cb = Tensor::from_slice(&cb_v).to_device(dev).view([t, m_blk]);
+                let comp = index_score_cand_blocks_mxf4(&q48.narrow(0, 0, t), &k_pk, &w48.narrow(0, 0, t), &pos48.narrow(0, 0, t), 1, &cb, blk_sz);
+                let safe_cb = cb.clamp_min(0).to_kind(Kind::Int64);
+                let gather_cols = (safe_cb.unsqueeze(-1) * blk_sz + Tensor::arange(blk_sz, (Kind::Int64, dev)).view([1, 1, blk_sz])).view([t, m_blk * blk_sz]);
+                let neg_mask = cb.lt(0).unsqueeze(-1).expand([t, m_blk, blk_sz], false).reshape([t, m_blk * blk_sz]);
+                let exp = s_ref.narrow(0, 0, t).gather(1, &gather_cols, false).masked_fill(&neg_mask, f64::NEG_INFINITY);
+                assert!(bits(&comp, &exp), "index_score_cand_blocks_mxf4 0-ULP mismatch T={t} blk={blk_sz}");
+            }
+        }
+        let sc_tk = Tensor::randn([48, 65536], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let pos_tk = Tensor::full([48], 65535, (Kind::Int64, dev));
+        for t in [24i64, 48] {
+            unsafe { ds41_topk_wide_force(0) };
+            let r0 = topk_idx(&sc_tk.narrow(0, 0, t), &pos_tk.narrow(0, 0, t), 1, 512, 128);
+            unsafe { ds41_topk_wide_force(1) };
+            let r1 = topk_idx(&sc_tk.narrow(0, 0, t), &pos_tk.narrow(0, 0, t), 1, 512, 128);
+            unsafe { ds41_topk_wide_force(-1) };
+            assert!(r0.equal(&r1), "tkw_run T={t} 0-ULP mismatch vs single-CTA topk_idx");
         }
     }
 }

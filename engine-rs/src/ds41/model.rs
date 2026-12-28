@@ -2227,19 +2227,18 @@ impl Model {
             let [x, qr, q, kv] = mid;
             // several sequences: each one's compressor / indexer, then the sparse attention of all rows in one launch
             if let (Some(ob), true) = (obuf, seqs.len() > 1 && attn_fused() && attn_multi_on()) {
-                let mut preps = Vec::new();
                 let need_iq = c.is_index_source(layer.id) && (!index_bypass_on() || parity() || {
                     let ratio = c.compress[layer.id];
                     ratio <= 0 || starts.iter().zip(&key).any(|(&st, &n)| (st + n as i64) / ratio > c.index_topk)
                 });
                 let iq = need_iq.then(|| self.index_q(layer, x, qr, pos));
                 let cp = (c.is_kv_source(layer.id) && c.compress[layer.id] > 0 && !sh.iter().any(|s| s.skip_compress)).then(|| self.comp_proj(layer, x));
-                for (b, seq) in seqs.iter_mut().enumerate() {
+                for b in 0..seqs.len() {
                     let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
                     if let Some((q, w)) = &iq { sh[b].index_q = Some((r(q), r(w))); }
                     if let Some(p) = &cp { sh[b].comp_in = Some(r(p)); }
-                    preps.push(self.attn_prep(layer, &r(x), &r(qr), seq, &r(pos), starts[b], &mut sh[b]));
                 }
+                let preps = self.attn_prep_batch(layer, x, qr, seqs, &offs, &key, pos, &starts, sh);
                 let kvs: Vec<Tensor> = (0..seqs.len()).map(|b| kv.narrow(0, offs[b], key[b] as i64)).collect();
                 let descs: Vec<_> = preps.iter().zip(&kvs).enumerate().map(|(b, ((ring, ckv, ci), kb))| (ring, kb, ckv.as_ref(), ci, starts[b], sh[b].win_lo)).collect();
                 let scale = (c.head_dim as f64).powf(-0.5);
@@ -2277,19 +2276,18 @@ impl Model {
                 None => (Tensor::empty([total, h * hd], (Kind::Uint8, dev)), Tensor::empty([total, h * hd / 32], (Kind::Uint8, dev))),
             };
             if seqs.len() > 1 && attn_fused() && attn_multi_on() {
-                let mut preps = Vec::new();
                 let need_iq = c.is_index_source(layer.id) && (!index_bypass_on() || parity() || {
                     let ratio = c.compress[layer.id];
                     ratio <= 0 || starts.iter().zip(&key).any(|(&st, &n)| (st + n as i64) / ratio > c.index_topk)
                 });
                 let iq = need_iq.then(|| self.index_q(layer, x, qr, pos));
                 let cp = (c.is_kv_source(layer.id) && c.compress[layer.id] > 0 && !sh.iter().any(|s| s.skip_compress)).then(|| self.comp_proj(layer, x));
-                for (b, seq) in seqs.iter_mut().enumerate() {
+                for b in 0..seqs.len() {
                     let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
                     if let Some((q, w)) = &iq { sh[b].index_q = Some((r(q), r(w))); }
                     if let Some(p) = &cp { sh[b].comp_in = Some(r(p)); }
-                    preps.push(self.attn_prep(layer, &r(x), &r(qr), seq, &r(pos), starts[b], &mut sh[b]));
                 }
+                let preps = self.attn_prep_batch(layer, x, qr, seqs, &offs, &key, pos, &starts, sh);
                 let kvs: Vec<Tensor> = (0..seqs.len()).map(|b| kv.narrow(0, offs[b], key[b] as i64)).collect();
                 let descs: Vec<_> = preps.iter().zip(&kvs).enumerate().map(|(b, ((ring, ckv, ci), kb))| (ring, kb, ckv.as_ref(), ci, starts[b], sh[b].win_lo)).collect();
                 let scale = (hd as f64).powf(-0.5);
@@ -3757,8 +3755,166 @@ impl Model {
                 (&ids_true + offset).masked_fill(&ids_true.lt(0), -1)
             };
         }
-        let (q, wts) = self.index_q_mode(layer, x, qr, pos, !(use_cand && !cand_all && index_cand_on()));
         let k_pool = seq.ikv[&src].narrow(0, 0, clen_tmp.max(1));
+        let (nh, id) = (c.index_heads, c.index_dim);
+        let fused = attn_fused() && nh == 32 && id == 128;
+        let cand_k = index_cand_on();
+        let compact_cand = use_cand
+            && !cand_all
+            && base >= k_top
+            && sh.candidates.as_ref().is_some_and(|cd| cd.kind() == Kind::Int)
+            && fused
+            && cand_k
+            && k_pool.kind() == Kind::Uint8
+            && ops_fused()
+            && topk_fused();
+        let allow_pack = !use_cand || cand_all || compact_cand || !cand_k;
+        let (q, wts) = self.index_q_mode(layer, x, qr, pos, allow_pack);
+        let lens = (pos + 1).floor_divide_scalar(ratio);
+        let remap_ids_true = |ids_true: Tensor| -> Tensor {
+            if let Some(gi) = &gather_idx {
+                let is_tail = ids_true.ge(base);
+                let rel = (ids_true.clamp_min(base) - base).clamp_max(t_true - 1);
+                let mapped = gi.gather(1, &rel, false) + base;
+                let ids_local = mapped.where_self(&is_tail, &ids_true);
+                (&ids_local + offset).masked_fill(&ids_true.lt(0), -1)
+            } else {
+                (&ids_true + offset).masked_fill(&ids_true.lt(0), -1)
+            }
+        };
+
+        // Fast path 1 (L24/L28/L32/L36 use_cand): native SM121 MXFP4 compact candidate scoring over [0..base)
+        // plus exact merge of the <= 16 uncommitted tree tail rows [base..max_clen) (0-ULP bit-exact).
+        if compact_cand && q.kind() == Kind::Uint8 {
+            let cd = sh.candidates.as_ref().unwrap();
+            let blk = c.candidate_block;
+            let nc = cd.size()[1] * blk;
+            let k_base = k_pool.narrow(0, 0, base);
+            if m == 0 || t_true <= 0 {
+                let ids_true = prof("idx.cand_compact", || {
+                    super::kern::index_cand_compact_topk(&q, &k_base, &wts, pos, ratio, cd, blk, k_top, 0)
+                });
+                return remap_ids_true(ids_true);
+            }
+            let pos_base = Tensor::full([n], base * ratio - 1, (Kind::Int64, self.dev));
+            let score_pre = prof("idx.cand_compact", || {
+                super::kern::index_score_cand_blocks_mxf4(&q, &k_base, &wts, &pos_base, ratio, cd, blk)
+            });
+            let k_tail = k_pool.narrow(0, base, m);
+            let pos_tail = Tensor::full([n], m * ratio - 1, (Kind::Int64, self.dev));
+            let s_tail_raw = super::kern::index_score(&q, &k_tail, &wts, &pos_tail, ratio);
+            let s_tail_true = if let (Some(gi), Some(vt)) = (&gather_idx, &valid_true) {
+                s_tail_raw.gather(1, gi, false).masked_fill(&vt.logical_not(), f64::NEG_INFINITY)
+            } else {
+                s_tail_raw.narrow(1, 0, t_true)
+            };
+            let tail_blks = ((Tensor::arange(t_true, (Kind::Int64, self.dev)) + base).floor_divide_scalar(blk)).to_kind(Kind::Int);
+            let in_cand = cd.unsqueeze(2).eq_tensor(&tail_blks.view([1, 1, t_true])).any_dim(1, false);
+            let s_tail_masked = s_tail_true.masked_fill(&in_cand.logical_not(), f64::NEG_INFINITY);
+            let all_scores = Tensor::cat(&[score_pre, s_tail_masked], 1);
+            let whole = Tensor::full([n], nc + t_true - 1, (Kind::Int64, self.dev));
+            let sel = super::kern::topk_idx(&all_scores, &whole, 1, k_top, 0);
+            let is_t = sel.ge(nc);
+            let sel_pre = sel.clamp_max(nc - 1);
+            let ids_pre = super::kern::cand_map_idx(&sel_pre, cd, pos, ratio, blk, base, k_top, 0);
+            let ids_tail = (&sel - nc) + base;
+            let ids_true = ids_tail.where_self(&is_t, &ids_pre).masked_fill(&sel.lt(0), -1);
+            let ids_true = ids_true.masked_fill(&ids_true.ge_tensor(&lens.unsqueeze(-1)), -1);
+            return remap_ids_true(ids_true);
+        }
+
+        // Fast path 2 (L2/L8/L14/L20 at long contexts): TP key-split over the block-aligned committed prefix
+        // [0..prefix_aligned) + local merge of remainder/tree-tail rows (0-ULP bit-exact).
+        let (rank, world) = (self.sp.rank as i64, self.sp.world as i64);
+        let blk = c.candidate_block.max(1);
+        let prefix_aligned = (base / blk) * blk;
+        static KSPLIT_TREE: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        let key_split = *KSPLIT_TREE.get_or_init(|| std::env::var("DS41_INDEX_KEY_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(65536));
+        if world > 1 && Self::rdma_arn_on() && key_split > 0
+            && prefix_aligned >= key_split.max(world * 4 * k_top)
+            && !use_cand && fused && q.kind() == Kind::Uint8 && k_pool.kind() == Kind::Uint8
+            && ops_fused() && topk_fused() && !crate::tp::graph::capturing()
+        {
+            extern "C" { fn rs_sp_all_gather(i: *const std::ffi::c_void, o: *mut std::ffi::c_void, bytes: i64, async_: i32) -> i32; }
+            let edge = |r: i64| if r >= world { prefix_aligned } else { prefix_aligned * r / world / blk * blk };
+            let (k0, k1) = (edge(rank), edge(rank + 1));
+            let posl = Tensor::full([n], (k1 - k0) * ratio - 1, (Kind::Int64, self.dev));
+            let s = prof("idx.key_split", || super::kern::index_score(&q, &k_pool.narrow(0, k0, k1 - k0), &wts, &posl, ratio));
+            let loc = super::kern::topk_idx(&s, &posl, ratio, k_top, 0);
+            let mine = super::kern::ks_pack(&s, &loc, k0);
+            let need_cand_ks = is_cand && !cand_all && cand_k;
+            let (all_m, bs_pre_opt) = if need_cand_ks {
+                let nbs: Vec<i64> = (0..world).map(|r| (edge(r + 1) - edge(r) + blk - 1) / blk).collect();
+                let nbm = (*nbs.iter().max().unwrap() + 7) / 8 * 8;
+                let bm = super::kern::block_max_bf16(&s, blk);
+                let bm = if nbm > nbs[rank as usize] {
+                    Tensor::cat(&[bm, Tensor::full([n, nbm - nbs[rank as usize]], f64::NEG_INFINITY, (Kind::BFloat16, self.dev))], 1)
+                } else { bm }.contiguous();
+                let bytes_m = mine.numel() as i64 * 4;
+                let bytes_b = bm.numel() as i64 * 2;
+                let total_b = bytes_m + bytes_b;
+                let send = Tensor::empty([total_b], (Kind::Uint8, self.dev));
+                let _ = send.narrow(0, 0, bytes_m).copy_(&mine.view([-1]).view_dtype(Kind::Uint8));
+                let _ = send.narrow(0, bytes_m, bytes_b).copy_(&bm.view([-1]).view_dtype(Kind::Uint8));
+                let recv = Tensor::empty([world, total_b], (Kind::Uint8, self.dev));
+                assert_eq!(unsafe { rs_sp_all_gather(send.data_ptr(), recv.data_ptr(), total_b, 0) }, 0, "rs_sp_all_gather (tree index keys + block scores)");
+                let all_m = recv.narrow(1, 0, bytes_m).contiguous().view_dtype(Kind::Int).view([world, n, k_top, 2]);
+                let parts: Vec<Tensor> = (0..world).map(|r| {
+                    recv.get(r).narrow(0, bytes_m, bytes_b).view_dtype(Kind::BFloat16).view([n, nbm]).narrow(1, 0, nbs[r as usize])
+                }).collect();
+                (all_m, Some(Tensor::cat(&parts, 1)))
+            } else {
+                let all_m = Tensor::empty([world, n, k_top, 2], (Kind::Int, self.dev));
+                assert_eq!(unsafe { rs_sp_all_gather(mine.data_ptr(), all_m.data_ptr(), mine.numel() as i64 * 4, 0) }, 0, "rs_sp_all_gather (tree index keys)");
+                (all_m, None)
+            };
+            let (mvals_pre, midx_pre) = super::kern::ks_unpack(&all_m);
+            let rem_tmp_len = clen_tmp - prefix_aligned;
+            let rem_true_len = max_clen - prefix_aligned;
+            let ids_true = if rem_true_len > 0 && rem_tmp_len > 0 {
+                let k_rem = k_pool.narrow(0, prefix_aligned, rem_tmp_len);
+                let pos_rem = Tensor::full([n], rem_tmp_len * ratio - 1, (Kind::Int64, self.dev));
+                let s_rem_tmp = super::kern::index_score(&q, &k_rem, &wts, &pos_rem, ratio);
+                let pre_rem = base - prefix_aligned;
+                let s_rem_true = if let (Some(gi), Some(vt)) = (&gather_idx, &valid_true) {
+                    let s_tail = s_rem_tmp.narrow(1, pre_rem, m).gather(1, gi, false).masked_fill(&vt.logical_not(), f64::NEG_INFINITY);
+                    if pre_rem > 0 { Tensor::cat(&[s_rem_tmp.narrow(1, 0, pre_rem), s_tail], 1) } else { s_tail }
+                } else {
+                    s_rem_tmp.narrow(1, 0, rem_true_len)
+                };
+                if is_cand {
+                    sh.candidates = if cand_all {
+                        None
+                    } else if let Some(bs_pre) = bs_pre_opt {
+                        let bs_rem = super::kern::block_max_bf16(&s_rem_true, blk);
+                        let bs_full = Tensor::cat(&[bs_pre, bs_rem], 1);
+                        Some(super::kern::select_cand_blocks(&bs_full, &lens, c.candidate_topk_blocks, blk))
+                    } else {
+                        None
+                    };
+                }
+                let all_vals = Tensor::cat(&[mvals_pre, s_rem_true], 1);
+                let rem_idx = (Tensor::arange(rem_true_len, (Kind::Int64, self.dev)) + prefix_aligned)
+                    .to_kind(Kind::Int).unsqueeze(0).expand([n, rem_true_len], false).contiguous();
+                let all_idx = Tensor::cat(&[midx_pre, rem_idx], 1);
+                let whole = Tensor::full([n], world * k_top + rem_true_len - 1, (Kind::Int64, self.dev));
+                let sel = super::kern::topk_idx(&all_vals, &whole, 1, k_top, 0);
+                super::kern::ks_final(&sel, &all_idx, 0)
+            } else {
+                if is_cand {
+                    sh.candidates = if cand_all {
+                        None
+                    } else {
+                        bs_pre_opt.map(|bs_pre| super::kern::select_cand_blocks(&bs_pre, &lens, c.candidate_topk_blocks, blk))
+                    };
+                }
+                let whole = Tensor::full([n], world * k_top - 1, (Kind::Int64, self.dev));
+                let sel = super::kern::topk_idx(&mvals_pre, &whole, 1, k_top, 0);
+                super::kern::ks_final(&sel, &midx_pre, 0)
+            };
+            return remap_ids_true(ids_true);
+        }
+
         let cand_tmp = if use_cand {
             if cand_all && sh.candidates.is_none() {
                 None
@@ -3777,9 +3933,6 @@ impl Model {
             None
         };
         let pos_all = Tensor::full([n], clen_tmp * ratio - 1, (Kind::Int64, self.dev));
-        let (nh, id) = (c.index_heads, c.index_dim);
-        let fused = attn_fused() && nh == 32 && id == 128;
-        let cand_k = index_cand_on();
         let pre = match (&cand_tmp, fused && cand_k && !is_cand) {
             (Some(cd), true) => prof("idx.score_cand", || super::kern::index_score_cand(&q, &k_pool, &wts, &pos_all, ratio, cd)),
             _ => None,
@@ -3802,9 +3955,19 @@ impl Model {
         } else {
             score_tmp.narrow(1, 0, max_clen)
         };
-        let lens = (pos + 1).floor_divide_scalar(ratio);
         if is_cand {
-            sh.candidates = if cand_all { None } else { Some(prof("idx.cand_sel", || select_candidate_blocks(&score_true, &lens, c.candidate_topk_blocks, c.candidate_block))) };
+            sh.candidates = if cand_all {
+                None
+            } else {
+                Some(prof("idx.cand_sel", || {
+                    if fused && cand_k && base >= k_top && q.kind() == Kind::Uint8 && k_pool.kind() == Kind::Uint8 && ops_fused() && topk_fused() {
+                        let bs = super::kern::block_max_bf16(&score_true, c.candidate_block);
+                        super::kern::select_cand_blocks(&bs, &lens, c.candidate_topk_blocks, c.candidate_block)
+                    } else {
+                        select_candidate_blocks(&score_true, &lens, c.candidate_topk_blocks, c.candidate_block)
+                    }
+                }))
+            };
         }
         let ids_true = if ops_fused() && topk_fused() {
             prof("idx.topk", || super::kern::topk_idx(&score_true, pos, ratio, k_top, 0))
@@ -3813,15 +3976,7 @@ impl Model {
             let (ids, _) = ids.sort(-1, false);
             ids.masked_fill(&ids.ge_tensor(&lens.unsqueeze(-1)), -1)
         };
-        if let Some(gi) = &gather_idx {
-            let is_tail = ids_true.ge(base);
-            let rel = (ids_true.clamp_min(base) - base).clamp_max(t_true - 1);
-            let mapped = gi.gather(1, &rel, false) + base;
-            let ids_local = mapped.where_self(&is_tail, &ids_true);
-            (&ids_local + offset).masked_fill(&ids_true.lt(0), -1)
-        } else {
-            (&ids_true + offset).masked_fill(&ids_true.lt(0), -1)
-        }
+        remap_ids_true(ids_true)
     }
 
     /// One chunk: tokens `ids` at positions [seq.pos, seq.pos + T). Returns the final hidden states [T, dim] BF16 of the
@@ -5368,6 +5523,215 @@ impl Model {
         o
     }
 
+    /// Multi-sequence batched `attn_prep`: on index-source layers, coalesce all `index_key_split`-eligible sequences
+    /// (`>= 2`) into ONE 16B-aligned `rs_sp_all_gather` (collapsing `B * 4` -> `4` RDMA barriers/round at long
+    /// contexts, 0-ULP identical to per-sequence `index_key_split`).
+    #[allow(clippy::too_many_arguments)]
+    fn attn_prep_batch(
+        &self,
+        layer: &Layer,
+        x: &Tensor,
+        qr: &Tensor,
+        seqs: &mut [&mut Seq],
+        offs: &[i64],
+        key: &[usize],
+        pos: &Tensor,
+        starts: &[i64],
+        sh: &mut [Shared],
+    ) -> Vec<(Tensor, Option<Tensor>, Tensor)> {
+        let c = &self.c;
+        let l = layer.id;
+        let ratio = c.compress[l];
+        if seqs.len() <= 1 || ratio <= 0 || !c.is_index_source(l) {
+            let mut preps = Vec::with_capacity(seqs.len());
+            for (b, seq) in seqs.iter_mut().enumerate() {
+                let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
+                preps.push(self.attn_prep(layer, &r(x), &r(qr), seq, &r(pos), starts[b], &mut sh[b]));
+            }
+            return preps;
+        }
+        let w = c.window;
+        let src = c.kv_source_of(l).expect("compressed layer without a KV source");
+        if c.is_kv_source(l) {
+            for (b, seq) in seqs.iter_mut().enumerate() {
+                if !sh[b].skip_compress {
+                    let n = key[b] as i64;
+                    let r = |t: &Tensor| t.narrow(0, offs[b], n);
+                    prof("attn.compress", || self.compress(layer, &r(x), seq, starts[b], &r(qr), &mut sh[b]));
+                }
+            }
+        }
+        let is_cand = l as i64 == c.candidate_source;
+        let use_cand = !is_cand && c.candidate_source >= 0 && c.candidate_source < l as i64;
+        let bypass = index_bypass_on() && !parity();
+        static SPLIT_B: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        let split_rows = *SPLIT_B.get_or_init(|| std::env::var("DS41_INDEX_SPLIT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(256));
+        static SPLIT_CAND_B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let split_cand = *SPLIT_CAND_B.get_or_init(|| std::env::var("DS41_INDEX_SPLIT_CAND").map_or(true, |v| v != "0"));
+        static KSPLIT_B: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        let key_split = *KSPLIT_B.get_or_init(|| std::env::var("DS41_INDEX_KEY_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(65536));
+        static KCHK_B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let kchk = *KCHK_B.get_or_init(|| std::env::var("DS41_INDEX_KEY_SPLIT_CHECK").as_deref() == Ok("1"));
+        let (rank, world) = (self.sp.rank as i64, self.sp.world as i64);
+        let ks_global_ok = world > 1
+            && Self::rdma_arn_on()
+            && key_split > 0
+            && !use_cand
+            && !kchk
+            && !crate::tp::graph::capturing()
+            && attn_fused()
+            && c.index_heads == 32
+            && c.index_dim == 128
+            && ops_fused()
+            && topk_fused();
+        let clens: Vec<i64> = (0..seqs.len()).map(|b| (starts[b] + key[b] as i64) / ratio).collect();
+        let ks_flags: Vec<bool> = (0..seqs.len()).map(|b| {
+            let n = key[b] as i64;
+            let clen = clens[b];
+            let k_top = c.index_topk.min(clen);
+            let cand_all = bypass && clen <= c.candidate_topk_blocks * c.candidate_block;
+            let need_cand = is_cand && !cand_all;
+            let takes_row_split = split_rows > 0 && n >= split_rows && (!need_cand || split_cand) && k_top > 0;
+            ks_global_ok
+                && !(bypass && clen <= c.index_topk)
+                && !takes_row_split
+                && k_top > 0
+                && n <= 64
+                && clen >= key_split.max(world * 4 * k_top)
+        }).collect();
+        let n_ks = ks_flags.iter().filter(|&&f| f).count();
+        let mut raw_cis: Vec<Option<Tensor>> = vec![None; seqs.len()];
+        if n_ks >= 2 {
+            extern "C" { fn rs_sp_all_gather(i: *const std::ffi::c_void, o: *mut std::ffi::c_void, bytes: i64, async_: i32) -> i32; }
+            struct KsEntry {
+                b: usize,
+                n: i64,
+                clen: i64,
+                k_top: i64,
+                offset: i64,
+                pb: Tensor,
+                mine: Tensor,
+                off_m: i64,
+                bytes_m: i64,
+                cand: Option<(Tensor, i64, i64, i64, Vec<i64>, bool)>,
+            }
+            let blk = c.candidate_block.max(1);
+            let mut entries = Vec::with_capacity(n_ks);
+            let mut cur_off = 0i64;
+            prof("idx.key_split", || {
+                for b in 0..seqs.len() {
+                    if !ks_flags[b] { continue; }
+                    let n = key[b] as i64;
+                    let clen = clens[b];
+                    let k_top = c.index_topk.min(clen);
+                    let offset = w + n;
+                    let r = |t: &Tensor| t.narrow(0, offs[b], n);
+                    let xb = r(x);
+                    let qrb = r(qr);
+                    let pb = r(pos);
+                    let (q, wts) = match sh[b].index_q.take() { Some(v) => v, None => self.index_q(layer, &xb, &qrb, &pb) };
+                    let k = seqs[b].ikv[&src].narrow(0, 0, clen.max(1));
+                    let edge = |rk: i64| if rk >= world { clen } else { clen * rk / world / blk * blk };
+                    let (k0, k1) = (edge(rank), edge(rank + 1));
+                    let posl = &pb - k0 * ratio;
+                    let s = super::kern::index_score(&q, &k.narrow(0, k0, k1 - k0), &wts, &posl, ratio);
+                    let loc = super::kern::topk_idx(&s, &posl, ratio, k_top, 0);
+                    let mine = super::kern::ks_pack(&s, &loc, k0);
+                    let bytes_m = mine.numel() as i64 * 4;
+                    let off_m = cur_off;
+                    cur_off = (off_m + bytes_m + 15) & !15;
+                    let cand_all = bypass && clen <= c.candidate_topk_blocks * c.candidate_block;
+                    let need_cand = is_cand && !cand_all;
+                    let cand_meta = if need_cand {
+                        let nbs: Vec<i64> = (0..world).map(|rk| (edge(rk + 1) - edge(rk) + blk - 1) / blk).collect();
+                        let is_bf16 = q.kind() == Kind::Uint8 && k.kind() == Kind::Uint8 && index_cand_on();
+                        let (bm, nbm, bytes_b) = if is_bf16 {
+                            let nbm = (*nbs.iter().max().unwrap() + 7) / 8 * 8;
+                            let bm0 = super::kern::block_max_bf16(&s, blk);
+                            let bm = if nbm > nbs[rank as usize] {
+                                Tensor::cat(&[bm0, Tensor::full([n, nbm - nbs[rank as usize]], f64::NEG_INFINITY, (Kind::BFloat16, self.dev))], 1)
+                            } else { bm0 }.contiguous();
+                            let bb = bm.numel() as i64 * 2;
+                            (bm, nbm, bb)
+                        } else {
+                            let nbm = (*nbs.iter().max().unwrap() + 3) / 4 * 4;
+                            let bm0 = block_max(&s, blk);
+                            let bm = if nbm > nbs[rank as usize] {
+                                Tensor::cat(&[bm0, Tensor::full([n, nbm - nbs[rank as usize]], f64::NEG_INFINITY, (Kind::Float, self.dev))], 1)
+                            } else { bm0 }.contiguous();
+                            let bb = bm.numel() as i64 * 4;
+                            (bm, nbm, bb)
+                        };
+                        let off_b = cur_off;
+                        cur_off = (off_b + bytes_b + 15) & !15;
+                        Some((bm, off_b, bytes_b, nbm, nbs, is_bf16))
+                    } else {
+                        None
+                    };
+                    entries.push(KsEntry { b, n, clen, k_top, offset, pb, mine, off_m, bytes_m, cand: cand_meta });
+                }
+                let total_b = (cur_off + 15) & !15;
+                let send = Tensor::empty([total_b], (Kind::Uint8, self.dev));
+                for e in &entries {
+                    let _ = send.narrow(0, e.off_m, e.bytes_m).copy_(&e.mine.view([-1]).view_dtype(Kind::Uint8));
+                    if let Some((bm, off_b, bytes_b, _, _, _)) = &e.cand {
+                        let _ = send.narrow(0, *off_b, *bytes_b).copy_(&bm.view([-1]).view_dtype(Kind::Uint8));
+                    }
+                }
+                let recv = Tensor::empty([world, total_b], (Kind::Uint8, self.dev));
+                assert_eq!(unsafe { rs_sp_all_gather(send.data_ptr(), recv.data_ptr(), total_b, 0) }, 0, "rs_sp_all_gather (batched index_key_split)");
+                for e in entries {
+                    let all_m = recv.narrow(1, e.off_m, e.bytes_m).contiguous().view_dtype(Kind::Int).view([world, e.n, e.k_top, 2]);
+                    let (mvals, midx) = super::kern::ks_unpack(&all_m);
+                    let whole = Tensor::full([e.n], world * e.k_top - 1, (Kind::Int64, self.dev));
+                    let sel = super::kern::topk_idx(&mvals, &whole, 1, e.k_top, 0);
+                    let ids = super::kern::ks_final(&sel, &midx, e.offset);
+                    if let Some((_, off_b, bytes_b, nbm, nbs, is_bf16)) = e.cand {
+                        let lens = (&e.pb + 1).floor_divide_scalar(ratio);
+                        let cand_t = if is_bf16 {
+                            let parts: Vec<Tensor> = (0..world).map(|rk| {
+                                recv.get(rk).narrow(0, off_b, bytes_b).view_dtype(Kind::BFloat16).view([e.n, nbm]).narrow(1, 0, nbs[rk as usize])
+                            }).collect();
+                            let bs = Tensor::cat(&parts, 1);
+                            super::kern::select_cand_blocks(&bs, &lens, c.candidate_topk_blocks, blk)
+                        } else {
+                            let parts: Vec<Tensor> = (0..world).map(|rk| {
+                                recv.get(rk).narrow(0, off_b, bytes_b).view_dtype(Kind::Float).view([e.n, nbm]).narrow(1, 0, nbs[rk as usize])
+                            }).collect();
+                            let bs = Tensor::cat(&parts, 1);
+                            select_candidate_from_max(&bs, &lens, c.candidate_topk_blocks, blk, e.clen)
+                        };
+                        sh[e.b].candidates = Some(cand_t);
+                        sh[e.b].cand_rows = None;
+                    } else if is_cand {
+                        sh[e.b].candidates = None;
+                        sh[e.b].cand_rows = None;
+                    }
+                    raw_cis[e.b] = Some(ids);
+                }
+            });
+        }
+        for (b, seq) in seqs.iter().enumerate() {
+            if raw_cis[b].is_none() {
+                let n = key[b] as i64;
+                let r = |t: &Tensor| t.narrow(0, offs[b], n);
+                let xb = r(x);
+                let qrb = r(qr);
+                let pb = r(pos);
+                let raw_ci = prof("attn.indexer", || self.indexer(layer, &xb, &qrb, seq, &pb, src, ratio, clens[b], w + n, &mut sh[b], None));
+                raw_cis[b] = Some(raw_ci);
+            }
+        }
+        let mut preps = Vec::with_capacity(seqs.len());
+        for (b, seq) in seqs.iter().enumerate() {
+            let ci = raw_cis[b].take().unwrap();
+            sh[b].topk = Some(ci.shallow_clone());
+            let ckv = seq.ckv[&src].narrow(0, 0, clens[b].max(1));
+            preps.push((seq.win[l].shallow_clone(), Some(ckv), ci));
+        }
+        preps
+    }
+
     /// attn_mid up to the sparse attention: compress / index this chunk as the layer does, -> (the ring of window
     /// keys, the compressed pool, the selected compressed indices [T, K - W] offset past ring + chunk).
     pub(super) fn attn_prep(&self, layer: &Layer, x: &Tensor, qr: &Tensor, seq: &mut Seq, pos: &Tensor, start: i64, sh: &mut Shared) -> (Tensor, Option<Tensor>, Tensor) {
@@ -5755,7 +6119,7 @@ impl Model {
         // of the full-scoring layers instead (index_key_split); the later candidate layers stay replicated
         static KSPLIT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
         let key_split = *KSPLIT.get_or_init(|| std::env::var("DS41_INDEX_KEY_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(65536));
-        if world > 1 && Self::rdma_arn_on() && key_split > 0 && clen >= key_split.max(world * 4 * k_top) && t <= 32 && !use_cand && k_top > 0
+        if world > 1 && Self::rdma_arn_on() && key_split > 0 && clen >= key_split.max(world * 4 * k_top) && t <= 64 && !use_cand && k_top > 0
             && !crate::tp::graph::capturing() && attn_fused() && c.index_heads == 32 && c.index_dim == 128 && ops_fused() && topk_fused() {
             let (ids, cand_out) = prof("idx.key_split", || self.index_key_split(&q, &wts, &k, pos, ratio, clen, k_top, offset, need_cand));
             // DS41_INDEX_KEY_SPLIT_CHECK=1: also the replicated selection, asserted equal (indices and candidate blocks)
@@ -5834,26 +6198,38 @@ impl Model {
         let s = super::kern::index_score(q, &k.narrow(0, k0, k1 - k0), wts, &posl, ratio);           // [T, k1 - k0]
         let loc = super::kern::topk_idx(&s, &posl, ratio, k_top, 0);                                    // [T, k_top]
         let mine = super::kern::ks_pack(&s, &loc, k0);                                                  // [T, k_top, 2]
-        let all = Tensor::empty([world, t, k_top, 2], (Kind::Int, self.dev));
-        assert_eq!(unsafe { rs_sp_all_gather(mine.data_ptr(), all.data_ptr(), mine.numel() as i64 * 4, 0) }, 0, "rs_sp_all_gather (index keys)");
-        let (mvals, midx) = super::kern::ks_unpack(&all);                                               // [T, world k_top]
-        let whole = Tensor::full([t], world * k_top - 1, (Kind::Int64, self.dev));
-        let sel = super::kern::topk_idx(&mvals, &whole, 1, k_top, 0);
-        let ids = super::kern::ks_final(&sel, &midx, offset);
-        let cand = is_cand.then(|| {
-            // the candidate blocks: every rank's block scores (padded to the widest rank's count), in rank order
+        // Fuse L20's top-k pair all-gather and BF16 block_max all-gather into ONE RDMA collective (0-ULP exact,
+        // eliminates 1 full RDMA barrier per sequence on candidate_source).
+        let fused_cand = is_cand && q.kind() == Kind::Uint8 && k.kind() == Kind::Uint8 && index_cand_on();
+        let (all, cand) = if fused_cand {
             let nbs: Vec<i64> = (0..world).map(|r| (edge(r + 1) - edge(r) + blk - 1) / blk).collect();
+            let nbm = (*nbs.iter().max().unwrap() + 7) / 8 * 8;   // 16-byte aligned BF16
+            let bm = super::kern::block_max_bf16(&s, blk);
+            let bm = if nbm > nbs[rank as usize] {
+                Tensor::cat(&[bm, Tensor::full([t, nbm - nbs[rank as usize]], f64::NEG_INFINITY, (Kind::BFloat16, self.dev))], 1)
+            } else { bm }.contiguous();
+            let bytes_m = mine.numel() as i64 * 4;
+            let bytes_b = bm.numel() as i64 * 2;
+            let total_b = bytes_m + bytes_b;
+            let send = Tensor::empty([total_b], (Kind::Uint8, self.dev));
+            let _ = send.narrow(0, 0, bytes_m).copy_(&mine.view([-1]).view_dtype(Kind::Uint8));
+            let _ = send.narrow(0, bytes_m, bytes_b).copy_(&bm.view([-1]).view_dtype(Kind::Uint8));
+            let recv = Tensor::empty([world, total_b], (Kind::Uint8, self.dev));
+            assert_eq!(unsafe { rs_sp_all_gather(send.data_ptr(), recv.data_ptr(), total_b, 0) }, 0, "rs_sp_all_gather (index keys + block scores)");
+            let all_m = recv.narrow(1, 0, bytes_m).contiguous().view_dtype(Kind::Int).view([world, t, k_top, 2]);
             let lens = (pos + 1).floor_divide_scalar(ratio);
-            if q.kind() == Kind::Uint8 && k.kind() == Kind::Uint8 && index_cand_on() {
-                let nbm = (*nbs.iter().max().unwrap() + 7) / 8 * 8;   // (16-byte aligned BF16 for RDMA all-gather)
-                let bm = super::kern::block_max_bf16(&s, blk);
-                let bm = if nbm > nbs[rank as usize] { Tensor::cat(&[bm, Tensor::full([t, nbm - nbs[rank as usize]], f64::NEG_INFINITY, (Kind::BFloat16, self.dev))], 1) } else { bm }.contiguous();
-                let allb = Tensor::empty([world, t, nbm], (Kind::BFloat16, self.dev));
-                assert_eq!(unsafe { rs_sp_all_gather(bm.data_ptr(), allb.data_ptr(), bm.numel() as i64 * 2, 0) }, 0, "rs_sp_all_gather (block scores)");
-                let parts: Vec<Tensor> = (0..world).map(|r| allb.get(r).narrow(1, 0, nbs[r as usize])).collect();
-                let bs = Tensor::cat(&parts, 1);
-                super::kern::select_cand_blocks(&bs, &lens, c.candidate_topk_blocks, blk)
-            } else {
+            let parts: Vec<Tensor> = (0..world).map(|r| {
+                recv.get(r).narrow(0, bytes_m, bytes_b).view_dtype(Kind::BFloat16).view([t, nbm]).narrow(1, 0, nbs[r as usize])
+            }).collect();
+            let bs = Tensor::cat(&parts, 1);
+            let cand_t = super::kern::select_cand_blocks(&bs, &lens, c.candidate_topk_blocks, blk);
+            (all_m, Some(cand_t))
+        } else {
+            let all_m = Tensor::empty([world, t, k_top, 2], (Kind::Int, self.dev));
+            assert_eq!(unsafe { rs_sp_all_gather(mine.data_ptr(), all_m.data_ptr(), mine.numel() as i64 * 4, 0) }, 0, "rs_sp_all_gather (index keys)");
+            let cand_t = is_cand.then(|| {
+                let nbs: Vec<i64> = (0..world).map(|r| (edge(r + 1) - edge(r) + blk - 1) / blk).collect();
+                let lens = (pos + 1).floor_divide_scalar(ratio);
                 let nbm = (*nbs.iter().max().unwrap() + 3) / 4 * 4;   // (the all-gather moves whole 16 bytes)
                 let bm = block_max(&s, blk);                                                               // [T, nb_r]
                 let bm = if nbm > nbs[rank as usize] { Tensor::cat(&[bm, Tensor::full([t, nbm - nbs[rank as usize]], f64::NEG_INFINITY, (Kind::Float, self.dev))], 1) } else { bm }.contiguous();
@@ -5862,8 +6238,13 @@ impl Model {
                 let parts: Vec<Tensor> = (0..world).map(|r| allb.get(r).narrow(1, 0, nbs[r as usize])).collect();
                 let bs = Tensor::cat(&parts, 1);
                 select_candidate_from_max(&bs, &lens, c.candidate_topk_blocks, blk, clen)
-            }
-        });
+            });
+            (all_m, cand_t)
+        };
+        let (mvals, midx) = super::kern::ks_unpack(&all);                                               // [T, world k_top]
+        let whole = Tensor::full([t], world * k_top - 1, (Kind::Int64, self.dev));
+        let sel = super::kern::topk_idx(&mvals, &whole, 1, k_top, 0);
+        let ids = super::kern::ks_final(&sel, &midx, offset);
         (ids, cand)
     }
 
