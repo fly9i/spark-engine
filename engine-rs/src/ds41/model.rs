@@ -467,6 +467,7 @@ pub(super) fn moe_mx_on() -> bool { static E: std::sync::OnceLock<bool> = std::s
 fn moe_fused() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_MOE").map_or(true, |v| v != "0")) }
 /// DS41_OPS=0: the v0 libtorch RMSNorm / RoPE instead of shim/ds41_ops.cu.
 fn ops_fused() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_OPS").map_or(true, |v| v != "0")) }
+pub(super) fn ops_fused_pub() -> bool { ops_fused() }
 pub(super) fn rmsn(x: &Tensor, w: &Tensor, eps: f64) -> Tensor {
     if ops_fused() && x.kind() == Kind::BFloat16 && w.kind() == Kind::BFloat16 { super::kern::rms_norm(x, w, eps) } else { rms_norm(x, w, eps) }
 }
@@ -985,8 +986,9 @@ pub struct Seq {
     pub(super) ikv: HashMap<usize, Tensor>, // KV source layer -> [cap / ratio, index_dim] index keys (FP4 values, BF16)
     pub(super) cstate: HashMap<usize, (Tensor, Tensor)>, // ratio > 1 sources: kv and score of the open group [ratio, head_dim] FP32
     /// ratio > 1 sources: the compressor rows of the last chunk from its open group's start (kv, score, first
-    /// position), so a speculative verify can roll the open group back to any accepted length
-    pub(super) comp_log: HashMap<usize, (Tensor, Tensor, i64)>,
+    /// position, optional pre-overwrite cstate[0] backup for ratio=2 keep==0 rollback), so a speculative verify can
+    /// roll the open group back to any accepted length.
+    pub(super) comp_log: HashMap<usize, (Tensor, Tensor, i64, Option<(Tensor, Tensor)>)>,
     /// DSpark stages' window KV [window, head_dim] BF16 by slot = position % window (main-model positions)
     pub(super) mtp_win: Vec<Tensor>,
     pub hist: Vec<i64>,                     // compressed token ids of every committed position (engram)
@@ -2222,8 +2224,22 @@ impl Model {
         let posv: Vec<i64> = starts.iter().zip(&key).flat_map(|(&s, &n)| s..s + n as i64).collect();
         let pos_now = super::kern::upload_i64(&posv, dev);
         let want_hid = self.mtp.is_some();
+        let win_tbl = (seqs.len() > 1
+            && key.iter().all(|&k| (k as i64) <= c.window)
+            && ops_fused()
+            && seqs.iter().all(|s| s.ck_req.is_empty() && s.win.iter().all(|w| w.is_contiguous())))
+        .then(|| {
+            let mut flat = Vec::with_capacity(self.layers.len() * total as usize);
+            for l in &self.layers {
+                for (b, seq) in seqs.iter().enumerate() {
+                    let p = seq.win[l.id].data_ptr() as u64;
+                    for _ in 0..key[b] { flat.push(p); }
+                }
+            }
+            super::kern::WinCommitTable::upload(&flat, dev)
+        });
         let mut graphs = self.graph.borrow_mut();
-        let run_mid = |layer: &Layer, mid: &[Tensor; 4], pos: &Tensor, obuf: Option<&Tensor>, sh: &mut Vec<Shared>, seqs: &mut [&mut Seq]| -> Option<Tensor> {
+        let run_mid = |layer_idx: usize, layer: &Layer, mid: &[Tensor; 4], pos: &Tensor, obuf: Option<&Tensor>, sh: &mut Vec<Shared>, seqs: &mut [&mut Seq]| -> Option<Tensor> {
             let [x, qr, q, kv] = mid;
             // several sequences: each one's compressor / indexer, then the sparse attention of all rows in one launch
             if let (Some(ob), true) = (obuf, seqs.len() > 1 && attn_fused() && attn_multi_on()) {
@@ -2234,11 +2250,18 @@ impl Model {
                 });
                 let iq = need_iq.then(|| self.index_q(layer, x, qr, pos));
                 let cp = (c.is_kv_source(layer.id) && c.compress[layer.id] > 0 && !sh.iter().any(|s| s.skip_compress)).then(|| self.comp_proj(layer, x));
+                let batched_comp = c.is_kv_source(layer.id) && c.compress[layer.id] > 0
+                    && prof("attn.compress", || self.compress_batch(layer, seqs, &offs, &key, pos, &starts, sh, cp.as_ref()));
                 for (b, seq) in seqs.iter_mut().enumerate() {
                     let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
                     if let Some((q, w)) = &iq { sh[b].index_q = Some((r(q), r(w))); }
-                    if let Some(p) = &cp { sh[b].comp_in = Some(r(p)); }
+                    if batched_comp {
+                        sh[b].skip_compress = true;
+                    } else if let Some(p) = &cp {
+                        sh[b].comp_in = Some(r(p));
+                    }
                     preps.push(self.attn_prep(layer, &r(x), &r(qr), seq, &r(pos), starts[b], &mut sh[b]));
+                    if batched_comp { sh[b].skip_compress = false; }
                 }
                 let kvs: Vec<Tensor> = (0..seqs.len()).map(|b| kv.narrow(0, offs[b], key[b] as i64)).collect();
                 let descs: Vec<_> = preps.iter().zip(&kvs).enumerate().map(|(b, ((ring, ckv, ci), kb))| (ring, kb, ckv.as_ref(), ci, starts[b], sh[b].win_lo)).collect();
@@ -2248,13 +2271,27 @@ impl Model {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| eprintln!("[ds41] batched sparse attention not applicable here (rows {total}); per sequence"));
                 }
-                for (b, seq) in seqs.iter_mut().enumerate() {
-                    let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
-                    if !done {
+                if !done {
+                    for b in 0..seqs.len() {
+                        let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
                         let (ring, ckv, ci) = &preps[b];
                         let _ = self.attn_core(layer, &r(q), &r(kv), ring, ckv.as_ref(), ci, &r(pos), starts[b], sh[b].win_lo, Some(&r(ob)));
                     }
-                    self.attn_commit(layer, seq, &r(kv), &r(pos), starts[b]);
+                }
+                if let Some(wt) = &win_tbl {
+                    super::kern::win_commit_rows(wt.layer_ptr(layer_idx, total as usize), kv, pos, c.window);
+                } else if key.iter().all(|&k| (k as i64) <= c.window) && ops_fused() && seqs.iter().all(|s| s.win[layer.id].is_contiguous() && s.ck_req.is_empty()) {
+                    let mut ring_ptrs = Vec::with_capacity(total as usize);
+                    for (b, seq) in seqs.iter().enumerate() {
+                        let p = seq.win[layer.id].data_ptr() as u64;
+                        for _ in 0..key[b] { ring_ptrs.push(p); }
+                    }
+                    super::kern::win_commit_batch(&ring_ptrs, kv, pos, c.window);
+                } else {
+                    for (b, seq) in seqs.iter_mut().enumerate() {
+                        let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
+                        self.attn_commit(layer, seq, &r(kv), &r(pos), starts[b]);
+                    }
                 }
                 return None;
             }
@@ -2268,7 +2305,7 @@ impl Model {
             }
             obuf.is_none().then(|| Tensor::cat(&outs, 0))
         };
-        let run_mid_q8 = |layer: &Layer, mid: &[Tensor; 4], pos: &Tensor, obuf: Option<(&Tensor, &Tensor)>, sh: &mut Vec<Shared>, seqs: &mut [&mut Seq]| -> Option<(Tensor, Tensor)> {
+        let run_mid_q8 = |layer_idx: usize, layer: &Layer, mid: &[Tensor; 4], pos: &Tensor, obuf: Option<(&Tensor, &Tensor)>, sh: &mut Vec<Shared>, seqs: &mut [&mut Seq]| -> Option<(Tensor, Tensor)> {
             let [x, qr, q, kv] = mid;
             let h = q.size()[1];
             let hd = c.head_dim;
@@ -2284,11 +2321,18 @@ impl Model {
                 });
                 let iq = need_iq.then(|| self.index_q(layer, x, qr, pos));
                 let cp = (c.is_kv_source(layer.id) && c.compress[layer.id] > 0 && !sh.iter().any(|s| s.skip_compress)).then(|| self.comp_proj(layer, x));
+                let batched_comp = c.is_kv_source(layer.id) && c.compress[layer.id] > 0
+                    && prof("attn.compress", || self.compress_batch(layer, seqs, &offs, &key, pos, &starts, sh, cp.as_ref()));
                 for (b, seq) in seqs.iter_mut().enumerate() {
                     let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
                     if let Some((q, w)) = &iq { sh[b].index_q = Some((r(q), r(w))); }
-                    if let Some(p) = &cp { sh[b].comp_in = Some(r(p)); }
+                    if batched_comp {
+                        sh[b].skip_compress = true;
+                    } else if let Some(p) = &cp {
+                        sh[b].comp_in = Some(r(p));
+                    }
                     preps.push(self.attn_prep(layer, &r(x), &r(qr), seq, &r(pos), starts[b], &mut sh[b]));
+                    if batched_comp { sh[b].skip_compress = false; }
                 }
                 let kvs: Vec<Tensor> = (0..seqs.len()).map(|b| kv.narrow(0, offs[b], key[b] as i64)).collect();
                 let descs: Vec<_> = preps.iter().zip(&kvs).enumerate().map(|(b, ((ring, ckv, ci), kb))| (ring, kb, ckv.as_ref(), ci, starts[b], sh[b].win_lo)).collect();
@@ -2325,9 +2369,20 @@ impl Model {
                         g0 = g1;
                     }
                 }
-                for (b, seq) in seqs.iter_mut().enumerate() {
-                    let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
-                    self.attn_commit(layer, seq, &r(kv), &r(pos), starts[b]);
+                if let Some(wt) = &win_tbl {
+                    super::kern::win_commit_rows(wt.layer_ptr(layer_idx, total as usize), kv, pos, c.window);
+                } else if key.iter().all(|&k| (k as i64) <= c.window) && ops_fused() && seqs.iter().all(|s| s.win[layer.id].is_contiguous() && s.ck_req.is_empty()) {
+                    let mut ring_ptrs = Vec::with_capacity(total as usize);
+                    for (b, seq) in seqs.iter().enumerate() {
+                        let p = seq.win[layer.id].data_ptr() as u64;
+                        for _ in 0..key[b] { ring_ptrs.push(p); }
+                    }
+                    super::kern::win_commit_batch(&ring_ptrs, kv, pos, c.window);
+                } else {
+                    for (b, seq) in seqs.iter_mut().enumerate() {
+                        let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
+                        self.attn_commit(layer, seq, &r(kv), &r(pos), starts[b]);
+                    }
                 }
                 return obuf.is_none().then_some((oq, os));
             }
@@ -2379,8 +2434,8 @@ impl Model {
                     prof("graph.seg", || mg.segs[k].replay());
                     self.mid_ck_post(snaps, mid, pos, seqs, &offs, &starts);
                     if let Some(&Some(i)) = mg.eager.get(k) {
-                        if let Some((oq, os)) = &obuf_q8[i] { let _ = run_mid_q8(&self.layers[i], &mid[i], pos, Some((oq, os)), &mut sh, seqs); }
-                        else { let _ = run_mid(&self.layers[i], &mid[i], pos, Some(&obuf[i]), &mut sh, seqs); }
+                        if let Some((oq, os)) = &obuf_q8[i] { let _ = run_mid_q8(i, &self.layers[i], &mid[i], pos, Some((oq, os)), &mut sh, seqs); }
+                        else { let _ = run_mid(i, &self.layers[i], &mid[i], pos, Some(&obuf[i]), &mut sh, seqs); }
                     }
                 }
                 mg.fence[cur].record();
@@ -2417,8 +2472,8 @@ impl Model {
                     } else {
                         prof("graph.s1", || cg.s1_eager[i].as_ref().unwrap().replay());
                         if pf_s2 { cg.evs_s1[i].record(); }
-                        if let Some((oq, os)) = &obuf_q8[i] { let _ = run_mid_q8(layer, &mid[i], pos, Some((oq, os)), &mut sh, seqs); }
-                        else { let _ = run_mid(layer, &mid[i], pos, Some(&obuf[i]), &mut sh, seqs); }
+                        if let Some((oq, os)) = &obuf_q8[i] { let _ = run_mid_q8(i, layer, &mid[i], pos, Some((oq, os)), &mut sh, seqs); }
+                        else { let _ = run_mid(i, layer, &mid[i], pos, Some(&obuf[i]), &mut sh, seqs); }
                         if pf_s2 {
                             cg.evs_s1[i].sync();
                             let p2i = unsafe { std::slice::from_raw_parts(cg.pred2_hosts[i].bytes().as_ptr() as *const i64, n_idx) };
@@ -2472,8 +2527,8 @@ impl Model {
                 for (i, layer) in self.layers.iter().enumerate() {
                     if jit { upload(layer.id, &mut g.rows); }
                     prof("graph.s1", || g.s1[i].replay());
-                    if let Some((oq, os)) = &g.obuf_q8[i] { let _ = run_mid_q8(layer, &g.mid[i], &g.pos, Some((oq, os)), &mut sh, seqs); }
-                    else { let _ = run_mid(layer, &g.mid[i], &g.pos, Some(&g.obuf[i]), &mut sh, seqs); }
+                    if let Some((oq, os)) = &g.obuf_q8[i] { let _ = run_mid_q8(i, layer, &g.mid[i], &g.pos, Some((oq, os)), &mut sh, seqs); }
+                    else { let _ = run_mid(i, layer, &g.mid[i], &g.pos, Some(&g.obuf[i]), &mut sh, seqs); }
                     prof("graph.s3", || g.s3[i].replay());
                     if !g.hs.is_empty() { rows_dbg(i, &g.mid[i], &g.obuf[i], &g.hs[i]); }
                 }
@@ -2572,7 +2627,7 @@ impl Model {
                     } else {
                         close(&mut segs, seg_layers.last().unwrap(), host, &mid, seqs);
                         eager.push(Some(i));
-                        let (oq, os) = run_mid_q8(layer, &m4, &pos, None, &mut sh, seqs).unwrap();
+                        let (oq, os) = run_mid_q8(i, layer, &m4, &pos, None, &mut sh, seqs).unwrap();
                         seg_layers.push(Vec::new());
                         seg_eng.push(Vec::new());
                         begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
@@ -2593,7 +2648,7 @@ impl Model {
                         close(&mut segs, seg_layers.last().unwrap(), host, &mid, seqs);
                         eager.push(Some(i));
                         // (the middle reads the S1 outputs of this layer, already in `m4`; earlier layers' via `mid`)
-                        let o = run_mid(layer, &m4, &pos, None, &mut sh, seqs).unwrap();
+                        let o = run_mid(i, layer, &m4, &pos, None, &mut sh, seqs).unwrap();
                         seg_layers.push(Vec::new());
                         seg_eng.push(Vec::new());
                         begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
@@ -2884,23 +2939,23 @@ impl Model {
             }
             let (o, oq8_opt) = if direct_q8 {
                 let (oq, os) = if dbg {
-                    run_mid_q8(layer, &m4, &pos, None, &mut sh, seqs).unwrap()
+                    run_mid_q8(i, layer, &m4, &pos, None, &mut sh, seqs).unwrap()
                 } else {
                     let (soq, sos) = shared_oq8.get_or_insert_with(|| {
                         let hh = m4[2].size()[1];
                         (Tensor::empty([total, hh * c.head_dim], (Kind::Uint8, dev)),
                          Tensor::empty([total, hh * c.head_dim / 32], (Kind::Uint8, dev)))
                     });
-                    let _ = run_mid_q8(layer, &m4, &pos, Some((soq, sos)), &mut sh, seqs);
+                    let _ = run_mid_q8(i, layer, &m4, &pos, Some((soq, sos)), &mut sh, seqs);
                     (soq.shallow_clone(), sos.shallow_clone())
                 };
                 (Tensor::empty([0], (Kind::BFloat16, dev)), Some((oq, os)))
             } else {
                 let oo = if dbg {
-                    run_mid(layer, &m4, &pos, None, &mut sh, seqs).unwrap()
+                    run_mid(i, layer, &m4, &pos, None, &mut sh, seqs).unwrap()
                 } else {
                     let so = shared_o.get_or_insert_with(|| Tensor::empty_like(&m4[2]));
-                    let _ = run_mid(layer, &m4, &pos, Some(so), &mut sh, seqs);
+                    let _ = run_mid(i, layer, &m4, &pos, Some(so), &mut sh, seqs);
                     so.shallow_clone()
                 };
                 (oo, None)
@@ -3833,7 +3888,7 @@ impl Model {
         let start = seq.pos;
         assert!(start + t <= seq.cap, "sequence capacity {} exceeded", seq.cap);
         let dev = self.dev;
-        let ids_t = Tensor::from_slice(ids).to_device(dev);
+        let ids_t = super::kern::upload_i64(ids, dev);
         let pos = Tensor::arange_start(start, start + t, (Kind::Int64, dev));
         let hashes = self.push_hashes(seq, ids);   // engram hash ids [engram layer][T * cols]
         let has_img = ids.iter().any(|&x| crate::mm_canvas::is_salted(x));
@@ -3852,7 +3907,7 @@ impl Model {
         seq.ced_cnt = None;
         if !hid.is_empty() { *self.last_hidden.borrow_mut() = Some(Tensor::cat(&hid, 1)); }
         let x = Self::hc_pre(&h, &pre_mix);
-        let x = match keep { Some(rows) => x.index_select(0, &Tensor::from_slice(rows).to_device(dev)), None => x };
+        let x = match keep { Some(rows) => x.index_select(0, &super::kern::upload_i64(rows, dev)), None => x };
         crate::ablate::clamp_final(rmsn(&x, &self.norm, c.norm_eps))
     }
 
@@ -3901,7 +3956,7 @@ impl Model {
             // this piece's image rows (offsets within the piece)
             seq.vis = vis.as_ref().and_then(|(o, r)| {
                 let k: Vec<i64> = (0..o.len() as i64).filter(|&j| o[j as usize] >= off && o[j as usize] < off + a.len() as i64).collect();
-                (!k.is_empty()).then(|| (k.iter().map(|&j| o[j as usize] - off).collect(), r.index_select(0, &Tensor::from_slice(&k).to_device(r.device()))))
+                (!k.is_empty()).then(|| (k.iter().map(|&j| o[j as usize] - off).collect(), r.index_select(0, &super::kern::upload_i64(&k, r.device()))))
             });
             out = self.prefill_ced_one(seq, a, last && i + 1 == pieces.len(), i + 1 < pieces.len());
             off += a.len() as i64;
@@ -3941,7 +3996,7 @@ impl Model {
                 }
             }
         }
-        let ids_t = Tensor::from_slice(ids).to_device(dev);
+        let ids_t = super::kern::upload_i64(ids, dev);
         let two = overlap_rows() > 0 && t >= 2 * overlap_rows() && t / 2 > 64;
         // the two-micro-batch sequence-parallel encoder without image rows embeds this rank's rows only (sp_embed_parts);
         // with image rows every rank takes embed_vis's all-reduce (rank 0 adds the rows). Decided from the salted
@@ -4017,9 +4072,9 @@ impl Model {
         }
         let _ = seq.vis.take();
         let all_ids: Vec<i64> = chunks.iter().flat_map(|ch| ch.iter().copied()).collect();
-        let hs0 = self.sp_embed_parts(&Tensor::from_slice(&all_ids).to_device(dev), &parts);
+        let hs0 = self.sp_embed_parts(&super::kern::upload_i64(&all_ids, dev), &parts);
         let mut h = if hs0.is_some() { Tensor::new() } else {
-            let emb = |ids: &[i64]| self.embed_vis(&Tensor::from_slice(ids).to_device(dev), None, false).unsqueeze(1).repeat([1, c.hc, 1]);
+            let emb = |ids: &[i64]| self.embed_vis(&super::kern::upload_i64(ids, dev), None, false).unsqueeze(1).repeat([1, c.hc, 1]);
             let embs: Vec<Tensor> = chunks.iter().map(|ch| emb(ch)).collect();
             Tensor::cat(&embs, 0)
         };
@@ -5555,6 +5610,169 @@ impl Model {
         ar_bf16(y.to_kind(Kind::Float).contiguous())
     }
 
+    /// Batched KV-source compression across `B > 1` sequences (ratio 1 or 2, no checkpoint capture): fuses all
+    /// sequences' ratio=2 softmax+sum+RMSNorm+cstate into one warp-per-group kernel and batches `wk`/`k_norm`/`rope`/`fp4_pack`.
+    /// Returns `false` (leaving `sh[b].comp_in` & `cstate` untouched) when the batch falls back to per-seq `compress`.
+    #[allow(clippy::too_many_arguments)]
+    fn compress_batch(
+        &self,
+        layer: &Layer,
+        seqs: &mut [&mut Seq],
+        offs: &[i64],
+        key: &[usize],
+        pos: &Tensor,
+        starts: &[i64],
+        sh: &mut [Shared],
+        comp_all: Option<&Tensor>,
+    ) -> bool {
+        let Some(cp) = comp_all else { return false; };
+        let c = &self.c;
+        let l = layer.id;
+        let a = &layer.attn;
+        let cm = a.comp.as_ref().unwrap();
+        let ratio = c.compress[l];
+        if (ratio != 1 && ratio != 2) || sh.iter().any(|s| s.skip_compress) || seqs.iter().any(|s| !s.ck_req.is_empty()) {
+            return false;
+        }
+        let (latent_all, gpos_all, spans, tot_ng) = if ratio == 1 {
+            for s in sh.iter_mut() { s.comp_in = None; }
+            let lat = rmsn(cp, &cm.norm, c.norm_eps);
+            let spans: Vec<(usize, i64, i64, i64)> = (0..seqs.len()).map(|b| (b, starts[b], key[b] as i64, offs[b])).collect();
+            let tot = cp.size()[0];
+            (lat, pos.shallow_clone(), spans, tot)
+        } else {
+            if !ops_fused() || c.head_dim != 512 || cp.kind() != Kind::Float || !cp.is_contiguous() || cm.norm.kind() != Kind::BFloat16 {
+                return false;
+            }
+            let mut tot_ng = 0i64;
+            let mut n_bak = 0i64;
+            for b in 0..seqs.len() {
+                let Some((ks, ss)) = seqs[b].cstate.get(&l) else { return false; };
+                if !ks.is_contiguous() || !ss.is_contiguous() || ks.kind() != Kind::Float || ss.kind() != Kind::Float { return false; }
+                let t = key[b] as i64;
+                if t == 0 { continue; }
+                let pre = starts[b] & 1;
+                let ng = (pre + t) / 2;
+                let rem = (pre + t) & 1;
+                tot_ng += ng;
+                if pre == 1 && rem == 1 { n_bak += 1; }
+            }
+            if tot_ng > 64 { return false; }
+            let bak_buf = (n_bak > 0).then(|| Tensor::empty([n_bak, 2, 512], (Kind::Float, self.dev)));
+            let mut bak_i = 0i64;
+            let mut items = Vec::with_capacity(tot_ng as usize + seqs.len());
+            let mut spans = Vec::with_capacity(seqs.len());
+            let mut gpos_v = Vec::with_capacity(tot_ng as usize);
+            let mut out_off = 0i64;
+            for b in 0..seqs.len() {
+                sh[b].comp_in = None;
+                let t = key[b] as i64;
+                if t == 0 { continue; }
+                let start = starts[b];
+                let gs = start / 2;
+                let pre = start - gs * 2;
+                let ng = (pre + t) / 2;
+                let rem = pre + t - ng * 2;
+                let proj_b = cp.narrow(0, offs[b], t);
+                let (ks_bak, ss_bak, bak_opt) = if pre == 1 && rem == 1 {
+                    let row = bak_buf.as_ref().unwrap().get(bak_i);
+                    bak_i += 1;
+                    let bk = row.narrow(0, 0, 1);
+                    let bs = row.narrow(0, 1, 1);
+                    let kp = bk.data_ptr() as *mut f32;
+                    let sp = bs.data_ptr() as *mut f32;
+                    (kp, sp, Some((bk, bs)))
+                } else {
+                    (std::ptr::null_mut(), std::ptr::null_mut(), None)
+                };
+                seqs[b].comp_log.insert(l, (proj_b.narrow(1, 0, 512), proj_b.narrow(1, 512, 512), start, bak_opt));
+                let p_base = proj_b.data_ptr() as *const f32;
+                let (ks, ss) = seqs[b].cstate.get_mut(&l).unwrap();
+                let ks_p = ks.data_ptr() as *mut f32;
+                let ss_p = ss.data_ptr() as *mut f32;
+                let rem_kv = unsafe { p_base.add(((t - 1) * 1024) as usize) };
+                let rem_sc = unsafe { p_base.add(((t - 1) * 1024 + 512) as usize) };
+                if ng == 0 {
+                    if rem == 1 {
+                        items.push(super::kern::CompR2Item {
+                            kv0: std::ptr::null(), sc0: std::ptr::null(), kv1: std::ptr::null(), sc1: std::ptr::null(),
+                            ks_dst: ks_p, ss_dst: ss_p, kv_rem: rem_kv, sc_rem: rem_sc,
+                            ks_bak: std::ptr::null_mut(), ss_bak: std::ptr::null_mut(), out_row: -1, _pad: 0,
+                        });
+                    }
+                } else {
+                    for g in 0..ng {
+                        let (kv0, sc0, kv1, sc1) = if pre == 1 && g == 0 {
+                            (ks_p as *const f32, ss_p as *const f32, p_base, unsafe { p_base.add(512) })
+                        } else {
+                            let r0 = (2 * g - pre) as usize;
+                            let r1 = r0 + 1;
+                            unsafe {
+                                (p_base.add(r0 * 1024), p_base.add(r0 * 1024 + 512),
+                                 p_base.add(r1 * 1024), p_base.add(r1 * 1024 + 512))
+                            }
+                        };
+                        let do_rem = g == 0 && rem == 1;
+                        items.push(super::kern::CompR2Item {
+                            kv0, sc0, kv1, sc1,
+                            ks_dst: if do_rem { ks_p } else { std::ptr::null_mut() },
+                            ss_dst: if do_rem { ss_p } else { std::ptr::null_mut() },
+                            kv_rem: if do_rem { rem_kv } else { std::ptr::null() },
+                            sc_rem: if do_rem { rem_sc } else { std::ptr::null() },
+                            ks_bak: if do_rem { ks_bak } else { std::ptr::null_mut() },
+                            ss_bak: if do_rem { ss_bak } else { std::ptr::null_mut() },
+                            out_row: (out_off + g) as i32, _pad: 0,
+                        });
+                    }
+                    spans.push((b, gs, ng, out_off));
+                    gpos_v.extend((gs..gs + ng).map(|g| g * 2));
+                    out_off += ng;
+                }
+            }
+            let lat = super::kern::compress_r2_rmsn(&items, &cm.norm, c.norm_eps, tot_ng, self.dev);
+            if tot_ng == 0 { return true; }
+            let gpos = super::kern::upload_i64(&gpos_v, self.dev);
+            (lat, gpos, spans, tot_ng)
+        };
+        if tot_ng == 0 { return true; }
+        let max_ng = spans.iter().map(|s| s.2).max().unwrap_or(0);
+        let min_ng = spans.iter().filter(|s| s.2 > 0).map(|s| s.2).min().unwrap_or(0);
+        if let Some(ix) = &a.idx {
+            if let (Some(wk), Some(kn)) = (&ix.wk, &ix.k_norm) {
+                let lk = if gemv_on() && max_ng <= 8 {
+                    bf16(super::kern::bf16_gemv(&latent_all, wk))
+                } else if !gemv_on() || min_ng > 8 {
+                    if let Some(y) = super::kern::bf16_gemm_f32(&latent_all, wk) { bf16(y) } else { latent_all.matmul(&wk.tr()) }
+                } else {
+                    let parts: Vec<Tensor> = spans.iter().filter(|s| s.2 > 0).map(|&(_, _, ng, off)| {
+                        let sub = latent_all.narrow(0, off, ng);
+                        if ng <= 8 { bf16(super::kern::bf16_gemv(&sub, wk)) }
+                        else if let Some(y) = super::kern::bf16_gemm_f32(&sub, wk) { bf16(y) }
+                        else { sub.matmul(&wk.tr()) }
+                    }).collect();
+                    Tensor::cat(&parts, 0)
+                };
+                let k = rmsn(&lk, kn, c.norm_eps);
+                let kr = rot_mut(k, &a.rope, &gpos_all, c.rope_dim, false);
+                let k_pk = if self.kv_packed() { super::kern::fp4_pack(&kr, 32, false, super::kern::IKV_PACKED_BYTES) } else { fp4q(&kr, 32, false) };
+                for &(b, g0, ng, off) in &spans {
+                    if ng > 0 {
+                        let _ = seqs[b].ikv.get_mut(&l).unwrap().narrow(0, g0, ng).copy_(&k_pk.narrow(0, off, ng));
+                    }
+                }
+            }
+        }
+        let lr = rot_mut(latent_all, &a.rope, &gpos_all, c.rope_dim, false);
+        let lat_pk = if self.kv_packed() { super::kern::fp4_pack(&lr, 16, true, super::kern::CKV_PACKED_BYTES) } else { fp4q(&lr, 16, true) };
+        for &(b, g0, ng, off) in &spans {
+            if ng > 0 {
+                let _ = seqs[b].ckv.get_mut(&l).unwrap().narrow(0, g0, ng).copy_(&lat_pk.narrow(0, off, ng));
+                seqs[b].hw = seqs[b].hw.max((g0 + ng) * ratio);
+            }
+        }
+        true
+    }
+
     /// KV source: compress this chunk's tokens into completed groups (with the open group carried in `seq.cstate`),
     /// write their index keys and compressed KV.
     fn compress(&self, layer: &Layer, x: &Tensor, seq: &mut Seq, start: i64, _qr: &Tensor, sh: &mut Shared) {
@@ -5569,39 +5787,100 @@ impl Model {
             (rmsn(&proj, &cm.norm, c.norm_eps), start)
         } else {
             let hd = c.head_dim;
-            let (kv, sc) = (proj.narrow(1, 0, hd), proj.narrow(1, hd, hd));
-            let (ks, ss) = seq.cstate.get_mut(&l).unwrap();
-            // rows of positions [gs*ratio, start+t): the open group's earlier slots from the state, then the chunk
             let gs = start / ratio;
             let pre = start - gs * ratio;
-            let kv_all = Tensor::cat(&[ks.narrow(0, 0, pre), kv], 0);
-            let sc_all = Tensor::cat(&[ss.narrow(0, 0, pre), sc], 0);
-            seq.comp_log.insert(l, (kv_all.shallow_clone(), sc_all.shallow_clone(), gs * ratio));
-            // checkpoint positions inside the chunk: the open group a chunk ending there leaves
-            for p in seq.ck_req.clone() {
-                if p > start && p <= start + t {
-                    let (ks, ss) = seq.cstate.get(&l).unwrap();
-                    let (kp, sp) = (ks.copy(), ss.copy());
-                    let r = p % ratio;
-                    if r > 0 {
-                        let _ = kp.narrow(0, 0, r).copy_(&kv_all.narrow(0, p - r - gs * ratio, r));
-                        let _ = sp.narrow(0, 0, r).copy_(&sc_all.narrow(0, p - r - gs * ratio, r));
-                    }
-                    seq.ck_cap.entry(p).or_default().cs.insert(l, (kp, sp));
-                }
-            }
-            let (ks, ss) = seq.cstate.get_mut(&l).unwrap();
             let ng = (pre + t) / ratio;
             let rem = pre + t - ng * ratio;
-            if rem > 0 {
-                let _ = ks.narrow(0, 0, rem).copy_(&kv_all.narrow(0, ng * ratio, rem));
-                let _ = ss.narrow(0, 0, rem).copy_(&sc_all.narrow(0, ng * ratio, rem));
+            // Fused ratio=2 decode/verify path (ng <= 32, no checkpoint capture): 1 warp/group instead of 9 ops.
+            let fused_r2 = ratio == 2 && hd == 512 && ops_fused() && seq.ck_req.is_empty() && ng <= 32
+                && proj.kind() == Kind::Float && proj.is_contiguous() && cm.norm.kind() == Kind::BFloat16
+                && seq.cstate.get(&l).is_some_and(|(ks, ss)| ks.is_contiguous() && ss.is_contiguous() && ks.kind() == Kind::Float && ss.kind() == Kind::Float);
+            if fused_r2 {
+                let (ks_bak, ss_bak, bak_opt) = if pre == 1 && rem == 1 {
+                    let bak = Tensor::empty([2, 512], (Kind::Float, self.dev));
+                    let bk = bak.narrow(0, 0, 1);
+                    let bs = bak.narrow(0, 1, 1);
+                    let kp = bk.data_ptr() as *mut f32;
+                    let sp = bs.data_ptr() as *mut f32;
+                    (kp, sp, Some((bk, bs)))
+                } else {
+                    (std::ptr::null_mut(), std::ptr::null_mut(), None)
+                };
+                seq.comp_log.insert(l, (proj.narrow(1, 0, 512), proj.narrow(1, 512, 512), start, bak_opt));
+                let p_base = proj.data_ptr() as *const f32;
+                let (ks, ss) = seq.cstate.get_mut(&l).unwrap();
+                let ks_p = ks.data_ptr() as *mut f32;
+                let ss_p = ss.data_ptr() as *mut f32;
+                let rem_kv = unsafe { p_base.add(((t - 1) * 1024) as usize) };
+                let rem_sc = unsafe { p_base.add(((t - 1) * 1024 + 512) as usize) };
+                let mut items = Vec::with_capacity(ng.max(1) as usize);
+                if ng == 0 {
+                    if rem == 1 {
+                        items.push(super::kern::CompR2Item {
+                            kv0: std::ptr::null(), sc0: std::ptr::null(), kv1: std::ptr::null(), sc1: std::ptr::null(),
+                            ks_dst: ks_p, ss_dst: ss_p, kv_rem: rem_kv, sc_rem: rem_sc,
+                            ks_bak: std::ptr::null_mut(), ss_bak: std::ptr::null_mut(), out_row: -1, _pad: 0,
+                        });
+                    }
+                } else {
+                    for g in 0..ng {
+                        let (kv0, sc0, kv1, sc1) = if pre == 1 && g == 0 {
+                            (ks_p as *const f32, ss_p as *const f32, p_base, unsafe { p_base.add(512) })
+                        } else {
+                            let r0 = (2 * g - pre) as usize;
+                            let r1 = r0 + 1;
+                            unsafe {
+                                (p_base.add(r0 * 1024), p_base.add(r0 * 1024 + 512),
+                                 p_base.add(r1 * 1024), p_base.add(r1 * 1024 + 512))
+                            }
+                        };
+                        let do_rem = g == 0 && rem == 1;
+                        items.push(super::kern::CompR2Item {
+                            kv0, sc0, kv1, sc1,
+                            ks_dst: if do_rem { ks_p } else { std::ptr::null_mut() },
+                            ss_dst: if do_rem { ss_p } else { std::ptr::null_mut() },
+                            kv_rem: if do_rem { rem_kv } else { std::ptr::null() },
+                            sc_rem: if do_rem { rem_sc } else { std::ptr::null() },
+                            ks_bak: if do_rem { ks_bak } else { std::ptr::null_mut() },
+                            ss_bak: if do_rem { ss_bak } else { std::ptr::null_mut() },
+                            out_row: g as i32, _pad: 0,
+                        });
+                    }
+                }
+                let lat = super::kern::compress_r2_rmsn(&items, &cm.norm, c.norm_eps, ng, self.dev);
+                if ng == 0 { return; }
+                (lat, gs)
+            } else {
+                let (kv, sc) = (proj.narrow(1, 0, hd), proj.narrow(1, hd, hd));
+                let (ks, ss) = seq.cstate.get_mut(&l).unwrap();
+                // rows of positions [gs*ratio, start+t): the open group's earlier slots from the state, then the chunk
+                let kv_all = Tensor::cat(&[ks.narrow(0, 0, pre), kv], 0);
+                let sc_all = Tensor::cat(&[ss.narrow(0, 0, pre), sc], 0);
+                seq.comp_log.insert(l, (kv_all.shallow_clone(), sc_all.shallow_clone(), gs * ratio, None));
+                // checkpoint positions inside the chunk: the open group a chunk ending there leaves
+                for p in seq.ck_req.clone() {
+                    if p > start && p <= start + t {
+                        let (ks, ss) = seq.cstate.get(&l).unwrap();
+                        let (kp, sp) = (ks.copy(), ss.copy());
+                        let r = p % ratio;
+                        if r > 0 {
+                            let _ = kp.narrow(0, 0, r).copy_(&kv_all.narrow(0, p - r - gs * ratio, r));
+                            let _ = sp.narrow(0, 0, r).copy_(&sc_all.narrow(0, p - r - gs * ratio, r));
+                        }
+                        seq.ck_cap.entry(p).or_default().cs.insert(l, (kp, sp));
+                    }
+                }
+                let (ks, ss) = seq.cstate.get_mut(&l).unwrap();
+                if rem > 0 {
+                    let _ = ks.narrow(0, 0, rem).copy_(&kv_all.narrow(0, ng * ratio, rem));
+                    let _ = ss.narrow(0, 0, rem).copy_(&sc_all.narrow(0, ng * ratio, rem));
+                }
+                if ng == 0 { return; }
+                let kvg = kv_all.narrow(0, 0, ng * ratio).view([ng, ratio, c.head_dim]);
+                let scg = sc_all.narrow(0, 0, ng * ratio).view([ng, ratio, c.head_dim]).softmax(1, Kind::Float);
+                let lat = (kvg * scg).sum_dim_intlist([1].as_slice(), false, Kind::Float);
+                (rmsn(&bf16(lat), &cm.norm, c.norm_eps), gs)
             }
-            if ng == 0 { return; }
-            let kvg = kv_all.narrow(0, 0, ng * ratio).view([ng, ratio, c.head_dim]);
-            let scg = sc_all.narrow(0, 0, ng * ratio).view([ng, ratio, c.head_dim]).softmax(1, Kind::Float);
-            let lat = (kvg * scg).sum_dim_intlist([1].as_slice(), false, Kind::Float);
-            (rmsn(&bf16(lat), &cm.norm, c.norm_eps), gs)
         };
         let ng = latent.size()[0];
         if ng == 0 { return; }
