@@ -34,12 +34,13 @@ use crate::rtorch::{Device, Kind, Tensor};
 fn env_i64(k: &str, d: i64) -> i64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
 
 /// `segs`: the prefix cache segments holding exactly this store's rows (its lineage, crate::pcache_core).
-struct Store { seq: Seq, lease: Option<crate::kv_pool::Lease>, history: Vec<i64>, lookup_idx: super::lookup::HistoryIndex, busy: bool, used: u64, segs: Vec<u64> }
+struct Store { seq: Seq, lease: Option<crate::kv_pool::Lease>, history: Vec<i64>, lookup_idx: super::lookup::HistoryIndex, busy: bool, used: u64, segs: Vec<u64>, promoted_segs: usize }
 
 /// Before a store's rows are reset, overwritten or unmapped: no background prefix cache write may still read them.
 fn pc_fence(pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], s: usize) {
     if let Some(p) = pc.as_mut() { p.fence(s as u64); }
     stores[s].segs.clear();
+    stores[s].promoted_segs = 0;
 }
 
 /// Sets store `s`'s lease to `cap` tokens (grow: new rows zeroed; shrink: only after a reset) and re-attaches its views;
@@ -51,7 +52,8 @@ fn kv_set(m: &Model, stores: &mut [Store], s: usize, cap: i64) -> bool {
     if cap > lease.len { if !pool.grow(lease, cap) { return false; } }
     else if cap < lease.len { pool.shrink(lease, cap); }
     let views = pool.arr_views(lease);
-    m.attach_kv(&mut st.seq, &views, lease.len);
+    if m.ckv_paged() { m.attach_kv_paged(&mut st.seq, s, &views, lease.len); }
+    else { m.attach_kv(&mut st.seq, &views, lease.len); }
     true
 }
 /// Evicts idle store `s`: its state is reset and its lease shrinks to one granule (its prefix stays on the NVMe cache).
@@ -1059,7 +1061,7 @@ fn warm_run(m: &Model, stores: &mut [Store], w: &Warm, spec: bool) -> usize {
 /// The private stores of the deferred warm-up items (small KV of their own, outside the pool), primed with 64 tokens
 /// like the warm-up's.
 fn warm_stores(m: &Model, n: usize) -> Vec<Store> {
-    let mut st: Vec<Store> = (0..n).map(|_| Store { seq: m.new_seq(1024), lease: None, history: vec![], lookup_idx: super::lookup::HistoryIndex::default(), busy: false, used: 0, segs: vec![] }).collect();
+    let mut st: Vec<Store> = (0..n).map(|_| Store { seq: m.new_seq(1024), lease: None, history: vec![], lookup_idx: super::lookup::HistoryIndex::default(), busy: false, used: 0, segs: vec![], promoted_segs: 0 }).collect();
     let ids: Vec<i64> = (0..64).map(|i| 1000 + (i * 7919) % 100000).collect();
     for s in 0..n { let _ = step(m, &mut st, s, &ids, true, true, &[], None); }
     st
@@ -1095,6 +1097,7 @@ fn step(m: &Model, stores: &mut [Store], s: usize, ids: &[i64], reset: bool, las
         }
     } else if ids.len() <= 8 && !img {
         let (lg, hid) = m.forward_rows(&mut [&mut stores[s].seq], &[ids.to_vec()]);
+        m.ckv_commit_pos(&stores[s].seq, stores[s].seq.pos);
         (lg.narrow(0, lg.size()[0] - 1, 1), hid)
     } else {
         let x = m.forward(&mut stores[s].seq, ids, Some(&[ids.len() as i64 - 1]));
@@ -1105,14 +1108,31 @@ fn step(m: &Model, stores: &mut [Store], s: usize, ids: &[i64], reset: bool, las
     stores[s].seq.ck_req.clear();
     lg
 }
+/// Promote newly fsync'd `pcache` segments on store `s` into clean read-only `CkvPager` backing.
+fn pc_promote_ready(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], s: usize) {
+    if !m.ckv_paged() { return; }
+    let Some(p) = pc.as_mut() else { return };
+    let seg_toks = p.seg_tokens();
+    let Store { seq, segs, promoted_segs, .. } = &mut stores[s];
+    if *promoted_segs > segs.len() { *promoted_segs = segs.len(); }
+    while *promoted_segs < segs.len() {
+        let k = *promoted_segs;
+        let Some(lazy) = p.ready_seg_lazy(segs[k], "ckv.") else { break };
+        m.ckv_promote_pcache_segment(seq, k as i64 * seg_toks, &lazy);
+        *promoted_segs = k + 1;
+    }
+}
 /// Every rank, after a prefill chunk: save the checkpoints captured inside it (ascending), as chunk-end saves would.
 fn pc_save_caps(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], s: usize) {
+    pc_promote_ready(m, pc, stores, s);
     let caps = std::mem::take(&mut stores[s].seq.ck_cap);
     let Some(p) = pc.as_mut() else { return };
     for (pos, cap) in caps {
         let Store { seq, history, segs, .. } = &mut stores[s];
         let Some((fixed, meta)) = m.pcache_fixed_at(seq, pos, &cap) else { continue };
-        let _ = p.save(Snapshot { ids: &history[..pos as usize], which: 0, rows: m.pcache_rows(seq), fixed, meta }, s as u64, segs);
+        let start_tok = p.save_start_tokens(pos as usize, segs);
+        let rows = m.pcache_rows_range(seq, start_tok, pos);
+        let _ = p.save(Snapshot { ids: &history[..pos as usize], which: 0, rows, fixed, meta }, s as u64, segs);
     }
 }
 
@@ -1125,6 +1145,7 @@ fn step_batch(m: &Model, stores: &mut [Store], sidx: &[usize], ids: &[i64]) -> T
     let per: Vec<Vec<i64>> = ids.iter().map(|&t| vec![t]).collect();
     let (lg, hid) = m.forward_rows(&mut seqs, &per);
     for (k, &i) in sidx.iter().enumerate() {
+        m.ckv_commit_pos(&stores[i].seq, stores[i].seq.pos);
         stores[i].history.push(ids[k]);
         if let Some(h) = &hid { let p0 = stores[i].seq.pos - 1; m.mtp_seed(&mut stores[i].seq, &h.narrow(0, k as i64, 1), p0); }
     }
@@ -1160,8 +1181,13 @@ fn pc_restore_begin(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut
     }
     stores[s].segs.clear();
     let Some(p) = pc.as_mut() else { return pcache_core::Loading::failed("prefix cache off"); };
-    let rows = m.pcache_rows(&stores[s].seq);
-    p.start_skip(id, keep_segs, &rows, &std::collections::HashMap::new(), &pcache::HOST, m.dev, true)
+    if m.ckv_paged() {
+        let rows = m.pcache_rows_ikv(&stores[s].seq);
+        p.start_skip_lazy(id, keep_segs, &rows, Some("ckv."), &std::collections::HashMap::new(), &pcache::HOST, m.dev, true)
+    } else {
+        let rows = m.pcache_rows(&stores[s].seq);
+        p.start_skip(id, keep_segs, &rows, &std::collections::HashMap::new(), &pcache::HOST, m.dev, true)
+    }
 }
 
 /// Finish an async restore on this rank (all ranks call it at the same point): drain the remaining staged chunks,
@@ -1183,6 +1209,7 @@ fn pc_restore_finish(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mu
         let total_segs = segs_v.len();
         stores[s].history = ids.to_vec();
         stores[s].lookup_idx.retain_prefix(&stores[s].history, keep_tokens);
+        stores[s].promoted_segs = total_segs;
         stores[s].segs = segs_v;
         eprintln!("[ds41-serve] pcache restore of {} tokens into store {s} in {:.0} ms (reused {skipped}/{total_segs} segs, {read_mib:.1} MiB read)", ids.len(), t0.elapsed().as_secs_f64() * 1e3);
     } else {
@@ -1191,6 +1218,7 @@ fn pc_restore_finish(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mu
         stores[s].history.clear();
         stores[s].lookup_idx.clear();
         stores[s].segs.clear();
+        stores[s].promoted_segs = 0;
         if let Some(p) = pc.as_mut() { p.drop_entry(id); }
     }
     all
@@ -1212,10 +1240,13 @@ fn restore_outcome(ok: bool, len: usize) -> RestoreOutcome {
     if ok { RestoreOutcome { done_prompt: len, hit: len, src: "disk" } } else { RestoreOutcome { done_prompt: 0, hit: 0, src: "cold" } }
 }
 fn pc_save(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], s: usize) {
+    pc_promote_ready(m, pc, stores, s);
     if let Some(p) = pc.as_mut() {
         let Store { seq, history, segs, .. } = &mut stores[s];
         let (fixed, meta) = m.pcache_fixed(seq);
-        let _ = p.save(Snapshot { ids: history, which: 0, rows: m.pcache_rows(seq), fixed, meta }, s as u64, segs);
+        let start_tok = p.save_start_tokens(history.len(), segs);
+        let rows = m.pcache_rows_range(seq, start_tok, seq.pos);
+        let _ = p.save(Snapshot { ids: history, which: 0, rows, fixed, meta }, s as u64, segs);
     }
 }
 /// The prefix cache's startup agreement over the control connections.
@@ -1251,9 +1282,11 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
         eprintln!("[ds41-vision] offloading vision encoder to rank{vis_rank} (TP{} memory balance; override with DS41_VISION_RANK=0)", tp.world);
     }
     let cfg_dir = ckpt.to_path_buf();
-    let (m, vision) = Model::load_then(ckpt, tp.rank, tp.world, usize::MAX, Some(hash), dev,
+    let (mut m, vision) = Model::load_then(ckpt, tp.rank, tp.world, usize::MAX, Some(hash), dev,
                                        move |t| want_vision.then(|| super::vision::Vision::load(t, &cfg_dir)));
     let n_stores = env_i64("DS41_SERVE_STORES", 4) as usize;
+    let paged_kv = super::ckv_pager::enabled() && m.kv_packed();
+    let max_batch = if paged_kv { n_stores.min(8) } else { n_stores };
     let granule = env_i64("DS41_KV_GRANULE", 256);
     // 8192: two 4096-token sub-chunks per step (Model::prefill_ced, DS41_CED_SUB), their routed experts in one call --
     // the same bits as 4096-token chunks (10-25: cold ~29.6k-token prompts 7345 -> ~7120 ms; 8192 one-piece chunks were
@@ -1276,7 +1309,10 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     let eos: Vec<i64> = std::env::var("DS41_EOS").unwrap_or_else(|_| "1".into()).split(',').map(|v| v.parse().unwrap()).collect();
     // warm-up stores: their own small KV (the pool is sized after the warm-up)
     let warm_cap = (chunk_idle as i64 + 1024 + granule - 1) / granule * granule;
-    let mut stores: Vec<Store> = (0..n_stores).map(|_| Store { seq: m.new_seq(warm_cap), lease: None, history: vec![], lookup_idx: super::lookup::HistoryIndex::default(), busy: false, used: 0, segs: vec![] }).collect();
+    let mut stores: Vec<Store> = (0..n_stores).map(|i| Store {
+        seq: if i < max_batch { m.new_seq(warm_cap) } else { m.new_seq_fixed() },
+        lease: None, history: vec![], lookup_idx: super::lookup::HistoryIndex::default(), busy: false, used: 0, segs: vec![], promoted_segs: 0,
+    }).collect();
     let mut ctrl = Ctrl::open(tp.rank, tp.world);
     let mut pc = if pcache::requested() { pc_open(tp.rank, tp.world, &mut ctrl, ckpt, hash) } else { None };
     let pc_min = pcache::min_tokens();
@@ -1349,6 +1385,8 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             m.insert("spec_cost_b1_bits".into(), json!(spec_cost_b1().map(|(a, b, c)| [a.to_bits(), b.to_bits(), c.to_bits()])));
             m.insert("spec_cost_steps_bits".into(), json!(spec_cost_steps().iter().map(|&(th, ms)| (th, ms.to_bits())).collect::<Vec<_>>()));
             m.insert("spec_alpha_bits".into(), json!(super::tree::spec_alpha().to_bits()));
+            m.insert("ckv_paged".into(), json!(paged_kv));
+            m.insert("max_batch".into(), json!(max_batch));
         }
         if tp.rank == 0 {
             ctrl.send(&json!({"op": "cfg_check", "cfg": my_cfg}));
@@ -1378,7 +1416,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
         let tw = Instant::now();
         super::mem::warming(true);
         let ids: Vec<i64> = (0..chunk_idle as i64).map(|i| 1000 + (i * 7919) % 100000).collect();
-        for s in 0..n_stores { let _ = step(&m, &mut stores, s, &ids[..64.min(ids.len())], true, true, &[], None); }
+        for s in 0..max_batch { let _ = step(&m, &mut stores, s, &ids[..64.min(ids.len())], true, true, &[], None); }
         // the vision encoder at its largest image (rank 0; no collectives): kernels chosen, its working set cached
         if let Some(v) = &vision { let _ = v.span(&Tensor::zeros([1, 1302, 1302, 3], (Kind::Uint8, dev))); }
         let warm_graphs = std::env::var("DS41_WARM_GRAPHS").map_or(true, |v| v != "0");
@@ -1412,14 +1450,14 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             }
             v
         };
-        for b in (1..=n_stores).rev() {
-            if !warm_graphs && b < n_stores { break; }
+        for b in (1..=max_batch).rev() {
+            if !warm_graphs && b < max_batch { break; }
             if defer && b > 1 { continue; }
             let spec_b = spec && b <= spec_max_batch();
             if spec_b { nd = nd.max(warm_run(&m, &mut stores, &Warm::Draft(b), spec)); }
             for w in plan_b(b, nd).iter().filter(|w| !matches!(w, Warm::Draft(_))) { warm_run(&m, &mut stores, w, spec); }
         }
-        if defer { deferred = (2..=n_stores).rev().flat_map(|b| plan_b(b, nd)).collect(); }
+        if defer { deferred = (2..=max_batch).rev().flat_map(|b| plan_b(b, nd)).collect(); }
         // the graphs those items will capture: a draft graph per batch size, a row graph per new total row count (the
         // row graphs are keyed by the total; the startup items captured 1..=8)
         let mut seen: std::collections::HashSet<usize> = plan_b(1, nd).iter().filter_map(|w| match w { Warm::Rows(l) => Some(l.iter().sum()), _ => None }).collect();
@@ -1437,6 +1475,14 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     let engram: Vec<String> = m.c.engram_layers.iter().flat_map(|l| ["weight", "scale"].map(|x| format!("layers.{l}.engram.embed.{x}"))).collect();
     crate::host_memory::release_files(&m.tables.files_without(&engram));
     crate::host_memory::finish_loading("ds41-warm-up");
+    // Lossless Paged-CKV (`DS41_KV_PAGED=1`): allocate shared GPU `ckv` LRU cache BEFORE sizing VMM `ikv`-only `KvPool`.
+    if paged_kv {
+        let pager = super::ckv_pager::CkvPager::new(
+            dev, tp.rank, n_stores, &m.kv_source_layers(), &m.c.compress, m.c.candidate_source,
+            1i64 << 20, super::ckv_pager::cache_mb() << 20, &super::ckv_pager::swap_dir(),
+        ).expect("DS41_KV_PAGED: init CkvPager");
+        m.install_ckv_pager(pager);
+    }
     // KV pool: the memory the allocator does not need after the warm-up (the smallest over the ranks, so every rank
     // carves the same leases), less the VMM chunk rounding of every store's arrays; the allocator's cap drops by it
     let arrs = m.kv_arrays();
@@ -1473,24 +1519,41 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     }
     let max_pos = 1i64 << 20;
     let cap = env_i64("DS41_SERVE_CAP", i64::MAX).min(rows).min(max_pos);
-    eprintln!("[ds41-serve] rank{} KV pool {rows} tokens ({:.2} GiB, {} B per {granule} tokens; ranks {units:?} granules), max context {cap}",
-              tp.rank, pool.vmm_bytes() as f64 / (1u64 << 30) as f64, per);
+    eprintln!("[ds41-serve] rank{} KV pool {rows} tokens ({:.2} GiB{}, {} B per {granule} tokens; ranks {units:?} granules; stores={n_stores}, max_batch={max_batch}), max context {cap}",
+              tp.rank, pool.vmm_bytes() as f64 / (1u64 << 30) as f64,
+              if m.ckv_paged() { format!(" ikv + {:.2} GiB paged ckv LRU", super::ckv_pager::cache_mb() as f64 / 1024.0) } else { String::new() },
+              per);
     super::mem::no_ballast();
     super::mem::report(tp.rank);
+    // Helper shared by Peer-L2 and engram_dist: bind local TCP listener (if world > 1) and broadcast `(port, ips)` across ranks.
+    let exchange_peer_endpoints = |ctrl: &mut Ctrl| -> (Option<std::net::TcpListener>, Vec<(u16, Vec<String>)>) {
+        let (listener, port) = if tp.world > 1 {
+            super::engram_dist::bind_listener().map(|(l, p)| (Some(l), p)).unwrap_or((None, 0))
+        } else {
+            (None, 0)
+        };
+        let all_ep = ctrl.gather_broadcast(&json!({ "port": port, "ips": super::engram_dist::local_ipv4s() }));
+        let eps = all_ep.iter().map(|v| {
+            let pt = v["port"].as_u64().unwrap_or(0) as u16;
+            let ips = v["ips"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            (pt, ips)
+        }).collect();
+        (listener, eps)
+    };
+    // Auto-sized Striped 200GbE Peer L2 RAM cache (`cache_mb / 2` per rank on TP>1; allocated before `engram_dist`
+    // so `engram_dist::free_floor_gb()` automatically accounts for L2 RAM footprint).
+    let l2_bytes = if paged_kv { super::ckv_pager::peer_l2_bytes(tp.world) } else { 0 };
+    if l2_bytes >= (4 << 20) {
+        let (listener, peer_eps) = exchange_peer_endpoints(&mut ctrl);
+        if let Some(l2) = super::ckv_peer::CkvPeerL2::init(tp.rank, tp.world, l2_bytes, listener, &peer_eps) {
+            if let Some(p) = &m.ckv_pager { p.borrow_mut().attach_peer_l2(std::sync::Arc::new(l2)); }
+        }
+        let sync = Tensor::ones([1], (Kind::Float, dev));
+        crate::tp::allreduce(&sync);
+    }
     if super::engram_dist::enabled() {
         if let Some(hs) = &m.hash {
-            let (listener, port) = if tp.world > 1 {
-                super::engram_dist::bind_listener().map(|(l, p)| (Some(l), p)).unwrap_or((None, 0))
-            } else {
-                (None, 0)
-            };
-            let my_ep = json!({ "port": port, "ips": super::engram_dist::local_ipv4s() });
-            let all_ep = ctrl.gather_broadcast(&my_ep);
-            let peer_endpoints: Vec<(u16, Vec<String>)> = all_ep.iter().map(|v| {
-                let pt = v["port"].as_u64().unwrap_or(0) as u16;
-                let ips = v["ips"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
-                (pt, ips)
-            }).collect();
+            let (listener, peer_endpoints) = exchange_peer_endpoints(&mut ctrl);
             // Guarantee >= DS41_ENGRAM_FREE_FLOOR_GB (default 7.2 GiB) free RAM per node even after deferred CUDA
             // graph captures, 128K prefill peak (~3.7 GiB transient scratch + host anon), and OS page cache settle.
             // Note: `pool.vmm_bytes()` is ALREADY eagerly created & pinned via `cuMemCreate(PINNED)` before
@@ -1542,7 +1605,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             match v["op"].as_str() {
                 Some("warm") => {
                     let k = v["k"].as_u64().unwrap() as usize;
-                    if wstores.is_empty() { wstores = warm_stores(&m, n_stores); }
+                    if wstores.is_empty() { wstores = warm_stores(&m, max_batch); }
                     super::mem::deferred_capture(tp.world, || { warm_run(&m, &mut wstores, &deferred[k], spec); });
                     if k + 1 == deferred.len() { wstores.clear(); }
                 }
@@ -1835,7 +1898,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                     Err(mpsc::TryRecvError::Empty) => {
                         // (sent first: the followers run the same collectives)
                         ctrl.send(&json!({"op": "warm", "k": wk}));
-                        if wk == 0 { wt = Some(Instant::now()); wstores = warm_stores(&m, n_stores); }
+                        if wk == 0 { wt = Some(Instant::now()); wstores = warm_stores(&m, max_batch); }
                         super::mem::deferred_capture(tp.world, || { warm_run(&m, &mut wstores, &deferred[wk], spec); });
                         wk += 1;
                         if wk == deferred.len() {
@@ -1870,11 +1933,24 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 let decoding = active.iter().filter(|a| a.done_prompt >= a.prompt.len()).count();
                 let held: i64 = stores.iter().filter(|s| s.busy).map(|s| s.seq.pos).sum();
                 let alloc: i64 = stores.iter().map(|s| s.lease.as_ref().map_or(0, |l| l.len)).sum();
+                let ckv_paged_stats = m.ckv_pager.as_ref().map_or(Value::Null, |p| {
+                    let (s, l2s, pb) = (super::ckv_pager::stats(), super::ckv_peer::l2_stats(), p.borrow());
+                    let r = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
+                    json!({
+                        "cache_mb": pb.cache_bytes() / (1024 * 1024), "using_uring": pb.using_uring(),
+                        "fast_hit_calls": r(&s.fast_hit_calls), "miss_calls": r(&s.miss_calls),
+                        "pages_read": r(&s.pages_read), "pages_written": r(&s.pages_written),
+                        "evictions": r(&s.evictions), "ssd_read_bytes": r(&s.ssd_read_bytes),
+                        "ssd_write_bytes": r(&s.ssd_write_bytes),
+                        "l2_mb": r(&l2s.mb_per_rank), "l2_hits": r(&l2s.local_hits) + r(&l2s.peer_hits),
+                    })
+                });
                 conns.send(cid, &json!({"id": v["id"], "stats": {"running": active.len(), "waiting": queue.len(), "decoding": decoding,
-                    "max_seqs": n_stores, "stores": n_stores, "max_stores": n_stores, "kv_allocated_tokens": alloc,
+                    "max_seqs": max_batch, "stores": n_stores, "max_stores": n_stores, "kv_allocated_tokens": alloc,
                     "kv_active_tokens": held, "kv_budget_tokens": rows, "kv_pressure": kv_pressure,
                     "kv_pressure_events": kv_pressure_events, "kv_preemptions": kv_preemptions, "kv_aborts": kv_aborts,
                     "batch": false, "pcache": pc.as_ref().map_or(Value::Null, |p| p.stats()),
+                    "ckv_paged": ckv_paged_stats,
                     "decode_rounds": decode_rounds_total,
                     "decode_round_seconds_total": decode_round_secs_total,
                     "decode_round_ewma_ms": decode_round_ewma_ms,
@@ -1917,7 +1993,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
         // else the least recently used idle store
         if active.is_empty() { kv_pressure = false; }
         loop {
-            if kv_pressure { break; }
+            if kv_pressure || active.len() >= max_batch { break; }
             let free: Vec<usize> = (0..stores.len()).filter(|&i| !stores[i].busy).collect();
             if free.is_empty() || queue.is_empty() { break; }
             let any_restoring = active.iter().any(|a| a.restore.is_some());

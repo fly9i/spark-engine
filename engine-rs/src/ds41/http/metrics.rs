@@ -347,6 +347,21 @@ impl Metrics {
                 push_u64(&mut out, "spark_engram_dist_remote_rows_total", "Engram rows fetched over peer TCP RPC.", "counter", eu("remote_rows"));
                 push_u64(&mut out, "spark_engram_dist_remote_fallbacks_total", "Engram rows fallen back to local NVMe due to peer RPC errors.", "counter", eu("remote_fallbacks"));
             }
+            if let Some(cp) = s.get("ckv_paged").and_then(|v| v.as_object()) {
+                let cu = |k: &str| cp.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+                let cb = |k: &str| u64::from(cp.get(k).and_then(|v| v.as_bool()).unwrap_or(false));
+                push_u64(&mut out, "spark_ckv_paged_cache_mb", "Shared GPU LRU ckv page cache size in MiB.", "gauge", cu("cache_mb"));
+                push_u64(&mut out, "spark_ckv_paged_io_uring", "1 if Linux io_uring O_DIRECT backend is active for Paged-CKV.", "gauge", cb("using_uring"));
+                push_u64(&mut out, "spark_ckv_paged_fast_hit_calls_total", "Index-source remap calls resolved with zero NVMe reads.", "counter", cu("fast_hit_calls"));
+                push_u64(&mut out, "spark_ckv_paged_miss_calls_total", "Index-source remap calls that triggered synchronous NVMe miss reads.", "counter", cu("miss_calls"));
+                push_u64(&mut out, "spark_ckv_paged_pages_read_total", "8-row ckv pages read synchronously from NVMe on cache miss.", "counter", cu("pages_read"));
+                push_u64(&mut out, "spark_ckv_paged_pages_written_total", "Dirty 8-row ckv pages flushed to NVMe swap.", "counter", cu("pages_written"));
+                push_u64(&mut out, "spark_ckv_paged_evictions_total", "Total ckv GPU LRU page evictions.", "counter", cu("evictions"));
+                push_u64(&mut out, "spark_ckv_paged_ssd_read_bytes_total", "Total NVMe bytes read by Paged-CKV.", "counter", cu("ssd_read_bytes"));
+                push_u64(&mut out, "spark_ckv_paged_ssd_write_bytes_total", "Total NVMe bytes written by Paged-CKV.", "counter", cu("ssd_write_bytes"));
+                push_u64(&mut out, "spark_ckv_paged_l2_mb", "Per-rank Striped Peer L2 host-RAM cache size in MiB.", "gauge", cu("l2_mb"));
+                push_u64(&mut out, "spark_ckv_paged_l2_hits_total", "L1 miss ckv pages resolved from Striped Peer L2 RAM (local + remote).", "counter", cu("l2_hits"));
+            }
         }
         out
     }

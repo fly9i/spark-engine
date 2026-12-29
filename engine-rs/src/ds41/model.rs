@@ -822,7 +822,13 @@ pub struct Model {
     pub expert_cache: Option<super::expert_cache::ExpertCache>,
     /// Optional offline-trained cross-layer MLP expert predictors (`DS41_EXPERT_PREDICTOR=<dir>`).
     pub pred_mlps: Vec<Option<PredMlp>>,
+    /// Lossless NVMe-backed Paged-CKV manager (`DS41_KV_PAGED=1`).
+    pub ckv_pager: Option<std::cell::RefCell<super::ckv_pager::CkvPager>>,
+    ckv_step_depth: std::cell::Cell<usize>,
 }
+
+struct CkvStepGuard<'a>(&'a Model);
+impl Drop for CkvStepGuard<'_> { fn drop(&mut self) { self.0.ckv_exit_step(); } }
 
 // Decode of one token for each of B sequences as CUDA graphs (one set per B): per layer S1 (Engram mix, mHC mix/pre, norm, Q / window KV projections) and
 // S3 (output projection + rank sum, mHC post/mix/pre, MoE + rank sum, mHC post), and the final norm + logits. The
@@ -1009,6 +1015,8 @@ pub struct Seq {
     /// Image input (rank 0, set by the serve loop before a prefill chunk): the chunk rows of its image positions
     /// (offsets in the chunk, rows [k, dim] FP32), written into the embedding (super::vision, crate::mm_canvas).
     pub vis: Option<(Vec<i64>, Tensor)>,
+    /// Store index into `Model::ckv_pager` when lossless Paged-CKV (`DS41_KV_PAGED=1`) is active; None otherwise.
+    pub pager_slot: Option<usize>,
 }
 
 /// The state of a sequence at a position inside a prefill chunk that a chunk end would have: the window rings of the
@@ -1319,7 +1327,8 @@ impl Model {
                 last_hidden: std::cell::RefCell::new(None), draft_debug: std::cell::RefCell::new(None), draft_q: std::cell::RefCell::new(None),
                 mtp_graphs: std::cell::RefCell::new(HashMap::new()),
                 mtp_chain2_graphs: std::cell::RefCell::new(HashMap::new()),
-                expert_cache, pred_mlps };
+                expert_cache, pred_mlps,
+                ckv_pager: None, ckv_step_depth: std::cell::Cell::new(0) };
         if let (Some(cache), true) = (&model.expert_cache, super::expert_cache::prefetch_l0_on() && !model.layers.is_empty()) {
             let t_l0 = std::time::Instant::now();
             let vocab = model.c.vocab as usize;
@@ -1559,7 +1568,7 @@ impl Model {
 
     pub fn new_seq(&self, cap: i64) -> Seq {
         let mut seq = self.new_seq_fixed();
-        let views: Vec<Tensor> = self.kv_arrays().iter().map(|a| Tensor::zeros([cap / a.div + 1, a.width], (a.kind, self.dev))).collect();
+        let views: Vec<Tensor> = self.kv_arrays_for(false).iter().map(|a| Tensor::zeros([cap / a.div + 1, a.width], (a.kind, self.dev))).collect();
         self.attach_kv(&mut seq, &views, cap);
         seq
     }
@@ -1573,11 +1582,21 @@ impl Model {
     /// Whether this model stores compressed KV (`ckv`) and index keys (`ikv`) in packed FP4 Uint8 format.
     #[inline]
     pub fn kv_packed(&self) -> bool { kv_packed_env() && self.c.head_dim == 512 && self.c.index_dim == 128 }
-    /// The context-proportional state as KV pool arrays (crate::kv_pool): per KV source (ascending) its compressed KV
-    /// rows and index keys, one row per `ratio` tokens.
-    pub fn kv_arrays(&self) -> Vec<crate::kv_pool::Arr> {
+    #[inline]
+    pub fn ckv_paged(&self) -> bool { self.ckv_pager.is_some() }
+    pub fn install_ckv_pager(&mut self, pager: super::ckv_pager::CkvPager) {
+        assert!(self.kv_packed(), "DS41_KV_PAGED=1 requires packed FP4 KV");
+        self.ckv_pager = Some(std::cell::RefCell::new(pager));
+    }
+    pub fn kv_source_layers(&self) -> Vec<usize> { self.kv_srcs() }
+    /// The context-proportional state as KV pool arrays (crate::kv_pool): when `paged == true`, only `ikv` lives in `KvPool`.
+    pub fn kv_arrays_for(&self, paged: bool) -> Vec<crate::kv_pool::Arr> {
         let c = &self.c;
         let packed = self.kv_packed();
+        if paged {
+            assert!(packed, "DS41_KV_PAGED=1 requires packed FP4 KV");
+            return self.kv_srcs().iter().map(|&s| crate::kv_pool::Arr { div: c.compress[s], width: super::kern::IKV_PACKED_BYTES, kind: Kind::Uint8 }).collect();
+        }
         self.kv_srcs().iter().flat_map(|&s| {
             let r = c.compress[s];
             if packed {
@@ -1588,6 +1607,49 @@ impl Model {
                  crate::kv_pool::Arr { div: r, width: c.index_dim, kind: Kind::BFloat16 }]
             }
         }).collect()
+    }
+    pub fn kv_arrays(&self) -> Vec<crate::kv_pool::Arr> { self.kv_arrays_for(self.ckv_paged()) }
+
+    #[inline]
+    fn ckv_enter_step(&self) -> CkvStepGuard<'_> { self.ckv_step_depth.set(self.ckv_step_depth.get() + 1); CkvStepGuard(self) }
+    #[inline]
+    fn ckv_exit_step(&self) {
+        let d = self.ckv_step_depth.get();
+        if d <= 1 {
+            self.ckv_step_depth.set(0);
+            if let Some(p) = &self.ckv_pager { p.borrow_mut().end_step(); }
+        } else {
+            self.ckv_step_depth.set(d - 1);
+        }
+    }
+    pub fn ckv_commit_pos(&self, seq: &Seq, new_pos: i64) {
+        if let (Some(sid), Some(p)) = (seq.pager_slot, &self.ckv_pager) { p.borrow_mut().commit_and_truncate(sid, new_pos); }
+    }
+    pub fn ckv_commit_pos_monotonic(&self, seq: &Seq, new_pos: i64) {
+        if let (Some(sid), Some(p)) = (seq.pager_slot, &self.ckv_pager) { p.borrow_mut().commit_pos_monotonic(sid, new_pos); }
+    }
+    fn ckv_write(&self, seq: &mut Seq, src: usize, g0: i64, lat: &Tensor) {
+        if let (Some(sid), Some(p)) = (seq.pager_slot, &self.ckv_pager) { p.borrow_mut().write_rows(sid, src, g0, lat); }
+        else { let _ = seq.ckv.get_mut(&src).unwrap().narrow(0, g0, lat.size()[0]).copy_(lat); }
+    }
+    fn ckv_resolve(&self, seq: &Seq, src: usize, clen: i64, ci: Tensor, offset: i64, sh: &mut Shared) -> (Tensor, Tensor) {
+        if let (Some(sid), Some(p)) = (seq.pager_slot, &self.ckv_pager) {
+            let (cache, ci_phys) = p.borrow_mut().resolve_and_remap_owned(sid, src, ci, offset);
+            sh.topk = Some(ci_phys.shallow_clone());
+            sh.ckv_paged = Some(cache.shallow_clone());
+            (cache, ci_phys)
+        } else {
+            sh.topk = Some(ci.shallow_clone());
+            (seq.ckv[&src].narrow(0, 0, clen.max(1)), ci)
+        }
+    }
+    fn ckv_reuse(&self, seq: &Seq, src: usize, clen: i64, sh: &Shared) -> (Tensor, Tensor) {
+        let ci = sh.topk.as_ref().expect("no index source before reuse layer").shallow_clone();
+        if seq.pager_slot.is_some() && self.ckv_pager.is_some() {
+            (sh.ckv_paged.as_ref().expect("no paged ckv cache before reuse layer").shallow_clone(), ci)
+        } else {
+            (seq.ckv[&src].narrow(0, 0, clen.max(1)), ci)
+        }
     }
     /// A fresh sequence's fixed-size state (window rings, compressor groups, DSpark windows) without its compressed
     /// KV / index keys (attach_kv) and capacity 0.
@@ -1604,16 +1666,26 @@ impl Model {
         }
         let mtp_win = self.mtp.as_ref().map_or(vec![], |m| (0..m.layers.len()).map(|_| Tensor::zeros([c.window, c.head_dim], opts)).collect());
         Seq { pos: 0, win, ckv: HashMap::new(), ikv: HashMap::new(), cstate, comp_log: HashMap::new(), mtp_win, hist: Vec::new(), cap: 0, hw: 0, dec_pos: 0, ced_tail: None, ced_cnt: None, vis: None,
-              ck_req: Vec::new(), ck_cap: Default::default() }
+              ck_req: Vec::new(), ck_cap: Default::default(), pager_slot: None }
     }
     /// The sequence's compressed KV / index keys are `views` (kv_arrays order; e.g. its KV pool lease), its capacity
     /// `cap` tokens. Rows already written stay (a grown lease keeps them).
     pub fn attach_kv(&self, seq: &mut Seq, views: &[Tensor], cap: i64) {
-        for (i, s) in self.kv_srcs().into_iter().enumerate() {
-            seq.ckv.insert(s, views[2 * i].shallow_clone());
-            seq.ikv.insert(s, views[2 * i + 1].shallow_clone());
+        let srcs = self.kv_srcs();
+        if views.len() == srcs.len() && self.ckv_paged() {
+            seq.ckv.clear();
+            for (i, s) in srcs.into_iter().enumerate() { seq.ikv.insert(s, views[i].shallow_clone()); }
+        } else {
+            for (i, s) in srcs.into_iter().enumerate() {
+                seq.ckv.insert(s, views[2 * i].shallow_clone());
+                seq.ikv.insert(s, views[2 * i + 1].shallow_clone());
+            }
         }
         seq.cap = cap;
+    }
+    pub fn attach_kv_paged(&self, seq: &mut Seq, store_id: usize, views: &[Tensor], cap: i64) {
+        seq.pager_slot = Some(store_id);
+        self.attach_kv(seq, views, cap);
     }
     /// Back to a fresh sequence's state in place (same tensors: KV pool views stay): the fixed-size state reset and
     /// the written compressed rows zeroed, so the sequence equals a new_seq of its capacity.
@@ -1626,12 +1698,21 @@ impl Model {
         for w in seq.mtp_win.iter_mut() { let _ = w.zero_(); }
         for (k, sc) in seq.cstate.values_mut() { let _ = k.zero_(); let _ = sc.fill_(f64::NEG_INFINITY); }
         let kt = keep_tokens.max(0);
-        for (&s, t) in seq.ckv.iter_mut() {
-            let keep_rows = (kt / c.compress[s]).min(t.size()[0]);
-            let n = (seq.pos.max(seq.hw) / c.compress[s] + 1).min(t.size()[0]);
-            if n > keep_rows {
-                let _ = t.narrow(0, keep_rows, n - keep_rows).zero_();
-                let _ = seq.ikv.get_mut(&s).unwrap().narrow(0, keep_rows, n - keep_rows).zero_();
+        if let (Some(sid), Some(p)) = (seq.pager_slot, &self.ckv_pager) {
+            p.borrow_mut().reset_store_keeping_prefix(sid, kt);
+            for (&s, ikv) in seq.ikv.iter_mut() {
+                let keep_rows = (kt / c.compress[s]).min(ikv.size()[0]);
+                let n = (seq.pos.max(seq.hw) / c.compress[s] + 1).min(ikv.size()[0]);
+                if n > keep_rows { let _ = ikv.narrow(0, keep_rows, n - keep_rows).zero_(); }
+            }
+        } else {
+            for (&s, t) in seq.ckv.iter_mut() {
+                let keep_rows = (kt / c.compress[s]).min(t.size()[0]);
+                let n = (seq.pos.max(seq.hw) / c.compress[s] + 1).min(t.size()[0]);
+                if n > keep_rows {
+                    let _ = t.narrow(0, keep_rows, n - keep_rows).zero_();
+                    let _ = seq.ikv.get_mut(&s).unwrap().narrow(0, keep_rows, n - keep_rows).zero_();
+                }
             }
         }
         seq.pos = 0;
@@ -1648,12 +1729,44 @@ impl Model {
     /// The prefix cache's row arrays of `seq` (ds41/pcache.rs): per KV source (ascending) its compressed KV and index
     /// keys, one row per ratio tokens, complete groups only (the open group is in the fixed part).
     pub fn pcache_rows(&self, seq: &Seq) -> Vec<crate::pcache_core::Rows> {
+        self.pcache_rows_range(seq, 0, seq.pos)
+    }
+    /// Incremental `pcache` row materialization: when Paged-CKV is active, materializes only `[start_pos..end_pos)`.
+    pub fn pcache_rows_range(&self, seq: &Seq, start_pos: i64, end_pos: i64) -> Vec<crate::pcache_core::Rows> {
         let c = &self.c;
+        if let (Some(sid), Some(p)) = (seq.pager_slot, &self.ckv_pager) {
+            let mut pager = p.borrow_mut();
+            return self.kv_srcs().into_iter().flat_map(|s| {
+                let r = c.compress[s];
+                let (r0, r1) = ((start_pos / r).max(0), (end_pos / r).max((start_pos / r).max(0)));
+                let ckv_t = pager.read_logical_range(sid, s, r0, r1 - r0);
+                [crate::pcache_core::Rows { name: format!("ckv.{s}"), t: ckv_t, div: r, ceil: false, row_offset: r0 },
+                 crate::pcache_core::Rows { name: format!("ikv.{s}"), t: seq.ikv[&s].shallow_clone(), div: r, ceil: false, row_offset: 0 }]
+            }).collect();
+        }
         self.kv_srcs().into_iter().flat_map(|s| {
             let r = c.compress[s];
-            [crate::pcache_core::Rows { name: format!("ckv.{s}"), t: seq.ckv[&s].shallow_clone(), div: r, ceil: false },
-             crate::pcache_core::Rows { name: format!("ikv.{s}"), t: seq.ikv[&s].shallow_clone(), div: r, ceil: false }]
+            [crate::pcache_core::Rows { name: format!("ckv.{s}"), t: seq.ckv[&s].shallow_clone(), div: r, ceil: false, row_offset: 0 },
+             crate::pcache_core::Rows { name: format!("ikv.{s}"), t: seq.ikv[&s].shallow_clone(), div: r, ceil: false, row_offset: 0 }]
         }).collect()
+    }
+    pub fn pcache_rows_ikv(&self, seq: &Seq) -> Vec<crate::pcache_core::Rows> {
+        self.kv_srcs().into_iter().map(|s| {
+            crate::pcache_core::Rows { name: format!("ikv.{s}"), t: seq.ikv[&s].shallow_clone(), div: self.c.compress[s], ceil: false, row_offset: 0 }
+        }).collect()
+    }
+    pub fn ckv_promote_pcache_segment(&self, seq: &Seq, seg_tok0: i64, lazy: &[(String, crate::pcache_core::LazySeg)]) {
+        if let (Some(sid), Some(p)) = (seq.pager_slot, &self.ckv_pager) {
+            let mut pager = p.borrow_mut();
+            for (name, ls) in lazy {
+                if let Some(s) = name.strip_prefix("ckv.").and_then(|x| x.parse::<usize>().ok()) {
+                    let start_row = (seg_tok0 / self.c.compress[s].max(1)).max(0) as usize;
+                    pager.promote_pcache_segment(sid, s, start_row, super::ckv_pager::PcacheSegBacking {
+                        file: ls.file.clone(), ckv_off: ls.off, n_rows: ls.rows,
+                    });
+                }
+            }
+        }
     }
     /// The prefix cache's fixed regions and header fields of `seq`: window rings, compressor groups, DSpark windows,
     /// CED tail, n-gram history (host); pos, dec_pos, ced_end.
@@ -1746,6 +1859,24 @@ impl Model {
         seq.pos = pos;
         seq.hw = pos;
         seq.dec_pos = dec_pos;
+        if let (Some(sid), Some(p)) = (seq.pager_slot, &self.ckv_pager) {
+            let mut pager = p.borrow_mut();
+            let (seg_toks, nfull) = (l.seg_tokens.max(1), l.segs.len() as i64);
+            for s in self.kv_srcs() {
+                let (r, key) = (self.c.compress[s], format!("ckv.{s}"));
+                if let Some(segs) = l.lazy_segs.get(&key) {
+                    let backings = segs.iter().map(|ls| super::ckv_pager::PcacheSegBacking {
+                        file: ls.file.clone(), ckv_off: ls.off, n_rows: ls.rows,
+                    }).collect();
+                    pager.mount_pcache_segments(sid, s, (l.skipped_segs as i64 * seg_toks / r) as usize, backings);
+                }
+                if let Some(tail_ckv) = o.remove(&key).filter(|t| t.size()[0] > 0) {
+                    pager.write_rows(sid, s, nfull * seg_toks / r, &tail_ckv);
+                }
+            }
+            pager.end_step();
+            pager.commit_and_truncate(sid, pos);
+        }
         if let Some(cache) = &self.expert_cache {
             if let Some(arr) = l.meta.get("hot_experts").and_then(|v| v.as_array()) {
                 let keys: Vec<usize> = arr.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect();
@@ -2087,6 +2218,7 @@ impl Model {
     /// forward_rows with this rank's vocabulary slice of the logits [R, v1 - v0] (Model::sample_rows samples from it with
     /// every rank taking part; logits_full assembles the full rows). The decode / verify graphs end with the slice.
     pub fn forward_rows_local(&self, seqs: &mut [&mut Seq], ids: &[Vec<i64>]) -> (Tensor, Option<Tensor>) {
+        let _ckv_guard = self.ckv_enter_step();
         if graph_on() && !parity() && dump_layers().is_empty() { return self.rows_graph(seqs, ids); }
         let mut lg = Vec::new();
         let mut hid = Vec::new();
@@ -2108,6 +2240,7 @@ impl Model {
         seqs: &mut [&mut Seq],
         trees: &[super::tree::VerifyTree],
     ) -> (Tensor, Option<Tensor>, Vec<Option<TreeState>>) {
+        let _ckv_guard = self.ckv_enter_step();
         assert_eq!(seqs.len(), trees.len());
         if trees.iter().all(|t| t.is_chain()) {
             let ids: Vec<Vec<i64>> = trees.iter().map(|t| t.ids.clone()).collect();
@@ -2152,7 +2285,8 @@ impl Model {
         // 2. Ratio-1 KV sources (e.g. layer 20): copy accepted nodes into [start .. new_pos).
         for (l, (k_nodes, lat_nodes)) in &ts.kv1 {
             let _ = seq.ikv.get_mut(l).unwrap().narrow(0, start, k_keep).copy_(&k_nodes.index_select(0, &path_t));
-            let _ = seq.ckv.get_mut(l).unwrap().narrow(0, start, k_keep).copy_(&lat_nodes.index_select(0, &path_t));
+            let acc_lat = lat_nodes.index_select(0, &path_t);
+            self.ckv_write(seq, *l, start, &acc_lat);
         }
         // 3. Ratio-2 KV sources (e.g. layers 2, 8, 14): copy accepted odd-position groups and update open cstate.
         for (l, (kv_p, sc_p, odd_nodes, k_groups, lat_groups, _old_cs)) in &ts.kv2 {
@@ -2165,7 +2299,8 @@ impl Model {
                 let ng = acc_slots.len() as i64;
                 let st = super::kern::upload_i64(&acc_slots, self.dev);
                 let _ = seq.ikv.get_mut(l).unwrap().narrow(0, base, ng).copy_(&k_groups.index_select(0, &st));
-                let _ = seq.ckv.get_mut(l).unwrap().narrow(0, base, ng).copy_(&lat_groups.index_select(0, &st));
+                let acc_lat = lat_groups.index_select(0, &st);
+                self.ckv_write(seq, *l, base, &acc_lat);
             }
             if new_pos % 2 == 1 {
                 let last_u = *path.last().unwrap() as i64;
@@ -2183,6 +2318,7 @@ impl Model {
         seq.pos = new_pos;
         seq.dec_pos = new_pos;
         seq.hw = seq.hw.max(new_pos);
+        self.ckv_commit_pos(seq, new_pos);
     }
 
     fn rows_graph(&self, seqs: &mut [&mut Seq], ids: &[Vec<i64>]) -> (Tensor, Option<Tensor>) {
@@ -2227,19 +2363,18 @@ impl Model {
             let [x, qr, q, kv] = mid;
             // several sequences: each one's compressor / indexer, then the sparse attention of all rows in one launch
             if let (Some(ob), true) = (obuf, seqs.len() > 1 && attn_fused() && attn_multi_on()) {
-                let mut preps = Vec::new();
                 let need_iq = c.is_index_source(layer.id) && (!index_bypass_on() || parity() || {
                     let ratio = c.compress[layer.id];
                     ratio <= 0 || starts.iter().zip(&key).any(|(&st, &n)| (st + n as i64) / ratio > c.index_topk)
                 });
                 let iq = need_iq.then(|| self.index_q(layer, x, qr, pos));
                 let cp = (c.is_kv_source(layer.id) && c.compress[layer.id] > 0 && !sh.iter().any(|s| s.skip_compress)).then(|| self.comp_proj(layer, x));
-                for (b, seq) in seqs.iter_mut().enumerate() {
+                for b in 0..seqs.len() {
                     let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
                     if let Some((q, w)) = &iq { sh[b].index_q = Some((r(q), r(w))); }
                     if let Some(p) = &cp { sh[b].comp_in = Some(r(p)); }
-                    preps.push(self.attn_prep(layer, &r(x), &r(qr), seq, &r(pos), starts[b], &mut sh[b]));
                 }
+                let preps = self.attn_prep_multi(layer, x, qr, seqs, &offs, &key, pos, &starts, sh);
                 let kvs: Vec<Tensor> = (0..seqs.len()).map(|b| kv.narrow(0, offs[b], key[b] as i64)).collect();
                 let descs: Vec<_> = preps.iter().zip(&kvs).enumerate().map(|(b, ((ring, ckv, ci), kb))| (ring, kb, ckv.as_ref(), ci, starts[b], sh[b].win_lo)).collect();
                 let scale = (c.head_dim as f64).powf(-0.5);
@@ -2277,19 +2412,18 @@ impl Model {
                 None => (Tensor::empty([total, h * hd], (Kind::Uint8, dev)), Tensor::empty([total, h * hd / 32], (Kind::Uint8, dev))),
             };
             if seqs.len() > 1 && attn_fused() && attn_multi_on() {
-                let mut preps = Vec::new();
                 let need_iq = c.is_index_source(layer.id) && (!index_bypass_on() || parity() || {
                     let ratio = c.compress[layer.id];
                     ratio <= 0 || starts.iter().zip(&key).any(|(&st, &n)| (st + n as i64) / ratio > c.index_topk)
                 });
                 let iq = need_iq.then(|| self.index_q(layer, x, qr, pos));
                 let cp = (c.is_kv_source(layer.id) && c.compress[layer.id] > 0 && !sh.iter().any(|s| s.skip_compress)).then(|| self.comp_proj(layer, x));
-                for (b, seq) in seqs.iter_mut().enumerate() {
+                for b in 0..seqs.len() {
                     let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
                     if let Some((q, w)) = &iq { sh[b].index_q = Some((r(q), r(w))); }
                     if let Some(p) = &cp { sh[b].comp_in = Some(r(p)); }
-                    preps.push(self.attn_prep(layer, &r(x), &r(qr), seq, &r(pos), starts[b], &mut sh[b]));
                 }
+                let preps = self.attn_prep_multi(layer, x, qr, seqs, &offs, &key, pos, &starts, sh);
                 let kvs: Vec<Tensor> = (0..seqs.len()).map(|b| kv.narrow(0, offs[b], key[b] as i64)).collect();
                 let descs: Vec<_> = preps.iter().zip(&kvs).enumerate().map(|(b, ((ring, ckv, ci), kb))| (ring, kb, ckv.as_ref(), ci, starts[b], sh[b].win_lo)).collect();
                 let scale = (hd as f64).powf(-0.5);
@@ -3434,7 +3568,8 @@ impl Model {
                     Some(ts) => starts[b] / ratio + ts.tail_cnt[&src],
                     None => (starts[b] + n) / ratio,
                 };
-                (Some(seq.ckv[&src].narrow(0, 0, clen.max(1))), sh[b].topk.as_ref().expect("no index source before reuse layer").shallow_clone())
+                let (ckv_t, ci_t) = self.ckv_reuse(seq, src, clen, &sh[b]);
+                (Some(ckv_t), ci_t)
             } else {
                 (None, Tensor::empty([n, 0], (Kind::Int64, self.dev)))
             };
@@ -3481,11 +3616,14 @@ impl Model {
                 prof("attn.compress", || self.compress_tree(layer, x, seq, pos, start, ts));
             }
             let clen_tmp = start / ratio + ts.tail_cnt[&src];
-            if c.is_index_source(l) {
-                sh.topk = Some(prof("attn.indexer", || self.indexer_tree(layer, x, qr, seq, pos, start, src, ratio, w + n, sh, ts)));
-            }
-            ci = sh.topk.as_ref().expect("no index source before reuse layer").shallow_clone();
-            ckv = Some(seq.ckv[&src].narrow(0, 0, clen_tmp.max(1)));
+            let (ckv_t, ci_t) = if c.is_index_source(l) {
+                let raw_ci = prof("attn.indexer", || self.indexer_tree(layer, x, qr, seq, pos, start, src, ratio, w + n, sh, ts));
+                self.ckv_resolve(seq, src, clen_tmp, raw_ci, w + n, sh)
+            } else {
+                self.ckv_reuse(seq, src, clen_tmp, sh)
+            };
+            ci = ci_t;
+            ckv = Some(ckv_t);
         }
         let scale = (c.head_dim as f64).powf(-0.5);
         // Fast single-launch path (no arange/kpos/gather/where/cat): sparse_attn_multi_tree reads anc_tab directly.
@@ -3568,11 +3706,14 @@ impl Model {
                 prof("attn.compress", || self.compress_tree(layer, x, seq, pos, start, ts));
             }
             let clen_tmp = start / ratio + ts.tail_cnt[&src];
-            if c.is_index_source(l) {
-                sh.topk = Some(prof("attn.indexer", || self.indexer_tree(layer, x, qr, seq, pos, start, src, ratio, w + n, sh, ts)));
-            }
-            ci = sh.topk.as_ref().expect("no index source before reuse layer").shallow_clone();
-            ckv = Some(seq.ckv[&src].narrow(0, 0, clen_tmp.max(1)));
+            let (ckv_t, ci_t) = if c.is_index_source(l) {
+                let raw_ci = prof("attn.indexer", || self.indexer_tree(layer, x, qr, seq, pos, start, src, ratio, w + n, sh, ts));
+                self.ckv_resolve(seq, src, clen_tmp, raw_ci, w + n, sh)
+            } else {
+                self.ckv_reuse(seq, src, clen_tmp, sh)
+            };
+            ci = ci_t;
+            ckv = Some(ckv_t);
         }
         let scale = (c.head_dim as f64).powf(-0.5);
         let ok = attn_fused() && n <= 16 && prof("attn.sparse", || {
@@ -3625,7 +3766,7 @@ impl Model {
             if let Some(kn) = &k_nodes {
                 let _ = seq.ikv.get_mut(&l).unwrap().narrow(0, start, n as i64).copy_(kn);
             }
-            let _ = seq.ckv.get_mut(&l).unwrap().narrow(0, start, n as i64).copy_(&lat_nodes);
+            self.ckv_write(seq, l, start, &lat_nodes);
             let tmap: Vec<Vec<usize>> = (0..n).map(|u| ts.tree.ancestors(u)).collect();
             ts.tail_map.insert(l, tmap);
             ts.tail_cnt.insert(l, n as i64);
@@ -3677,7 +3818,7 @@ impl Model {
             else { Tensor::empty([0, c.index_dim], (Kind::BFloat16, self.dev)) };
             let lr = rot_mut(latent, &a.rope, &gpos, c.rope_dim, false);
             let lg = if packed { super::kern::fp4_pack(&lr, 16, true, super::kern::CKV_PACKED_BYTES) } else { fp4q(&lr, 16, true) };
-            let _ = seq.ckv.get_mut(&l).unwrap().narrow(0, base, m as i64).copy_(&lg);
+            self.ckv_write(seq, l, base, &lg);
             (kg, lg)
         } else if packed {
             (Tensor::empty([0, super::kern::IKV_PACKED_BYTES], (Kind::Uint8, self.dev)), Tensor::empty([0, super::kern::CKV_PACKED_BYTES], (Kind::Uint8, self.dev)))
@@ -3828,6 +3969,7 @@ impl Model {
     /// rows in `keep` (all rows when None), and commits the chunk to `seq`.
     pub fn forward(&self, seq: &mut Seq, ids: &[i64], keep: Option<&[i64]>) -> Tensor {
         let _g = crate::rtorch::no_grad_guard();
+        let _ckv_guard = self.ckv_enter_step();
         let c = &self.c;
         let t = ids.len() as i64;
         let start = seq.pos;
@@ -3853,7 +3995,10 @@ impl Model {
         if !hid.is_empty() { *self.last_hidden.borrow_mut() = Some(Tensor::cat(&hid, 1)); }
         let x = Self::hc_pre(&h, &pre_mix);
         let x = match keep { Some(rows) => x.index_select(0, &Tensor::from_slice(rows).to_device(dev)), None => x };
-        crate::ablate::clamp_final(rmsn(&x, &self.norm, c.norm_eps))
+        let out = crate::ablate::clamp_final(rmsn(&x, &self.norm, c.norm_eps));
+        drop(_ckv_guard);
+        if self.ckv_step_depth.get() == 0 { self.ckv_commit_pos(seq, seq.pos); }
+        out
     }
 
     /// CED prefill of one prompt chunk (DS41_CED, docs/07; tech report 2.2 and 3.2.2): the encoder layers (the
@@ -3914,6 +4059,7 @@ impl Model {
     /// is captured here, as the caller's chunk-end save would take it).
     fn prefill_ced_one(&self, seq: &mut Seq, ids: &[i64], last: bool, inner: bool) -> Option<Tensor> {
         let _g = crate::rtorch::no_grad_guard();
+        let _ckv_guard = self.ckv_enter_step();
         let c = &self.c;
         let t = ids.len() as i64;
         let start = seq.pos;
@@ -3979,6 +4125,7 @@ impl Model {
     /// follow b.
     fn prefill_ced_group(&self, seq: &mut Seq, chunks: &[&[i64]], last: bool, inner: bool) -> Option<Tensor> {
         let _g = crate::rtorch::no_grad_guard();
+        let _ckv_guard = self.ckv_enter_step();
         let c = &self.c;
         let dev = self.dev;
         let enc = (c.n_layers / 2) as usize;
@@ -4067,6 +4214,7 @@ impl Model {
     #[allow(clippy::too_many_arguments)]
     fn ced_finish(&self, seq: &mut Seq, h: &Tensor, pre_mix: &Tensor, z: Option<Tensor>, start: i64, t: i64, last: bool, inner: bool, vl: VlGuard, mut sh: Shared,
                   own_cnt: Option<Tensor>) -> Option<Tensor> {
+        let _ckv_guard = self.ckv_enter_step();
         let c = &self.c;
         let dev = self.dev;
         let enc = (c.n_layers / 2) as usize;
@@ -4118,7 +4266,11 @@ impl Model {
         seq.ced_cnt = tc.as_ref().map(|c| (c.narrow(0, n - keep, keep).copy(), start + t));
         seq.pos += t;
         drop(vl);
-        if !last { return None; }
+        if !last {
+            drop(_ckv_guard);
+            self.ckv_commit_pos_monotonic(seq, seq.pos);
+            return None;
+        }
         let end = seq.pos;
         let (th, tp, _) = seq.ced_tail.as_ref().unwrap();
         let have = th.size()[0];
@@ -4156,7 +4308,10 @@ impl Model {
         seq.dec_pos = end;
         if !hid.is_empty() { *self.last_hidden.borrow_mut() = Some(Tensor::cat(&hid, 1)); }
         let x = Self::hc_pre(&hr.narrow(0, r - 1, 1), &pr.narrow(0, r - 1, 1));
-        Some(crate::ablate::clamp_final(rmsn(&x, &self.norm, c.norm_eps)))
+        let out = crate::ablate::clamp_final(rmsn(&x, &self.norm, c.norm_eps));
+        drop(_ckv_guard);
+        self.ckv_commit_pos_monotonic(seq, seq.pos);
+        Some(out)
     }
 
     /// The encoder layers of a prefill chunk as two micro-batches (rows [0, T/2) and [T/2, T)) interleaved per layer, so
@@ -4776,7 +4931,7 @@ impl Model {
                     let (ckv, ci) = if ratio > 0 {
                         let src = c.kv_source_of(li).expect("compressed layer without KV source");
                         let clen = (starts[b] + n) / ratio;
-                        if need_idx {
+                        let (ckv_t, ci_t) = if need_idx {
                             let k_top = c.index_topk.min(clen);
                             let bypass = index_bypass_on() && !parity();
                             let ci_loc = prof("attn.indexer", || {
@@ -4791,9 +4946,11 @@ impl Model {
                                     mine.to_kind(Kind::Int64)
                                 }
                             });
-                            shs[b].topk = Some(ci_loc);
-                        }
-                        (Some(seq.ckv[&src].narrow(0, 0, clen.max(1))), shs[b].topk.as_ref().expect("no index source").shallow_clone())
+                            self.ckv_resolve(seq, src, clen, ci_loc, c.window + n, &mut shs[b])
+                        } else {
+                            self.ckv_reuse(seq, src, clen, &shs[b])
+                        };
+                        (Some(ckv_t), ci_t)
                     } else {
                         (None, Tensor::empty([nr, 0], (Kind::Int64, self.dev)))
                     };
@@ -5268,13 +5425,12 @@ impl Model {
         let mut pending = None;
         let ready = prof("attn.indexer", || self.indexer(layer, x, &qr, seq, pos, src, ratio, clen, c.window + t, sh, Some(&mut pending)));
         let (q, kv) = prof("attn.qkv", || self.qkv_tail(layer, &qakv, pos, a.wq_b.mm(&qr)));
-        let ci = match pending { Some(p) => p.finish().to_kind(Kind::Int64), None => ready };
-        let ckv = seq.ckv[&src].narrow(0, 0, clen.max(1));
+        let raw_ci = match pending { Some(p) => p.finish().to_kind(Kind::Int64), None => ready };
+        let (ckv, ci) = self.ckv_resolve(seq, src, clen, raw_ci, c.window + t, sh);
         let o = match out_q8 {
             Some(out) => { self.attn_core_q8(layer, &q, &kv, &seq.win[l], Some(&ckv), &ci, pos, start, sh.win_lo, out); Tensor::new() }
             None => self.attn_core(layer, &q, &kv, &seq.win[l], Some(&ckv), &ci, pos, start, sh.win_lo, None),
         };
-        sh.topk = Some(ci);
         self.attn_commit(layer, seq, &kv, pos, start);
         o
     }
@@ -5368,6 +5524,43 @@ impl Model {
         o
     }
 
+    /// Multi-sequence `attn_prep`: coalesces paged-CKV resolution across all `B` sequences into a single
+    /// `CkvPager::resolve_batch_owned` wave (1 GPU sync + 1 Peer-L2 + 1 `io_uring` batch); falls back to per-seq `attn_prep` otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_prep_multi(
+        &self, layer: &Layer, x: &Tensor, qr: &Tensor, seqs: &mut [&mut Seq],
+        offs: &[i64], key: &[usize], pos: &Tensor, starts: &[i64], sh: &mut [Shared],
+    ) -> Vec<(Tensor, Option<Tensor>, Tensor)> {
+        let c = &self.c;
+        let l = layer.id;
+        let ratio = c.compress[l];
+        let can_batch_paged = seqs.len() > 1 && ratio > 0 && c.is_index_source(l)
+            && self.ckv_pager.is_some() && seqs.iter().all(|s| s.pager_slot.is_some());
+        if !can_batch_paged {
+            return seqs.iter_mut().enumerate().map(|(b, seq)| {
+                let r = |t: &Tensor| t.narrow(0, offs[b], key[b] as i64);
+                self.attn_prep(layer, &r(x), &r(qr), seq, &r(pos), starts[b], &mut sh[b])
+            }).collect();
+        }
+        let (w, src) = (c.window, c.kv_source_of(l).expect("compressed layer without KV source"));
+        let mut batch_reqs = Vec::with_capacity(seqs.len());
+        for (b, seq) in seqs.iter_mut().enumerate() {
+            let n = key[b] as i64;
+            let r = |t: &Tensor| t.narrow(0, offs[b], n);
+            let (xb, qrb, pb) = (r(x), r(qr), r(pos));
+            if c.is_kv_source(l) && !sh[b].skip_compress { prof("attn.compress", || self.compress(layer, &xb, seq, starts[b], &qrb, &mut sh[b])); }
+            let clen = (starts[b] + n) / ratio;
+            let raw_ci = prof("attn.indexer", || self.indexer(layer, &xb, &qrb, seq, &pb, src, ratio, clen, w + n, &mut sh[b], None));
+            batch_reqs.push((seq.pager_slot.unwrap(), raw_ci, w + n));
+        }
+        let (cache, ci_phys_v) = self.ckv_pager.as_ref().unwrap().borrow_mut().resolve_batch_owned(src, batch_reqs);
+        ci_phys_v.into_iter().enumerate().map(|(b, ci_phys)| {
+            sh[b].topk = Some(ci_phys.shallow_clone());
+            sh[b].ckv_paged = Some(cache.shallow_clone());
+            (seqs[b].win[l].shallow_clone(), Some(cache.shallow_clone()), ci_phys)
+        }).collect()
+    }
+
     /// attn_mid up to the sparse attention: compress / index this chunk as the layer does, -> (the ring of window
     /// keys, the compressed pool, the selected compressed indices [T, K - W] offset past ring + chunk).
     pub(super) fn attn_prep(&self, layer: &Layer, x: &Tensor, qr: &Tensor, seq: &mut Seq, pos: &Tensor, start: i64, sh: &mut Shared) -> (Tensor, Option<Tensor>, Tensor) {
@@ -5385,11 +5578,14 @@ impl Model {
             let src = c.kv_source_of(l).expect("compressed layer without a KV source");
             if c.is_kv_source(l) && !sh.skip_compress { prof("attn.compress", || self.compress(layer, x, seq, start, qr, sh)); }
             let clen = (start + t) / ratio;
-            if c.is_index_source(l) {
-                sh.topk = Some(prof("attn.indexer", || self.indexer(layer, x, qr, seq, pos, src, ratio, clen, w + t, sh, None)));
-            }
-            ci = sh.topk.as_ref().expect("no index source before a reuse layer").shallow_clone();
-            ckv = Some(seq.ckv[&src].narrow(0, 0, clen.max(1)));
+            let (ckv_t, ci_t) = if c.is_index_source(l) {
+                let raw_ci = prof("attn.indexer", || self.indexer(layer, x, qr, seq, pos, src, ratio, clen, w + t, sh, None));
+                self.ckv_resolve(seq, src, clen, raw_ci, w + t, sh)
+            } else {
+                self.ckv_reuse(seq, src, clen, sh)
+            };
+            ci = ci_t;
+            ckv = Some(ckv_t);
         }
         (ring, ckv, ci)
     }
@@ -5619,7 +5815,7 @@ impl Model {
         }
         let lr = rot_mut(latent, &a.rope, &gpos, c.rope_dim, false);
         let lat = if self.kv_packed() { super::kern::fp4_pack(&lr, 16, true, super::kern::CKV_PACKED_BYTES) } else { fp4q(&lr, 16, true) };
-        let _ = seq.ckv.get_mut(&l).unwrap().narrow(0, g0, ng).copy_(&lat);
+        self.ckv_write(seq, l, g0, &lat);
         seq.hw = seq.hw.max((g0 + ng) * ratio);
     }
 
@@ -6287,6 +6483,8 @@ pub struct Shared {
     pub(super) index_q: Option<(Tensor, Tensor)>,
     /// likewise the compressor's projection (comp_proj)
     pub(super) comp_in: Option<Tensor>,
+    /// Shared GPU LRU ckv cache tensor when `DS41_KV_PAGED=1` (handed down from index source to reuse layers).
+    pub(super) ckv_paged: Option<Tensor>,
 }
 
 /// Per-sequence temporary state held between `Model::forward_trees_local` and `Model::commit_tree`.

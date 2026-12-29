@@ -246,7 +246,7 @@ impl Writer {
 // ---------------------------------------------------------------- what a checkpoint holds
 /// A per-token tensor of a store: row i covers tokens [i div, (i + 1) div). `t`: the store's rows (rows below the prefix
 /// are final). `ceil`: the checkpoint also holds the last, incomplete row (GLM's DSA pool); else only complete rows.
-pub(crate) struct Rows {pub name:String,pub t:Tensor,pub div:i64,pub ceil:bool}
+pub(crate) struct Rows {pub name:String,pub t:Tensor,pub div:i64,pub ceil:bool,pub row_offset:i64}
 impl Rows {
     /// Rows the checkpoint of a `plen`-token prefix holds.
     fn end(&self,plen:i64)->i64 {if self.ceil {(plen+self.div-1)/self.div} else {plen/self.div}}
@@ -274,7 +274,7 @@ pub(crate) struct Cache {
     rank:usize,dir:PathBuf,identity:String,binary:String,cap:u64,min:usize,seg:i64,log:bool,tag:&'static str,test_delay_ms:Option<u64>,
     entries:Vec<Entry>,segs:HashMap<u64,Seg>,next_id:u64,next_seg:u64,clock:u64,total:u64,
     tx:mpsc::Sender<Job>,back:mpsc::Receiver<Vec<Tensor>>,pending:Vec<Pending>,
-    stage:Arc<Stage>,reader_threads:usize,loads:Vec<std::sync::Weak<LoadShared>>,stats:Stats,
+    stage:Arc<Stage>,reader_threads:usize,loads:Vec<std::sync::Weak<LoadShared>>,lazy_fd_cache:HashMap<PathBuf,std::sync::Weak<std::fs::File>>,stats:Stats,
 }
 
 pub(crate) fn short(s:&str)->String {use sha2::Digest;let d=sha2::Sha256::digest(s.as_bytes());d[..8].iter().map(|b|format!("{b:02x}")).collect()}
@@ -355,7 +355,7 @@ pub(crate) fn open(rank:usize,cfg:Config,identity:String,binary:String,link:Link
     let slots=(cfg.stage_mb as usize).div_ceil(CHUNK>>20).max(2);
     let stage=Arc::new(Stage{slots:(0..slots).map(|_|Pinned::new(CHUNK)).collect(),free:std::sync::Mutex::new((0..slots).collect()),cv:std::sync::Condvar::new()});
     let mut pc=Cache{rank,dir:dir.clone(),identity,binary,cap:cap_mine,min,seg,log:cfg.log,tag,test_delay_ms:cfg.test_delay_ms,entries:Vec::new(),segs:HashMap::new(),next_id:0,
-        next_seg:plan["next_seg"].as_u64().unwrap(),clock:0,total:0,tx,back:brx,pending:Vec::new(),stage,reader_threads:cfg.readers.clamp(1,16),loads:Vec::new(),stats:Stats::default()};
+        next_seg:plan["next_seg"].as_u64().unwrap(),clock:0,total:0,tx,back:brx,pending:Vec::new(),stage,reader_threads:cfg.readers.clamp(1,16),loads:Vec::new(),lazy_fd_cache:HashMap::new(),stats:Stats::default()};
     let seg_bytes:HashMap<u64,u64>=plan["seg_bytes"].as_array().unwrap().iter().map(|v|(v[0].as_u64().unwrap(),v[1].as_u64().unwrap())).collect();
     let kept:std::collections::HashSet<String>=plan["entries"].as_array().unwrap().iter().map(|e|e["name"].as_str().unwrap().to_string()).collect();
     for e in plan["entries"].as_array().unwrap() {
@@ -427,6 +427,42 @@ impl Cache {
             "restore_failures":s.restore_fail,"restored_tokens":s.restored_tokens,"restore_ms":s.restore_ms,"written_bytes":s.written_bytes})
     }
 
+    /// First unsaved token position for `save()` given the store's existing segment lineage.
+    pub(crate) fn save_start_tokens(&self, plen: usize, segs: &[u64]) -> i64 {
+        let nfull = (plen as i64 / self.seg) as usize;
+        let valid = segs.iter().take_while(|id| self.segs.contains_key(id)).count();
+        (valid.min(nfull) as i64) * self.seg
+    }
+
+    fn open_lazy_file_in(cache: &mut HashMap<PathBuf, std::sync::Weak<std::fs::File>>, sp: &Path) -> std::io::Result<Arc<std::fs::File>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(f) = cache.get(sp).and_then(|w| w.upgrade()) { return Ok(f); }
+        if cache.len() > 256 { cache.retain(|_, w| w.strong_count() > 0); }
+        let af = Arc::new(std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(sp).or_else(|_| std::fs::File::open(sp))?);
+        cache.insert(sp.to_path_buf(), Arc::downgrade(&af));
+        Ok(af)
+    }
+
+    /// If segment `seg_id` has finished writing (`OK`), return lazy `O_DIRECT` descriptors for regions starting with `prefix`.
+    pub(crate) fn ready_seg_lazy(&mut self, seg_id: u64, prefix: &str) -> Option<Vec<(String, LazySeg)>> {
+        self.reap();
+        let seg = self.segs.get(&seg_id)?;
+        if seg.state.load(Ordering::Acquire) != OK { return None; }
+        let sp = seg.path.clone();
+        let regs = regions_of(&read_header(&sp)?)?;
+        let mut f_opt: Option<Arc<std::fs::File>> = None;
+        let mut out = Vec::new();
+        for (r, _) in regs {
+            if !r.name.starts_with(prefix) || r.off % ALIGN as u64 != 0 || r.shape.is_empty() { continue; }
+            let f = match &f_opt {
+                Some(f) => f.clone(),
+                None => { let af = Self::open_lazy_file_in(&mut self.lazy_fd_cache, &sp).ok()?; f_opt = Some(af.clone()); af }
+            };
+            out.push((r.name, LazySeg { file: f, off: r.off, rows: r.shape[0] as u32 }));
+        }
+        Some(out)
+    }
+
     /// Save checkpoint `which` of prefix `ids` (every rank, right after the checkpoint is taken). `segs`: the store's
     /// segment provenance, extended with the segments written here. `tag`: the store (see `fence`).
     pub(crate) fn save(&mut self,snap:Snapshot,tag:u64,segs:&mut Vec<u64>)->Option<u64> {
@@ -446,7 +482,9 @@ impl Cache {
         let row_regions=|a:i64,end:&dyn Fn(&Rows)->i64|->(Vec<Region>,Vec<Src>,Vec<Tensor>){
             let (mut r,mut sr,mut k)=(Vec::new(),Vec::new(),Vec::new());
             for rw in &snap.rows {
-                let r0=a/rw.div;let t=rw.t.narrow(0,r0,end(rw)-r0);
+                let r0=a/rw.div;let lr0=r0-rw.row_offset;
+                assert!(lr0>=0,"prefix cache: row_offset {} > r0 {}",rw.row_offset,r0);
+                let t=rw.t.narrow(0,lr0,end(rw)-r0);
                 assert!(t.is_contiguous());r.push(Region{name:rw.name.clone(),kind:t.kind(),shape:t.size(),off:0,bytes:nbytes(&t)});sr.push(Src::Dev(t.data_ptr() as usize));k.push(t);
             }
             (r,sr,k)};
@@ -583,8 +621,13 @@ impl Cache {
     }
     /// Like `start`, skipping NVMe reads for the first `skip_segs` segments whose rows are already resident in `rows`.
     pub(crate) fn start_skip(&mut self,id:u64,skip_segs:usize,rows:&[Rows],into:&HashMap<String,Tensor>,host:&[&str],dev:Device,touch:bool)->Loading {
+        self.start_skip_lazy(id,skip_segs,rows,None,into,host,dev,touch)
+    }
+    /// Like `start_skip`, returning opened `O_DIRECT` descriptors in `Loaded::lazy_segs` for regions starting with `lazy_prefix`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_skip_lazy(&mut self,id:u64,skip_segs:usize,rows:&[Rows],lazy_prefix:Option<&str>,into:&HashMap<String,Tensor>,host:&[&str],dev:Device,touch:bool)->Loading {
         let t0=Instant::now();
-        let mut ld=Loading{id,which:0,plen:0,segs:Vec::new(),meta:Value::Null,owned:HashMap::new(),shared:None,job:None,err:None,t0,waited_ms:0.,bytes:0,skipped_segs:0,touch};
+        let mut ld=Loading{id,which:0,plen:0,segs:Vec::new(),seg_tokens:self.seg,lazy_segs:HashMap::new(),meta:Value::Null,owned:HashMap::new(),shared:None,job:None,err:None,t0,waited_ms:0.,bytes:0,skipped_segs:0,touch};
         let pc=self;
         let r=(||->Result<(),String>{
             pc.reap();
@@ -611,12 +654,28 @@ impl Cache {
             let check=|r:&Region,t:&Tensor|->Result<(),String>{if r.kind!=t.kind()||r.shape!=t.size()||r.bytes!=nbytes(t)||r.off%ALIGN as u64!=0 {Err(format!("{}: {:?} {:?} ({} @ {}) vs {:?} {:?} ({})",r.name,r.kind,r.shape,r.bytes,r.off,t.kind(),t.size(),nbytes(t)))} else {Ok(())}};
             let skip=skip_segs.min(e.segs.len());
             ld.skipped_segs=skip;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut lazy_files:HashMap<PathBuf,Arc<std::fs::File>>=HashMap::new();
             for (k,sid) in e.segs.iter().enumerate() {
                 if k<skip {continue;}
                 let sp=pc.segs.get(sid).ok_or("segment gone")?.path.clone();
                 let sh=read_header(&sp).ok_or("unreadable segment header")?;
                 if sh["identity"].as_str()!=Some(pc.identity.as_str())||sh["seg"].as_u64()!=Some(*sid)||sh["start"].as_i64()!=Some(k as i64*s) {return Err("segment header mismatch".into());}
                 for (r,sums) in regions_of(&sh).ok_or("bad segment table")? {
+                    if lazy_prefix.is_some_and(|pfx| r.name.starts_with(pfx)) {
+                        if r.off % ALIGN as u64 != 0 || r.shape.is_empty() { return Err(format!("bad lazy segment {}", r.name)); }
+                        let f = match lazy_files.get(&sp) {
+                            Some(f) => f.clone(),
+                            None => {
+                                let af = Self::open_lazy_file_in(&mut pc.lazy_fd_cache, &sp)
+                                    .map_err(|e| format!("open lazy {}: {e}", sp.display()))?;
+                                lazy_files.insert(sp.clone(), af.clone());
+                                af
+                            }
+                        };
+                        ld.lazy_segs.entry(r.name.clone()).or_default().push(LazySeg { file: f, off: r.off, rows: r.shape[0] as u32 });
+                        continue;
+                    }
                     let rw=by_name.get(r.name.as_str()).ok_or(format!("bad segment tensor {}",r.name))?;
                     let dst=rw.t.narrow(0,k as i64*s/rw.div,s/rw.div);
                     check(&r,&dst)?;let p=dst.data_ptr() as usize;reads.push((sp.clone(),r,sums,p,false));
@@ -634,7 +693,6 @@ impl Cache {
                 if !dst.is_contiguous() {return Err(format!("{}: destination not contiguous",r.name));}
                 reads.push((e.path.clone(),r,sums,dst.data_ptr() as usize,on_host));
             }
-            use std::os::unix::fs::OpenOptionsExt;
             let mut files:HashMap<PathBuf,std::fs::File>=HashMap::new();
             for (p,..) in &reads {if !files.contains_key(p) {files.insert(p.clone(),std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(p).map_err(|e|format!("open {}: {e}",p.display()))?);}}
             ld.bytes=reads.iter().map(|r|r.1.bytes).sum();
@@ -684,21 +742,27 @@ impl LoadShared {
         r
     }
 }
+/// Read-only opened `s-<id>.seg` region descriptor for demand-paged tensors (e.g. `ckv.<src>`).
+#[derive(Clone)]
+pub(crate) struct LazySeg { pub file: Arc<std::fs::File>, pub off: u64, pub rows: u32 }
 /// What a finished restore hands to the model's adapter: the token ids and every region not restored in place.
-pub(crate) struct Loaded {pub which:usize,pub ids:Vec<i64>,pub owned:HashMap<String,Tensor>,pub meta:Value,pub segs:Vec<u64>}
+pub(crate) struct Loaded {
+    pub which:usize,pub ids:Vec<i64>,pub owned:HashMap<String,Tensor>,pub meta:Value,pub segs:Vec<u64>,
+    pub seg_tokens:i64,pub skipped_segs:usize,pub lazy_segs:HashMap<String,Vec<LazySeg>>,
+}
 /// An asynchronous restore: reader threads read and checksum the files into the staging ring in the background; the
 /// serve thread moves filled slots into the store rows / new tensors between its steps (`poll`), where the device is idle
 /// (copies issued from other threads while sequences decode ran ~30x slower, bench/pcache). The target rows and tensors
 /// belong to the loading sequence only; `finish` drains the rest and hands the result over.
 pub(crate) struct Loading {
-    id:u64,which:usize,plen:usize,segs:Vec<u64>,meta:Value,
+    id:u64,which:usize,plen:usize,segs:Vec<u64>,seg_tokens:i64,lazy_segs:HashMap<String,Vec<LazySeg>>,meta:Value,
     owned:HashMap<String,Tensor>,shared:Option<Arc<LoadShared>>,job:Option<std::thread::JoinHandle<Result<(),String>>>,err:Option<String>,
     t0:Instant,waited_ms:f64,bytes:usize,pub(crate) skipped_segs:usize,touch:bool,
 }
 impl Loading {
     /// A load that failed before it started (e.g. the cache is off).
     pub(crate) fn failed(why:&str)->Self {
-        Loading{id:0,which:0,plen:0,segs:Vec::new(),meta:Value::Null,owned:HashMap::new(),shared:None,job:None,err:Some(why.into()),t0:Instant::now(),waited_ms:0.,bytes:0,skipped_segs:0,touch:false}
+        Loading{id:0,which:0,plen:0,segs:Vec::new(),seg_tokens:0,lazy_segs:HashMap::new(),meta:Value::Null,owned:HashMap::new(),shared:None,job:None,err:Some(why.into()),t0:Instant::now(),waited_ms:0.,bytes:0,skipped_segs:0,touch:false}
     }
     pub(crate) fn read_bytes(&self)->usize {self.bytes}
     /// Every chunk is read (or the load failed): `finish` only copies what is still staged.
@@ -726,7 +790,7 @@ impl Loading {
             self.drain(false,Some(pc))?;
             let ids=Vec::<i64>::try_from(self.owned.remove("ids").ok_or("missing ids")?).map_err(|e|e.to_string())?;
             if prompt.len()<plen||prompt[..plen]!=ids[..] {return Err("token ids differ from the prompt".into());}
-            assemble(Loaded{which,ids,owned:std::mem::take(&mut self.owned),meta:std::mem::take(&mut self.meta),segs:self.segs.clone()})
+            assemble(Loaded{which,ids,owned:std::mem::take(&mut self.owned),meta:std::mem::take(&mut self.meta),segs:self.segs.clone(),seg_tokens:self.seg_tokens,skipped_segs:self.skipped_segs,lazy_segs:std::mem::take(&mut self.lazy_segs)})
         })();
         let ms=self.t0.elapsed().as_secs_f64()*1e3;
         match r {

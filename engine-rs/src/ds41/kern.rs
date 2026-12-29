@@ -1534,6 +1534,106 @@ impl HostBuf {
     pub fn bytes(&self) -> &mut [u8] { unsafe { std::slice::from_raw_parts_mut(self.p, self.n) } }
 }
 impl Drop for HostBuf { fn drop(&mut self) { unsafe { ds41_host_free(self.p.cast()); } } }
+
+// ============================================================================
+// Paged-CKV (DS41_KV_PAGED=1): io_uring + CUDA page-table / copy helpers
+// ============================================================================
+pub const CKV_PAGE_ROWS: i64 = 8;
+pub const CKV_PAGE_BYTES: usize = (CKV_PAGE_ROWS as usize) * (CKV_PACKED_BYTES as usize); // 2304 B
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KvIoReq {
+    pub fd: i32,
+    pub io_len: u32,
+    pub file_off: u64,
+    pub slice_off: u32,
+    pub copy_len: u32,
+    pub buf: *mut u8,
+}
+unsafe impl Send for KvIoReq {}
+
+extern "C" {
+    pub fn ds41_kv_uring_open(backing_path: *const std::ffi::c_char, unlink_on_open: i32, qd: i32, slot_bytes: usize) -> *mut std::ffi::c_void;
+    pub fn ds41_kv_uring_open_fd(existing_fd: i32, qd: i32, slot_bytes: usize) -> *mut std::ffi::c_void;
+    pub fn ds41_kv_uring_backing_fd(ctx: *mut std::ffi::c_void) -> i32;
+    pub fn ds41_kv_uring_using_uring(ctx: *mut std::ffi::c_void) -> i32;
+    pub fn ds41_kv_uring_read_batch(ctx: *mut std::ffi::c_void, reqs: *const KvIoReq, n: usize) -> i32;
+    pub fn ds41_kv_uring_write_batch(ctx: *mut std::ffi::c_void, reqs: *const KvIoReq, n: usize) -> i32;
+    pub fn ds41_kv_uring_close(ctx: *mut std::ffi::c_void);
+
+    fn ds41_ckv_remap_idx_ex(
+        ci_in: *const i64, ci_out: *mut i64, page_table: *const i32, lru_touch: *mut u32,
+        miss_mark: *mut u32, miss_pages: *mut i32, miss_count: *mut i32,
+        n: i32, offset: i64, max_pages: i32, max_miss: i32, touch_epoch: u32, mark_epoch: u32,
+        miss_prefix: i32, zero_count: i32, st: *mut std::ffi::c_void,
+    ) -> i32;
+    fn ds41_ckv_copy_pages(src: *const std::ffi::c_void, dst: *mut std::ffi::c_void, slots: *const i32, n_pages: i32, scatter: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_ckv_rw_rows(src: *const std::ffi::c_void, dst: *mut std::ffi::c_void, slots: *const i32, g0: i64, ng: i32, write: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_ckv_pt_update(page_table: *mut i32, pages: *const i32, slots: *const i32, n: i32, max_pages: i32, st: *mut std::ffi::c_void) -> i32;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ckv_remap_idx(
+    ci_in: &Tensor, ci_out: &Tensor, page_table: &Tensor, lru_touch: Option<&Tensor>,
+    miss_mark: Option<&Tensor>, miss_pages: Option<&Tensor>, miss_count: Option<&Tensor>,
+    offset: i64, touch_epoch: u32, mark_epoch: u32,
+) {
+    ckv_remap_idx_ex(ci_in, ci_out, page_table, lru_touch, miss_mark, miss_pages, miss_count, offset, touch_epoch, mark_epoch, 0, true);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ckv_remap_idx_ex(
+    ci_in: &Tensor, ci_out: &Tensor, page_table: &Tensor, lru_touch: Option<&Tensor>,
+    miss_mark: Option<&Tensor>, miss_pages: Option<&Tensor>, miss_count: Option<&Tensor>,
+    offset: i64, touch_epoch: u32, mark_epoch: u32, miss_prefix: i32, zero_count: bool,
+) {
+    assert_eq!(unsafe {
+        ds41_ckv_remap_idx_ex(
+            ci_in.data_ptr() as *const i64, ci_out.data_ptr() as *mut i64, page_table.data_ptr() as *const i32,
+            lru_touch.map_or(std::ptr::null_mut(), |t| t.data_ptr() as *mut u32),
+            miss_mark.map_or(std::ptr::null_mut(), |t| t.data_ptr() as *mut u32),
+            miss_pages.map_or(std::ptr::null_mut(), |t| t.data_ptr() as *mut i32),
+            miss_count.map_or(std::ptr::null_mut(), |t| t.data_ptr() as *mut i32),
+            ci_in.numel() as i32, offset, page_table.numel() as i32, miss_pages.map_or(0, |t| t.numel() as i32),
+            touch_epoch, mark_epoch, miss_prefix, i32::from(zero_count), rs_current_stream(),
+        )
+    }, 0, "ds41_ckv_remap_idx_ex");
+}
+
+pub fn ckv_scatter_pages(src_bytes: &Tensor, dst_cache: &Tensor, dst_slots: &Tensor, n_pages: i32) {
+    if n_pages <= 0 { return; }
+    assert_eq!(unsafe { ds41_ckv_copy_pages(src_bytes.data_ptr(), dst_cache.data_ptr(), dst_slots.data_ptr() as *const i32, n_pages, 1, rs_current_stream()) }, 0, "ds41_ckv_copy_pages(scatter)");
+}
+
+pub fn ckv_gather_pages(src_cache: &Tensor, dst_bytes: &Tensor, src_slots: &Tensor, n_pages: i32) {
+    if n_pages <= 0 { return; }
+    assert_eq!(unsafe { ds41_ckv_copy_pages(src_cache.data_ptr(), dst_bytes.data_ptr(), src_slots.data_ptr() as *const i32, n_pages, 0, rs_current_stream()) }, 0, "ds41_ckv_copy_pages(gather)");
+}
+
+pub fn ckv_write_rows(src_rows: &Tensor, dst_cache: &Tensor, dst_slots: &Tensor, g0: i64, ng: i32) {
+    if ng <= 0 { return; }
+    assert_eq!(unsafe { ds41_ckv_rw_rows(src_rows.data_ptr(), dst_cache.data_ptr(), dst_slots.data_ptr() as *const i32, g0, ng, 1, rs_current_stream()) }, 0, "ds41_ckv_rw_rows(write)");
+}
+
+pub fn ckv_read_rows(src_cache: &Tensor, dst_rows: &Tensor, src_slots: &Tensor, g0: i64, ng: i32) {
+    if ng <= 0 { return; }
+    assert_eq!(unsafe { ds41_ckv_rw_rows(src_cache.data_ptr(), dst_rows.data_ptr(), src_slots.data_ptr() as *const i32, g0, ng, 0, rs_current_stream()) }, 0, "ds41_ckv_rw_rows(read)");
+}
+
+pub fn ckv_pt_update(page_table: &Tensor, pages: &Tensor, slots: &Tensor, n: i32) {
+    if n <= 0 { return; }
+    assert_eq!(unsafe { ds41_ckv_pt_update(page_table.data_ptr() as *mut i32, pages.data_ptr() as *const i32, slots.data_ptr() as *const i32, n, page_table.numel() as i32, rs_current_stream()) }, 0, "ds41_ckv_pt_update");
+}
+
+pub fn upload_i32_vec(v: &[i32], dev: crate::rtorch::Device) -> Tensor {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS41_STAGED_SMALL").map_or(true, |v| v != "0")) || !dev.is_cuda() || crate::tp::graph::capturing() || v.len() * 4 > (1 << 20) {
+        return Tensor::from_slice(v).to_device(dev);
+    }
+    let b = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+    staged_upload(b, dev).view_dtype(Kind::Int)
+}
 thread_local! {
     /// staged_upload's pinned slots, used in turn, each with the event of its last copy.
     static STAGED: std::cell::RefCell<(usize, Vec<(HostBuf, Event)>)> = std::cell::RefCell::new((0, Vec::new()));

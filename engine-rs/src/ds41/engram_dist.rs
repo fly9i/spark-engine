@@ -848,8 +848,12 @@ fn pick_best_probe(reachable: &[(usize, SocketAddr, f64)]) -> Option<usize> {
     }
 }
 
-/// Probe candidate endpoints for `peer_rank` in parallel and build a `PeerClient` on the best link.
-fn connect_best_peer(peer_rank: usize, port: u16, ips: &[String]) -> Option<(SocketAddr, PeerClient, f64)> {
+/// Probe candidate endpoints for `peer_rank` in parallel and return `(streams, reachable)` ordered by interface rank.
+fn probe_peer_streams(
+    peer_rank: usize,
+    port: u16,
+    ips: &[String],
+) -> Option<(Vec<Option<(SocketAddr, TcpStream, f64)>>, Vec<(usize, SocketAddr, f64)>)> {
     let addrs: Vec<SocketAddr> = ips
         .iter()
         .filter_map(|ip| format!("{ip}:{port}").parse::<SocketAddr>().ok())
@@ -860,10 +864,9 @@ fn connect_best_peer(peer_rank: usize, port: u16, ips: &[String]) -> Option<(Soc
     if addrs.len() == 1 {
         let addr = addrs[0];
         let t0 = Instant::now();
-        let s_fast = PeerClient::connect_stream(addr)?;
+        let s = PeerClient::connect_stream(addr)?;
         let ms = t0.elapsed().as_secs_f64() * 1e3;
-        let cli = PeerClient::from_fast_stream(peer_rank, addr, s_fast)?;
-        return Some((addr, cli, ms));
+        return Some((vec![Some((addr, s, ms))], vec![(0, addr, ms)]));
     }
 
     let n = addrs.len();
@@ -871,7 +874,7 @@ fn connect_best_peer(peer_rank: usize, port: u16, ips: &[String]) -> Option<(Soc
     for (idx, &addr) in addrs.iter().enumerate() {
         let txc = tx.clone();
         std::thread::Builder::new()
-            .name(format!("ds41-eng-probe-p{peer_rank}-{idx}"))
+            .name(format!("ds41-peer-probe-p{peer_rank}-{idx}"))
             .spawn(move || {
                 let t0 = Instant::now();
                 let res = PeerClient::connect_stream_timeout(addr, Duration::from_millis(500))
@@ -925,7 +928,19 @@ fn connect_best_peer(peer_rank: usize, port: u16, ips: &[String]) -> Option<(Soc
             }
         }
     }
+    Some((streams, reachable))
+}
 
+/// Probe candidate endpoints for `peer_rank` in parallel and return the fastest/highest-priority `TcpStream`.
+pub(super) fn probe_best_tcp(peer_rank: usize, port: u16, ips: &[String]) -> Option<(SocketAddr, TcpStream, f64)> {
+    let (mut streams, reachable) = probe_peer_streams(peer_rank, port, ips)?;
+    let best_idx = pick_best_probe(&reachable)?;
+    streams[best_idx].take()
+}
+
+/// Probe candidate endpoints for `peer_rank` in parallel and build a `PeerClient` on the best link.
+fn connect_best_peer(peer_rank: usize, port: u16, ips: &[String]) -> Option<(SocketAddr, PeerClient, f64)> {
+    let (mut streams, mut reachable) = probe_peer_streams(peer_rank, port, ips)?;
     while let Some(best_idx) = pick_best_probe(&reachable) {
         if let Some((addr, s_fast, ms)) = streams[best_idx].take() {
             if let Some(cli) = PeerClient::from_fast_stream(peer_rank, addr, s_fast) {

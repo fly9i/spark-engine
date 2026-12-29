@@ -1348,8 +1348,11 @@ impl Model {
 
     /// Keeps the first `keep` rows of the verified chunk and undoes the rest.
     pub fn spec_rollback(&self, seq: &mut Seq, rb: Rollback, keep: i64) {
-        if keep >= rb.n { return; }
         let new_pos = rb.pos0 + keep;
+        if keep >= rb.n {
+            self.ckv_commit_pos(seq, new_pos);
+            return;
+        }
         self.restore_ring(seq, &rb, keep);
         // compressor open groups: the rows of the accepted positions of the (now) open group
         for (&src, (ks, ss)) in seq.cstate.iter_mut() {
@@ -1364,6 +1367,7 @@ impl Model {
         seq.hist.truncate(new_pos as usize);
         seq.pos = new_pos;
         seq.dec_pos = seq.dec_pos.min(new_pos);
+        self.ckv_commit_pos(seq, new_pos);
     }
 
     /// One speculative round for one sequence with pending token `tok`: draft, verify, accept, roll back, seed.

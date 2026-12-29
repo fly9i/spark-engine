@@ -29,8 +29,8 @@ fn state(dev: Device, cap: i64) -> State {
 
 fn rows_of(kv: &[Tensor], pools: &[Tensor]) -> Vec<Rows> {
     kv.iter().enumerate()
-        .map(|(l, t)| Rows { name: format!("kv.{l}"), t: t.shallow_clone(), div: 1, ceil: false })
-        .chain(pools.iter().enumerate().map(|(l, t)| Rows { name: format!("pool.{l}"), t: t.shallow_clone(), div: 4, ceil: true }))
+        .map(|(l, t)| Rows { name: format!("kv.{l}"), t: t.shallow_clone(), div: 1, ceil: false, row_offset: 0 })
+        .chain(pools.iter().enumerate().map(|(l, t)| Rows { name: format!("pool.{l}"), t: t.shallow_clone(), div: 4, ceil: true, row_offset: 0 }))
         .collect()
 }
 

@@ -2836,3 +2836,115 @@ extern "C" int ds41_test_unpack_ckv_hw(const void* rows, void* out_sw, void* out
   test_unpack_ckv_hw_kernel<<<(unsigned)nrows, 64, 0, st>>>((const uint8_t*)rows, (uint16_t*)out_sw, (uint16_t*)out_hw, nrows);
   return (int)cudaGetLastError();
 }
+
+// ============================================================================
+// Paged-CKV (PAGE_ROWS = 8 compressed rows = 2304 B/page) GPU helpers.
+// Keeps ds41_sparse_attn 100% untouched and 0-ULP bit-exact by remapping
+// logical compressed indices ci [T, K] to physical LRU cache row indices.
+// ============================================================================
+static constexpr int CKV_PAGE_BYTES_DEV = 8 * CKV_PACKED_BYTES; // 2304 B = 144 x uint4
+
+__global__ void ckv_remap_idx_kernel(
+    const int64_t* __restrict__ ci_in, int64_t* __restrict__ ci_out,
+    const int32_t* __restrict__ page_table, uint32_t* __restrict__ lru_touch,
+    uint32_t* __restrict__ miss_mark, int32_t* __restrict__ miss_pages, int32_t* __restrict__ miss_count,
+    int n, int64_t offset, int max_pages, int max_miss,
+    uint32_t touch_epoch, uint32_t mark_epoch, int32_t miss_prefix) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const int64_t v = ci_in[i];
+  if (v < offset) {
+    if (ci_out != ci_in) ci_out[i] = v;
+    return;
+  }
+  const int64_t row = v - offset;
+  const int32_t pg = (int32_t)(row >> 3);
+  const int32_t slot = (pg >= 0 && pg < max_pages) ? page_table[pg] : -1;
+  if (slot >= 0) {
+    ci_out[i] = offset + (((int64_t)slot) << 3) + (row & 7);
+    if (lru_touch && lru_touch[slot] != touch_epoch) lru_touch[slot] = touch_epoch;
+  } else {
+    ci_out[i] = -1;
+    if (miss_count && miss_mark && pg >= 0 && pg < max_pages) {
+      if (atomicExch(&miss_mark[pg], mark_epoch) != mark_epoch) {
+        const int pos = atomicAdd(miss_count, 1);
+        if (miss_pages && pos < max_miss) miss_pages[pos] = miss_prefix | pg;
+      }
+    }
+  }
+}
+
+extern "C" int ds41_ckv_remap_idx_ex(
+    const int64_t* ci_in, int64_t* ci_out, const int32_t* page_table, uint32_t* lru_touch,
+    uint32_t* miss_mark, int32_t* miss_pages, int32_t* miss_count,
+    int n, int64_t offset, int max_pages, int max_miss,
+    uint32_t touch_epoch, uint32_t mark_epoch, int32_t miss_prefix, int zero_count, cudaStream_t st) {
+  if (miss_count && zero_count) {
+    cudaError_t ce = cudaMemsetAsync(miss_count, 0, sizeof(int32_t), st);
+    if (ce != cudaSuccess) return (int)ce;
+  }
+  if (n <= 0) return 0;
+  ckv_remap_idx_kernel<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(
+      ci_in, ci_out, page_table, lru_touch, miss_mark, miss_pages, miss_count,
+      n, offset, max_pages, max_miss, touch_epoch, mark_epoch, miss_prefix);
+  return (int)cudaGetLastError();
+}
+
+template <bool SCATTER>
+__global__ void ckv_copy_pages_kernel(
+    const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, const int32_t* __restrict__ slots, int n_pages) {
+  const int p = blockIdx.x, v = threadIdx.x; // 0..143 (144 x 16B = 2304 B)
+  if (p >= n_pages || v >= 144) return;
+  const int32_t slot = slots[p];
+  if (slot < 0) return;
+  const long long sp_off = (long long)(SCATTER ? p : slot) * CKV_PAGE_BYTES_DEV;
+  const long long dp_off = (long long)(SCATTER ? slot : p) * CKV_PAGE_BYTES_DEV;
+  reinterpret_cast<uint4*>(dst + dp_off)[v] = reinterpret_cast<const uint4*>(src + sp_off)[v];
+}
+
+extern "C" int ds41_ckv_copy_pages(
+    const void* src, void* dst, const int32_t* slots, int n_pages, int scatter, cudaStream_t st) {
+  if (n_pages <= 0) return 0;
+  if (scatter) ckv_copy_pages_kernel<true><<<(unsigned)n_pages, 144, 0, st>>>((const uint8_t*)src, (uint8_t*)dst, slots, n_pages);
+  else ckv_copy_pages_kernel<false><<<(unsigned)n_pages, 144, 0, st>>>((const uint8_t*)src, (uint8_t*)dst, slots, n_pages);
+  return (int)cudaGetLastError();
+}
+
+template <bool WRITE>
+__global__ void ckv_rw_rows_kernel(
+    const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, const int32_t* __restrict__ slots, int64_t g0, int ng) {
+  const int r = blockIdx.x * 8 + (threadIdx.x / 18), v = threadIdx.x % 18; // 18 x 16B = 288 B
+  if (r >= ng) return;
+  const int64_t logical = g0 + r;
+  const int32_t slot = slots[(logical >> 3) - (g0 >> 3)];
+  if (slot < 0) return;
+  const int64_t cache_row = (((int64_t)slot) << 3) + (logical & 7);
+  const long long sp_off = (long long)(WRITE ? (int64_t)r : cache_row) * CKV_PACKED_BYTES;
+  const long long dp_off = (long long)(WRITE ? cache_row : (int64_t)r) * CKV_PACKED_BYTES;
+  reinterpret_cast<uint4*>(dst + dp_off)[v] = reinterpret_cast<const uint4*>(src + sp_off)[v];
+}
+
+extern "C" int ds41_ckv_rw_rows(
+    const void* src, void* dst, const int32_t* slots, int64_t g0, int ng, int write, cudaStream_t st) {
+  if (ng <= 0) return 0;
+  const unsigned blocks = (unsigned)((ng + 7) / 8);
+  if (write) ckv_rw_rows_kernel<true><<<blocks, 144, 0, st>>>((const uint8_t*)src, (uint8_t*)dst, slots, g0, ng);
+  else ckv_rw_rows_kernel<false><<<blocks, 144, 0, st>>>((const uint8_t*)src, (uint8_t*)dst, slots, g0, ng);
+  return (int)cudaGetLastError();
+}
+
+__global__ void ckv_pt_update_kernel(
+    int32_t* __restrict__ page_table, const int32_t* __restrict__ pages, const int32_t* __restrict__ slots,
+    int n, int max_pages) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const int32_t pg = pages[i];
+  if (pg >= 0 && pg < max_pages) page_table[pg] = slots[i];
+}
+
+extern "C" int ds41_ckv_pt_update(
+    int32_t* page_table, const int32_t* pages, const int32_t* slots, int n, int max_pages, cudaStream_t st) {
+  if (n <= 0) return 0;
+  ckv_pt_update_kernel<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(page_table, pages, slots, n, max_pages);
+  return (int)cudaGetLastError();
+}
