@@ -214,7 +214,10 @@ impl Vision {
             (f / t, x.reshape([f / t, t, 3, h, w]))
         };
         let (gh, gw) = (h / p, w / p);
-        let x = x.reshape([g, t, 3, gh / m, m, p, gw / m, m, p]).permute([0, 3, 6, 4, 7, 2, 1, 5, 8]).reshape([g * gh * gw, 3 * t * p * p]);
+        // rtorch's CUDA strided-copy kernel (Shape8) supports at most 8 dims;
+        // permute (t, 3) -> (3, t) first so 3 * t folds into one dim.
+        let x = x.permute([0, 2, 1, 3, 4]).contiguous(); // [g, 3, t, h, w]
+        let x = x.reshape([g, 3 * t, gh / m, m, p, gw / m, m, p]).permute([0, 2, 5, 3, 6, 1, 4, 7]).reshape([g * gh * gw, 3 * t * p * p]);
         (x.contiguous(), g, gh, gw)
     }
 
