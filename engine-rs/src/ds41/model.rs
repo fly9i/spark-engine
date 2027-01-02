@@ -4491,8 +4491,74 @@ impl Model {
                 (&ids_true + offset).masked_fill(&ids_true.lt(0), -1)
             };
         }
-        let (q, wts) = self.index_q_mode(layer, x, qr, pos, !(use_cand && !cand_all && index_cand_on()));
         let k_pool = seq.ikv[&src].narrow(0, 0, clen_tmp.max(1));
+        let (nh, id) = (c.index_heads, c.index_dim);
+        let fused = attn_fused() && nh == 32 && id == 128;
+        let cand_k = index_cand_on();
+        let compact_cand = use_cand
+            && !cand_all
+            && base >= k_top
+            && sh.candidates.as_ref().is_some_and(|cd| cd.kind() == Kind::Int)
+            && fused
+            && cand_k
+            && k_pool.kind() == Kind::Uint8
+            && ops_fused()
+            && topk_fused();
+        let allow_pack = !use_cand || cand_all || compact_cand || !cand_k;
+        let (q, wts) = self.index_q_mode(layer, x, qr, pos, allow_pack);
+        let lens = (pos + 1).floor_divide_scalar(ratio);
+        let remap_ids_true = |ids_true: Tensor| -> Tensor {
+            if let Some(gi) = &gather_idx {
+                let is_tail = ids_true.ge(base);
+                let rel = (ids_true.clamp_min(base) - base).clamp_max(t_true - 1);
+                let mapped = gi.gather(1, &rel, false) + base;
+                let ids_local = mapped.where_self(&is_tail, &ids_true);
+                (&ids_local + offset).masked_fill(&ids_true.lt(0), -1)
+            } else {
+                (&ids_true + offset).masked_fill(&ids_true.lt(0), -1)
+            }
+        };
+
+        // Fast path (L24/L28/L32/L36 use_cand): native SM121 MXFP4 compact candidate scoring over [0..base)
+        // plus exact merge of the uncommitted tree tail rows [base..max_clen) (0-ULP bit-exact).
+        if compact_cand && q.kind() == Kind::Uint8 {
+            let cd = sh.candidates.as_ref().unwrap();
+            let blk = c.candidate_block;
+            let nc = cd.size()[1] * blk;
+            let k_base = k_pool.narrow(0, 0, base);
+            if m == 0 || t_true <= 0 {
+                let ids_true = prof("idx.cand_compact", || {
+                    super::kern::index_cand_compact_topk(&q, &k_base, &wts, pos, ratio, cd, blk, k_top, 0)
+                });
+                return remap_ids_true(ids_true);
+            }
+            let pos_base = Tensor::full([n], base * ratio - 1, (Kind::Int64, self.dev));
+            let score_pre = prof("idx.cand_compact", || {
+                super::kern::index_score_cand_blocks_mxf4(&q, &k_base, &wts, &pos_base, ratio, cd, blk)
+            });
+            let k_tail = k_pool.narrow(0, base, m);
+            let pos_tail = Tensor::full([n], m * ratio - 1, (Kind::Int64, self.dev));
+            let s_tail_raw = super::kern::index_score(&q, &k_tail, &wts, &pos_tail, ratio);
+            let s_tail_true = if let (Some(gi), Some(vt)) = (&gather_idx, &valid_true) {
+                s_tail_raw.gather(1, gi, false).masked_fill(&vt.logical_not(), f64::NEG_INFINITY)
+            } else {
+                s_tail_raw.narrow(1, 0, t_true)
+            };
+            let tail_blks = ((Tensor::arange(t_true, (Kind::Int64, self.dev)) + base).floor_divide_scalar(blk)).to_kind(Kind::Int);
+            let in_cand = cd.unsqueeze(2).eq_tensor(&tail_blks.view([1, 1, t_true])).any_dim(1, false);
+            let s_tail_masked = s_tail_true.masked_fill(&in_cand.logical_not(), f64::NEG_INFINITY);
+            let all_scores = Tensor::cat(&[score_pre, s_tail_masked], 1);
+            let whole = Tensor::full([n], nc + t_true - 1, (Kind::Int64, self.dev));
+            let sel = super::kern::topk_idx(&all_scores, &whole, 1, k_top, 0);
+            let is_t = sel.ge(nc);
+            let sel_pre = sel.clamp_max(nc - 1);
+            let ids_pre = super::kern::cand_map_idx(&sel_pre, cd, pos, ratio, blk, base, k_top, 0);
+            let ids_tail = (&sel - nc) + base;
+            let ids_true = ids_tail.where_self(&is_t, &ids_pre).masked_fill(&sel.lt(0), -1);
+            let ids_true = ids_true.masked_fill(&ids_true.ge_tensor(&lens.unsqueeze(-1)), -1);
+            return remap_ids_true(ids_true);
+        }
+
         let cand_tmp = if use_cand {
             if cand_all && sh.candidates.is_none() {
                 None
@@ -4511,9 +4577,6 @@ impl Model {
             None
         };
         let pos_all = Tensor::full([n], clen_tmp * ratio - 1, (Kind::Int64, self.dev));
-        let (nh, id) = (c.index_heads, c.index_dim);
-        let fused = attn_fused() && nh == 32 && id == 128;
-        let cand_k = index_cand_on();
         let pre = match (&cand_tmp, fused && cand_k && !is_cand) {
             (Some(cd), true) => prof("idx.score_cand", || super::kern::index_score_cand(&q, &k_pool, &wts, &pos_all, ratio, cd)),
             _ => None,
@@ -4536,9 +4599,19 @@ impl Model {
         } else {
             score_tmp.narrow(1, 0, max_clen)
         };
-        let lens = (pos + 1).floor_divide_scalar(ratio);
         if is_cand {
-            sh.candidates = if cand_all { None } else { Some(prof("idx.cand_sel", || select_candidate_blocks(&score_true, &lens, c.candidate_topk_blocks, c.candidate_block))) };
+            sh.candidates = if cand_all {
+                None
+            } else {
+                Some(prof("idx.cand_sel", || {
+                    if fused && cand_k && base >= k_top && q.kind() == Kind::Uint8 && k_pool.kind() == Kind::Uint8 && ops_fused() && topk_fused() {
+                        let bs = super::kern::block_max_bf16(&score_true, c.candidate_block);
+                        super::kern::select_cand_blocks(&bs, &lens, c.candidate_topk_blocks, c.candidate_block)
+                    } else {
+                        select_candidate_blocks(&score_true, &lens, c.candidate_topk_blocks, c.candidate_block)
+                    }
+                }))
+            };
         }
         let ids_true = if ops_fused() && topk_fused() {
             prof("idx.topk", || super::kern::topk_idx(&score_true, pos, ratio, k_top, 0))
@@ -4547,15 +4620,7 @@ impl Model {
             let (ids, _) = ids.sort(-1, false);
             ids.masked_fill(&ids.ge_tensor(&lens.unsqueeze(-1)), -1)
         };
-        if let Some(gi) = &gather_idx {
-            let is_tail = ids_true.ge(base);
-            let rel = (ids_true.clamp_min(base) - base).clamp_max(t_true - 1);
-            let mapped = gi.gather(1, &rel, false) + base;
-            let ids_local = mapped.where_self(&is_tail, &ids_true);
-            (&ids_local + offset).masked_fill(&ids_true.lt(0), -1)
-        } else {
-            (&ids_true + offset).masked_fill(&ids_true.lt(0), -1)
-        }
+        remap_ids_true(ids_true)
     }
 
     /// One chunk: tokens `ids` at positions [seq.pos, seq.pos + T). Returns the final hidden states [T, dim] BF16 of the
@@ -6833,7 +6898,7 @@ impl Model {
         // of the full-scoring layers instead (index_key_split); the later candidate layers stay replicated
         static KSPLIT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
         let key_split = *KSPLIT.get_or_init(|| std::env::var("DS41_INDEX_KEY_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(65536));
-        if world > 1 && Self::rdma_arn_on() && key_split > 0 && clen >= key_split.max(world * 4 * k_top) && t <= 32 && !use_cand && k_top > 0
+        if world > 1 && Self::rdma_arn_on() && key_split > 0 && clen >= key_split.max(world * 4 * k_top) && t <= 64 && !use_cand && k_top > 0
             && !crate::tp::graph::capturing() && attn_fused() && c.index_heads == 32 && c.index_dim == 128 && ops_fused() && topk_fused() {
             let (ids, cand_out) = prof("idx.key_split", || self.index_key_split(&q, &wts, &k, pos, ratio, clen, k_top, offset, need_cand));
             // DS41_INDEX_KEY_SPLIT_CHECK=1: also the replicated selection, asserted equal (indices and candidate blocks)
