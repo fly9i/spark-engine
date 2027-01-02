@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """OpenAI-compatible front end for `spark-engine qwen-serve` with Qwen4 (Qwen4-35B-A3B, official FP8 weights).
 
-Reuses openai_server.py / qwen_server.py (HTTP, SSE, metrics, stop strings, request log) and swaps the Qwen4 specifics:
+Uses openai_server.py for HTTP, SSE, metrics and stop strings. Qwen4-specific behavior includes
   - prompts: the official chat encoder `encoding_qwen4.py` and the tiktoken vocabulary, both loaded at run time from the
     model directory (not bundled). Every request goes through Qwen4ChatEncoder.encode -> segments -> ids: only
     protocol delimiters may become control tokens, request text never does (anti-injection), and the ids are the ones
@@ -21,18 +21,17 @@ openai_server._content (input_image, image / video with url / path / frame lists
 http(s) and allow-listed local files under mm.py's fetch policy. The official encoder renders each media part as
 <|vision_start|><|image_pad|><|vision_end|> (video: <|video_pad|>), in the order of its own message view
 (normalize_messages); the single pad becomes the salted run the engine fills from the canvas, a video's per 2-frame group
-"<t seconds><|vision_start|>run<|vision_end|>" (mm_qwen.expand, geometry mm_qwen4 = the official processors).
+"<t seconds><|vision_start|>run<|vision_end|>" (mm_qwen4.expand, geometry mm_qwen4 = the official processors).
 
 Usage (start-qwen4.sh):
   python3 qwen4_server.py --socket /tmp/qwen4-serve.sock --model-dir <Qwen4 dir> --port 8888 [--engine-log F --engine-pid P]
 """
-import argparse, ast, hashlib, importlib.util, json, math, os, re, sys, threading, time, uuid
+import argparse, ast, collections, hashlib, importlib.util, json, math, os, re, sys, threading, time, uuid
 
-os.environ.setdefault("QWEN_REQLOG", "/tmp/qwen4-requests.jsonl")   # qwen_server.LoggedApp's log ("" = off)
 import openai_server as o
-import qwen_server as qs
+o.EOS[:] = [248046, 248044]  # <|im_end|>, <|endoftext|>
 if o.media_mod is not None:
-    import mm_qwen4                       # noqa: F401  (Qwen4 geometry over mm_qwen, which qwen_server imported)
+    import mm_qwen4  # noqa: F401
 
 o.VERSION = "spark-engine qwen4 (openai-compatible front end)"
 
@@ -440,8 +439,11 @@ def _num(body, k, lo, hi, lo_open=False, integer=False):
 _tl = threading.local()
 
 
-class Qwen4App(qs.QwenApp):
+class Qwen4App(o.App):
     def load_tokenizer(self, model_dir):
+        with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
+            if json.load(f).get("model_type") != "qwen4_moe":
+                raise SystemExit("[qwen4] expected a qwen4_moe checkpoint")
         return Qwen4Tok(str(model_dir))
 
     def __init__(self, args):
@@ -480,7 +482,7 @@ class Qwen4App(qs.QwenApp):
         self._probe_args = None
         if _EARGS is not None and not _EARGS.no_probe:
             if getattr(args, "ready_file", None):
-                # started together with the engine (start-qwen.sh QWEN_FRONT_EARLY): probe once it is ready (after_ready)
+                # started together with the engine (start-qwen4.sh QWEN_FRONT_EARLY): probe once it is ready (after_ready)
                 self._probe_args = (_EARGS, args.model_dir)
             else:
                 self.probe_engine(_EARGS, args.model_dir)
@@ -647,7 +649,7 @@ class Qwen4App(qs.QwenApp):
     def _media_prompt(self, ids, reasoning, messages, good_items, preserve, t0):
         """The encoder's ids with one pad per media part -> (engine ids with salted runs, reasoning, media specs, plain ids):
         media in the order of the encoder's own message view (as the official processor harvests them), already loaded /
-        resized (mm.Media, mm_qwen4 geometry) and expanded (mm_qwen.expand)."""
+        resized (mm.Media, mm_qwen4 geometry) and expanded (mm_qwen4.expand)."""
         order = [p["_mm"] for m in self.enc.normalize_messages(messages, preserve_thinking=preserve)
                  for p in (m.get("content") if isinstance(m.get("content"), list) else []) if isinstance(p, dict) and "_mm" in p]
         n_pads = sum(1 for t in ids if t in (o.media_mod.IMAGE_TOKEN, o.media_mod.VIDEO_TOKEN))
@@ -730,12 +732,75 @@ class Qwen4App(qs.QwenApp):
             s["rounds"] = s["accepted"] = 0
 
 
-class Qwen4LoggedApp(qs.LoggedApp, Qwen4App):
-    """qwen_server.LoggedApp's request log (QWEN_REQLOG, default /tmp/qwen4-requests.jsonl) over Qwen4App."""
+_REQLOG = os.environ.get("QWEN_REQLOG", "/tmp/qwen4-requests.jsonl")   # "" = off
+_log_local = threading.local()
+_REQLOG_MAX_SEEN_TOKENS = 16384
+
+
+class _RequestLog:
+    """Appends one JSON line per request to QWEN_REQLOG: sizes, prefix hit, queue / prefill / TTFT, and where the prompt
+    first differs from the closest earlier sequence (its prompt + output), with the text on both sides of that point."""
+    seen = collections.deque(maxlen=64)
+    _log_lock = threading.Lock()
 
     def chat_prompt(self, body):
         r = super().chat_prompt(body)
-        info = getattr(qs._tl, "info", None)
+        msgs = body.get("messages") or []
+        _log_local.info = {"msgs": len(msgs), "roles": "".join((m.get("role") or "?")[0] for m in msgs if isinstance(m, dict))[-12:],
+                    "tools": len(body.get("tools") or []), "effort": body.get("reasoning_effort") or (body.get("chat_template_kwargs") or {}).get("reasoning_effort"),
+                    "thinking": (body.get("chat_template_kwargs") or {}).get("enable_thinking"),
+                    "max_tokens": body.get("max_completion_tokens") or body.get("max_tokens"), "stream": bool(body.get("stream")),
+                    "asst_reasoning_echoed": sum(1 for m in msgs if isinstance(m, dict) and m.get("role") == "assistant" and (m.get("reasoning_content") or m.get("reasoning"))),
+                    "asst": sum(1 for m in msgs if isinstance(m, dict) and m.get("role") == "assistant")}
+        return r
+
+    def run(self, ids, max_new, stop_ids, stream_text, on_text=None, alive=None, mm=None):
+        info = getattr(_log_local, "info", None) or {}
+        _log_local.info = {}
+        t0 = time.time()
+        first = {}
+        def wrap(r, c):
+            first.setdefault("t", time.time())
+            if on_text is not None:
+                on_text(r, c)
+        out, finish, usage, timing = super().run(ids, max_new, stop_ids, stream_text, wrap, alive, mm)
+        if _REQLOG:
+            try:
+                best, best_prev = 0, None
+                with self._log_lock:
+                    snapshot = list(self.seen)
+                for prev in snapshot:
+                    n = 0
+                    lim = min(len(prev), len(ids))
+                    while n < lim and prev[n] == ids[n]:
+                        n += 1
+                    if n > best:
+                        best, best_prev = n, prev
+                rec = {"t": time.strftime("%H:%M:%S"), **info, "prompt": len(ids), "max_new": max_new, "out": len(out),
+                       "finish": finish, "hit": timing.get("prefix_hit_tokens"), "queue_ms": round(timing.get("queue_ms") or 0),
+                       "prefill_ms": round(timing.get("prefill_ms") or 0), "ttft_ms": round(((first.get("t") or time.time()) - t0) * 1000),
+                       "lcp": best}
+                if best_prev is not None and best < len(ids):
+                    rec["lcp_prev_len"] = len(best_prev)
+                    rec["diverge_prev"] = self.tok.decode(best_prev[max(0, best - 30):best + 50], skip_special_tokens=False)
+                    rec["diverge_now"] = self.tok.decode(ids[max(0, best - 30):best + 50], skip_special_tokens=False)
+                seq = (list(ids) + list(out))[:_REQLOG_MAX_SEEN_TOKENS]
+                line = json.dumps(rec, ensure_ascii=False) + "\n"
+                with self._log_lock:
+                    self.seen.append(seq)
+                    with open(_REQLOG, "a") as f:
+                        f.write(line)
+            except Exception as e:      # logging must never fail a request
+                print("[reqlog]", e, flush=True)
+        return out, finish, usage, timing
+
+
+class Qwen4LoggedApp(_RequestLog, Qwen4App):
+    """Log the resolved effort after Qwen4 request processing."""
+
+    def chat_prompt(self, body):
+        r = super().chat_prompt(body)
+        info = getattr(_log_local, "info", None)
         if info is not None:
             info["effort"] = (body.get("_qwen4") or {}).get("effort")
         return r
@@ -813,7 +878,7 @@ def report_engine(log_path, pid_path, model_dir, vision_on, ecfg=None):
     if want_kv and not kv.startswith(want_kv):
         errs.append(f"KV cache {kv}, expected {want_kv} (QWEN4_EXPECT_KV)")
     act = env.get("QWEN_FP8_ACT") or "a16 (engine default: W8A16)"
-    print(f"[qwen4] FP8 expert activations: {act}; BF16 split terms: {env.get('QWEN_BF16_TERMS') or '2 (engine default)'}; "
+    print(f"[qwen4] FP8 expert activations: {act}; BF16 split terms: {env.get('QWEN_BF16_TERMS') or 'unreported'}; "
           f"prefill: {env.get('QWEN4_PREFILL') or 'gemm (engine default)'}", flush=True)
     graphs = "off (QWEN_SERVE_GRAPH=0, eager)" if env.get("QWEN_SERVE_GRAPH") == "0" else (
         "on" if line(r"^\[qwen-serve\] captured decode graphs") else "not captured")
@@ -857,7 +922,8 @@ def _check_config(c, model_dir, vision_on):
     """The checks of report_engine on the engine's own report (stats "config")."""
     errs = []
     print(f"[qwen4] model: {c.get('model_type')} ({c.get('arch')} kernels, vocab {c.get('vocab')}, {c.get('layers')} layers), projections "
-          f"{c.get('projections')}, routed experts {c.get('routed_experts')}, FP8 activations {c.get('fp8_activations')}; engine build {c.get('build')}", flush=True)
+          f"{c.get('projections')}, routed experts {c.get('routed_experts')}, FP8 activations {c.get('fp8_activations')}, "
+          f"BF16 split terms {c.get('bf16_terms', 'unreported')}; engine build {c.get('build')}", flush=True)
     if c.get("model_type") != "qwen4_moe":
         errs.append(f"engine loaded model_type {c.get('model_type')}, expected qwen4_moe")
     want = _want_experts(model_dir)
@@ -901,7 +967,7 @@ _EARGS = None     # --engine-log / --engine-pid (main)
 
 def main():
     global _EARGS
-    # media limits: the official processors' (mm_qwen: image <= 16384 tokens, video <= 12288 tokens over <= 768 frames)
+    # media limits: the official processors' (mm_qwen4: image <= 16384 tokens, video <= 12288 tokens over <= 768 frames)
     defaults = {"--socket": "/tmp/qwen4-serve.sock", "--model-name": "Qwen4-35B-A3B", "--vision": "off",
                 "--max-model-len": "1048544", "--max-tokens": "8192", "--canvas-dir": "/dev/shm/qwen4-mm",
                 "--max-image-tokens": "16384", "--max-video-tokens": "12288", "--video-max-frames": "768"}

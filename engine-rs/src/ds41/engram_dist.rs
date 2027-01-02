@@ -17,7 +17,6 @@
 
 use super::engram;
 use super::load::Checkpoint;
-use std::cell::UnsafeCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -61,118 +60,128 @@ fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Striped 4-way set-associative compact row slab (zero runtime heap growth).
-struct SlabStorage {
-    tags: UnsafeCell<Vec<u64>>,
-    data: UnsafeCell<Vec<u8>>,
-}
-// SAFETY: Every access to set `s` (indices `s*4..s*4+4` in `tags` and corresponding byte slice in `data`)
-// holds `stripes[s & (STRIPE_CNT - 1)]` (shared read lock for reads, exclusive write lock for writes).
-unsafe impl Sync for SlabStorage {}
-
+/// The 256 locks each own distinct row bytes. Tags stay contiguous for
+/// prefetching. A hit always holds the corresponding read lock, including
+/// the final identity check. A writer never borrows another stripe's data.
 pub struct CompactSlab {
     n_sets: usize,
-    stripes: Vec<RwLock<()>>,
-    storage: SlabStorage,
+    tags: Vec<AtomicU64>,
+    stripes: Vec<RwLock<Vec<u8>>>,
+    probe_first: bool,
+}
+
+fn huge_pages(p: *mut u8, n: usize) {
+    extern "C" {
+        fn getpagesize() -> i32;
+        fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+    }
+    const MADV_HUGEPAGE: i32 = 14;
+    let page = unsafe { getpagesize() };
+    if page <= 0 {
+        return;
+    }
+    let page = page as usize;
+    // Advise only complete pages inside this allocation. A Vec's own
+    // address may not be page aligned, even for multi-MiB allocations.
+    let skip = (page - (p as usize % page)) % page;
+    let bytes = n.saturating_sub(skip) / page * page;
+    if bytes > 0 {
+        // SAFETY: skip + bytes <= n. The hint does not publish a pointer.
+        unsafe {
+            madvise(p.add(skip).cast(), bytes, MADV_HUGEPAGE);
+        }
+    }
 }
 
 impl CompactSlab {
     pub fn with_budget_bytes(budget_bytes: usize) -> Option<Self> {
-        let slot_bytes = ROW_BYTES + 8; // 272 bytes per slot
-        let total_slots = budget_bytes / slot_bytes;
-        let n_sets = total_slots / WAYS;
+        let n_sets = budget_bytes / (ROW_BYTES + 8) / WAYS;
         if n_sets < 64 {
             return None;
         }
         let slots = n_sets * WAYS;
-        let mut tags = vec![0u64; slots];
-        let mut data = vec![0u8; slots * ROW_BYTES];
-        // Hint 2 MiB THP (cuts random-probe TLB misses 512x) and pre-fault all physical pages ONCE at startup
-        // so MemAvailable reflects true physical consumption immediately and serving pays 0 minor page faults.
-        extern "C" { fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32; }
-        const MADV_HUGEPAGE: i32 = 14;
-        unsafe {
-            madvise(tags.as_mut_ptr().cast(), tags.len() * 8, MADV_HUGEPAGE);
-            madvise(data.as_mut_ptr().cast(), data.len(), MADV_HUGEPAGE);
-        }
-        // Parallel 4 KiB stride touch (faults physical pages cleanly in ~150 ms)
-        {
-            let tag_bytes = unsafe { std::slice::from_raw_parts_mut(tags.as_mut_ptr() as *mut u8, tags.len() * 8) };
-            for buf in [tag_bytes, data.as_mut_slice()] {
-                let per = buf.len().div_ceil(16).max(4096);
-                std::thread::scope(|sc| {
-                    for ch in buf.chunks_mut(per) {
-                        sc.spawn(move || {
-                            let mut i = 0;
-                            while i < ch.len() {
-                                unsafe { std::ptr::write_volatile(ch.as_mut_ptr().add(i), 0u8); }
-                                i += 4096;
-                            }
-                        });
-                    }
-                });
+        let mut tags: Vec<_> = (0..slots).map(|_| AtomicU64::new(0)).collect();
+        huge_pages(tags.as_mut_ptr().cast(), slots * 8);
+        // Pre-fault the actual allocations during initialization. Cold
+        // misses at serve time never create or resize a stripe.
+        for x in tags.iter_mut().step_by(4096 / 8) {
+            // SAFETY: exclusive owner before first publication.
+            unsafe {
+                std::ptr::write_volatile(x.get_mut(), 0);
             }
         }
-        let stripes = (0..STRIPE_CNT).map(|_| RwLock::new(())).collect();
+        let stripes = (0..STRIPE_CNT)
+            .into_par_iter()
+            .map(|i| {
+                let count = n_sets / STRIPE_CNT + usize::from(i < n_sets % STRIPE_CNT);
+                let mut data = vec![0u8; count * WAYS * ROW_BYTES];
+                huge_pages(data.as_mut_ptr(), data.len());
+                for p in data.iter_mut().step_by(4096) {
+                    // SAFETY: no other thread can reach this stripe yet.
+                    unsafe {
+                        std::ptr::write_volatile(p, 0);
+                    }
+                }
+                RwLock::new(data)
+            })
+            .collect();
+        let probe_first = std::env::var("DS41_ENGRAM_TAG_MISS").as_deref() == Ok("1");
         Some(Self {
             n_sets,
+            tags,
             stripes,
-            storage: SlabStorage {
-                tags: UnsafeCell::new(tags),
-                data: UnsafeCell::new(data),
-            },
+            probe_first,
         })
     }
 
     pub fn capacity_rows(&self) -> usize {
         self.n_sets * WAYS
     }
-
     pub fn footprint_bytes(&self) -> usize {
         self.n_sets * WAYS * (ROW_BYTES + 8)
     }
-
     #[inline]
     fn set_of(&self, key: u64) -> usize {
         ((mix64(key) as u128 * self.n_sets as u128) >> 64) as usize
+    }
+    #[inline]
+    fn find(&self, set: usize, key: u64) -> Option<usize> {
+        (0..WAYS).find(|&w| {
+            let t = self.tags[set * WAYS + w].load(Ordering::Relaxed);
+            (t & (TAG_VALID | KEY_MASK)) == (TAG_VALID | key)
+        })
     }
 
     #[inline]
     pub fn get(&self, layer_idx: u8, row_id: u32, w_out: &mut [u8], s_out: &mut [u8]) -> bool {
         let key = make_key(layer_idx, row_id);
         let set = self.set_of(key);
-        let _g = self.stripes[set & (STRIPE_CNT - 1)].read().unwrap();
-        let base = set * WAYS;
-        // SAFETY: read lock held on stripe owning `set`.
-        let tags = unsafe { &*self.storage.tags.get() };
-        for w in 0..WAYS {
-            let t = tags[base + w];
-            if (t & TAG_VALID) != 0 && (t & KEY_MASK) == key {
-                let off = (base + w) * ROW_BYTES;
-                let data = unsafe { &*self.storage.data.get() };
-                w_out.copy_from_slice(&data[off..off + WB]);
-                s_out.copy_from_slice(&data[off + WB..off + ROW_BYTES]);
-                return true;
-            }
+        // An optional negative probe is just a hint. A racing insertion
+        // could cause a redundant read of the immutable source. It can
+        // never authorize returning data without the locked key check.
+        if self.probe_first && self.find(set, key).is_none() {
+            return false;
         }
-        false
+        let data = self.stripes[set % STRIPE_CNT].read().unwrap();
+        let Some(w) = self.find(set, key) else {
+            return false;
+        };
+        let off = (set / STRIPE_CNT * WAYS + w) * ROW_BYTES;
+        w_out.copy_from_slice(&data[off..off + WB]);
+        s_out.copy_from_slice(&data[off + WB..off + ROW_BYTES]);
+        true
     }
 
     #[inline]
     pub fn put(&self, layer_idx: u8, row_id: u32, w_in: &[u8], s_in: &[u8]) {
         let key = make_key(layer_idx, row_id);
         let set = self.set_of(key);
-        let _g = self.stripes[set & (STRIPE_CNT - 1)].write().unwrap();
-        let base = set * WAYS;
-        // SAFETY: write lock held on stripe owning `set`.
-        let tags = unsafe { &mut *self.storage.tags.get() };
-        let data = unsafe { &mut *self.storage.data.get() };
-
-        // Already present? Bump frequency score and return.
+        let mut data = self.stripes[set % STRIPE_CNT].write().unwrap();
+        let tags = &self.tags[set * WAYS..(set + 1) * WAYS];
         let mut victim = 0usize;
         let mut min_score = u64::MAX;
-        for w in 0..WAYS {
-            let t = tags[base + w];
+        for (w, tag) in tags.iter().enumerate() {
+            let t = tag.load(Ordering::Relaxed);
             if (t & TAG_VALID) == 0 {
                 victim = w;
                 min_score = 0;
@@ -180,7 +189,7 @@ impl CompactSlab {
             }
             if (t & KEY_MASK) == key {
                 let sc = (((t & SCORE_MASK) >> SCORE_SHIFT) + 2).min(127);
-                tags[base + w] = TAG_VALID | (sc << SCORE_SHIFT) | key;
+                tag.store(TAG_VALID | (sc << SCORE_SHIFT) | key, Ordering::Relaxed);
                 return;
             }
             let sc = (t & SCORE_MASK) >> SCORE_SHIFT;
@@ -189,62 +198,43 @@ impl CompactSlab {
                 victim = w;
             }
         }
-        // Aging: slightly decay non-victim ways so stale hot items eventually yield while resisting one-pass scans.
         if min_score > 0 {
-            for w in 0..WAYS {
+            for (w, tag) in tags.iter().enumerate() {
                 if w == victim {
                     continue;
                 }
-                let t = tags[base + w];
+                let t = tag.load(Ordering::Relaxed);
                 if (t & TAG_VALID) != 0 {
                     let sc = ((t & SCORE_MASK) >> SCORE_SHIFT).saturating_sub(1).max(1);
-                    tags[base + w] = TAG_VALID | (sc << SCORE_SHIFT) | (t & KEY_MASK);
+                    tag.store(
+                        TAG_VALID | (sc << SCORE_SHIFT) | (t & KEY_MASK),
+                        Ordering::Relaxed,
+                    );
                 }
             }
         }
-        let off = (base + victim) * ROW_BYTES;
+        let off = (set / STRIPE_CNT * WAYS + victim) * ROW_BYTES;
         data[off..off + WB].copy_from_slice(w_in);
         data[off + WB..off + ROW_BYTES].copy_from_slice(s_in);
-        tags[base + victim] = TAG_VALID | (2u64 << SCORE_SHIFT) | key;
+        tags[victim].store(TAG_VALID | (2u64 << SCORE_SHIFT) | key, Ordering::Relaxed);
     }
 
-    /// Software prefetch the 4-way tag cache line for `(layer_idx, row_id)` into L1d (ARMv9 `prfm pldl1keep`).
     #[inline]
     pub fn prefetch_tags(&self, layer_idx: u8, row_id: u32) {
-        let key = make_key(layer_idx, row_id);
-        let set = self.set_of(key);
-        let base = set * WAYS;
+        let base = self.set_of(make_key(layer_idx, row_id)) * WAYS;
         #[cfg(target_arch = "aarch64")]
         unsafe {
-            let tags = &*self.storage.tags.get();
-            let ptr = tags.as_ptr().add(base) as *const u8;
+            let ptr = self.tags[base].as_ptr();
             std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack, readonly, preserves_flags));
         }
         #[cfg(not(target_arch = "aarch64"))]
         let _ = base;
     }
 
-    /// Touch score on hit (optional batched upgrade; called on local hit when cheap).
     #[inline]
     pub fn get_and_touch(&self, layer_idx: u8, row_id: u32, w_out: &mut [u8], s_out: &mut [u8]) -> bool {
-        let key = make_key(layer_idx, row_id);
-        let set = self.set_of(key);
-        let _g = self.stripes[set & (STRIPE_CNT - 1)].read().unwrap();
-        let base = set * WAYS;
-        let tags = unsafe { &*self.storage.tags.get() };
-        for w in 0..WAYS {
-            let t = tags[base + w];
-            if (t & TAG_VALID) != 0 && (t & KEY_MASK) == key {
-                let off = (base + w) * ROW_BYTES;
-                let data = unsafe { &*self.storage.data.get() };
-                w_out.copy_from_slice(&data[off..off + WB]);
-                s_out.copy_from_slice(&data[off + WB..off + ROW_BYTES]);
-                // Benign lock-free score bump is skipped under read lock; frequency is maintained on inserts/re-inserts
-                // and atomic-free read lock gives maximum multi-thread read throughput.
-                return true;
-            }
-        }
-        false
+        // As before, only successful insertions/reinsertions change the score.
+        self.get(layer_idx, row_id, w_out, s_out)
     }
 }
 
@@ -256,7 +246,8 @@ struct LayerBacking {
     io_table: Option<Arc<engram::io::Table>>,
     /// Single-flight guard for cold NVMe miss fills: when all TP ranks request the same cold chunk simultaneously,
     /// the first arrival reads once from NVMe and populates the slab; peer arrivals re-check the slab and hit RAM.
-    miss_fill_lock: Mutex<()>,
+    // Generation of completed fills. A stable value makes reprobe redundant.
+    miss_fill_lock: Mutex<u64>,
 }
 
 struct PeerClient {
@@ -341,8 +332,8 @@ impl PeerClient {
                 format!("peer {} count mismatch: want {n}, got {got}", self.peer_rank),
             ));
         }
-        let mut wbuf = vec![0u8; ids.len() * WB];
-        let mut sbuf = vec![0u8; ids.len() * SB];
+        let mut wbuf = engram::host::scratch(ids.len() * WB);
+        let mut sbuf = engram::host::scratch(ids.len() * SB);
         if let Err(e) = stream.read_exact(&mut wbuf).and_then(|_| stream.read_exact(&mut sbuf)) {
             *guard = None;
             return Err(e);
@@ -950,18 +941,11 @@ fn fill_local_misses(
     backing: &LayerBacking,
     layer_idx: u8,
     misses: &[u32],
-    w_out: &mut [u8],
-    s_out: &mut [u8],
-) {
-    if misses.is_empty() {
-        return;
-    }
+) -> engram::host::Pair {
     if misses.len() > 256 {
         if let Some(tbl) = &backing.io_table {
             let rows_i64: Vec<i64> = misses.iter().map(|&r| r as i64).collect();
             let (wb, sb) = tbl.gather(&rows_i64, WB as i64);
-            w_out.copy_from_slice(&wb);
-            s_out.copy_from_slice(&sb);
             let per = misses.len().div_ceil(16).max(128);
             misses
                 .par_chunks(per)
@@ -975,11 +959,11 @@ fn fill_local_misses(
                         slab.put(layer_idx, r, &wc[i * WB..(i + 1) * WB], &sc_b[i * SB..(i + 1) * SB]);
                     }
                 });
-            engram::give(wb);
-            engram::give(sb);
-            return;
+            return (wb, sb);
         }
     }
+    let mut w_out = engram::host::scratch(misses.len() * WB);
+    let mut s_out = engram::host::scratch(misses.len() * SB);
     // Small miss batch: issue deduplicated MADV_WILLNEED first so all cold NVMe 4K pages read in parallel (QD=N
     // instead of serial QD=1 page faults), then copy into output and insert into compact slab.
     let (wm, sm) = (backing.w_mmap, backing.s_mmap);
@@ -1018,25 +1002,22 @@ fn fill_local_misses(
         }
     } else {
         let per = misses.len().div_ceil(16).max(32);
-        std::thread::scope(|sc| {
-            for ((ms, wo), so) in misses
-                .chunks(per)
-                .zip(w_out.chunks_mut(per * WB))
-                .zip(s_out.chunks_mut(per * SB))
-            {
-                sc.spawn(move || {
-                    for (i, &r) in ms.iter().enumerate() {
-                        let ru = r as usize;
-                        let ws = &wm[ru * WB..(ru + 1) * WB];
-                        let ss = &sm[ru * SB..(ru + 1) * SB];
-                        wo[i * WB..(i + 1) * WB].copy_from_slice(ws);
-                        so[i * SB..(i + 1) * SB].copy_from_slice(ss);
-                        slab.put(layer_idx, r, ws, ss);
-                    }
-                });
-            }
-        });
+        misses
+            .par_chunks(per)
+            .zip(w_out.par_chunks_mut(per * WB))
+            .zip(s_out.par_chunks_mut(per * SB))
+            .for_each(|((ms, wo), so)| {
+                for (i, &r) in ms.iter().enumerate() {
+                    let ru = r as usize;
+                    let ws = &wm[ru * WB..(ru + 1) * WB];
+                    let ss = &sm[ru * SB..(ru + 1) * SB];
+                    wo[i * WB..(i + 1) * WB].copy_from_slice(ws);
+                    so[i * SB..(i + 1) * SB].copy_from_slice(ss);
+                    slab.put(layer_idx, r, ws, ss);
+                }
+            });
     }
+    (w_out, s_out)
 }
 
 /// Serve local rows (hits from `CompactSlab`, misses filled from local NVMe & cached).
@@ -1046,11 +1027,48 @@ fn serve_local_shard(
     ids: &[u32],
     count_as_server: bool,
 ) -> (Vec<u8>, Vec<u8>) {
+    let pair = serve_shard_impl(dc, layer_idx, ids, count_as_server);
+    static CHECK: OnceLock<bool> = OnceLock::new();
+    if ids.len() > 4096 && layer_idx < 2
+        && *CHECK.get_or_init(|| std::env::var("DS41_ENGRAM_SCATTER").as_deref()==Ok("check")) {
+        static CHECKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        let k = layer_idx as usize * 2 + usize::from(count_as_server);
+        if CHECKED[k].fetch_add(1,Ordering::Relaxed) < 2 {
+            let b = &dc.layers[layer_idx as usize];
+            // Read independent checkpoint ranges in the order of the final reply.
+            ids.par_iter().enumerate().for_each(|(i, &row)| {
+                let r = row as usize;
+                assert!(pair.0[i*WB..(i+1)*WB] == b.w_mmap[r*WB..(r+1)*WB],
+                        "Engram reply differs at weight {layer_idx}/{i}/{row}");
+                assert!(pair.1[i*SB..(i+1)*SB] == b.s_mmap[r*SB..(r+1)*SB],
+                        "Engram reply differs at scale {layer_idx}/{i}/{row}");
+            });
+            eprintln!("[ds41-engram] L{} verified reply {} rows server={count_as_server}",
+                      b.layer_id, ids.len());
+        }
+    }
+    pair
+}
+
+fn serve_shard_impl(
+    dc: &DistCache,
+    layer_idx: u8,
+    ids: &[u32],
+    count_as_server: bool,
+) -> (Vec<u8>, Vec<u8>) {
     let n = ids.len();
-    let mut wbuf = vec![0u8; n * WB];
-    let mut sbuf = vec![0u8; n * SB];
+    let mut wbuf = engram::host::scratch(n * WB);
+    let mut sbuf = engram::host::scratch(n * SB);
     let mut miss_pos = Vec::new();
     let mut miss_ids = Vec::new();
+    static SCATTER: OnceLock<bool> = OnceLock::new();
+    let scatter = n > 256
+        && *SCATTER.get_or_init(|| matches!(std::env::var("DS41_ENGRAM_SCATTER").as_deref(), Ok("1" | "check")));
+    let backing = &dc.layers[layer_idx as usize];
+    // A concurrent fill may bring a requested key into the slab. Probe twice
+    // only if a fill was running or finished after this snapshot. Independent
+    // insertions of immutable mmap rows may at worst cause redundant IO.
+    let snapshot = if scatter { backing.miss_fill_lock.try_lock().ok().map(|g| *g) } else { None };
 
     if n < 2048 {
         for (i, &id) in ids.iter().enumerate() {
@@ -1104,24 +1122,53 @@ fn serve_local_shard(
     }
 
     if !miss_ids.is_empty() {
-        let backing = &dc.layers[layer_idx as usize];
-        let _sf = backing.miss_fill_lock.lock().unwrap();
-        // Double-check slab after acquiring single-flight lock (another rank's RPC may have just filled these rows!).
-        let mut still_pos = Vec::new();
-        let mut still_ids = Vec::new();
-        for (&pos, &id) in miss_pos.iter().zip(miss_ids.iter()) {
-            if !dc.slab.get_and_touch(layer_idx, id, &mut wbuf[pos * WB..(pos + 1) * WB], &mut sbuf[pos * SB..(pos + 1) * SB]) {
-                still_pos.push(pos);
-                still_ids.push(id);
+        let mut generation = backing.miss_fill_lock.lock().unwrap();
+        // Compact in-place. Both passes retain the storage order of the reply.
+        if snapshot != Some(*generation) {
+            let mut dst = 0;
+            for i in 0..miss_ids.len() {
+                let (pos,id) = (miss_pos[i],miss_ids[i]);
+                if !dc.slab.get_and_touch(layer_idx, id, &mut wbuf[pos*WB..(pos+1)*WB], &mut sbuf[pos*SB..(pos+1)*SB]) {
+                    miss_pos[dst] = pos;
+                    miss_ids[dst] = id;
+                    dst += 1;
+                }
             }
+            miss_pos.truncate(dst);
+            miss_ids.truncate(dst);
         }
-        if !still_ids.is_empty() {
-            let mut mw = vec![0u8; still_ids.len() * WB];
-            let mut ms = vec![0u8; still_ids.len() * SB];
-            fill_local_misses(&dc.slab, backing, layer_idx, &still_ids, &mut mw, &mut ms);
+        if !miss_ids.is_empty() {
+            let (still_pos,still_ids) = (miss_pos,miss_ids);
+            *generation = generation.wrapping_add(1);
+            if scatter && still_ids.len() > 256 && backing.io_table.as_ref().is_some_and(|t| {
+                t.scatter(&still_ids, &still_pos, &mut wbuf, &mut sbuf)
+            }) {
+                // No other thread can see the reply until every fill succeeds.
+                let per = still_ids.len().div_ceil(16).max(128);
+                still_ids.par_chunks(per).zip(still_pos.par_chunks(per)).for_each(|(rows,slots)| {
+                    for (j, (&id, &p)) in rows.iter().zip(slots).enumerate() {
+                        if j + 4 < rows.len() { dc.slab.prefetch_tags(layer_idx, rows[j+4]); }
+                        dc.slab.put(layer_idx, id, &wbuf[p*WB..(p+1)*WB], &sbuf[p*SB..(p+1)*SB]);
+                    }
+                });
+                return (wbuf,sbuf);
+            }
+            let (mw, ms) = fill_local_misses(&dc.slab, backing, layer_idx, &still_ids);
+            if still_ids.len() == n && engram::host::reuse() {
+                // Indexed par_chunks collects in order. Every position missed.
+                debug_assert!(still_pos.iter().copied().eq(0..n));
+                engram::host::recycle((wbuf, sbuf));
+                return (mw, ms);
+            }
             for (mi, &pos) in still_pos.iter().enumerate() {
                 wbuf[pos * WB..(pos + 1) * WB].copy_from_slice(&mw[mi * WB..(mi + 1) * WB]);
                 sbuf[pos * SB..(pos + 1) * SB].copy_from_slice(&ms[mi * SB..(mi + 1) * SB]);
+            }
+            if still_ids.len() > 256 && backing.io_table.is_some() {
+                engram::give(mw);
+                engram::give(ms);
+            } else {
+                engram::host::recycle((mw, ms));
             }
         }
     }
@@ -1170,6 +1217,7 @@ fn spawn_server(dc: Arc<DistCache>, listener: TcpListener) {
                             let ok = stream.write_all(&cnt_b).is_ok()
                                 && stream.write_all(&wb).is_ok()
                                 && stream.write_all(&sb).is_ok();
+                            engram::host::recycle((wb, sb));
                             if !ok {
                                 break;
                             }
@@ -1179,6 +1227,22 @@ fn spawn_server(dc: Arc<DistCache>, listener: TcpListener) {
             }
         })
         .expect("spawn engram dist server");
+}
+
+// Make the same admission decision before advertising the listener
+// and before allocation. A TCP handshake can otherwise succeed on a
+// socket that is about to be closed without ever accepting a request.
+pub(super) fn can_host(head_dim: i64, layers: &[usize], budget_bytes: usize) -> bool {
+    head_dim == WB as i64 && !layers.is_empty() && budget_bytes >= (64 << 20)
+}
+
+#[test]
+fn host_admission_boundary() {
+    let min = 64 << 20;
+    assert!(!can_host(256, &[1, 14], min - 1));
+    assert!(!can_host(256, &[], min));
+    assert!(!can_host(255, &[1], min));
+    assert!(can_host(256, &[1, 14], min));
 }
 
 /// Initialize the distributed compact Engram RAM cache.
@@ -1195,14 +1259,12 @@ pub fn init(
     listener: Option<TcpListener>,
     peer_endpoints: &[(u16, Vec<String>)],
 ) -> bool {
-    if head_dim as usize != WB || engram_layers.is_empty() || budget_bytes < (64 << 20) {
-        if rank == 0 {
-            eprintln!(
-                "[ds41-engram-dist] rank{rank}: disabled (head_dim={head_dim}, layers={}, budget={:.1} MiB)",
-                engram_layers.len(),
-                budget_bytes as f64 / (1024.0 * 1024.0)
-            );
-        }
+    if !can_host(head_dim, engram_layers, budget_bytes) {
+        eprintln!(
+            "[ds41-engram-dist] rank{rank}: disabled (head_dim={head_dim}, layers={}, budget={:.1} MiB)",
+            engram_layers.len(),
+            budget_bytes as f64 / (1024.0 * 1024.0)
+        );
         return false;
     }
     let hot_budget = if world > 1 && budget_bytes >= (256 << 20) {
@@ -1230,7 +1292,7 @@ pub fn init(
             s_mmap,
             _keep: ck.maps_keepalive(),
             io_table,
-            miss_fill_lock: Mutex::new(()),
+            miss_fill_lock: Mutex::new(0),
         });
         layer_to_idx.insert(l, i as u8);
     }
@@ -1256,6 +1318,7 @@ pub fn init(
             }
             let (port, ips) = &peer_endpoints[p];
             if *port == 0 {
+                peer_desc.push(format!("r{p}@OFF(local-fallback)"));
                 continue;
             }
             if let Some((addr, cli, ms)) = connect_best_peer(p, *port, ips) {
@@ -1329,6 +1392,11 @@ pub fn warm_local_shard(layer: usize, rows: &[i64]) -> bool {
 /// 3. Fetches local shard (RAM slab + local NVMe miss fill) and remote shards (200G QSFP RPC) in parallel.
 /// 4. Scatters exact `(wbuf, sbuf)` bytes back into caller buffers (100% L0 bit-exact).
 pub fn gather(layer: usize, rows: &[i64], head_dim: i64) -> Option<(Vec<u8>, Vec<u8>)> {
+    gather_host(layer, rows, head_dim, false).map(engram::host::Rows::expand)
+}
+
+pub(super) fn gather_host(layer: usize, rows: &[i64], head_dim: i64, packed: bool) -> Option<engram::host::Rows> {
+    use engram::host::Rows;
     if head_dim as usize != WB {
         return None;
     }
@@ -1336,16 +1404,14 @@ pub fn gather(layer: usize, rows: &[i64], head_dim: i64) -> Option<(Vec<u8>, Vec
     let &li = dc.layer_to_idx.get(&layer)?;
     let t0 = Instant::now();
     let n = rows.len();
-    let mut wbuf = engram::buf(n * WB);
-    let mut sbuf = engram::buf(n * SB);
-    if n == 0 {
-        return Some((wbuf, sbuf));
-    }
 
     // 0. Fast zero-RPC decode/verify path (`n <= 1024`):
     //    Check local `hot_decode` (all-owner 64 MiB replica) -> local-owner `slab` -> `mincore`-guarded zero-fault
     //    local OS page-cache read. Only genuinely cold rows trigger 200G QSFP peer RPC (and promote into `hot_decode`).
     if n <= 1024 {
+        let mut wbuf = engram::buf(n * WB);
+        let mut sbuf = engram::buf(n * SB);
+        if n == 0 { return Some(Rows::Flat((wbuf, sbuf))); }
         let backing = &dc.layers[li as usize];
         let (wm, sm) = (backing.w_mmap, backing.s_mmap);
         let mut miss_pos: Vec<usize> = Vec::new();
@@ -1414,7 +1480,7 @@ pub fn gather(layer: usize, rows: &[i64], head_dim: i64) -> Option<(Vec<u8>, Vec
                     );
                 }
             }
-            return Some((wbuf, sbuf));
+            return Some(Rows::Flat((wbuf, sbuf)));
         }
         let world = dc.world;
         let mut by_owner: Vec<Vec<u32>> = (0..world).map(|_| Vec::new()).collect();
@@ -1448,10 +1514,23 @@ pub fn gather(layer: usize, rows: &[i64], head_dim: i64) -> Option<(Vec<u8>, Vec
             wbuf[pos * WB..(pos + 1) * WB].copy_from_slice(&sw[u * WB..(u + 1) * WB]);
             sbuf[pos * SB..(pos + 1) * SB].copy_from_slice(&ss[u * SB..(u + 1) * SB]);
         }
-        return Some((wbuf, sbuf));
+        return Some(Rows::Flat((wbuf, sbuf)));
     }
 
     // 1. Fast open-addressed dedup (zero SipHash) -> per-owner unique lists + packed remap (owner << 28 | idx).
+    // On sufficiently independent SP slices, the local replicated
+    // checkpoint may serve the entire first layer earlier than the mesh.
+    // Reuse the same row cache and mapping. No rank waits on a collective
+    // and the decode owner rule remains identical. Each slot in the slab
+    // already includes both the layer and the full immutable row ID.
+    static HOME: OnceLock<u8> = OnceLock::new();
+    let home = *HOME.get_or_init(|| match std::env::var("DS41_ENGRAM_LOCAL_BULK").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    });
+    let local = (4096..=524288).contains(&n) && dc.layers[li as usize].io_table.is_some()
+        && (home == 2 || (home == 1 && layer == 1));
     let world = dc.world;
     let mut by_owner: Vec<Vec<u32>> = (0..world).map(|_| Vec::with_capacity(n / world + 8)).collect();
     let mut remap: Vec<u32> = Vec::with_capacity(n);
@@ -1470,7 +1549,7 @@ pub fn gather(layer: usize, rows: &[i64], head_dim: i64) -> Option<(Vec<u8>, Vec
                 break;
             }
             if k == u32::MAX {
-                let own = owner_of(li, ru, world);
+                let own = if local { dc.rank } else { owner_of(li, ru, world) };
                 let idx = by_owner[own].len() as u32;
                 by_owner[own].push(ru);
                 let packed = ((own as u32) << 28) | idx;
@@ -1487,32 +1566,14 @@ pub fn gather(layer: usize, rows: &[i64], head_dim: i64) -> Option<(Vec<u8>, Vec
     // 2. Execute local shard + remote peer RPCs in parallel (zero OS thread spawns).
     let shard_res = fetch_shards_parallel(dc, li, &by_owner, true);
 
-    // 3. Scatter unique shard buffers into output buffers (parallelized for prefill-sized chunks).
-    if n <= 1024 {
-        for (i, &packed) in remap.iter().enumerate() {
-            let own = (packed >> 28) as usize;
-            let u = (packed & 0x0FFF_FFFF) as usize;
-            let (ref sw, ref ss) = shard_res[own];
-            wbuf[i * WB..(i + 1) * WB].copy_from_slice(&sw[u * WB..(u + 1) * WB]);
-            sbuf[i * SB..(i + 1) * SB].copy_from_slice(&ss[u * SB..(u + 1) * SB]);
-        }
+    // Keep deduplicated replies intact on the direct path. Expansion
+    // remains available to BF16 callers or unsupported devices.
+    let host = Rows::Shards(shard_res, remap);
+    let result = if packed && world <= 3 && (4096..=524288).contains(&n) {
+        host
     } else {
-        let per = n.div_ceil(16).max(512);
-        let shard_ref = &shard_res;
-        remap
-            .par_chunks(per)
-            .zip(wbuf.par_chunks_mut(per * WB))
-            .zip(sbuf.par_chunks_mut(per * SB))
-            .for_each(|((rm, wc), sc_b)| {
-                for (i, &packed) in rm.iter().enumerate() {
-                    let own = (packed >> 28) as usize;
-                    let u = (packed & 0x0FFF_FFFF) as usize;
-                    let (ref sw, ref ss) = shard_ref[own];
-                    wc[i * WB..(i + 1) * WB].copy_from_slice(&sw[u * WB..(u + 1) * WB]);
-                    sc_b[i * SB..(i + 1) * SB].copy_from_slice(&ss[u * SB..(u + 1) * SB]);
-                }
-            });
-    }
+        Rows::Flat(host.expand())
+    };
 
     // Optional stats logging (DS41_ENGRAM_STATS=1)
     static STATS_ON: OnceLock<bool> = OnceLock::new();
@@ -1520,6 +1581,9 @@ pub fn gather(layer: usize, rows: &[i64], head_dim: i64) -> Option<(Vec<u8>, Vec
         let c = dc.stats.calls.fetch_add(1, Ordering::Relaxed) + 1;
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         if n > 4096 || c % 200 == 0 {
+            if local {
+                eprintln!("[ds41-engram-dist] L{layer} local-only {uniq_cnt} unique of {n}");
+            }
             let lh = dc.stats.local_hits.load(Ordering::Relaxed);
             let lm = dc.stats.local_misses.load(Ordering::Relaxed);
             let sh = dc.stats.server_hits.load(Ordering::Relaxed);
@@ -1538,7 +1602,7 @@ pub fn gather(layer: usize, rows: &[i64], head_dim: i64) -> Option<(Vec<u8>, Vec
         }
     }
 
-    Some((wbuf, sbuf))
+    Some(result)
 }
 
 #[cfg(test)]
@@ -1610,6 +1674,94 @@ mod tests {
         assert_eq!(h1, h2);
         assert_eq!(ws1, ws2);
         assert_eq!(ss1, ss2);
+    }
+
+    #[test]
+    fn slab_rolls_and_concurrent_fills_never_tear() {
+        fn record(l: u8, r: u32) -> ([u8; WB], [u8; SB]) {
+            let v = make_key(l, r).to_le_bytes();
+            (std::array::from_fn(|j| v[j % 8].wrapping_add(j as u8)), v)
+        }
+        for (sets, mode) in [(67, false), (67, true), (513, false), (513, true)] {
+            let cap = sets * WAYS;
+            let budget = cap * (ROW_BYTES + 8);
+            let mut slab = CompactSlab::with_budget_bytes(budget).unwrap();
+            slab.probe_first = mode;
+            let (mut w, mut s) = ([0u8; WB], [0u8; SB]);
+            let tag_ptr = slab.tags.as_ptr();
+            let row_ptrs = || {
+                slab.stripes
+                    .iter()
+                    .map(|p| p.read().unwrap().as_ptr())
+                    .collect::<Vec<_>>()
+            };
+            let base_ptrs = row_ptrs();
+            let bytes = || {
+                slab.stripes
+                    .iter()
+                    .map(|v| v.read().unwrap().capacity())
+                    .sum::<usize>()
+                    + slab.tags.capacity() * 8
+            };
+            assert_eq!(slab.capacity_rows(), cap);
+            assert_eq!(bytes(), budget);
+            let mut ids = vec![Vec::new(); sets];
+            for i in 0..200_000u32 {
+                let b = slab.set_of(make_key(0, i));
+                ids[b].push(i);
+            }
+            let mut slow = Duration::ZERO;
+            for i in 0..2 * cap + 500 {
+                let r = ids[i % sets][i / sets];
+                let (a, b) = record(0, r);
+                let t = Instant::now();
+                assert!(!slab.get(0, r, &mut w, &mut s));
+                slab.put(0, r, &a, &b);
+                assert!(slab.get(0, r, &mut w, &mut s));
+                slow = slow.max(t.elapsed());
+                assert_eq!((w, s), (a, b));
+                assert!(!slab.get(1, r, &mut w, &mut s));
+                if [cap, cap + 500, 2 * cap, 2 * cap + 500].contains(&(i + 1)) {
+                    assert_eq!(bytes(), budget);
+                    assert_eq!(slab.tags.as_ptr(), tag_ptr);
+                    assert_eq!(row_ptrs(), base_ptrs);
+                    assert!(slab
+                        .tags
+                        .iter()
+                        .all(|v| v.load(Ordering::Relaxed) & TAG_VALID != 0));
+                }
+            }
+            assert!(slow < Duration::from_millis(25), "{slow:?}");
+            // Interleave the same keys, different keys in the same set
+            // and writes to distinct sets belonging to distinct stripes.
+            let barrier = std::sync::Barrier::new(8);
+            std::thread::scope(|sc| {
+                let b = &barrier;
+                let p = &slab;
+                for worker in 0..8usize {
+                    sc.spawn(move || {
+                        let (mut x, mut y) = ([0u8; WB], [0u8; SB]);
+                        b.wait();
+                        let mut seen = 0;
+                        for i in 0..12000usize {
+                            let r = ((i * 77 + worker % 3 * 37) % (cap * 3)) as u32;
+                            let l = ((i / 3 + worker % 2) % 2) as u8;
+                            let (a, c) = record(l, r);
+                            p.prefetch_tags(l, r);
+                            if i % 4 != 0 {
+                                p.put(l, r, &a, &c);
+                            }
+                            if p.get_and_touch(l, r, &mut x, &mut y) {
+                                assert_eq!((x, y), (a, c));
+                                seen += 1;
+                            }
+                        }
+                        assert!(seen > 1000);
+                    });
+                }
+            });
+            assert_eq!(bytes(), budget);
+        }
     }
 
     #[test]
@@ -1696,7 +1848,7 @@ mod tests {
                 s_mmap: s_raw,
                 _keep: Arc::new(Vec::new()),
                 io_table: None,
-                miss_fill_lock: Mutex::new(()),
+                miss_fill_lock: Mutex::new(0),
             }],
             layer_to_idx: l2i,
             peers: vec![None, None, None],
@@ -1737,7 +1889,7 @@ mod tests {
                 s_mmap: s_raw,
                 _keep: Arc::new(Vec::new()),
                 io_table: None,
-                miss_fill_lock: Mutex::new(()),
+                miss_fill_lock: Mutex::new(0),
             }],
             layer_to_idx: dc.layer_to_idx.clone(),
             peers: vec![None, Some(cli_arc.clone()), None],

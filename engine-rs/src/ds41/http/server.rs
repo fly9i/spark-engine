@@ -129,6 +129,7 @@ impl EngineClient {
 }
 
 struct AppState {
+    decoder_sig: String,
     tk: BpeTokenizer,
     sp: SpecialIds,
     eng: Arc<EngineClient>,
@@ -410,6 +411,16 @@ fn parse_http_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>
     Ok((method, path, body))
 }
 
+// A stop match ends delivery without waiting for done. Use the hit from
+// the first delta until a final count is available. Older engines only
+// provide the latter. Never derive a hit from the prompt length itself.
+fn reported_hits(msg: &Value, prompt_len: usize, previous: u64) -> u64 {
+    msg.get("prefix_hit_tokens")
+        .and_then(Value::as_u64)
+        .filter(|&n| n <= prompt_len as u64)
+        .unwrap_or(previous)
+}
+
 fn parse_stops(body: &Value) -> Vec<String> {
     match body.get("stop") {
         Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
@@ -531,6 +542,9 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
         "temperature": temp,
         "seed": seed,
     });
+    if !cfg.require_tool {
+        super::stop_hint::attach(&mut req_obj, &stops, &st.decoder_sig, true, cfg.thinking);
+    }
     if !encoded.mm_positions.is_empty() {
         req_obj["mm"] = Value::Array(mm::build_engine_mm_json(&encoded.mm_positions));
     }
@@ -557,10 +571,11 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
     let prompt_len = prompt_ids.len();
     let mut completion_tokens: usize = 0;
     let mut finish_reason = "stop".to_string();
+    let mut cached_tokens = 0u64;
     let mut last_done = Value::Null;
     let mut stop_hit = false;
     let mut emitted_content_len = 0usize;
-    let max_stop_len = stops.iter().map(|s| s.len()).max().unwrap_or(0);
+    let mut matcher = super::stops::Stops::new(&stops);
 
     let mut keepalive = KeepaliveState::new(is_stream, Instant::now());
     let mut cancelled = false;
@@ -592,7 +607,7 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
                 if !keepalive.check_tcp(stream, Instant::now(), true) {
                     cancel_once();
                     st.metrics.record_request(&RequestSummary {
-                        prompt_tokens: prompt_len as u64, generation_tokens: completion_tokens as u64, cached_tokens: 0,
+                        prompt_tokens: prompt_len as u64, generation_tokens: completion_tokens as u64, cached_tokens,
                         rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
                         queue_ms: 0.0, prefill_ms: 0.0, decode_ms: 0.0,
                         e2e_secs: t_req.elapsed().as_secs_f64(), tool_calls: 0, finish_reason: "abort",
@@ -611,43 +626,37 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
             return;
         }
         if let Some(dids) = msg.get("delta").and_then(|v| v.as_array()) {
+            if completion_tokens == 0 {
+                cached_tokens = reported_hits(&msg, prompt_len, cached_tokens);
+            }
             let ids: Vec<i64> = dids.iter().filter_map(|x| x.as_i64()).collect();
-            if !ids.is_empty() {
-                let now = Instant::now();
+            let now = Instant::now();
+            let was_in_dsml = splitter.in_dsml;
+            let (rd, used, cut) = splitter.push_until(&st.tk, &ids, &mut matcher);
+            if used > 0 {
                 if let Some(prev) = last_tok_at {
-                    st.metrics.observe_itl(now.duration_since(prev).as_secs_f64() / ids.len() as f64, ids.len() as u64);
+                    st.metrics.observe_itl(now.duration_since(prev).as_secs_f64() / used as f64, used as u64);
                 } else {
                     st.metrics.observe_ttft(now.duration_since(t_req).as_secs_f64());
                 }
                 last_tok_at = Some(now);
             }
-            completion_tokens += ids.len();
-            let was_in_dsml = splitter.in_dsml;
-            let (rd, _cd) = splitter.push(&st.tk, &ids);
-            let mut safe_cd = String::new();
+            completion_tokens += used;
+            let mut safe_cd = "";
             if !was_in_dsml {
-                let stop_scan_from = emitted_content_len.saturating_sub(max_stop_len);
-                if let Some(cut) = find_earliest_stop_from(&splitter.content_full, &stops, stop_scan_from) {
+                let target = if let Some(cut) = cut {
                     splitter.content_full.truncate(cut);
-                    if cut > emitted_content_len {
-                        safe_cd.push_str(&splitter.content_full[emitted_content_len..cut]);
-                        emitted_content_len = cut;
-                    }
                     stop_hit = true;
                     finish_reason = "stop".into();
                     cancel_once();
+                    cut
                 } else {
-                    let stop_hold = if !splitter.in_dsml && max_stop_len > 1 { max_stop_len - 1 } else { 0 };
-                    let dsml_safe = splitter.safe_content_len();
-                    let stop_safe = splitter.content_full.len().saturating_sub(stop_hold);
-                    let mut target = dsml_safe.min(stop_safe);
-                    while target > emitted_content_len && !splitter.content_full.is_char_boundary(target) {
-                        target -= 1;
-                    }
-                    if target > emitted_content_len {
-                        safe_cd.push_str(&splitter.content_full[emitted_content_len..target]);
-                        emitted_content_len = target;
-                    }
+                    let hold = if splitter.in_dsml { 0 } else { matcher.pending() };
+                    splitter.safe_content_len().min(splitter.content_full.len().saturating_sub(hold))
+                };
+                if target > emitted_content_len {
+                    safe_cd = &splitter.content_full[emitted_content_len..target];
+                    emitted_content_len = target;
                 }
             }
             if is_stream && (!rd.is_empty() || !safe_cd.is_empty()) {
@@ -669,7 +678,7 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
                 if write_sse_event(stream, &chunk).is_err() {
                     cancel_once();
                     st.metrics.record_request(&RequestSummary {
-                        prompt_tokens: prompt_len as u64, generation_tokens: completion_tokens as u64, cached_tokens: 0,
+                        prompt_tokens: prompt_len as u64, generation_tokens: completion_tokens as u64, cached_tokens,
                         rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
                         queue_ms: 0.0, prefill_ms: 0.0, decode_ms: 0.0,
                         e2e_secs: t_req.elapsed().as_secs_f64(), tool_calls: 0, finish_reason: "abort",
@@ -684,7 +693,7 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
             if !keepalive.check_tcp(stream, Instant::now(), false) {
                 cancel_once();
                 st.metrics.record_request(&RequestSummary {
-                    prompt_tokens: prompt_len as u64, generation_tokens: completion_tokens as u64, cached_tokens: 0,
+                    prompt_tokens: prompt_len as u64, generation_tokens: completion_tokens as u64, cached_tokens,
                     rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
                     queue_ms: 0.0, prefill_ms: 0.0, decode_ms: 0.0,
                     e2e_secs: t_req.elapsed().as_secs_f64(), tool_calls: 0, finish_reason: "abort",
@@ -713,7 +722,7 @@ fn handle_chat(st: &AppState, body: &Value, stream: &mut TcpStream) {
         finish_reason = "tool_calls".into();
     }
 
-    let cached_tokens = last_done.get("prefix_hit_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let cached_tokens = reported_hits(&last_done, prompt_len, cached_tokens);
     let rounds = last_done.get("rounds").and_then(|v| v.as_u64()).unwrap_or(0);
     let drafted_tokens = last_done.get("drafted_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
     let accepted_drafts = last_done.get("accepted_drafts").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -874,13 +883,15 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let seed = body.get("seed").and_then(|v| v.as_u64()).unwrap_or(1);
-    let req_obj = json!({
+    let stops = parse_stops(body);
+    let mut req_obj = json!({
         "prompt_ids": prompt_ids,
         "max_new": max_new,
         "stop_token_ids": [st.sp.eos],
         "temperature": temp,
         "seed": seed,
     });
+    super::stop_hint::attach(&mut req_obj, &stops, &st.decoder_sig, false, false);
     let (eng_id, rx) = match st.eng.start_request(req_obj) {
         Ok(p) => p,
         Err(e) => { st.metrics.inc_error(); return write_err(stream, 503, &e); }
@@ -893,6 +904,10 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
     let mut dec = super::bpe::StreamDecoder::default();
     let mut text = String::new();
     let mut ctoks = 0usize;
+    let mut matcher = super::stops::Stops::new(&stops);
+    let mut emitted = 0usize;
+    let mut stop_hit = false;
+    let mut cached_tokens = 0u64;
     let mut last_done = Value::Null;
     let mut keepalive = KeepaliveState::new(is_stream, Instant::now());
     let mut cancelled = false;
@@ -922,7 +937,7 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
                 if !keepalive.check_tcp(stream, Instant::now(), true) {
                     cancel_once();
                     st.metrics.record_request(&RequestSummary {
-                        prompt_tokens: prompt_ids.len() as u64, generation_tokens: ctoks as u64, cached_tokens: 0,
+                        prompt_tokens: prompt_ids.len() as u64, generation_tokens: ctoks as u64, cached_tokens,
                         rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
                         queue_ms: 0.0, prefill_ms: 0.0, decode_ms: 0.0,
                         e2e_secs: t_req.elapsed().as_secs_f64(), tool_calls: 0, finish_reason: "abort",
@@ -941,22 +956,35 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
             return;
         }
         if let Some(dids) = msg.get("delta").and_then(|v| v.as_array()) {
-            let ids: Vec<i64> = dids.iter().filter_map(|x| x.as_i64()).collect();
-            if !ids.is_empty() {
-                let now = Instant::now();
+            if ctoks == 0 {
+                cached_tokens = reported_hits(&msg, prompt_ids.len(), cached_tokens);
+            }
+            let now = Instant::now();
+            let mut used = 0;
+            for id in dids.iter().filter_map(|v| v.as_i64()) {
+                used += 1;
+                let decoded = dec.push(st.tk.decode_bytes(id, true));
+                let offset = text.len();
+                text.push_str(&decoded);
+                if let Some(cut) = matcher.push(offset, &decoded) {
+                    text.truncate(cut);
+                    stop_hit = true;
+                    cancel_once();
+                    break;
+                }
+            }
+            if used > 0 {
                 if let Some(prev) = last_tok_at {
-                    st.metrics.observe_itl(now.duration_since(prev).as_secs_f64() / ids.len() as f64, ids.len() as u64);
+                    st.metrics.observe_itl(now.duration_since(prev).as_secs_f64() / used as f64, used as u64);
                 } else {
                     st.metrics.observe_ttft(now.duration_since(t_req).as_secs_f64());
                 }
                 last_tok_at = Some(now);
             }
-            ctoks += ids.len();
-            let mut piece = String::new();
-            for &id in &ids {
-                piece.push_str(&dec.push(st.tk.decode_bytes(id, true)));
-            }
-            text.push_str(&piece);
+            ctoks += used;
+            let target = if stop_hit { text.len() } else { text.len() - matcher.pending() };
+            let piece = &text[emitted..target];
+            emitted = target;
             if is_stream && !piece.is_empty() {
                 let chunk = json!({
                     "id": cmpl_id, "object": "text_completion", "created": created, "model": st.model_name,
@@ -965,7 +993,7 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
                 if write_sse_event(stream, &chunk).is_err() {
                     cancel_once();
                     st.metrics.record_request(&RequestSummary {
-                        prompt_tokens: prompt_ids.len() as u64, generation_tokens: ctoks as u64, cached_tokens: 0,
+                        prompt_tokens: prompt_ids.len() as u64, generation_tokens: ctoks as u64, cached_tokens,
                         rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
                         queue_ms: 0.0, prefill_ms: 0.0, decode_ms: 0.0,
                         e2e_secs: t_req.elapsed().as_secs_f64(), tool_calls: 0, finish_reason: "abort",
@@ -974,10 +1002,11 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
                 }
                 keepalive.note_write(Instant::now());
             }
+            if stop_hit { break; }
             if !keepalive.check_tcp(stream, Instant::now(), false) {
                 cancel_once();
                 st.metrics.record_request(&RequestSummary {
-                    prompt_tokens: prompt_ids.len() as u64, generation_tokens: ctoks as u64, cached_tokens: 0,
+                    prompt_tokens: prompt_ids.len() as u64, generation_tokens: ctoks as u64, cached_tokens,
                     rounds: 0, drafted_tokens: 0, accepted_drafts: 0,
                     queue_ms: 0.0, prefill_ms: 0.0, decode_ms: 0.0,
                     e2e_secs: t_req.elapsed().as_secs_f64(), tool_calls: 0, finish_reason: "abort",
@@ -993,16 +1022,26 @@ fn handle_completions(st: &AppState, body: &Value, stream: &mut TcpStream) {
             break;
         }
     }
-    let tail = dec.flush();
-    text.push_str(&tail);
-    let finish_reason = if last_done.get("cancelled").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if !stop_hit {
+        let rest = dec.flush();
+        let offset = text.len();
+        text.push_str(&rest);
+        if let Some(cut) = matcher.push(offset, &rest) {
+            text.truncate(cut);
+            stop_hit = true;
+        }
+    }
+    let tail = &text[emitted..];
+    let finish_reason = if stop_hit {
+        "stop"
+    } else if last_done.get("cancelled").and_then(|v| v.as_bool()).unwrap_or(false) {
         "abort"
     } else if ctoks >= max_new {
         "length"
     } else {
         "stop"
     };
-    let cached_tokens = last_done.get("prefix_hit_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let cached_tokens = reported_hits(&last_done, prompt_ids.len(), cached_tokens);
     st.metrics.record_request(&RequestSummary {
         prompt_tokens: prompt_ids.len() as u64,
         generation_tokens: ctoks as u64,
@@ -1267,6 +1306,7 @@ pub fn run_cli(args: &[String]) {
     let _ = eng.ensure_connected();
     let media = vision.then(|| MediaLoader::new(PathBuf::from(&canvas_dir), canvas_cache_mb, pol, opts));
     let state = Arc::new(AppState {
+        decoder_sig: super::stop_hint::signature(&tk, &sp),
         tk,
         sp,
         eng,
@@ -1401,6 +1441,21 @@ mod tests {
         }
         assert_eq!(alive_checks, 12);
         assert_eq!(pings, 0);
+    }
+
+    #[test]
+    fn prefix_count_survives_stop_and_final_count_wins() {
+        let first = json!({"id": 9, "delta": [2], "prefix_hit_tokens": 482});
+        let cached = reported_hits(&first, 482, 0);
+        assert_eq!(cached, 482);
+        assert_eq!(reported_hits(&Value::Null, 482, cached), 482);
+        assert_eq!(reported_hits(&json!({"done":true,"prefix_hit_tokens":0}), 482, cached), 0);
+        let old = reported_hits(&json!({"delta":[1]}), 482, 0);
+        assert_eq!(old, 0);
+        assert_eq!(reported_hits(&json!({"done":true,"prefix_hit_tokens":40}), 482, old), 40);
+        for bad in [json!(-1), json!(483), Value::Null, json!("41")] {
+            assert_eq!(reported_hits(&json!({"prefix_hit_tokens":bad}), 482, 8), 8);
+        }
     }
 
     #[test]

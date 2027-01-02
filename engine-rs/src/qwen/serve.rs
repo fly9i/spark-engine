@@ -1,5 +1,4 @@
-//! `qwen-serve <model_dir> <socket>`: single-GPU serving loop for Qwen3.8 (same newline-JSON protocol as the
-//! GLM serve loop, so serve/qwen_server.py reuses the OpenAI front end).
+//! Single-GPU Qwen4 service for serve/qwen4_server.py using newline-delimited JSON.
 //!   request  {"id","prompt_ids","max_new","stop_token_ids","temperature","seed"[,"top_k","top_p","min_p","presence_penalty",
 //!            "frequency_penalty","repetition_penalty"]} | {"cancel":id} | {"id","stats":true}
 //!   (sampling fields beyond temperature / seed: sampler.rs; a request without them takes the pre-M4b paths unchanged)
@@ -141,15 +140,14 @@ struct Active {
 /// round 0.839 -> 0.900, tok/s +0.9..+5.6% (c4 +0.6..+4.7%), T=0 unchanged; QWEN_DRAFT_TEMP=0.7 accepted fewer (0.882).
 /// M11 (Qwen4): default scale 0.7 (DS41's draft temperature 0.7 x T): fixed-seed service ABBA x2 (speed.sh, T=0.7, thinking
 /// on) C1 prose / structured / code +1.8 / +1.1 / +1.1% (every 0.7 arm above every 1.0 arm), C4 +0.6 / +2.6 / +0.5%;
-/// Qwen3.8 keeps 1.0 (its 10-29 reading was -2.2%). Output unchanged per seed either way.
 fn coupled_draft_temp(temp: f32) -> Option<f32> {
     if temp <= 0.0 || std::env::var("QWEN_DRAFT_COUPLED").as_deref() == Ok("0") { return None; }
     Some(temp * draft_temp_scale())
 }
-/// QWEN_DRAFT_TEMP (default 0.7 for Qwen4, 1.0 for Qwen3.8; stats config.spec_policy.draft_temp)
+/// QWEN_DRAFT_TEMP defaults to 0.7 (stats config.spec_policy.draft_temp).
 pub fn draft_temp_scale() -> f32 {
     std::env::var("QWEN_DRAFT_TEMP").ok().and_then(|v| v.parse::<f32>().ok())
-        .unwrap_or(if super::cfg::get().arch == super::cfg::Arch::Qwen4 { 0.7 } else { 1.0 })
+        .unwrap_or(0.7)
 }
 
 fn sample_rows(lg: &Tensor, temp: f32, seed: u64, pos0: i64) -> Vec<i64> {
@@ -247,8 +245,15 @@ pub fn serve(dir: &Path, socket: &Path) {
             let v: Value = match serde_json::from_str(line.trim()) { Ok(v) => v, Err(e) => { conns.send(cid, &json!({"done": true, "error": format!("bad json: {e}")})); continue; } };
             if v.get("shutdown").is_some() { super::pcache::shutdown(10); return; }
             if let Some(c) = v.get("cancel") {
-                for a in active.iter_mut() { if &a.id == c { a.cancelled = true; } }
-                queue.retain(|q| { if &q.0 == c { conns.send(q.7, &json!({"id": c, "done": true, "cancelled": true, "token_ids": []})); false } else { true } });
+                let cancel = crate::serve_conns::cancellation(cid, c);
+                for a in active.iter_mut() {
+                    if cancel(a.conn, &a.id) { a.cancelled = true; }
+                }
+                queue.retain(|q| {
+                    if !cancel(q.7, &q.0) { return true; }
+                    conns.send(q.7, &json!({"id": c, "done": true, "cancelled": true, "token_ids": []}));
+                    false
+                });
                 continue;
             }
             if v.get("stats").is_some() {

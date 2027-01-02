@@ -1,9 +1,9 @@
 [package]
 name = "spark-engine"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 license-file = "../LICENSE"
-description = "spark-engine: pure-Rust + CUDA inference engine for DeepSeek-V4.1-Flash and Qwen3.8/Qwen4 on NVIDIA DGX Spark (GB10)"
+description = "spark-engine: pure-Rust + CUDA inference engine for DeepSeek-V4.1-Flash and Qwen4-35B-A3B on NVIDIA DGX Spark (GB10)"
 
 [dependencies]
 serde_json = "1"

@@ -25,6 +25,7 @@ static NO_BALLAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 pub fn no_ballast() { NO_BALLAST.store(true, Ordering::SeqCst); }
 /// During the warm-up nothing is occupied (graph captures still empty the cache).
 pub fn warming(on: bool) { WARMING.store(on, Ordering::SeqCst); }
+pub(super) fn is_warming() -> bool { WARMING.load(Ordering::SeqCst) }
 /// The one memory pool of every DS41 graph (row graphs and DSpark draft graphs): with a pool per captured segment, the
 /// 81 segments of each row signature each held their own blocks (several GiB over a few dozen signatures). Segments
 /// replay one after another on one stream; their temporaries may share memory, their outputs are held by the caller.

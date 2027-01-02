@@ -1,8 +1,8 @@
-//! Qwen forward (Qwen3.8-Flash-Next = qwen4_exp, Qwen4-35B-A3B = qwen4_moe: one architecture, sizes from cfg.rs) for decode /
+//! Qwen4-35B-A3B (qwen4_moe) forward for decode /
 //! verify chains of <= 64 rows (one sequence, or up to 8
 //! sequences batched: linears / HC / MoE run on all rows at once, the recurrent and attention state per segment).
 //! Weight formats behind two interfaces: `Linear` (projections: EXL3 | BF16) and `Experts` (routed experts: EXL3 | FP8 128x128).
-//! Shapes in the comments are Qwen3.8's (hidden 2560, HC rank 320, GDN conv 10240 / out 6144, 24 q heads, 512 experts top-10).
+//! Hidden 2048, HC rank 256, GDN conv 8192 / out 4096, 16 Q heads, 256 experts top-8.
 //! Data flow per layer: [PLE] -> attn HC mix -> GDN | QSA -> apply -> MLP HC mix -> MoE -> apply.
 //! Speculative chains: `step(.., commit = false)` evaluates rows without writing GDN state / conv windows;
 //! `commit(.., n)` replays the first n rows of the last chain into the state (attention caches are
@@ -99,7 +99,6 @@ impl Exl3 {
         Exl3 { suh: ck.get(&format!("{key}.suh")), svh: ck.get(&format!("{key}.svh")), k: s[0] * 16, n: s[1] * 16,
                bits, cnt: if cnt { Tensor::zeros([s[1] / 8], (Kind::Int, Device::Cuda(0))) } else { Tensor::empty([0], (Kind::Int, Device::Cpu)) }, tr, pf: None }
     }
-    /// (Shape-keyed tuning measured on Qwen3.8's EXL3 shapes; other EXL3 checkpoints fall through to the general rule.)
     /// K slices: about 512 blocks per launch (8+ waves on 48 SMs) while keeping >= 8 k-tiles per slice; 10 for K = 6144 and 6
     /// for N >= 6144 (QWEN_EXL3_SLICES_TUNED=0, read per call: the general rule). 2026-10-07: the tuned slices are 1..2% faster
     /// per round; their round-3 rejection (one prompt's last 48 rows, KL 0.00144 -> 0.00186) was within that test's noise:
@@ -112,7 +111,7 @@ impl Exl3 {
         }
         // M9 (Qwen4 EXL3, K <= 512: the shared expert's down, 512 -> 2048): 2 k-tiles per slice (cold microbench
         // S 4 -> 16 7.54 -> 6.32 us); the other Qwen4 shapes are at their best within ~3% by the rule
-        if cfg::get().arch == cfg::Arch::Qwen4 && self.k <= 512 { return (kt / 2).clamp(1, 16) as i32; }
+        if self.k <= 512 { return (kt / 2).clamp(1, 16) as i32; }
         (512 / (self.n / 128).max(1)).min(16).min(kt / 8).max(1) as i32
     }
     /// The decoded inner weight transposed, [N, K] fp16 (W = diag(suh) H inner H diag(svh), H the 128-block Hadamard), and
@@ -176,9 +175,8 @@ impl Exl3 {
     }
     fn fwd_big(&self, x: &Tensor) -> Tensor {
         let m = x.size()[0];
-        // M9 (Qwen4, BF16-projection models with EXL3 linears): fp32 GEMM output (QWEN4_EXL3_PF16=1, read per call: the
-        // Qwen3.8 form below, fp16 GEMM output)
-        if cfg::get().linear == cfg::LinearFormat::Bf16 && std::env::var("QWEN4_EXL3_PF16").as_deref() != Ok("1") { return self.fwd_big32(x); }
+        // Qwen4 mixed layers default to fp32 GEMM output.
+        if std::env::var("QWEN4_EXL3_PF16").as_deref() != Ok("1") { return self.fwd_big32(x); }
         if fold_on() {
             // y = x @ W: fp16 x (as given, or converted once here), fp32 out, no Hadamard passes
             let inner = self.inner_w(true);
@@ -262,12 +260,9 @@ fn exl3_multi(lins: &[&Exl3], inp: &MixIn, flags: i32) -> (Tensor, Vec<Tensor>) 
     ffi::exl3_multi(x, mix, mix.is_some().then_some(&mixed), m, k, &ml, flags);
     (mixed, ml.into_iter().map(|l| l.y).collect())
 }
-/// A projection (GDN qkv / z / out, QSA q / k / v / o / indexer, shared expert, lm_head, MTP fc) in its checkpoint's format
-/// (cfg::LinearFormat). Call sites use `fwd` / `lin_multi`; the EXL3-only fusions (one input transform for several linears,
-/// finishes fused into their consumers) check `exl3()` and otherwise take the generic path, so a format plugs in here
-/// without touching them.
+/// One projection. A trellis overlay takes precedence over the BF16 projection.
 pub enum Linear {
-    /// Qwen3.8: EXL3 trellis
+    /// EXL3 trellis on a mixed checkpoint.
     Exl3(Exl3),
     /// Qwen4 (FP8 checkpoint): plain BF16 W [N, K] as stored, exact BF16 GEMV (shim/bf16_gemv.cu).
     Bf16(Bf16Lin),
@@ -338,10 +333,10 @@ fn c12_skip(tag: &str) -> bool { std::env::var("QWEN4_C12_SKIP").is_ok_and(|v| v
 /// (read per call) = "<default>[,<tag prefix>=<n>...]", e.g. "2,hc=3" (the last matching prefix wins; '/' also separates, for
 /// qwen-gen's QWEN_TAIL_ARMS lists). 3 = exact operands
 /// (the decode GEMV's numerics up to summation order), 2 = hi + lo (2^-17 relative), 1 = x rounded to bf16 (lossy, L3).
-/// Default: PREFILL_TERMS_DEFAULT.
-pub const PREFILL_TERMS_DEFAULT: i32 = 2;
+/// Serving keeps all three terms. Diagnostic probes can override the decomposition.
+pub const PREFILL_TERMS_DEFAULT: i32 = 3;
 pub fn bf16_terms(tag: &str) -> i32 {
-    let v = std::env::var("QWEN_BF16_TERMS").unwrap_or_else(|_| "1,hc=2".to_string());
+    let Ok(v) = std::env::var("QWEN_BF16_TERMS") else { return PREFILL_TERMS_DEFAULT };
     let mut n = PREFILL_TERMS_DEFAULT;
     for (i, item) in v.split([',', '/']).filter(|s| !s.is_empty()).enumerate() {
         match item.split_once('=') {
@@ -528,12 +523,10 @@ impl Linear {
     pub fn load(ck: &Checkpoint, key: &str) -> Self {
         if ck.has(&format!("{key}.trellis")) {
             let mut x = Exl3::load(ck, key);
-            if cfg::get().linear == cfg::LinearFormat::Bf16 {
-                exl3_count_add();
-                if prefill_w_bf16() && key != "lm_head" && !key.starts_with("mtp.") && ck.has(&format!("{key}.weight")) {
-                    x.pf = Some(Bf16Lin::new_plain(ck.get(&format!("{key}.weight")), &lin_tag(key)));
-                    PF_LINEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
+            exl3_count_add();
+            if prefill_w_bf16() && key != "lm_head" && !key.starts_with("mtp.") && ck.has(&format!("{key}.weight")) {
+                x.pf = Some(Bf16Lin::new_plain(ck.get(&format!("{key}.weight")), &lin_tag(key)));
+                PF_LINEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             Linear::Exl3(x)
         } else { Linear::Bf16(Bf16Lin::load(ck, key)) }
@@ -541,10 +534,6 @@ impl Linear {
     /// The BF16 form for `r` rows: a BF16 linear, or an EXL3 linear's prefill copy for more than DEC_ROWS rows (QWEN4_PREFILL_W=bf16).
     fn bfr(&self, r: i64) -> Option<&Bf16Lin> {
         match self { Linear::Bf16(l) => Some(l), Linear::Exl3(x) if r > DEC_ROWS => x.pf.as_ref(), _ => None }
-    }
-    /// The EXL3 form for `r` rows (None where the prefill copy takes them).
-    fn exr(&self, r: i64) -> Option<&Exl3> {
-        match self { Linear::Exl3(x) if !(r > DEC_ROWS && x.pf.is_some()) => Some(x), _ => None }
     }
     /// Output features
     pub fn n(&self) -> i64 { match self { Linear::Exl3(l) => l.n, Linear::Bf16(l) => l.n } }
@@ -563,8 +552,6 @@ impl Linear {
 }
 /// The EXL3 forms of `lins` if all are EXL3.
 fn exl3_all<'a>(lins: &[&'a Linear]) -> Option<Vec<&'a Exl3>> { lins.iter().map(|l| l.exl3()).collect() }
-/// `exl3_all` for `r` rows (Linear::exr).
-fn exl3_all_r<'a>(lins: &[&'a Linear], r: i64) -> Option<Vec<&'a Exl3>> { lins.iter().map(|l| l.exr(r)).collect() }
 /// M9: Qwen4 linears loaded as EXL3 (load-time report and stats `config.backbone`)
 static EXL3_LINEARS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 fn exl3_count_add() { EXL3_LINEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
@@ -591,21 +578,6 @@ fn lin_multi(lins: &[&Linear], inp: &MixIn, flags: i32) -> (Tensor, Vec<Tensor>)
     }
     (x, ys)
 }
-/// Many-row linears on one fp32 input: one input-transform launch for all (QWEN_PREFILL_HAD_MULTI=0, read per call: one
-/// each; bitwise equal), then the GEMMs; returns the unfinished products (see Exl3::big_part).
-fn big_parts(lins: &[&Exl3], x: &Tensor) -> Vec<Tensor> {
-    if lins.len() == 1 || std::env::var("QWEN_PREFILL_HAD_MULTI").as_deref() == Ok("0") { return lins.iter().map(|l| l.big_part(x, None)).collect(); }
-    let m = x.size()[0];
-    let xh: Vec<Tensor> = lins.iter().map(|l| emp(&[m, l.k], Kind::Half)).collect();
-    ffi::exl3_had_multi(x, &lins.iter().map(|l| &l.suh).collect::<Vec<_>>(), &xh.iter().collect::<Vec<_>>());
-    lins.iter().zip(xh).map(|(l, h)| l.big_part(x, Some(h))).collect()
-}
-/// Prefill chunks whose projections' finishes are fused into their consumers (QWEN_PREFILL_FIN_SPLIT=1, read per call: off)
-/// (M9: never for Qwen4: its EXL3 linears take the fp32-output many-row form, Exl3::fwd_big32, whose consumers are the generic ones)
-fn fin_fuse(r: i64) -> bool {
-    r > BIG_ROWS && !fold_on() && cfg::get().linear != cfg::LinearFormat::Bf16 && std::env::var("QWEN_PREFILL_FIN_SPLIT").as_deref() != Ok("1")
-}
-
 /// Whether rows r take exl3_multi (decode rows; QWEN_EXL3_MULTI=0 read per call)
 /// QWEN_MOE_ROUTE_SIDE=1 / QWEN_GDN_AB_SIDE=1 (off; read per call, i.e. at graph capture; L0, schedule only): in the
 /// decode multi path the small latency-bound F16 gemvs (MoE router + top-k, GDN a/b) run on a pool side stream forked
@@ -648,7 +620,7 @@ fn q8_dense() -> bool {
 }
 
 /// Plain F16 linear (checkpoint orientation W [N, K]): skinny kernel for <= 16 rows, tensor-core GEMM above.
-/// Qwen4 (cfg::LinearFormat::Bf16, BF16 checkpoint tensors): these small dense weights (HC, router + shared gate, GDN a/b,
+/// Qwen4 (BF16 checkpoint tensors): these small dense weights (HC, router + shared gate, GDN a/b,
 /// PLE key/value) stay BF16 and take the exact BF16 GEMV (`bf`): converting them to F16 would flush 0.08..3.6% of their
 /// elements into F16 subnormals (some to zero), and HC is the model's most sensitive part.
 /// `ex` (M9, Qwen4): the linear as EXL3 (checkpoint trellis; PLE key / value projections), see `F16Lin::load`.
@@ -657,7 +629,7 @@ impl F16Lin {
     /// `tag` (hc_down, hc_up, router, gdn_ab, ple) selects the Q8 copy with QWEN_Q8_SCOPE (comma list, default all)
     fn tagged(w: Tensor, tag: &str) -> Self {
         let s = w.size();
-        if w.kind() == Kind::BFloat16 && cfg::get().linear == cfg::LinearFormat::Bf16 {
+        if w.kind() == Kind::BFloat16 {
             return F16Lin { w: Tensor::empty([0], (Kind::Half, Device::Cuda(0))), n: s[0], k: s[1], q8: None,
                             cnt: Tensor::empty([0], (Kind::Int, Device::Cuda(0))), bf: Some(Bf16Lin::new(w, tag)), ex: None };
         }
@@ -674,7 +646,7 @@ impl F16Lin {
     }
     /// `key`'s linear: EXL3 if the checkpoint has its trellis (Qwen4 only, M9), else `tagged` on its `.weight`.
     fn load(ck: &Checkpoint, key: &str, tag: &str) -> Self {
-        if cfg::get().linear == cfg::LinearFormat::Bf16 && ck.has(&format!("{key}.trellis")) {
+        if ck.has(&format!("{key}.trellis")) {
             let x = Exl3::load(ck, key);
             exl3_count_add();
             return F16Lin { w: Tensor::empty([0], (Kind::Half, Device::Cuda(0))), n: x.n, k: x.k, q8: None,
@@ -716,13 +688,12 @@ impl F16Lin {
     }
 }
 
-/// `bf` (Qwen4): the down / up weights stay BF16 and every row count takes the fp32 v2 kernels (norm, mid2, mix2) around
-/// the BF16 linears (decode rows: exact GEMV; prefill rows: GEMM with QWEN_BF16_TERMS tags hc_down / hc_up); the many-row
-/// paths with F16 operands (prefill: hc_norm_h, mix_tail, hc_upmix) are Qwen3.8-only.
+/// HC uses BF16 down and up weights and FP32 norm/mix kernels. Decode uses GEMV
+/// and prefill uses GEMM with the hc_down / hc_up precision settings.
 /// `x` (M9 stage C, Qwen4): the site's down / up as EXL3 (checkpoint `{key}.input_mix_weight_{down,up}.trellis`): decode / verify
 /// rows take the fused EXL3 kernels (mix_x), other rows the unfused EXL3 form (mix_xg) unless the shadowed BF16 originals are
 /// loaded for prefill (QWEN4_PREFILL_W=bf16, `has_bf`): then prefill rows keep the BF16 path above.
-pub struct Hc { w1: Tensor, w: Tensor, up: Tensor, inject: bool, down_l: F16Lin, up_l: F16Lin, rk: i64, bf: bool, hcnt: Tensor, x: Option<HcX>, has_bf: bool }
+pub struct Hc { w1: Tensor, inject: bool, down_l: F16Lin, up_l: F16Lin, rk: i64, hcnt: Tensor, x: Option<HcX>, has_bf: bool }
 /// EXL3 HC weights (M9 stage C): down [4 D -> RK], up [RK -> 4 D]; the inject rows [4, 4 D] stay BF16 (`inj` for the fused
 /// norm kernel, `inj_l` the same rows as a linear for the unfused form; None for the final mixer).
 pub struct HcX { down: Exl3, up: Exl3, inj: Option<Tensor>, inj_l: Option<Bf16Lin> }
@@ -730,18 +701,17 @@ pub struct HcX { down: Exl3, up: Exl3, inj: Option<Tensor>, inj_l: Option<Bf16Li
 fn hcx_fuse() -> bool { std::env::var("QWEN4_HCX_FUSE").as_deref() != Ok("0") }
 impl Hc {
     fn load(ck: &Checkpoint, key: &str, inject: bool) -> Self {
-        if cfg::get().linear == cfg::LinearFormat::Bf16 && ck.has(&format!("{key}.input_mix_weight_down.trellis")) { return Self::load_x(ck, key, inject); }
+        if ck.has(&format!("{key}.input_mix_weight_down.trellis")) { return Self::load_x(ck, key, inject); }
         let w1 = f32(&ck.get(&format!("{key}.hc_norm.weight"))) + 1.0;
         let mut w = ck.get(&format!("{key}.input_mix_weight_down.weight"));
         if inject { w = Tensor::cat(&[w, ck.get(&format!("{key}.block_inject_weight.weight"))], 0); }
-        let bf = cfg::get().linear == cfg::LinearFormat::Bf16;
-        let kind = if bf { Kind::BFloat16 } else { Kind::Half };
+        let kind = Kind::BFloat16;
         let w = w.to_kind(kind).contiguous();
         let up = ck.get(&format!("{key}.input_mix_weight_up.weight")).to_kind(kind).contiguous();
         let rk = up.size()[1];
         assert_eq!((rk, up.size()[0]), (cfg::get().hc_rank, H * cfg::d()), "{key}: HC up shape");
         let hcnt = Tensor::zeros([16], (Kind::Int, Device::Cuda(0)));
-        Hc { w1, down_l: F16Lin::tagged(w.shallow_clone(), "hc_down"), up_l: F16Lin::tagged(up.shallow_clone(), "hc_up"), w, up, inject, rk, bf, hcnt,
+        Hc { w1, down_l: F16Lin::tagged(w, "hc_down"), up_l: F16Lin::tagged(up, "hc_up"), inject, rk, hcnt,
              x: None, has_bf: false }
     }
     /// M9 stage C: the EXL3 HC site (see `Hc`).
@@ -765,11 +735,10 @@ impl Hc {
             let w = w.to_kind(Kind::BFloat16).contiguous();
             let upw = ck.get(&format!("{key}.input_mix_weight_up.weight")).to_kind(Kind::BFloat16).contiguous();
             PF_LINEARS.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
-            return Hc { w1, down_l: F16Lin::plain(w.shallow_clone(), "hc_down"), up_l: F16Lin::plain(upw.shallow_clone(), "hc_up"), w, up: upw, inject,
-                        rk, bf: true, hcnt, x, has_bf: true };
+            return Hc { w1, down_l: F16Lin::plain(w, "hc_down"), up_l: F16Lin::plain(upw, "hc_up"),
+                        inject, rk, hcnt, x, has_bf: true };
         }
-        let e = || Tensor::empty([0], (Kind::BFloat16, Device::Cuda(0)));
-        Hc { w1, down_l: F16Lin::none(), up_l: F16Lin::none(), w: e(), up: e(), inject, rk, bf: true, hcnt, x, has_bf: false }
+        Hc { w1, down_l: F16Lin::none(), up_l: F16Lin::none(), inject, rk, hcnt, x, has_bf: false }
     }
     /// M9 stage C, decode / verify rows (<= DEC_ROWS) of an EXL3 HC site: five launches (shim/qwen_hcx.cu).
     fn mix_x(&self, hx: &HcX, x: &Tensor, apply: Option<(&Tensor, &Tensor)>) -> (Option<Tensor>, Tensor) {
@@ -834,7 +803,7 @@ impl Hc {
     /// (bitwise mix_after + bf16_split; returns None when not applicable).
     fn mix_after_planes(&self, x: &Tensor, apply: Option<(&Tensor, &Tensor)>, out_terms: i32) -> Option<(Option<Tensor>, Tensor)> {
         let r = x.size()[0];
-        if r <= DEC_ROWS || !self.bf || (self.x.is_some() && !self.has_bf) || out_terms < 1 || out_terms > 2
+        if r <= DEC_ROWS || (self.x.is_some() && !self.has_bf) || out_terms < 1 || out_terms > 2
            || !pf_fuse_split() || crate::ablate::clamp().is_some()
            || std::env::var("QWEN_HC_PLANES").as_deref() == Ok("0")
            || std::env::var("QWEN_HC_UPMIX").as_deref() == Ok("0") {
@@ -871,100 +840,48 @@ impl Hc {
             if r <= DEC_ROWS && hcx_fuse() { return self.mix_x(hx, x, apply); }
             if r <= DEC_ROWS || !self.has_bf { return self.mix_xg(hx, x, apply); }
         }
-        if self.bf {
-            // BF16 HC (Qwen4), any row count: the fp32 v2 kernels with the BF16 GEMV (decode rows) / GEMM (prefill rows) in
-            // between; no fp16 operands anywhere (the Qwen3.8 prefill forms below round n and t to fp16)
-            assert!(std::env::var("QWEN_HC_V1").is_err(), "QWEN_HC_V1: not with BF16 HC weights");
-            let post = self.inject.then(|| out.map(|(p, _)| p.shallow_clone()).unwrap_or_else(|| emp(&[r, H], Kind::Float)));
-            let mixed = out.map(|(_, m)| m.shallow_clone()).unwrap_or_else(|| emp(&[r, cfg::d()], Kind::Float));
-            // prefill rows: the norm writes the down GEMM's bf16 planes directly and the mix recomputes n from x (no fp32 n
-            // [R, 4 D]: per row 32 KB written, read by a split and by the mix, saved); bitwise equal to the form below
-            // (QWEN_HC_PLANES=0, read per call: that form)
-            if r > DEC_ROWS && std::env::var("QWEN_HC_PLANES").as_deref() != Ok("0") {
-                let (down, up) = (self.down_l.bf().unwrap(), self.up_l.bf().unwrap());
-                let terms = bf16_terms(&down.tag);
-                let sc = emp(&[r * H], Kind::Float);
-                let d = emp(&[r, down.n], Kind::Float);
-                // M5b: the norm's planes formed inside the down GEMM (no [terms, R, 4 D] bf16 planes in memory; bitwise;
-                // QWEN_HC_NORMDOWN=0 read per call: norm_p + GEMM)
-                if terms <= 2 && std::env::var("QWEN_HC_NORMDOWN").as_deref() != Ok("0") {
-                    ffi::bf16_hc_norm_down(x, apply, &self.w1, cfg::d(), r, &sc, &down.w, down.n, &d, terms);
+        let post = self.inject.then(|| out.map(|(p, _)| p.shallow_clone()).unwrap_or_else(|| emp(&[r, H], Kind::Float)));
+        let mixed = out.map(|(_, m)| m.shallow_clone()).unwrap_or_else(|| emp(&[r, cfg::d()], Kind::Float));
+        // prefill rows: the norm writes the down GEMM's bf16 planes directly and the mix recomputes n from x (no fp32 n
+        // [R, 4 D]: per row 32 KB written, read by a split and by the mix, saved); bitwise equal to the form below
+        // (QWEN_HC_PLANES=0, read per call: that form)
+        if r > DEC_ROWS && std::env::var("QWEN_HC_PLANES").as_deref() != Ok("0") {
+            let (down, up) = (self.down_l.bf().unwrap(), self.up_l.bf().unwrap());
+            let terms = bf16_terms(&down.tag);
+            let sc = emp(&[r * H], Kind::Float);
+            let d = emp(&[r, down.n], Kind::Float);
+            // M5b: the norm's planes formed inside the down GEMM (no [terms, R, 4 D] bf16 planes in memory; bitwise;
+            // QWEN_HC_NORMDOWN=0 read per call: norm_p + GEMM)
+            if terms <= 2 && std::env::var("QWEN_HC_NORMDOWN").as_deref() != Ok("0") {
+                ffi::bf16_hc_norm_down(x, apply, &self.w1, cfg::d(), r, &sc, &down.w, down.n, &d, terms);
+            } else {
+                let planes = emp(&[terms as i64, r, H * cfg::d()], Kind::BFloat16);
+                ffi::hc_norm_p(x, apply, &self.w1, &planes, &sc, r, terms);
+                ffi::bf16_gemm_planes(&planes, r, down.k, &down.w, down.n, &d, terms);
+            }
+            // M5b: the up GEMM fused with the mix (g [R, 4 D] never stored; bitwise the split form,
+            // QWEN_HC_UPMIX=0 read per call)
+            let ut = bf16_terms(&up.tag);
+            if ut <= 2 && std::env::var("QWEN_HC_UPMIX").as_deref() != Ok("0") {
+                let tp = emp(&[ut as i64, r, self.rk], Kind::BFloat16);
+                if pf_fuse_split() {
+                    ffi::hc_mid2_planes(&d, &tp, post.as_ref(), r, self.inject, ut);
                 } else {
-                    let planes = emp(&[terms as i64, r, H * cfg::d()], Kind::BFloat16);
-                    ffi::hc_norm_p(x, apply, &self.w1, &planes, &sc, r, terms);
-                    ffi::bf16_gemm_planes(&planes, r, down.k, &down.w, down.n, &d, terms);
+                    let t = emp(&[r, self.rk], Kind::Float);
+                    ffi::hc_mid2(&d, &t, post.as_ref(), r, self.inject);
+                    ffi::bf16_split(&t, r, self.rk, ut, &tp);
                 }
-                // M5b: the up GEMM fused with the mix (g [R, 4 D] never stored; bitwise the split form,
-                // QWEN_HC_UPMIX=0 read per call)
-                let ut = bf16_terms(&up.tag);
-                if ut <= 2 && std::env::var("QWEN_HC_UPMIX").as_deref() != Ok("0") {
-                    let tp = emp(&[ut as i64, r, self.rk], Kind::BFloat16);
-                    if pf_fuse_split() {
-                        ffi::hc_mid2_planes(&d, &tp, post.as_ref(), r, self.inject, ut);
-                    } else {
-                        let t = emp(&[r, self.rk], Kind::Float);
-                        ffi::hc_mid2(&d, &t, post.as_ref(), r, self.inject);
-                        ffi::bf16_split(&t, r, self.rk, ut, &tp);
-                    }
-                    ffi::bf16_gemm_hcmix(&tp, r, self.rk, &up.w, cfg::d(), x, &sc, &self.w1, &mixed, ut);
-                    return (post, mixed);
-                }
-                let t = emp(&[r, self.rk], Kind::Float);
-                ffi::hc_mid2(&d, &t, post.as_ref(), r, self.inject);
-                let g = up.fwd(&t);
-                ffi::hc_mix2x(&g, x, &sc, &self.w1, &mixed, r);
+                ffi::bf16_gemm_hcmix(&tp, r, self.rk, &up.w, cfg::d(), x, &sc, &self.w1, &mixed, ut);
                 return (post, mixed);
             }
-            let post = match self.mix_fused(x, apply, post) { Ok(v) => return v, Err(p) => p };
-            let (post, g, n) = self.mix_parts(x, apply, post);
-            ffi::hc_mix2(&g, &n, &mixed, r);
+            let t = emp(&[r, self.rk], Kind::Float);
+            ffi::hc_mid2(&d, &t, post.as_ref(), r, self.inject);
+            let g = up.fwd(&t);
+            ffi::hc_mix2x(&g, x, &sc, &self.w1, &mixed, r);
             return (post, mixed);
         }
-        if r <= dec_rows() && std::env::var("QWEN_HC_V1").is_err() && apply.is_some() {
-            let post = self.inject.then(|| emp(&[r, H], Kind::Float));
-            let mixed = emp(&[r, cfg::d()], Kind::Float);
-            let (post, g, n) = self.mix_parts(x, apply, post);
-            ffi::hc_mix2(&g, &n, &mixed, r);
-            return (post, mixed);
-        }
-        if let Some((post, y)) = apply {
-            if r <= dec_rows() || std::env::var("QWEN_PREFILL_HC_TORCH").as_deref() == Ok("1")
-               || std::env::var("QWEN_HC_APPLY_SPLIT").as_deref() == Ok("1") { ffi::hc_apply(x, post, y, r); }
-            else {
-                let mixed = emp(&[r, cfg::d()], Kind::Float);
-                let post2 = self.inject.then(|| emp(&[r, H], Kind::Float));
-                let nh = emp(&[r, H * cfg::d()], Kind::Half);
-                let sc = emp(&[r * H], Kind::Float);
-                ffi::hc_apply_norm_h(x, post, y, &self.w1, &nh, &sc, r);
-                return self.mix_tail(x, nh, sc, post2, mixed);
-            }
-        }
-        // prefill rows go through the v2 kernels too (L1: rounding only; 11% faster prefill and closer to the fp32
-        // reference); QWEN_PREFILL_HC_TORCH=1: the former torch-op path
-        if r > dec_rows() && std::env::var("QWEN_PREFILL_HC_TORCH").as_deref() == Ok("1") {
-            let n = x * (x.square().mean_dim(-1, true, Kind::Float) + 1e-6).rsqrt() * self.w1.view([H, cfg::d()]);
-            let d = n.flatten(1, 2).to_kind(Kind::Half).matmul(&self.w.tr()).to_kind(Kind::Float);
-            let t = (d.narrow(1, 0, self.rk) / 4.0).silu().to_kind(Kind::Half);
-            let g = t.matmul(&self.up.tr()).to_kind(Kind::Float).sigmoid().view([r, H, cfg::d()]);
-            let mixed = (g * &n).mean_dim(1, false, Kind::Float).contiguous();
-            let post = self.inject.then(|| ((d.narrow(1, self.rk, H) / 4.0).sigmoid() * 2.0).contiguous());
-            return (post, mixed);
-        }
-        let mixed = emp(&[r, cfg::d()], Kind::Float);
-        let post = self.inject.then(|| emp(&[r, H], Kind::Float));
-        if r > dec_rows() {
-            // prefill rows: fp16 matmul operands straight from the kernels (no fp32 n, no dtype conversions)
-            let nh = emp(&[r, H * cfg::d()], Kind::Half);
-            let sc = emp(&[r * H], Kind::Float);
-            ffi::hc_norm_h(x, r, &self.w1, &nh, &sc);
-            return self.mix_tail(x, nh, sc, post, mixed);
-        }
-        if r <= MAX_ROWS && std::env::var("QWEN_HC_V1").is_ok() {
-            let ws = emp(&[ffi::hc_ws_bytes(r)], Kind::Uint8);
-            ffi::hc_mix(x, r, &self.w1, &self.w, self.inject, &self.up, &mixed, post.as_ref(), &ws);
-            return (post, mixed);
-        }
-        let (post, g, n) = self.mix_parts(x, None, post);
+        let post = match self.mix_fused(x, apply, post) { Ok(v) => return v, Err(p) => p };
+        let (post, g, n) = self.mix_parts(x, apply, post);
         ffi::hc_mix2(&g, &n, &mixed, r);
         (post, mixed)
     }
@@ -974,7 +891,7 @@ impl Hc {
     /// (QWEN4_HC_FUSE=0 read per call, prefill rows, a C12-coded HC linear in use).
     fn mix_fused(&self, x: &Tensor, apply: Option<(&Tensor, &Tensor)>, post: Option<Tensor>) -> Result<(Option<Tensor>, Tensor), Option<Tensor>> {
         let r = x.size()[0];
-        let (down, up) = match (self.bf, self.down_l.bf(), self.up_l.bf()) { (true, Some(d), Some(u)) => (d, u), _ => return Err(post) };
+        let (down, up) = match (self.down_l.bf(), self.up_l.bf()) { (Some(d), Some(u)) => (d, u), _ => return Err(post) };
         if r > DEC_ROWS || std::env::var("QWEN4_HC_FUSE").as_deref() == Ok("0") { return Err(post); }
         fn use_c12(l: &Bf16Lin) -> Option<&[Tensor; 6]> { if !c12_off() && !c12_skip(&l.tag) { l.c12.as_ref() } else { None } }
         let n = emp(&[r, H * cfg::d()], Kind::Float);
@@ -1010,7 +927,7 @@ impl Hc {
     /// `mix_after` with the result as a block input: decode rows (v2 path) leave the mix to the consumer (MixIn::Lazy).
     fn mix_after_in(&self, x: &Tensor, apply: Option<(&Tensor, &Tensor)>) -> (Option<Tensor>, MixIn) {
         let r = x.size()[0];
-        if r > dec_rows() || std::env::var("QWEN_HC_V1").is_ok() || self.x.is_some() {
+        if r > dec_rows() || self.x.is_some() {
             let (post, m) = self.mix_after(x, apply);
             return (post, MixIn::Ready(m));
         }
@@ -1030,24 +947,6 @@ impl Hc {
             return (post, MixIn::Ready(mixed));
         }
         (post, MixIn::Lazy { g, n, mixed: emp(&[r, cfg::d()], Kind::Float) })
-    }
-}
-
-impl Hc {
-    /// Prefill rows after the norm: fp16 matmuls, mid2h, mix2h.
-    fn mix_tail(&self, x: &Tensor, nh: Tensor, sc: Tensor, post: Option<Tensor>, mixed: Tensor) -> (Option<Tensor>, Tensor) {
-        let r = x.size()[0];
-        let d = nh.matmul(&self.w.tr());
-        let t = emp(&[r, self.rk], Kind::Half);
-        ffi::hc_mid2h(&d, &t, post.as_ref(), r, self.inject);
-        // up GEMM fused with the mix (g stays fp32 in registers: L1); QWEN_HC_UPMIX_SPLIT=1: cuBLAS g (fp16) + mix2h
-        if std::env::var("QWEN_HC_UPMIX_SPLIT").as_deref() == Ok("1") {
-            let g = t.matmul(&self.up.tr());
-            ffi::hc_mix2h(&g, x, &sc, &self.w1, &mixed, r);
-        } else {
-            ffi::hc_upmix(&t, &self.up, x, &sc, &self.w1, &mixed, r);
-        }
-        (post, mixed)
     }
 }
 
@@ -1072,10 +971,10 @@ impl Qsa {
     }
 }
 
-/// Routed experts of a MoE layer: the backend of the checkpoint's expert format (cfg::ExpertFormat). `run` takes the router's
+/// Routed experts of a MoE layer: the FP8 backend or per-layer X6 weights. `run` takes the router's
 /// top-k (idx / w [R, topk]) and adds the weighted sum of the picked experts' outputs to `add` (the shared expert) into out.
 pub enum Experts {
-    /// EXL3 trellis per expert (the shared moe_exl3.cuh, config moex::QwenMoe): tab [10, E] (rows 0..9: gate / up / down
+    /// EXL3 trellis per expert (the shared moe_exl3.cuh, config moex::Qwen4Moe): tab [10, E] (rows 0..9: gate / up / down
     /// tensor pointers; row 9: each expert's trellis width), kmask the widths present
     Exl3 { tab: Tensor, kmask: i32, _experts: Vec<Exl3> },
     /// FP8 E4M3 with an F32 scale per 128 x 128 block (Qwen4's official FP8 checkpoint; shim/fp8_b128.cu): tab [6, E] device
@@ -1093,48 +992,44 @@ impl Experts {
         let e = cfg::get().experts as usize;
         // M12: per layer, EXL3 when the checkpoint has the experts' trellis tensors (Qwen4 X6 directories: the 40 layers' experts
         // shadow the official FP8 ones, which are not loaded; the MTP layer keeps FP8)
-        let fmt = if ck.has(&format!("{key}.experts.0.gate_proj.trellis")) { cfg::ExpertFormat::Exl3 } else { cfg::get().experts_fmt };
-        match fmt {
-            cfg::ExpertFormat::Exl3 => {
-                let mut experts = Vec::with_capacity(e * 3);
-                // rows 0..9: tensor pointers (3 tensors x gate / up / down); row 9: each expert's trellis width (mixed-K kernels)
-                let mut ptrs = vec![0i64; 10 * e];
-                let mut kmask = 0i32;
-                for ei in 0..e {
-                    for (t, n) in ["gate", "up", "down"].iter().enumerate() {
-                        let x = Exl3::load_k(ck, &format!("{key}.experts.{ei}.{n}_proj"), cfg::get().arch != cfg::Arch::Qwen4);
-                        assert_eq!(if t == 2 { x.k } else { x.n }, cfg::get().moe_inter, "{key}.experts.{ei}.{n}_proj: intermediate size");
-                        for (j, ten) in x.tensors().iter().enumerate() { ptrs[(j * 3 + t) * e + ei] = ten.data_ptr() as i64; }
-                        assert!(t == 0 || x.bits as i64 == ptrs[9 * e + ei], "expert {ei} of {key}: gate / up / down widths differ");
-                        ptrs[9 * e + ei] = x.bits as i64;
-                        kmask |= 1 << x.bits;
-                        experts.push(x);
-                    }
+        if ck.has(&format!("{key}.experts.0.gate_proj.trellis")) {
+            let mut experts = Vec::with_capacity(e * 3);
+            // rows 0..9: tensor pointers (3 tensors x gate / up / down); row 9: each expert's trellis width (mixed-K kernels)
+            let mut ptrs = vec![0i64; 10 * e];
+            let mut kmask = 0i32;
+            for ei in 0..e {
+                for (t, n) in ["gate", "up", "down"].iter().enumerate() {
+                    let x = Exl3::load_k(ck, &format!("{key}.experts.{ei}.{n}_proj"), false);
+                    assert_eq!(if t == 2 { x.k } else { x.n }, cfg::get().moe_inter, "{key}.experts.{ei}.{n}_proj: intermediate size");
+                    for (j, ten) in x.tensors().iter().enumerate() { ptrs[(j * 3 + t) * e + ei] = ten.data_ptr() as i64; }
+                    assert!(t == 0 || x.bits as i64 == ptrs[9 * e + ei], "expert {ei} of {key}: gate / up / down widths differ");
+                    ptrs[9 * e + ei] = x.bits as i64;
+                    kmask |= 1 << x.bits;
+                    experts.push(x);
                 }
-                if cfg::get().arch == cfg::Arch::Qwen4 { EXL3_EXPERTS.fetch_add(3 * e as i64, std::sync::atomic::Ordering::Relaxed); }
-                Experts::Exl3 { tab: Tensor::from_slice(&ptrs).view([10, e as i64]).to_device(Device::Cuda(0)), kmask, _experts: experts }
             }
-            cfg::ExpertFormat::Fp8B128 => {
-                let (h, i) = (cfg::d(), cfg::get().moe_inter);
-                let mut keep = Vec::with_capacity(e * 6);
-                let mut ptrs = vec![0i64; 6 * e];
-                for ei in 0..e {
-                    for (t, (n, shape)) in [("gate", [i, h]), ("up", [i, h]), ("down", [h, i])].iter().enumerate() {
-                        let k = format!("{key}.experts.{ei}.{n}_proj");
-                        let tr = &ck.tensors[&format!("{k}.weight")];
-                        assert!(tr.dtype == "F8_E4M3" && tr.shape == shape.to_vec(), "{k}.weight: {} {:?}, want F8_E4M3 {shape:?}", tr.dtype, tr.shape);
-                        let sr = &ck.tensors[&format!("{k}.weight_scale_inv")];
-                        let ss = vec![(shape[0] + 127) / 128, (shape[1] + 127) / 128];
-                        assert!(sr.dtype == "F32" && sr.shape == ss, "{k}.weight_scale_inv: {} {:?}, want F32 {ss:?}", sr.dtype, sr.shape);
-                        let (w, sc) = (ck.get(&format!("{k}.weight")).contiguous(), ck.get(&format!("{k}.weight_scale_inv")).contiguous());
-                        ptrs[t * e + ei] = w.data_ptr() as i64;
-                        ptrs[(3 + t) * e + ei] = sc.data_ptr() as i64;
-                        keep.push(w);
-                        keep.push(sc);
-                    }
+            EXL3_EXPERTS.fetch_add(3 * e as i64, std::sync::atomic::Ordering::Relaxed);
+            Experts::Exl3 { tab: Tensor::from_slice(&ptrs).view([10, e as i64]).to_device(Device::Cuda(0)), kmask, _experts: experts }
+        } else {
+            let (h, i) = (cfg::d(), cfg::get().moe_inter);
+            let mut keep = Vec::with_capacity(e * 6);
+            let mut ptrs = vec![0i64; 6 * e];
+            for ei in 0..e {
+                for (t, (n, shape)) in [("gate", [i, h]), ("up", [i, h]), ("down", [h, i])].iter().enumerate() {
+                    let k = format!("{key}.experts.{ei}.{n}_proj");
+                    let tr = &ck.tensors[&format!("{k}.weight")];
+                    assert!(tr.dtype == "F8_E4M3" && tr.shape == shape.to_vec(), "{k}.weight: {} {:?}, want F8_E4M3 {shape:?}", tr.dtype, tr.shape);
+                    let sr = &ck.tensors[&format!("{k}.weight_scale_inv")];
+                    let ss = vec![(shape[0] + 127) / 128, (shape[1] + 127) / 128];
+                    assert!(sr.dtype == "F32" && sr.shape == ss, "{k}.weight_scale_inv: {} {:?}, want F32 {ss:?}", sr.dtype, sr.shape);
+                    let (w, sc) = (ck.get(&format!("{k}.weight")).contiguous(), ck.get(&format!("{k}.weight_scale_inv")).contiguous());
+                    ptrs[t * e + ei] = w.data_ptr() as i64;
+                    ptrs[(3 + t) * e + ei] = sc.data_ptr() as i64;
+                    keep.push(w);
+                    keep.push(sc);
                 }
-                Experts::Fp8B128 { tab: Tensor::from_slice(&ptrs).view([6, e as i64]).to_device(Device::Cuda(0)), inter: i, _keep: keep }
             }
+            Experts::Fp8B128 { tab: Tensor::from_slice(&ptrs).view([6, e as i64]).to_device(Device::Cuda(0)), inter: i, _keep: keep }
         }
     }
     /// Device scratch of `run` for r rows and s K slices.
@@ -1171,10 +1066,6 @@ impl Experts {
 static EXL3_EXPERTS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 pub fn exl3_experts() -> i64 { EXL3_EXPERTS.load(std::sync::atomic::Ordering::Relaxed) }
 impl Experts {
-    /// The routed experts take the shared expert's sigmoid gate folded into their combine (`run_gate`): Qwen4's FP8 and EXL3 forms.
-    fn gate_fold(&self) -> bool {
-        match self { Experts::Fp8B128 { .. } => true, Experts::Exl3 { .. } => cfg::get().arch == cfg::Arch::Qwen4 }
-    }
     /// out [R, D] = sum_k w[r][k] * expert idx[r][k] (x[r]) + sigmoid(gl[r, gcol]) * dd[r] (`run` with add = the gated shared
     /// expert, bitwise; no add buffer). FP8: the decode-row kernels up to DEC_ROWS rows, the grouped GEMMs above.
     #[allow(clippy::too_many_arguments)]
@@ -1210,8 +1101,8 @@ impl Moe {
         let sg = ck.get(&format!("{key}.shared_expert_gate.weight"));
         let pad = (4 - (e + 1) % 4) % 4;
         // Qwen4: BF16 as stored (F16Lin's exact BF16 form)
-        let kind = if cfg::get().linear == cfg::LinearFormat::Bf16 { Kind::BFloat16 } else { Kind::Half };
-        if cfg::get().linear == cfg::LinearFormat::Bf16 && ck.has(&format!("{key}.gate.trellis")) {
+        let kind = Kind::BFloat16;
+        if ck.has(&format!("{key}.gate.trellis")) {
             let rx = Exl3::load(ck, &format!("{key}.gate"));
             assert_eq!((rx.n, rx.k), (e, cfg::d()), "{key}: router shape");
             exl3_count_add();
@@ -1244,7 +1135,7 @@ impl Moe {
         // QWEN4_MOE_FUSE (read per call; default on, 0: the separate kernels): silu * up formed inside the shared down GEMV, the
         // shared expert's gate folded into the routed combine, grouping + x quantization in one launch (bitwise equal)
         let fuse = std::env::var("QWEN4_MOE_FUSE").as_deref() != Ok("0");
-        if let (Some(b), true, true, Some(dl)) = (&gb, fuse, self.experts.gate_fold(), d.bf()) {
+        if let (Some(b), true, Some(dl)) = (&gb, fuse, d.bf()) {
             let x = inp.mixed();
             let ys = Bf16Lin::fwd_many(b, &x);
             let gl = &ys[2];
@@ -1263,7 +1154,7 @@ impl Moe {
         }
         // M9: EXL3 shared expert (decode rows) with FP8 experts: gate / up in one multi launch (silu * up in its finish), the
         // shared expert's gate folded into the routed combine as in the BF16 form above (QWEN4_MOE_FUSE=0: the separate kernels)
-        if let (true, false, true, Some(_)) = (fuse, side, self.experts.gate_fold(), exl3_all(&[g, u, d])) {
+        if let (true, false, Some(_)) = (fuse, side, exl3_all(&[g, u, d])) {
             let (x, o) = lin_multi(&[g, u], &inp, 1);
             let gl = self.router_logits(&x);
             ffi::moe_route_ld(&gl, r, &idx, &w);
@@ -1339,8 +1230,7 @@ impl Moe {
         // read at graph capture: the torch ops and a contiguous copy of the logits)
         // (BF16 projections, Qwen4: these kernels at any row count, no torch ops)
         // (M9: Qwen4's EXL3 shared experts too: their many-row form is the generic fp32 one)
-        let bf = matches!(g, Linear::Bf16(_)) || cfg::get().linear == cfg::LinearFormat::Bf16;
-        let shared = if (r <= dec_rows() || bf) && std::env::var("QWEN_SHARED_UNFUSED").as_deref() != Ok("1") {
+        let shared = if std::env::var("QWEN_SHARED_UNFUSED").as_deref() != Ok("1") {
             let (gg, uu) = match &many { Some(v) => (v[1].shallow_clone(), v[2].shallow_clone()), None => (g.fwd(x), u.fwd(x)) };
             let dd = match (r > DEC_ROWS && pf_fuse_split() && !lo8_on(), d.bfr(r)) {
                 (true, Some(db)) if bf16_terms(&db.tag) <= 2 => {
@@ -1358,7 +1248,7 @@ impl Moe {
             // M5b, FP8 prefill rows: the shared expert's gate folded into the routed combine (no sh buffer, no gate_scale
             // kernel; bitwise; QWEN4_MOE_GATE_FOLD=0 read per call: the separate kernel)
             // (M12: Qwen4's EXL3 experts too)
-            if r > DEC_ROWS && std::env::var("QWEN4_MOE_GATE_FOLD").as_deref() != Ok("0") && self.experts.gate_fold() {
+            if r > DEC_ROWS && std::env::var("QWEN4_MOE_GATE_FOLD").as_deref() != Ok("0") {
                 ffi::moe_route_ld(&gl, r, &idx, &w);
                 let ws = self.experts.ws(r, 1);
                 let out = emp(&[r, cfg::d()], Kind::Float);
@@ -1371,19 +1261,6 @@ impl Moe {
                 self.experts.run_gate(x, r, &idx, &w, &gl, e, &dd, &out, &ws, 1);
                 return out;
             }
-            let sh = emp(&[r, cfg::d()], Kind::Float);
-            ffi::moe_gate_scale(&gl, e, &dd, &sh);
-            ffi::moe_route_ld(&gl, r, &idx, &w);
-            sh
-        } else if let (true, Some([g, u])) = (fin_fuse(r) && std::env::var("QWEN_PREFILL_SHARED_TORCH").as_deref() != Ok("1"),
-                                              exl3_all_r(&[g, u], r).map(|v| [v[0], v[1]])) {
-            // prefill: one input transform for gate / up, the elementwise ops in the decode kernels (the torch ops' expressions:
-            // bitwise equal; QWEN_PREFILL_SHARED_TORCH=1: torch ops), the router read in place
-            let p = big_parts(&[g, u], x);
-            let (gg, uu) = (g.finish_big(&p[0]), u.finish_big(&p[1]));
-            let h = emp(&[r, gg.size()[1]], Kind::Float);
-            ffi::moe_silu_mul(&gg, &uu, &h);
-            let dd = d.fwd(&h);
             let sh = emp(&[r, cfg::d()], Kind::Float);
             ffi::moe_gate_scale(&gl, e, &dd, &sh);
             ffi::moe_route_ld(&gl, r, &idx, &w);
@@ -1407,114 +1284,36 @@ impl Moe {
     }
 }
 
-/// RAM tiers in front of the n-gram table (39 GB, mmapped: page cache / NVMe). Rows are 122 bytes and random, so a
-/// 4 KiB page holds ~33 unrelated rows: per byte, a row-level cache keeps ~16x more useful rows than the page cache.
-///   hot  : QWEN_NGRAM_HOT=<file from ngram_hot.py, e.g. models/ngram_hot_2m.bin> (off by default): the most frequent
-///          rows on a corpus (2M rows, 244 MB: 65% of the accesses on unseen text), read at start-up
-///   cache: QWEN_NGRAM_CACHE_MB (default 0 = off): rows read from the table at run time, 2-way set associative
-/// Off by default: with the parallel table reads in `pack` a fully cold 12K-token prefill spends 0.21 s packing rows
-/// (2.7% of it) and the tiers did not shorten that (0.25 s), at 0.75 GB of RAM. They cut SSD reads by 34-72%, which
-/// helps only when the page cache is squeezed.
-struct NgramTiers { hot_ids: Vec<u32>, hot: Vec<u8>, sets: usize, tags: Vec<[u32; 2]>, age: Vec<u8>, data: Vec<u8>, rb: usize,
-                    stats: [u64; 4] }
-impl NgramTiers {
-    fn open(rb: usize) -> Self {
-        let mut t = NgramTiers { hot_ids: vec![], hot: vec![], sets: 0, tags: vec![], age: vec![], data: vec![], rb, stats: [0; 4] };
-        let path = std::env::var("QWEN_NGRAM_HOT").unwrap_or_default();
-        if !path.is_empty() && path != "0" {
-            if let Ok(b) = std::fs::read(&path) {
-                assert!(&b[..4] == b"QNGH", "n-gram hot file magic");
-                let n = u64::from_le_bytes(b[4..12].try_into().unwrap()) as usize;
-                assert_eq!(u64::from_le_bytes(b[12..20].try_into().unwrap()) as usize, rb, "n-gram hot file row size");
-                t.hot_ids = b[20..20 + 4 * n].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-                t.hot = b[20 + 4 * n..20 + 4 * n + n * rb].to_vec();
-                eprintln!("[qwen] n-gram hot rows: {} ({:.0} MB) from {}", n, (n * rb) as f64 / 1e6, path);
-            }
-        }
-        let mb: usize = std::env::var("QWEN_NGRAM_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        t.sets = mb * 1_000_000 / rb / 2;
-        if t.sets > 0 {
-            t.tags = vec![[u32::MAX; 2]; t.sets];
-            t.age = vec![0; t.sets];
-            t.data = vec![0; t.sets * 2 * rb];
-        }
-        t
-    }
-    fn hot_row(&self, row: u32) -> Option<&[u8]> {
-        self.hot_ids.binary_search(&row).ok().map(|i| &self.hot[i * self.rb..(i + 1) * self.rb])
-    }
-    fn set_of(&self, row: u32) -> usize { ((row as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 32) as usize % self.sets }
-    fn cached(&mut self, row: u32) -> Option<&[u8]> {
-        if self.sets == 0 { return None; }
-        let s = self.set_of(row);
-        let w = self.tags[s].iter().position(|&t| t == row)?;
-        self.age[s] = w as u8 ^ 1;   // the other way is the eviction candidate
-        Some(&self.data[(s * 2 + w) * self.rb..(s * 2 + w + 1) * self.rb])
-    }
-    fn insert(&mut self, row: u32, src: &[u8]) {
-        if self.sets == 0 { return; }
-        let s = self.set_of(row);
-        if self.tags[s].contains(&row) { return; }
-        let w = self.age[s] as usize;
-        self.tags[s][w] = row;
-        self.age[s] = w as u8 ^ 1;
-        self.data[(s * 2 + w) * self.rb..(s * 2 + w + 1) * self.rb].copy_from_slice(src);
-    }
+/// Qwen4 FP8 n-grams. Each layer has exactly one owner for its table.
+/// Device mode gathers rows using the current and two preceding tokens.
+/// The NVMe reader owns its descriptors and mappings independently of the loader.
+enum PleTable {
+    Resident(Tensor),
+    Nvme(std::sync::Arc<super::ple_nvme::PleNvme>),
 }
 
-/// PLE block. The n-gram table is either Qwen3.8's EXL3 ring codec (mmapped, rows packed on the host: `pack_rows`) or the
-/// official FP8 table (`fp8`: [rows, RD] e4m3 resident on the device, one global scale; per row the host only sends the
-/// token and its two predecessors in the segment, 24 bytes, and the GPU hashes and gathers: Ple::ctx_at, ffi::ple_fp8_gather).
 pub struct Ple {
-    kp: F16Lin, vp: F16Lin, nk1: Tensor, nq1: Tensor, nc1: Tensor, conv: Tensor, bias: Tensor,
-    mult: [i64; 3], off: Vec<i64>, size: Vec<i64>, hpn: usize, eos: i64, bits: i32, words: i64, table: (*const u8, usize),
-    tiers: std::sync::Mutex<NgramTiers>, fp8: Option<(Tensor, f32)>,
-    nvme: Option<(std::sync::Arc<super::ple_nvme::PleNvme>, f32)>,
+    kp: F16Lin, vp: F16Lin, nk1: Tensor, nq1: Tensor, nc1: Tensor, conv: Tensor,
+    mult: [i64; 3], off: Vec<i64>, size: Vec<i64>, hpn: usize, eos: i64,
+    table: PleTable, scale: f32,
 }
 /// Bytes per row of the official FP8 table's packed input (t0, t1, t2 as int64).
 const PLE_CTX_BYTES: i64 = 24;
-unsafe impl Send for Ple {}
-unsafe impl Sync for Ple {}
 impl Ple {
     fn load(ck: &Checkpoint, key: &str, eos: i64) -> Self {
-        if ck.has(&format!("{key}.ple_embedding.layer_multipliers")) { return Self::load_fp8(ck, key, eos); }
-        let pre = format!("{key}.ple_embedding.ngram_embedding.");
-        let i64s = |n: &str| -> Vec<i64> { Vec::<i64>::try_from(ck.get_on(&format!("{pre}{n}"), Device::Cpu)).unwrap() };
-        let (m, o, s) = (i64s("layer_multipliers"), i64s("head_offsets"), i64s("head_vocab_sizes"));
-        // single tensor or row shards (load.rs row_table); K from the row width, 1 + RD K / 16 words, RD the head width
-        // (exllamav3 ngram_codec.words_per_row; Qwen3.8, RD 160: NG4 41, NG6 61, NG8 81)
-        let (nh, rd) = (cfg::get().ple_heads as usize, cfg::get().ple_head_dim);
-        assert!(o.len() == nh && s.len() == nh, "{key}: {} n-gram heads, config has {nh}", o.len());
-        let (tp, tlen, rows, words) = ck.row_table_random(&pre);
-        assert!((words - 1) * 16 % rd == 0, "n-gram row width {words} is not 1 + {rd} K / 16");
-        let bits = ((words - 1) * 16 / rd) as i32;
-        assert!((1..=8).contains(&bits), "n-gram table K = {bits}");
-        assert!(o[nh - 1] + s[nh - 1] <= rows, "n-gram heads address {} rows, table has {rows}", o[nh - 1] + s[nh - 1]);
-        eprintln!("[qwen] n-gram table: {rows} rows, K = {bits}, {:.1} GB", tlen as f64 / 1e9);
-        let g1 = |n: &str| (f32(&ck.get(&format!("{key}.{n}.weight"))) + 1.0).contiguous();
-        Ple { kp: F16Lin::tagged(ck.get(&format!("{key}.key_proj.weight")), "ple"),
-              vp: F16Lin::tagged(ck.get(&format!("{key}.value_proj.weight")), "ple"),
-              nk1: g1("norm_key"), nq1: g1("norm_query"), nc1: g1("norm_conv"),
-              conv: ck.get(&format!("{key}.conv1d.weight")).contiguous(), bias: ck.get(&format!("{pre}head_bias")).contiguous(),
-              mult: [m[0], m[1], m[2]], off: o, size: s, hpn: cfg::get().ple_heads_per_ngram as usize, eos,
-              bits, words, table: (tp, tlen), tiers: std::sync::Mutex::new(NgramTiers::open((words * 2) as usize)), fp8: None, nvme: None }
-    }
-    /// The official layout (Qwen4): ple_embedding.{layer_multipliers, ngram_heads_offsets, ngram_heads_vocab_sizes} and the
-    /// FP8 row shards ngram_embedding.shard_<i>.weight with ngram_embedding.weight_scale (BF16 [1]); dense parts BF16.
-    fn load_fp8(ck: &Checkpoint, key: &str, eos: i64) -> Self {
         let pre = format!("{key}.ple_embedding.");
         let i64s = |n: &str| -> Vec<i64> { Vec::<i64>::try_from(ck.get_on(&format!("{pre}{n}"), Device::Cpu)).unwrap() };
         let (m, o, s) = (i64s("layer_multipliers"), i64s("ngram_heads_offsets"), i64s("ngram_heads_vocab_sizes"));
         let (nh, rd) = (cfg::get().ple_heads as usize, cfg::get().ple_head_dim);
         assert!(m.len() == 3 && o.len() == nh && s.len() == nh, "{key}: {} multipliers, {} / {} n-gram heads, config has {nh}", m.len(), o.len(), s.len());
         let scale = ck.get_on(&format!("{pre}ngram_embedding.weight_scale"), Device::Cpu).to_kind(Kind::Float).double_value(&[0]) as f32;
-        let (fp8, nvme, rows) = if super::ple_nvme::enabled() {
+        let table = if super::ple_nvme::enabled() {
             let meta = ck.ngram_shards_fp8(&format!("{pre}ngram_embedding."));
             assert_eq!(meta.width, rd, "{key}: n-gram row width");
             let rows = meta.total_rows;
             assert!(o.iter().zip(&s).all(|(a, b)| a + b <= rows && *a >= 0 && *b > 0), "n-gram heads address past the table's {rows} rows");
             let reader = std::sync::Arc::new(super::ple_nvme::PleNvme::open(meta));
-            (None, Some((reader, scale)), rows)
+            PleTable::Nvme(reader)
         } else {
             let (table, secs) = ck.ngram_table_fp8(&format!("{pre}ngram_embedding."));
             let rows = table.size()[0];
@@ -1522,29 +1321,27 @@ impl Ple {
             assert!(o.iter().zip(&s).all(|(a, b)| a + b <= rows && *a >= 0 && *b > 0), "n-gram heads address past the table's {rows} rows");
             eprintln!("[qwen] n-gram table: {rows} rows x {rd} FP8 (scale {scale}), {:.2} GB resident on the device, read in {secs:.1}s",
                       (rows * rd) as f64 / 1e9);
-            (Some((table, scale)), None, rows)
+            PleTable::Resident(table)
         };
-        let _ = rows;
         let g1 = |n: &str| (f32(&ck.get(&format!("{key}.{n}.weight"))) + 1.0).contiguous();
         let conv = ck.get(&format!("{key}.conv1d.weight")).contiguous();
         assert_eq!(conv.kind(), Kind::BFloat16, "{key}.conv1d: BF16 (the Qwen4 kernel instantiation reads BF16)");
         Ple { kp: F16Lin::load(ck, &format!("{key}.key_proj"), "ple"), vp: F16Lin::load(ck, &format!("{key}.value_proj"), "ple"),
-              nk1: g1("norm_key"), nq1: g1("norm_query"), nc1: g1("norm_conv"), conv, bias: Tensor::empty([0], (Kind::Half, Device::Cuda(0))),
+              nk1: g1("norm_key"), nq1: g1("norm_query"), nc1: g1("norm_conv"), conv,
               mult: [m[0], m[1], m[2]], off: o, size: s, hpn: cfg::get().ple_heads_per_ngram as usize, eos,
-              bits: 0, words: 0, table: (std::ptr::null(), 0), tiers: std::sync::Mutex::new(NgramTiers::open(PLE_CTX_BYTES as usize)),
-              fp8, nvme }
+              table, scale }
     }
     /// Bytes per row of the packed input `apply` takes.
     fn row_bytes(&self) -> i64 {
-        if self.fp8.is_some() { PLE_CTX_BYTES }
-        else if let Some((nv, _)) = &self.nvme { self.off.len() as i64 * nv.row_bytes as i64 }
-        else { self.words * 2 * self.off.len() as i64 }
+        match &self.table {
+            PleTable::Resident(_) => PLE_CTX_BYTES,
+            PleTable::Nvme(nv) => self.off.len() as i64 * nv.row_bytes as i64,
+        }
     }
     /// The packed input of positions [p0, p0 + n) (token at position i: `id(i)`): FP8 resident table: (t0, t1, t2) per row;
-    /// FP8 NVMe table: gathered FP8 bytes [n, 16, 128]; ring table: the rows' rings (pack_rows).
+    /// FP8 NVMe table: gathered bytes [n, 16, 128].
     fn pack_at(&self, id: impl Fn(usize) -> i64, p0: usize, n: usize) -> Vec<u8> {
-        if let Some((nv, _)) = &self.nvme { return nv.gather(&self.rows_at(id, p0, n)); }
-        if self.fp8.is_none() { return self.pack_rows(self.rows_at(id, p0, n)); }
+        if let PleTable::Nvme(nv) = &self.table { return nv.gather(&self.rows_at(id, p0, n)); }
         let mut out = Vec::with_capacity(n * PLE_CTX_BYTES as usize);
         for t in p0..p0 + n {
             for v in self.ctx_at(&id, t) { out.extend_from_slice(&v.to_le_bytes()); }
@@ -1554,7 +1351,7 @@ impl Ple {
     /// batch-pack multiple sequences into one parallel NVMe gather (huge C4 decode win).
     fn pack_batch(&self, seqs: &[&Seq], rows: &[Vec<i64>]) -> Vec<u8> {
         let v = super::vision::vocab_id;
-        if let Some((nv, _)) = &self.nvme {
+        if let PleTable::Nvme(nv) = &self.table {
             let total_toks: usize = rows.iter().map(|r| r.len()).sum();
             let mut all_rows = Vec::with_capacity(total_toks * self.off.len());
             for (seq, rids) in seqs.iter().zip(rows) {
@@ -1581,7 +1378,7 @@ impl Ple {
     }
     /// spawn an asynchronous NVMe prefetch for `full_ids[start..start+len]`.
     fn spawn_prefetch(&self, full_ids: &[i64], start: usize, len: usize) -> Option<PlePrefetch> {
-        let (nv, _) = self.nvme.as_ref()?;
+        let PleTable::Nvme(nv) = &self.table else { return None };
         let nv = std::sync::Arc::clone(nv);
         let lo = start.saturating_sub(2);
         let rel_p0 = start - lo;
@@ -1624,69 +1421,22 @@ impl Ple {
         }
         out
     }
-    /// Host side: the 16 n-gram ring rows of the given table rows, packed. The table (39 GB) stays in the page cache / on
-    /// disk and the rows are random: all their pages are requested at once (MADV_WILLNEED queues the reads) and copied in
-    /// parallel, so missing pages load concurrently instead of one fault at a time.
-    fn pack_rows(&self, rows: Vec<i64>) -> Vec<u8> {
-        use rayon::prelude::*;
-        extern "C" { fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32; }
-        let rb = (self.words * 2) as usize;
-        let base = self.table.0 as usize;
-        static SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *SERIAL.get_or_init(|| std::env::var("QWEN_PLE_SERIAL").is_ok()) {   // A/B: one fault at a time
-            return rows.iter().flat_map(|&r| unsafe { std::slice::from_raw_parts((base + r as usize * rb) as *const u8, rb) }.to_vec()).collect();
+    fn reader(&self) -> Option<&super::ple_nvme::PleNvme> {
+        match &self.table {
+            PleTable::Resident(_) => None,
+            PleTable::Nvme(nv) => Some(nv),
         }
-        // RAM tiers first (hot rows, run-time cache), then the table for the rest
-        let t_start = std::time::Instant::now();
-        let mut host = vec![0u8; rows.len() * rb];
-        let mut miss = Vec::new();
-        {
-            let mut t = self.tiers.lock().unwrap();
-            for (i, &row) in rows.iter().enumerate() {
-                let r = row as u32;
-                if let Some(src) = t.hot_row(r) { host[i * rb..(i + 1) * rb].copy_from_slice(src); t.stats[0] += 1; continue; }
-                if let Some(src) = t.cached(r) { host[i * rb..(i + 1) * rb].copy_from_slice(src); t.stats[1] += 1; continue; }
-                miss.push(i);
-            }
-            t.stats[2] += miss.len() as u64;
-        }
-        if miss.is_empty() { self.tiers.lock().unwrap().stats[3] += t_start.elapsed().as_nanos() as u64; return host; }
-        let mut mpages: Vec<usize> = miss.iter().flat_map(|&i| {
-            let a = base + rows[i] as usize * rb;
-            [a & !4095, (a + rb - 1) & !4095]
-        }).collect();
-        mpages.sort_unstable();
-        mpages.dedup();
-        for &pg in &mpages { unsafe { madvise(pg as *mut _, 4096, 3 /* MADV_WILLNEED */); } }
-        let got: Vec<(usize, Vec<u8>)> = miss.par_iter().with_min_len(4).map(|&i| {
-            let src = unsafe { std::slice::from_raw_parts((base + rows[i] as usize * rb) as *const u8, rb) };
-            (i, src.to_vec())
-        }).collect();
-        let mut t = self.tiers.lock().unwrap();
-        for (i, v) in &got {
-            host[i * rb..(i + 1) * rb].copy_from_slice(v);
-            t.insert(rows[*i] as u32, v);
-        }
-        t.stats[3] += t_start.elapsed().as_nanos() as u64;
-        host
     }
-
-    /// (hot, cache, table) row lookups and pack nanoseconds so far
-    pub fn tier_stats(&self) -> [u64; 4] { self.tiers.lock().unwrap().stats }
-    /// X += PLE(X) for the rows whose packed rings are in `packed` (device), segment g against window wins[g];
+    /// X += PLE(X) for packed inputs on the device, segment g against window wins[g].
     /// returns the normed rows (window commit).
     fn apply(&self, x: &Tensor, packed: &Tensor, rows: &[(i64, i64)], wins: &[&Tensor]) -> Tensor {
         let r = x.size()[0];
         let emb = emp(&[r, cfg::d()], Kind::Float);
-        if let Some((_, scale)) = &self.nvme {
-            ffi::ple_fp8_decode(packed, *scale, &emb, r);
-        } else {
-            match &self.fp8 {
-                Some((table, scale)) => {
-                    let ctx = packed.narrow(0, 0, r * PLE_CTX_BYTES).view_dtype(Kind::Int64);
-                    ffi::ple_fp8_gather(&ctx, table, &self.mult, &self.size, &self.off, self.hpn as i64, *scale, &emb, r);
-                }
-                None => ffi::ple_decode(packed, self.words, self.bits, &self.bias, &emb, r),
+        match &self.table {
+            PleTable::Nvme(_) => ffi::ple_fp8_decode(packed, self.scale, &emb, r),
+            PleTable::Resident(table) => {
+                let ctx = packed.narrow(0, 0, r * PLE_CTX_BYTES).view_dtype(Kind::Int64);
+                ffi::ple_fp8_gather(&ctx, table, &self.mult, &self.size, &self.off, self.hpn as i64, self.scale, &emb, r);
             }
         }
         let (key, value) = match bf16_all(&[self.kp.bf(), self.vp.bf()]) {
@@ -1785,28 +1535,6 @@ fn block_attn_in_into(l: &Layer, sts: &[&LayerState], x: &Tensor, rows: &[(i64, 
                 sts.iter().map(|st| match st { LayerState::Gdn { s, conv } => (s, conv), _ => unreachable!() }).unzip();
             let (ss, cs) = (ffi::Segs::new(rows, &ss), ffi::Segs::new(rows, &cs));
             let cf = cfg::get();
-            if let (false, true, true, Some([gq, gz])) = (multi, commit, fin_fuse(r), exl3_all_r(&[&g.qkv, &g.z], r).map(|v| [v[0], v[1]])) {
-                // prefill: qkv's finish inside the conv and its commit, z's inside the output norm (bitwise equal)
-                let a_in = a_in.unwrap().ready();
-                let parts = big_parts(&[gq, gz], &a_in);
-                let ab = g.ab.fwd(&a_in);
-                let y = emp(&[r, cf.gdn_conv_dim()], Kind::Float);
-                let out = emp(&[r, cf.gdn_out()], Kind::Float);
-                // the recurrence's prep inside the conv too (QWEN_PREFILL_PREP_SPLIT=1, read per call: separate prep)
-                if std::env::var("QWEN_PREFILL_PREP_SPLIT").as_deref() == Ok("1") {
-                    ffi::gdn_conv_h(&parts[0], &gq.svh, &cs, &g.conv, &y);
-                    ffi::gdn_recur_segs_z(&y, &ab, &parts[1], &gz.svh, &g.a_log, &g.dt_bias, &g.norm, &ss, &out, true);
-                } else {
-                    let ws = emp(&[ffi::gdn_ws_bytes(r)], Kind::Uint8);
-                    ffi::gdn_conv_hq(&parts[0], &gq.svh, &cs, &g.conv, &y, &ab, &g.a_log, &g.dt_bias, &ws);
-                    ffi::gdn_recur_segs_zq(&y, &ab, &parts[1], &gz.svh, &g.a_log, &g.dt_bias, &g.norm, &ss, &out, true, &ws);
-                }
-                ffi::gdn_conv_commit_h(&parts[0], &gq.svh, &cs);
-                let o = g.o.fwd(&out);
-                if let Some(i) = l.idx { crate::ablate::apply(i, &o); }
-                let (post2, m_in) = l.hcm.mix_after_in(x, Some((post.as_ref().unwrap(), &o)));
-                return (None, post2.unwrap(), m_in);
-            }
             // decode rows: the input transforms (and the mix) shared, one gemv launch each (2026-10-07: one combined gemv
             // launch was no faster for these two large linears)
             // side stream (QWEN_GDN_AB_SIDE): a/b gemv on the mixed rows || main: qkv / z gemvs, finish, conv
@@ -1889,9 +1617,6 @@ fn block_attn_in_into(l: &Layer, sts: &[&LayerState], x: &Tensor, rows: &[(i64, 
             o
         }
         Attn::Qsa(q) => {
-            // prefill: one input transform for the four, q_proj's finish inside qsa_prep (bitwise equal)
-            let mut qpart = None;
-            let ex = exl3_all_r(&[&q.q, &q.k, &q.v, &q.idx], r);
             let (qp, kp, vp, ip) = if let Some((pl, ot)) = a_in_planes.take() {
                 let b = bf16_all(&[q.q.bfr(r), q.k.bfr(r), q.v.bfr(r), q.idx.bfr(r)]).unwrap();
                 let ys = Bf16Lin::fwd_many_planes(&b, &pl, r, ot);
@@ -1899,11 +1624,6 @@ fn block_attn_in_into(l: &Layer, sts: &[&LayerState], x: &Tensor, rows: &[(i64, 
             } else if multi {
                 let (_, o) = lin_multi(&[&q.q, &q.k, &q.v, &q.idx], a_in.as_ref().unwrap(), 0);
                 (o[0].shallow_clone(), o[1].shallow_clone(), o[2].shallow_clone(), o[3].shallow_clone())
-            } else if let (true, Some(ex)) = (fin_fuse(r), &ex) {
-                let a_in = a_in.unwrap().ready();
-                let p = big_parts(ex, &a_in);
-                qpart = Some((p[0].shallow_clone(), &ex[0].svh));
-                (p[0].shallow_clone(), ex[1].finish_big(&p[1]), ex[2].finish_big(&p[2]), ex[3].finish_big(&p[3]))
             } else {
                 let a_in = a_in.unwrap().ready();
                 let a_in = if r > BIG_ROWS && fold_on() { a_in.to_kind(Kind::Half) } else { a_in };
@@ -1932,10 +1652,7 @@ fn block_attn_in_into(l: &Layer, sts: &[&LayerState], x: &Tensor, rows: &[(i64, 
                 // overwrites with the chunk's last 32 rows (prefill chunks of >= 29 rows starting off a multiple of 4: after a
                 // reused prefix, the MTP catch-up)
                 ffi::qsa_pool(ring, &n(&ip), t, &p0, &q.ikn, pooled, yarn, mtab, mctl);
-                match &qpart {
-                    Some((qh, qsvh)) => ffi::qsa_prep_h(&n(qh), qsvh, &n(&kp), &n(&vp), &n(&ip), t, &p0, &q.qn, &q.kn, &q.iqn, &qq, &gate, kc, ks, vc, vs, &qi, ring, yarn, mtab, mctl),
-                    None => ffi::qsa_prep(&n(&qp), &n(&kp), &n(&vp), &n(&ip), t, &p0, &q.qn, &q.kn, &q.iqn, &qq, &gate, kc, ks, vc, vs, &qi, ring, yarn, mtab, mctl),
-                }
+                ffi::qsa_prep(&n(&qp), &n(&kp), &n(&vp), &n(&ip), t, &p0, &q.qn, &q.kn, &q.iqn, &qq, &gate, kc, ks, vc, vs, &qi, ring, yarn, mtab, mctl);
                 // QWEN_KV_FAKE=k|v|kv (diagnostic, with QWEN_KV=f32; read per call): round the K and / or V cache to bf16 in place
                 // (an fp32 cache with one side at bf16 precision: which side's rounding the bf16 cache's KL comes from)
                 // (M7: K / V = round to fp16 instead; QWEN_KV_FAKE_SKIP=<layer>[,..]: leave those layers exact)
@@ -2008,7 +1725,7 @@ fn block_attn_in_into(l: &Layer, sts: &[&LayerState], x: &Tensor, rows: &[(i64, 
 /// QWEN4_PREFILL=decode (read per call; BF16-projection models, Qwen4): prompts run through the decode / verify kernels in
 /// chunks of decode_prefill_rows() rows (exact BF16 GEMVs, FP8 expert GEMVs; M2b's path, kept for comparisons). Default: the
 /// layer-major prefill with the BF16 / FP8 GEMMs (M3).
-pub fn decode_prefill() -> bool { cfg::get().linear == cfg::LinearFormat::Bf16 && std::env::var("QWEN4_PREFILL").as_deref() == Ok("decode") }
+pub fn decode_prefill() -> bool { std::env::var("QWEN4_PREFILL").as_deref() == Ok("decode") }
 /// QWEN4_PREFILL_ROWS (read per call; default DEC_ROWS = 64, at most 64)
 pub fn decode_prefill_rows() -> usize {
     std::env::var("QWEN4_PREFILL_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(DEC_ROWS as usize).clamp(1, DEC_ROWS as usize)
@@ -2110,7 +1827,7 @@ fn gdn_state() -> LayerState {
 }
 
 /// QSA KV cache element type (QWEN_KV, read when a cache is allocated): `fp8` = e4m3 + one scale per (token, kv head), the
-/// original kernels (Qwen3.8's only form; 0.5 KiB per token and layer); `bf16` / `f16` / `f32` = the K / V values (attn_w_kernel,
+/// original kernels (0.5 KiB per token and layer); bf16, f16 and f32 store K / V directly (attn_w_kernel,
 /// fp32 math; 2 / 2 / 4 KiB per token and layer). M3 chose bf16 for Qwen4 (1M tokens of KV 20 GB instead of 40; tail-512 KL
 /// against the F16 arm 0.0041 vs 0.0011 for f32; fp8 KV adds ~2% relative error at the first QSA layer and KL 0.010,
 /// measured). Qwen4 default: f16 (same bytes as bf16, 8x finer rounding; K / V stay within
@@ -2121,7 +1838,7 @@ pub fn kv_kind() -> Kind {
     match std::env::var("QWEN_KV").as_deref() {
         Ok("fp8") => Kind::Uint8, Ok("bf16") => Kind::BFloat16, Ok("f16") => Kind::Half, Ok("f32") => Kind::Float,
         Ok(v) => panic!("QWEN_KV={v}: fp8, bf16, f16 or f32"),
-        Err(_) => if cfg::get().arch == cfg::Arch::Qwen38 { Kind::Uint8 } else { Kind::Half },
+        Err(_) => Kind::Half,
     }
 }
 
@@ -2134,10 +1851,10 @@ fn qsa_state(cap: i64, mtab: &Tensor, mctl: &Tensor) -> LayerState {
         mtab: mtab.shallow_clone(), mctl: mctl.shallow_clone() }
 }
 
-/// Native context of the checkpoint (max_position_embeddings: Qwen3.8 262144, Qwen4 1048576).
+/// Native context of the checkpoint.
 pub fn native_ctx() -> i64 { cfg::get().native_ctx }
-/// RoPE mode of a sequence with room for `cap` positions: YaRN (factor 4, as the Qwen3.8 model card recommends up to 1M tokens)
-/// above the native context, so shorter sequences keep the plain RoPE (static YaRN costs some quality on short texts). QWEN_YARN=1 /
+/// Sequences with room for more than the native context use YaRN (factor 4)
+/// so shorter sequences keep the plain RoPE (static YaRN costs some quality on short texts). QWEN_YARN=1 /
 /// 0: always / never.
 pub fn yarn_for(cap: i64) -> i32 {
     match std::env::var("QWEN_YARN").as_deref() { Ok("1") => 1, Ok("0") => 0, _ => (cap > native_ctx()) as i32 }
@@ -2158,7 +1875,7 @@ fn pool_view(p: &[Tensor; 5], base: i64, len: i64, mtab: &Tensor, mctl: &Tensor)
                       yarn: yarn_for(len - 16), mtab: mtab.shallow_clone(), mctl: mctl.shallow_clone() }
 }
 
-/// MTP draft head: one qwen4_exp block (QSA + MoE) on e' + h'_s, own KV cache, own collapse mixer;
+/// MTP draft head: one Qwen4 block (QSA + MoE) on input and hidden features, own KV cache and collapse mixer.
 /// row i sits at the target position i and reads (target stack at i, token i + 1).
 pub struct Mtp { fc_e: Linear, fc_h: Linear, ne1: Tensor, nh1: Tensor, layer: Layer, mixer: Hc }
 impl Mtp {
@@ -2409,26 +2126,16 @@ pub struct Pending { gdn: Vec<Option<(Tensor, Tensor, Tensor, Tensor)>>, ple_nrm
 
 impl Model {
     pub fn load(dir: &Path) -> Self {
-        // the model's sizes and weight formats; selects the kernels' instantiation
-        let cf = cfg::load(dir);
+        let cf = cfg::get();
         let vis = super::vision::enabled();
-        let todo = cf.unimplemented(vis);
-        assert!(todo.is_empty(), "[qwen] {} ({:?} kernels, {:?} projections, {:?} routed experts) is recognized, but not implemented yet: {}",
-                cf.model_type, cf.arch, cf.linear, cf.experts_fmt, todo.join("; "));
-        eprintln!("[qwen] {}: {:?} kernels (hidden {}, {} layers, {} experts top-{}, vision out {:?}), {:?} projections, {:?} routed experts",
-                  cf.model_type, cf.arch, cf.hidden, cf.layers, cf.experts, cf.topk, cf.vision_out, cf.linear, cf.experts_fmt);
-        let mut extra = vec![];
-        if dir.join("ngram_embedding.safetensors").exists() { extra.push("ngram_embedding.safetensors"); }
-        if vis { extra.extend(super::vision::extra_files(dir)); }   // Qwen3.8: vision_k6.safetensors; Qwen4: in the shards
-        // The 2.05 and 3.05 bpw revisions ship the MTP mixer in a file of its own that their index does not list.
-        const MTP_MIXER: &str = "mtp_hyper_connection_mixer_patch.safetensors";
-        if dir.join(MTP_MIXER).exists() { extra.push(MTP_MIXER); }
+        assert!(!vis || cf.vision_out.is_some(), "[qwen4] vision requested without vision_config");
+        eprintln!("[qwen] {}: Qwen4 kernels (hidden {}, {} layers, {} experts top-{}, vision out {:?}), Bf16 projections, Fp8B128 routed experts",
+                  cf.model_type, cf.hidden, cf.layers, cf.experts, cf.topk, cf.vision_out);
         let t_open = std::time::Instant::now();
-        let ck = Checkpoint::open(dir, &extra, Device::Cuda(0));
+        let ck = Checkpoint::open(dir, Device::Cuda(0));
         eprintln!("[qwen] checkpoint index: {} tensors in {:.2}s", ck.tensors.len(), t_open.elapsed().as_secs_f64());
         let (n, eos) = (cf.layers as i64, cf.eos);
-        // Qwen4: no MTP yet (M4; QWEN_MTP=1 loads it anyway)
-        let mtp_on = std::env::var("QWEN_MTP").map_or(cf.arch == cfg::Arch::Qwen38, |v| v != "0") && Linear::present(&ck, "mtp.fc_hidden");
+        let mtp_on = std::env::var("QWEN_MTP").is_ok_and(|v| v != "0") && Linear::present(&ck, "mtp.fc_hidden");
         let t_load = std::time::Instant::now();
         // the preloads below, in their order
         let mut ahead: Vec<String> = (0..n).map(|i| format!("{P}layers.{i}.")).collect();
@@ -2472,19 +2179,18 @@ impl Model {
         let vision = vis.then(|| {
             let t_vis = std::time::Instant::now();
             ck.preload("model.visual.");
-            let v = super::vision::Vision::load(&ck, &ck.cfg);
+            let v = super::vision::Vision::load(&ck, ck.cfg);
             ck.clear_cache();
             crate::rtorch::Cuda::synchronize(0);
-            let gib = v.bytes().map_or(String::new(), |b| format!(", {:.3} GiB resident", b as f64 / (1u64 << 30) as f64));
+            let gib = format!(", {:.3} GiB resident", v.bytes() as f64 / (1u64 << 30) as f64);
             eprintln!("[qwen-vision] {} in {:.2}s{gib}", v.describe(), t_vis.elapsed().as_secs_f64());
             v
         });
         ck.finish_ahead();
         // QWEN_KEEP_SHARD_CACHE=1: leave the loaded shards in the page cache
-        if std::env::var("QWEN_KEEP_SHARD_CACHE").as_deref() != Ok("1") { ck.release_shards(&["ngram_embedding.safetensors"]); }
-        std::mem::forget(ck);   // keep the mmaps (n-gram table rows are read from it)
+        if std::env::var("QWEN_KEEP_SHARD_CACHE").as_deref() != Ok("1") { ck.release_shards(); }
         let t_dh = std::time::Instant::now();
-        let vocab_file = |v: &str| super::draft_vocab::resolve(dir, v);   // M4b: next to the model (was the Qwen3.8 path for both)
+        let vocab_file = |v: &str| super::draft_vocab::resolve(dir, v);
         let load_keep = |f: &str| -> Vec<i64> { serde_json::from_slice(&std::fs::read(f).unwrap()).expect("draft vocab json") };
         let dv = vocab_file(&std::env::var("QWEN_DRAFT_VOCAB").unwrap_or_else(|_| "65536".into()));
         // L2 (drafts only), 2026-10-07 same-process A/B at one sequence: Q4 +3..7% tok/s over Q8, same acceptance
@@ -2499,6 +2205,9 @@ impl Model {
         }).collect();
         if draft_head.is_some() { eprintln!("[qwen] draft heads built in {:.1}s", t_dh.elapsed().as_secs_f64()); }
         crate::rtorch::Cuda::synchronize(0);
+        // The native reader has finished and all device copies have completed.
+        // The NVMe PLE reader, if used, owns the files it needs.
+        drop(ck);
         eprintln!("[qwen] weights loaded in {:.1}s", t_load.elapsed().as_secs_f64());
         let (cw, cb, ce, ct) = c12_stats();
         if ct > 0 {
@@ -2944,10 +2653,7 @@ impl Model {
         else if let Some(p) = seq.pending.as_mut() { p.ids = ids.to_vec(); }
     }
 
-    /// n-gram row lookups served by (hot rows, run-time cache, table) so far
-    pub fn ngram_stats(&self) -> Option<[u64; 4]> { self.layers.iter().find_map(|l| l.ple.as_ref()).map(|p| p.tier_stats()) }
-
-    /// Packed n-gram rings for rows `ids` appended at the sequence position (None without a PLE layer).
+    /// Packed input width per row. No buffer is needed without a PLE layer.
     pub fn ple_row_bytes(&self) -> Option<i64> { self.layers.iter().find_map(|l| l.ple.as_ref()).map(|p| p.row_bytes()) }
 
     pub fn ple_pack(&self, seq: &Seq, ids: &[i64]) -> Option<Vec<u8>> {
@@ -2966,15 +2672,19 @@ impl Model {
 
     /// whether the PLE n-gram table is kept on NVMe (QWEN4_PLE_NVME=1).
     pub fn ple_nvme(&self) -> bool {
-        self.layers.iter().find_map(|l| l.ple.as_ref()).is_some_and(|p| p.nvme.is_some())
+        self.ple_reader().is_some()
+    }
+
+    fn ple_reader(&self) -> Option<&super::ple_nvme::PleNvme> {
+        self.layers.iter().find_map(|l| l.ple.as_ref()).and_then(Ple::reader)
     }
 
     pub fn ple_nvme_io(&self) -> Option<&'static str> {
-        self.layers.iter().find_map(|l| l.ple.as_ref()).and_then(|p| p.nvme.as_ref()).map(|(n, _)| super::ple_nvme::io_mode_name(n.mode))
+        self.ple_reader().map(|n| super::ple_nvme::io_mode_name(n.mode))
     }
 
     pub fn ple_nvme_stats(&self) -> Option<(u64, u64, u64, u64)> {
-        self.layers.iter().find_map(|l| l.ple.as_ref()).and_then(|p| p.nvme.as_ref()).map(|(n, _)| n.stats())
+        self.ple_reader().map(|n| n.stats())
     }
 
     /// spawn asynchronous NVMe prefetch for `full_ids[start..start+len]`.
@@ -2982,7 +2692,7 @@ impl Model {
         self.layers.iter().find_map(|l| l.ple.as_ref())?.spawn_prefetch(full_ids, start, len)
     }
 
-    /// Device part of a forward: ids [R] int64, pos [1] int32 and the packed PLE rings live on the device, so the
+    /// Device part of a forward: ids [R] int64, pos [1] int32 and the packed PLE inputs live on the device, so the
     /// whole call is graph-capturable. Leaves `seq.pending` (commit = false) without its host ids.
     #[allow(clippy::too_many_arguments)]
     pub fn run_dev(&self, seq: &mut Seq, idt: &Tensor, pos: &Tensor, packed: Option<&Tensor>, r: i64, commit: bool, last_only: bool) -> (Tensor, Tensor) {
@@ -2992,7 +2702,7 @@ impl Model {
     }
 
     /// Batched forward of several sequences (segment g = rows [r0, r0 + t) of `seqs[g]` at position pos[g], device int
-    /// [segments]; packed PLE rings concatenated in row order). Returns (logits [R or 1, vocab], stacks [R, 4, 2560],
+    /// [segments]; packed PLE inputs concatenated in row order). Returns (logits [R or 1, vocab], stacks [R, 4, 2560],
     /// the pending chain of all rows when commit = false).
     #[allow(clippy::too_many_arguments)]
     pub fn run_batch_dev(&self, seqs: &[&Seq], idt: &Tensor, pos: &Tensor, packed: Option<&Tensor>, rows: &[(i64, i64)], commit: bool,
@@ -3012,7 +2722,7 @@ impl Model {
                 flush_apply(&x, upd.take());
                 let wins: Vec<&Tensor> = seqs.iter().map(|s| &s.ple_win).collect();
                 let x0 = dump.then(|| x.copy());
-                let nrm = ple.apply(&x, packed.expect("PLE rings"), rows, &wins);
+                let nrm = ple.apply(&x, packed.expect("PLE inputs"), rows, &wins);
                 if let Some(x0) = x0 { ldump::put(&ldump::lname(li, "ple_out"), &(&x - x0)); }
                 if let Some(i) = l.idx { crate::ablate::apply(i, &x); }
                 if commit { for (&(r0, t), w) in rows.iter().zip(&wins) { ffi::ple_commit(w, &nrm.narrow(0, r0, t), t, None); } }

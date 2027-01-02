@@ -26,6 +26,23 @@ use std::time::Duration;
 /// `(connection id, Some(line))`, or `(id, None)` when that connection closed.
 pub type Msg = (u64, Option<String>);
 
+/// Request IDs are local to one accepted stream. A stats client, or a
+/// second front end sharing this socket, can use the same JSON ID.
+pub(crate) fn cancellation(owner: u64, id: &Value) -> impl Fn(u64, &Value) -> bool + '_ {
+    move |conn, request| conn == owner && request == id
+}
+
+#[test]
+fn cancellation_matches_both_owner_and_json_id() {
+    use serde_json::json;
+    let id = json!(17);
+    let cancel = cancellation(11, &id);
+    assert!(cancel(11, &json!(17)));
+    assert!(!cancel(12, &json!(17)));
+    assert!(!cancel(11, &json!("17")));
+    assert!(!cancel(11, &json!(18)));
+}
+
 struct Out { tx: mpsc::Sender<Vec<u8>>, pending: Arc<AtomicUsize>, sock: UnixStream }
 
 #[derive(Clone, Default)]

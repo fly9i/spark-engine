@@ -162,9 +162,10 @@ pub fn config_json(m: &super::model::Model, dir: &std::path::Path, graphs: bool,
         "format": if std::env::var("QWEN_DRAFT_Q4").as_deref() == Ok("0") { "q8" } else { "q4" }}));
     let env = |k: &str| std::env::var(k).ok();
     serde_json::json!({
-        "model_type": c.model_type, "arch": format!("{:?}", c.arch), "vocab": m.vocab, "layers": c.layers,
-        "projections": format!("{:?}", c.linear), "routed_experts": if super::model::exl3_experts() > 0 { "Exl3 (M12: layers' experts; MTP layer Fp8B128)".to_string() } else { format!("{:?}", c.experts_fmt) },
-        "fp8_activations": if c.experts_fmt == super::cfg::ExpertFormat::Fp8B128 { Some(env("QWEN_FP8_ACT").unwrap_or_else(|| "a16".into())) } else { None },
+        "model_type": c.model_type, "arch": "Qwen4", "vocab": m.vocab, "layers": c.layers,
+        "projections": "Bf16", "routed_experts": if super::model::exl3_experts() > 0 { "Exl3 (M12: layers' experts; MTP layer Fp8B128)".to_string() } else { "Fp8B128".to_string() },
+        "fp8_activations": env("QWEN_FP8_ACT").unwrap_or_else(|| "a16".into()),
+        "bf16_terms": super::model::PREFILL_TERMS_DEFAULT,
         "kv_cache": kv,
         "mtp": m.mtp.is_some(), "draft_head": draft,
         "speculative": m.mtp.is_some(),

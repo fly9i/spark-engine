@@ -1,5 +1,5 @@
 #pragma once
-// EXL3 (mul1 codebook) matrix products for Qwen3.8-Flash-Next, small row counts (decode / verify).
+// EXL3 (mul1 codebook) matrix products for Qwen4 mixed weights, small row counts (decode / verify).
 //
 // y = x @ W with W = ((H @ inner) * suh) @ H * svh (H = 128-blockwise Walsh-Hadamard / sqrt(128)), so
 //   1. xh = had128(x * suh)                (exl3_had_in, fp16 out: tensor-core input)

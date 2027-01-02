@@ -1,6 +1,6 @@
-//! Checkpoint access for Qwen3.8 (EXL3 safetensors shards + the n-gram ring table): tensors are copied
-//! from the mmap straight to the GPU (no anonymous host copy), the n-gram table stays mmap'd (MADV_RANDOM).
+//! Qwen4 checkpoint access. Validate tensor spans in the memory mappings used by the loader.
 use memmap2::Mmap;
+use crate::rtorch::layout;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::File;
@@ -11,7 +11,7 @@ pub struct TensorRef { file: usize, offset: usize, len: usize, pub dtype: String
 
 pub struct Checkpoint {
     pub dir: PathBuf,
-    pub cfg: Value,
+    pub cfg: &'static Value,
     maps: Vec<Mmap>,
     names: Vec<String>,
     pub tensors: HashMap<String, TensorRef>,
@@ -20,18 +20,6 @@ pub struct Checkpoint {
     staging: std::cell::RefCell<Option<Tensor>>,
     /// read-ahead of the `preload` prefixes (`read_ahead`): the reader and, per prefix, its regions (index, file, start)
     ahead: std::cell::RefCell<Option<(crate::readahead::Readahead, HashMap<String, Vec<(usize, usize, usize, usize)>>)>>,
-}
-
-fn header(path: &Path) -> (usize, serde_json::Map<String, Value>) {
-    use std::io::Read;
-    let mut f = File::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
-    let mut b8 = [0u8; 8];
-    f.read_exact(&mut b8).unwrap();
-    let n = u64::from_le_bytes(b8) as usize;
-    let mut h = vec![0u8; n];
-    f.read_exact(&mut h).unwrap();
-    let v: Value = serde_json::from_slice(&h).expect("safetensors header");
-    (8 + n, v.as_object().unwrap().clone())
 }
 
 pub fn kind_of(dtype: &str) -> Kind {
@@ -45,41 +33,36 @@ pub fn kind_of(dtype: &str) -> Kind {
 }
 
 impl Checkpoint {
-    pub fn open(dir: &Path, extra_files: &[&str], dev: Device) -> Self {
+    pub fn open(dir: &Path, dev: Device) -> Self {
         // M11: whole-file reads (serde_json::from_reader on a bare File reads one byte per syscall: the 6 MB index of Qwen4's
         // 64k tensors took 1.6 s)
-        let cfg: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).expect("config.json")).unwrap();
-        let idx: Value = serde_json::from_slice(&std::fs::read(dir.join("model.safetensors.index.json")).expect("index")).unwrap();
-        let mut files: Vec<String> = idx["weight_map"].as_object().unwrap().values().map(|v| v.as_str().unwrap().to_string()).collect();
-        files.sort();
-        files.dedup();
-        for f in extra_files { if !files.iter().any(|g| g == f) { files.push(f.to_string()); } }
+        let cfg = super::cfg::raw(dir);
+        let (idx, files) = layout::index(dir).expect("Qwen checkpoint index");
         let mut ck = Checkpoint { dir: dir.into(), cfg, maps: vec![], names: vec![], tensors: HashMap::new(), dev,
                                   cache: Default::default(), staging: Default::default(), ahead: Default::default() };
         for (fi, name) in files.iter().enumerate() {
             let path = dir.join(name);
-            let (base, h) = header(&path);
             let f = File::open(&path).unwrap();
             let map = unsafe { Mmap::map(&f) }.expect("mmap shard");
-            for (k, v) in h {
-                if k == "__metadata__" { continue; }
-                let off = v["data_offsets"].as_array().unwrap();
-                let (a, b) = (off[0].as_u64().unwrap() as usize, off[1].as_u64().unwrap() as usize);
-                let shape = v["shape"].as_array().unwrap().iter().map(|d| d.as_i64().unwrap()).collect();
-                ck.tensors.insert(k, TensorRef { file: fi, offset: base + a, len: b - a, dtype: v["dtype"].as_str().unwrap().into(), shape });
+            let entries = layout::parse(&map).unwrap_or_else(|e|panic!("{}: {e}",path.display()));
+            for e in entries {
+                layout::claim(&idx, name, &e.name, false).expect("checkpoint weight ownership");
+                let old = ck.tensors.insert(e.name, TensorRef { file: fi, offset: e.offset, len: e.len,
+                    dtype: e.dtype, shape: e.shape });
+                assert!(old.is_none(), "duplicate checkpoint tensor");
             }
             ck.maps.push(map);
             ck.names.push(name.clone());
         }
+        assert_eq!(ck.tensors.len(), idx["weight_map"].as_object().unwrap().len(), "incomplete Qwen index");
         ck
     }
 
     pub fn has(&self, k: &str) -> bool { self.tensors.contains_key(k) }
 
-    /// The n-gram table's row data (EXL3 rings `*.ngram_embedding.[shard_<i>.]trellis`, or the official FP8 row shards
-    /// `*.ngram_embedding.shard_<i>.weight`): never bulk-preloaded with its layer (ngram_table_fp8 / row_table read it).
+    /// The FP8 row shards use their own reader and never enter bulk layer preloads.
     fn is_ngram_table(k: &str) -> bool {
-        k.contains(".ngram_embedding.") && (k.ends_with(".trellis") || (k.contains(".shard_") && k.ends_with(".weight")))
+        k.contains(".ngram_embedding.shard_") && k.ends_with(".weight")
     }
 
     /// The official FP8 n-gram table `<pre>shard_<i>.weight` (i = 0.., equal row counts except the last, [rows, width] F8_E4M3)
@@ -322,47 +305,10 @@ impl Checkpoint {
     }
     pub fn clear_cache(&self) { self.cache.borrow_mut().clear(); }
 
-    /// Raw pointer + length of a tensor in the mmap (for row gathers from the n-gram table).
-    pub fn raw_ptr(&self, k: &str) -> (*const u8, usize) { let b = self.bytes(k); (b.as_ptr(), b.len()) }
-
-    /// A row table stored as `<pre>trellis` or split into row shards `<pre>shard_<i>.trellis` (exllamav3's
-    /// RowTable layout: equal row counts, the last shard may be short). Shards must sit back to back in one file, as
-    /// exllamav3's n-gram converter writes them, so the table is one mmapped span either way.
-    /// Returns (pointer, bytes, rows, row width in elements).
-    pub fn row_table(&self, pre: &str) -> (*const u8, usize, i64, i64) {
-        let single = format!("{pre}trellis");
-        if self.has(&single) {
-            let t = &self.tensors[&single];
-            let (p, n) = self.raw_ptr(&single);
-            return (p, n, t.shape[0], t.shape[1]);
-        }
-        let mut shards = Vec::new();
-        while let Some(t) = self.tensors.get(&format!("{pre}shard_{}.trellis", shards.len())) { shards.push(t); }
-        assert!(!shards.is_empty(), "missing tensor {single} (and no {pre}shard_<i>.trellis)");
-        let (t0, last) = (shards[0], shards.len() - 1);
-        let mut end = t0.offset;
-        for (i, t) in shards.iter().enumerate() {
-            assert!(t.file == t0.file && t.offset == end && t.shape[1] == t0.shape[1] && t.dtype == t0.dtype
-                    && (t.shape[0] == t0.shape[0] || (i == last && t.shape[0] < t0.shape[0])),
-                    "{pre}shard_{i}.trellis: n-gram shards must be equal-sized and back to back in one file");
-            end += t.len;
-        }
-        let rows = shards.iter().map(|t| t.shape[0]).sum();
-        (self.maps[t0.file][t0.offset..end].as_ptr(), end - t0.offset, rows, t0.shape[1])
-    }
-    /// `row_table` with MADV_RANDOM on its span.
-    pub fn row_table_random(&self, pre: &str) -> (*const u8, usize, i64, i64) {
-        extern "C" { fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32; }
-        let r = self.row_table(pre);
-        let a = (r.0 as usize) & !4095usize;
-        unsafe { madvise(a as *mut _, r.1 + (r.0 as usize - a), 1 /* MADV_RANDOM */); }
-        r
-    }
-
-    /// Drop the page cache of every shard except `keep` (their tensors are on the device now). After a load the cached
+    /// Drop the page cache of every shard (their tensors are on the device now). After a load the cached
     /// shards fill most of the memory, and the first large device allocations then wait for the kernel to reclaim and
     /// compact it: a fresh process's first 12K-token prefill took 7.6..17 s instead of 6.7 s.
-    pub fn release_shards(&self, keep: &[&str]) {
+    pub fn release_shards(&self) {
         use std::os::unix::io::AsRawFd;
         extern "C" {
             fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
@@ -370,7 +316,6 @@ impl Checkpoint {
         }
         let mut bytes = 0usize;
         for (map, name) in self.maps.iter().zip(&self.names) {
-            if keep.iter().any(|k| name.ends_with(k)) { continue; }
             unsafe { madvise(map.as_ptr() as *mut _, map.len(), 4 /* MADV_DONTNEED */); }
             if let Ok(f) = File::open(self.dir.join(name)) { unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, 4 /* POSIX_FADV_DONTNEED */); } }
             bytes += map.len();

@@ -1,22 +1,18 @@
-//! Qwen vision tower (qwen4_exp vision: 27 ViT blocks of 1152, 16 heads, 2D axial RoPE, learned 48x48 position grid
+//! Qwen4 vision tower (27 ViT blocks of 1152, 16 heads, 2D axial RoPE, learned 48x48 position grid
 //! resampled per image, 2x2 patch merger to the text embedding width) and the Qwen side of the multimodal prompt plumbing:
 //! the segment geometry / encoder handed to the shared crate::mm_canvas, salted placeholder kinds, 3D (mRoPE) positions.
 //!
-//! Two weight formats, one forward:
-//!   - Qwen3.8-Flash-Next: `vision_k6.safetensors` (EXL3 6-bit linears with biases; the fused qkv as stored in F16), merger
-//!     to 2560;
-//!   - Qwen4-35B-A3B: the official BF16 tower inside the checkpoint shards (`model.visual.*`, identical in the BF16 and
-//!     FP8 repositories), merger to 2048. Its linears run on the shared BF16 GEMM (shim/bf16_gemm.cu) with fp32 activations
-//!     split into QWEN_VIS_TERMS bf16 planes (default 3: exact operands, fp32 accumulation and output); attention in fp32
-//!     (QWEN_VIS_ATT; fp16 flash is a measurable logits KL term). The fp32
-//!     attention runs on the shared shim/vit_attn.cu (fp16 tensor cores with hi / lo operands, fp32 accuracy).
+//! The BF16 tower is stored inside the Qwen4 checkpoint shards (model.visual.*).
+//! FP8 repositories), merger to 2048. Its linears run on the shared BF16 GEMM (shim/bf16_gemm.cu) with fp32 activations
+//! split into QWEN_VIS_TERMS bf16 planes (default 3: exact operands, fp32 accumulation and output); attention in fp32
+//! (QWEN_VIS_ATT; fp16 flash is a measurable logits KL term). The fp32
+//! attention runs on the shared shim/vit_attn.cu (fp16 tensor cores with hi / lo operands, fp32 accuracy).
 //! Data flow (crate::mm_canvas, as DS41): the front end resizes every image / video to its canvas (uint8 HWC, frames
 //! stacked, sides multiples of 32) and expands each placeholder into salted ids in [MM_BASE, 2^24) (even: image, odd:
 //! video), distinct per content, so prefix reuse (plain id `starts_with`) separates different media. The engine encodes
 //! the segments a prefill chunk touches straight from the canvas and writes their rows into the chunk's embedding.
 use super::ffi;
 use super::load::Checkpoint;
-use super::model::Exl3;
 use crate::mm_canvas;
 use std::path::PathBuf;
 use crate::rtorch::{Device, Kind, Tensor};
@@ -29,13 +25,8 @@ pub const VIDEO_PAD: i64 = 248057;
 /// MTP head see the pad ids, as the reference passes input_ids).
 pub fn vocab_id(t: i64) -> i64 { if t >= MM_BASE { if t & 1 == 1 { VIDEO_PAD } else { IMAGE_PAD } } else { t } }
 
-/// QWEN_VISION=1: load the vision tower (Qwen3.8 about 0.5 GB, Qwen4 0.83 GiB) and accept image / video requests.
+/// Load the 0.83 GiB vision tower for image and video requests when QWEN_VISION=1.
 pub fn enabled() -> bool { std::env::var("QWEN_VISION").as_deref() == Ok("1") }
-
-/// The checkpoint files the tower needs besides the index's shards (Qwen3.8: vision_k6.safetensors; Qwen4: none).
-pub fn extra_files(dir: &std::path::Path) -> Vec<&'static str> {
-    if dir.join("vision_k6.safetensors").exists() { vec!["vision_k6.safetensors"] } else { vec![] }
-}
 
 /// A BF16 linear of the Qwen4 tower: W [N, Kp] bf16 as stored, K zero-padded to a multiple of 32 (the BF16 GEMM's k step;
 /// only the MLP's fc2, K 4304 -> 4320; the padded input columns are zeros, so the sum is unchanged).
@@ -63,39 +54,23 @@ impl BLin {
     }
 }
 
-/// A projection of either tower.
-enum VLin { Exl3(Exl3), Bf16(BLin) }
-impl VLin {
-    fn n(&self) -> i64 { match self { VLin::Exl3(l) => l.n, VLin::Bf16(l) => l.n } }
-}
-/// The fused qkv: Qwen3.8 stores it in F16 (cuBLASLt, fp16 input, fp32 output), Qwen4 in BF16 (as every other linear).
-enum Qkv { F16(Tensor), Bf16(BLin) }
-
-struct VBlock { n1w: Tensor, n1b: Tensor, qkv: Qkv, qkv_b: Tensor, proj: VLin, proj_b: Tensor, n2w: Tensor, n2b: Tensor,
-                fc1: VLin, fc1_b: Tensor, fc2: VLin, fc2_b: Tensor }
+struct VBlock { n1w: Tensor, n1b: Tensor, qkv: BLin, qkv_b: Tensor, proj: BLin, proj_b: Tensor, n2w: Tensor, n2b: Tensor,
+                fc1: BLin, fc1_b: Tensor, fc2: BLin, fc2_b: Tensor }
 
 pub struct Vision {
     hidden: i64, heads: i64, patch: i64, merge: i64, tps: i64, side: i64,
     pe_w: Tensor, pe_b: Tensor, pos: Tensor, blocks: Vec<VBlock>,
-    mn_w: Tensor, mn_b: Tensor, m_fc1: VLin, m_fc1_b: Tensor, m_fc2: VLin, m_fc2_b: Tensor,
+    mn_w: Tensor, mn_b: Tensor, m_fc1: BLin, m_fc1_b: Tensor, m_fc2: BLin, m_fc2_b: Tensor,
     inv_freq: Tensor, dev: Device,
-    /// the official BF16 tower (Qwen4) rather than EXL3 vision_k6 (Qwen3.8)
-    bf16: bool,
-    /// output width (the text embedding: 2560 Qwen3.8, 2048 Qwen4)
+    /// Width of the text embedding.
     pub out: i64,
 }
 
 fn f32t(t: Tensor) -> Tensor { t.to_kind(Kind::Float).contiguous() }
 
-/// QWEN_VIS_EXACT (read per call; default on): the vision tower's EXL3 linears take the GEMM output in fp32 (cuBLASLt) and
-/// finish in fp32, instead of the many-row path's fp16 GEMM output. 2026-10-07 vs an fp32 reference (3 images + a video):
-/// screen relL2 0.0246 -> 0.0032, worst merged row cos 0.797 -> 0.998, the others 0.0046/0.0036/0.0081 -> 0.0028/0.0029/
-/// 0.0069, at +3..10% encode time. The error was the fp16 output, not the fp16 input (a hi/lo input split on top changed
-/// nothing). For scale: bf16 activations, as in a bf16 ViT, give relL2 0.0169 and a worst row of 0.926 there.
-fn exact_on() -> bool { std::env::var("QWEN_VIS_EXACT").as_deref() != Ok("0") }
 /// Attention numerics (read per call): QWEN_VIS_ATT = f32 | f16 (flash) | bf16 | auto (f32 for segments of at most
 /// QWEN_VIS_ATT32_MAX patches, default 16384 = 4096 merged tokens, f16 beyond); QWEN_VIS_ATT32=1 is the older spelling of
-/// f32. Default: Qwen3.8 f16 (f32 measured 0.0032 -> 0.0022 relL2 at +55% time); Qwen4 f32. Against the official fp32
+/// f32. Comparison with the official fp32
 /// tower: f32 relL2 0.7..2.7e-5, f16 1.0..2.6e-3, bf16 0.9..2.3e-2; and in the logits (tail KL vs the fp32 reference, KV f32 to
 /// isolate the tower): f32 1e-4 (cat) / 9e-4 (video) / 3.5e-3 (two images), f16 0.20 / 0.008 / 0.014 -- fp16 attention is a
 /// measurable KL term. Cost: f32 is 1.5..2.3x the f16 encode time on images of 1..2.4K tokens and 4x at 12K tokens (38 s vs
@@ -135,16 +110,13 @@ impl Vision {
         let theta = vc.get("rope_parameters").and_then(|r| r.get("rope_theta")).and_then(|x| x.as_f64()).unwrap_or(10000.);
         assert!(vc.get("deepstack_visual_indexes").and_then(|d| d.as_array()).map_or(true, |a| a.is_empty()), "deepstack vision layers");
         let g = |n: &str| ck.get(&format!("model.visual.{n}"));
-        // the official BF16 tower names its projections <name>.weight (EXL3: <name>.trellis)
-        let bf16 = ck.has("model.visual.blocks.0.attn.proj.weight");
-        let e = |n: &str| if bf16 { VLin::Bf16(BLin::load(ck, &format!("model.visual.{n}"))) } else { VLin::Exl3(Exl3::load(ck, &format!("model.visual.{n}"))) };
+        let e = |n: &str| BLin::load(ck, &format!("model.visual.{n}"));
         let pe = g("patch_embed.proj.weight");
         assert_eq!(pe.size(), [hidden, 3, tps, patch, patch], "patch_embed shape");
         let pe_w = f32t(pe.reshape([hidden, 3 * tps * patch * patch]));
         let blocks = (0..depth).map(|i| {
             let b = |n: &str| g(&format!("blocks.{i}.{n}"));
-            let qkv = if bf16 { Qkv::Bf16(BLin::load(ck, &format!("model.visual.blocks.{i}.attn.qkv"))) }
-                      else { Qkv::F16(b("attn.qkv.weight").to_kind(Kind::Half).contiguous()) };
+            let qkv = e(&format!("blocks.{i}.attn.qkv"));
             VBlock { n1w: f32t(b("norm1.weight")), n1b: f32t(b("norm1.bias")), qkv,
                      qkv_b: f32t(b("attn.qkv.bias")), proj: e(&format!("blocks.{i}.attn.proj")), proj_b: f32t(b("attn.proj.bias")),
                      n2w: f32t(b("norm2.weight")), n2b: f32t(b("norm2.bias")), fc1: e(&format!("blocks.{i}.mlp.linear_fc1")),
@@ -156,40 +128,37 @@ impl Vision {
         let ex = Tensor::arange_start_step(0, spatial, 2, (Kind::Float, dev)) / (spatial as f64);
         let inv_freq = Tensor::from(theta).to_kind(Kind::Float).to_device(dev).pow(&ex).reciprocal();
         let m_fc2 = e("merger.linear_fc2");
-        let out = m_fc2.n();
+        let out = m_fc2.n;
         if let Some(o) = vc.get("out_hidden_size").and_then(|x| x.as_i64()) { assert_eq!(o, out, "merger output width"); }
-        eprintln!("[qwen-vision] loaded: depth {depth}, hidden {hidden}, heads {heads}, out {out}, rope theta {theta}, weights {}",
-                  if bf16 { "BF16 (official)" } else { "EXL3 vision_k6" });
+        eprintln!("[qwen-vision] loaded: depth {depth}, hidden {hidden}, heads {heads}, out {out}, rope theta {theta}, weights BF16 (official)");
         Vision { hidden, heads, patch, merge, tps, side, pe_w, pe_b: f32t(g("patch_embed.proj.bias")), pos: f32t(g("pos_embed.weight")), blocks,
                  mn_w: f32t(g("merger.norm.weight")), mn_b: f32t(g("merger.norm.bias")), m_fc1: e("merger.linear_fc1"),
-                 m_fc1_b: f32t(g("merger.linear_fc1.bias")), m_fc2, m_fc2_b: f32t(g("merger.linear_fc2.bias")), inv_freq, dev, bf16, out }
+                 m_fc1_b: f32t(g("merger.linear_fc1.bias")), m_fc2, m_fc2_b: f32t(g("merger.linear_fc2.bias")), inv_freq, dev, out }
     }
 
-    /// Resident bytes of the tower's tensors (the BF16 tower; None for EXL3, whose linears this does not count).
-    pub fn bytes(&self) -> Option<i64> {
-        if !self.bf16 { return None; }
+    /// Resident bytes of the tower's tensors.
+    pub fn bytes(&self) -> i64 {
         let tb = |t: &Tensor| t.numel() as i64 * t.kind().elt_size_in_bytes() as i64;
-        let lb = |l: &VLin| match l { VLin::Bf16(l) => tb(&l.w), VLin::Exl3(_) => 0 };
+        let lb = |l: &BLin| tb(&l.w);
         let mut n = tb(&self.pe_w) + tb(&self.pe_b) + tb(&self.pos) + tb(&self.mn_w) + tb(&self.mn_b) + lb(&self.m_fc1) + tb(&self.m_fc1_b)
                     + lb(&self.m_fc2) + tb(&self.m_fc2_b);
         for b in &self.blocks {
             n += [&b.n1w, &b.n1b, &b.qkv_b, &b.proj_b, &b.n2w, &b.n2b, &b.fc1_b, &b.fc2_b].iter().map(|t| tb(t)).sum::<i64>();
-            n += match &b.qkv { Qkv::F16(w) => tb(w), Qkv::Bf16(l) => tb(&l.w) } + lb(&b.proj) + lb(&b.fc1) + lb(&b.fc2);
+            n += lb(&b.qkv) + lb(&b.proj) + lb(&b.fc1) + lb(&b.fc2);
         }
-        Some(n)
+        n
     }
 
     /// Weight format / numerics for the start-up report.
     pub fn describe(&self) -> String {
-        if self.bf16 { format!("tower out {}: BF16, {} bf16 terms, attention {:?}", self.out, vis_terms(), self.att_kind()) }
-        else { format!("tower out {}: EXL3 vision_k6, exact {}, attention {:?}", self.out, exact_on(), self.att_kind()) }
+        format!("tower out {}: BF16, {} bf16 terms, attention {:?}", self.out, vis_terms(), self.att_kind())
     }
 
     fn att_kind(&self) -> Att {
         match std::env::var("QWEN_VIS_ATT").as_deref() {
             Ok("f16") => Att::F16, Ok("bf16") => Att::Bf16, Ok("f32") => Att::F32, Ok("f32x") => Att::F32x, Ok("auto") => Att::Auto,
             _ if std::env::var("QWEN_VIS_ATT32").as_deref() == Ok("1") => Att::F32,
-            _ => if self.bf16 { Att::F32x } else { Att::F16 },
+            _ => Att::F32x,
         }
     }
 
@@ -201,13 +170,12 @@ impl Vision {
         let (p, m, t) = (self.patch, self.merge, self.tps);
         assert!(h % (p * m) == 0 && w % (p * m) == 0, "canvas {h}x{w} not aligned to {}", p * m);
         // Qwen4: the official (torchvision) processors' fused rescale + normalize, (x - 127.5) / 127.5 in IEEE float32, as a
-        // 256-entry table (the device's division by a scalar rounds differently). Qwen3.8 keeps
-        // its x * (1 / 255), (x - 0.5) / 0.5 (1 ulp apart at some levels).
-        let x = if self.bf16 {
+        // 256-entry table. Device division rounds differently.
+        let x = {
             let lut: Vec<f32> = (0..256).map(|v| (v as f32 - 127.5f32) / 127.5f32).collect();
             let lut = Tensor::from_slice(&lut).to_device(canvas.device());
             lut.index_select(0, &canvas.to_kind(Kind::Int64).reshape([-1])).view([f, h, w, 3])
-        } else { (canvas.to_kind(Kind::Float) * (1.0 / 255.0) - 0.5) / 0.5 };
+        };
         let x = x.permute([0, 3, 1, 2]);   // [F, 3, H, W]
         let (g, x) = if f == 1 { (1, x.unsqueeze(0).expand([1, t, 3, h, w], false)) } else {
             assert_eq!(f % t, 0, "video frames must be a multiple of the temporal patch");
@@ -265,21 +233,8 @@ impl Vision {
         x * cos.unsqueeze(1) + rot * sin.unsqueeze(1)
     }
 
-    fn linear_bias(&self, l: &VLin, x: &Tensor, b: &Tensor) -> Tensor {
-        let l = match l {
-            VLin::Bf16(l) => return l.fwd(x, vis_terms()) + b,
-            VLin::Exl3(l) => l,
-        };
-        if !exact_on() { return l.fwd(&x.contiguous()) + b.narrow(0, 0, l.n); }
-        let (m, k, n) = (x.size()[0], l.k, l.n);
-        let (suh, svh) = l.scales();
-        let xh = Tensor::empty([m, k], (Kind::Half, self.dev));
-        ffi::exl3_had_in(&x.contiguous(), suh, &xh, m, k);
-        let part = Tensor::empty([m, n], (Kind::Float, self.dev));
-        ffi::lt_mm16(&xh, &l.inner_t(), &part);
-        let y = part.empty_like();
-        ffi::exl3_finish(&part, 1, svh, &y, m, n);
-        y + b.narrow(0, 0, n)
+    fn linear_bias(&self, l: &BLin, x: &Tensor, b: &Tensor) -> Tensor {
+        l.fwd(x, vis_terms()) + b
     }
 
     /// `g` segments (an image, or the groups of a video) of grid gh x gw: patch rows -> merged tokens [g*gh*gw/4, out] fp32.
@@ -298,7 +253,6 @@ impl Vision {
         // are 0.9..1.1 GiB each (2026-10-07: MemAvailable fell from 29 to 12 GiB for such an image without blocks).
         const BLK: i64 = 8192;
         let blocks = |f: &mut dyn FnMut(i64, i64)| { let mut r0 = 0; while r0 < rows { let nr = (rows - r0).min(BLK); f(r0, nr); r0 += nr; } };
-        // attention: Qwen3.8 fp16 (flash), Qwen4 fp32 unless QWEN_VIS_ATT (att_kind)
         let (ak, tc) = match self.att_kind() {
             Att::F16 => (Kind::Half, false), Att::Bf16 => (Kind::BFloat16, false), Att::F32 => (Kind::Float, false), Att::F32x => (Kind::Float, true),
             Att::Auto => if n <= att32_max() { (Kind::Float, true) } else { (Kind::Half, false) },
@@ -327,14 +281,7 @@ impl Vision {
             let (q, k, v) = (Tensor::empty(qs, (ak, self.dev)), Tensor::empty(qs, (ak, self.dev)), Tensor::empty(qs, (ak, self.dev)));
             blocks(&mut |r0, nr| {
                 let h = x.narrow(0, r0, nr).layer_norm([self.hidden], Some(&b.n1w), Some(&b.n1b), 1e-6, false);
-                let qkv = match &b.qkv {
-                    Qkv::F16(w) => {
-                        let qkv = Tensor::empty([nr, 3 * self.hidden], (Kind::Float, self.dev));
-                        ffi::lt_mm16(&h.to_kind(Kind::Half), w, &qkv);
-                        qkv
-                    }
-                    Qkv::Bf16(l) => l.fwd(&h, terms),
-                };
+                let qkv = b.qkv.fwd(&h, terms);
                 let qkv = (qkv + &b.qkv_b).view([nr, 3, heads, hd]);
                 let (c, sn) = (cos.narrow(0, r0, nr), sin.narrow(0, r0, nr));
                 if tc {
@@ -442,7 +389,7 @@ pub fn validate(ids: &[i64], vocab: i64, items: &[MmItem]) -> Result<(), String>
     Ok(())
 }
 
-/// mRoPE positions (t, h, w) of every prompt token (vllm Qwen3VL _get_mrope_input_positions / transformers qwen4_exp
+/// mRoPE positions (t, h, w) of every prompt token (vllm Qwen3VL _get_mrope_input_positions / transformers Qwen4
 /// get_rope_index: text runs advance by one; an image / video group of merged grid gh x gw starting at position s takes
 /// (s, s + row, s + col) and advances the position by max(gh, gw)), and the delta of the text after the prompt (its
 /// position = token index - delta).
@@ -492,15 +439,15 @@ impl MmState {
 
 /// `qwen-vision-probe <model_dir> <canvas.u8|pixels.f32> <frames> <height> <width> <out>`: encode one canvas with the serving
 /// code and write <out>.pixels.f32 / <out>.embeds.f32 (comparison with an FP32 reference).
-/// QWEN_VIS_PROBE_REPS=n (default 1): timed forwards after the warm-up (the reported time is their mean).
+/// QWEN_VIS_PROBE_REPS=n (default 1) selects the number of timed
+/// forwards after the warm-up (the reported time is their mean).
 /// `<canvas>` = @<list file>: one job per line, `[VAR=value ...] <canvas> <frames> <height> <width> <out>` (the variables, e.g.
 /// QWEN_VIS_TERMS / QWEN_VIS_ATT, are set for that job only; the other arguments are then ignored), one tower load.
 pub fn probe(dir: &std::path::Path, canvas: &str, frames: i64, h: i64, w: i64, out: &str) {
     let _g = crate::rtorch::no_grad_guard();
-    let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
     let t0 = std::time::Instant::now();
-    let ck = Checkpoint::open(dir, &extra_files(dir), Device::Cuda(0));
-    let v = Vision::load(&ck, &cfg);
+    let ck = Checkpoint::open(dir, Device::Cuda(0));
+    let v = Vision::load(&ck, ck.cfg);
     crate::rtorch::Cuda::synchronize(0);
     eprintln!("[qwen-vision-probe] tower loaded in {:.2} s ({})", t0.elapsed().as_secs_f64(), v.describe());
     if let Some(list) = canvas.strip_prefix('@') {

@@ -1,5 +1,4 @@
-//! FFI to the Qwen CUDA kernels (shim/qwen_*.cu). All launches go to torch's current stream; the kernels run the
-//! instantiation of the loaded model (set_variant, from cfg::load).
+//! Qwen4 CUDA kernel wrappers. All launches use the current stream.
 use std::ffi::c_void;
 use crate::rtorch::Tensor;
 
@@ -20,16 +19,12 @@ extern "C" {
     fn qwen_moe_ws_bytes(r: i32, s: i32) -> usize;
     fn qwen_moe_experts(x: *const c_void, ldx: i64, r: i32, idx: *const c_void, w: *const c_void, tab: *const c_void,
                         add: *const c_void, out: *mut c_void, ws: *mut c_void, s: i32, kmask: i32, st: St) -> i32;
-    fn qwen_hc_ws_bytes(r: i32) -> usize;
     fn qwen_f16_ws_bytes(m: i32, n: i32, k: i32) -> usize;
     fn qwen_hc_norm(x: *const c_void, r: i32, w1: *const c_void, n: *mut c_void, st: St) -> i32;
     fn qwen_hc_mid2(d: *const c_void, ldd: i32, t: *mut c_void, post: *mut c_void, r: i32, inject: i32, st: St) -> i32;
     fn qwen_hc_mix2(g: *const c_void, n: *const c_void, mixed: *mut c_void, r: i32, st: St) -> i32;
     fn qwen_f16_gemv(x: *const c_void, ldx: i64, m: i32, w: *const c_void, k: i32, n: i32, y: *mut c_void, ldy: i64, ws: *mut c_void, st: St) -> i32;
-    fn qwen_hc_mix(x: *const c_void, r: i32, w1: *const c_void, w: *const c_void, inject: i32, up: *const c_void,
-                   mixed: *mut c_void, post: *mut c_void, ws: *mut c_void, st: St) -> i32;
     fn qwen_hc_apply(x: *mut c_void, post: *const c_void, y: *const c_void, r: i32, st: St) -> i32;
-    fn qwen_ple_decode(packed: *const c_void, words: i32, bits: i32, head_bias: *const c_void, emb: *mut c_void, r: i32, st: St) -> i32;
     fn qwen_ple_apply(x: *mut c_void, key: *const c_void, value: *const c_void, nk1: *const c_void, nq1: *const c_void,
                       nc1: *const c_void, conv_w: *const c_void, win: *const c_void, gated: *mut c_void, nrm: *mut c_void, r: i32, st: St) -> i32;
     fn qwen_exl3_finish_h(part: *const c_void, svh: *const c_void, y: *mut c_void, ldy: i64, m: i32, n: i32, st: St) -> i32;
@@ -37,11 +32,6 @@ extern "C" {
     fn qwen_q8_ws_bytes(m: i32, n: i32, k: i32) -> usize;
     fn qwen_q8_gemv(x: *const c_void, ldx: i64, m: i32, q: *const c_void, s: *const c_void, k: i32, n: i32, y: *mut c_void, ldy: i64,
                     ws: *mut c_void, st: St) -> i32;
-    fn qwen_hc_apply_norm_h(x: *mut c_void, post: *const c_void, y: *const c_void, w1: *const c_void, n: *mut c_void, scale: *mut c_void,
-                            r: i32, st: St) -> i32;
-    fn qwen_hc_norm_h(x: *const c_void, r: i32, w1: *const c_void, n: *mut c_void, scale: *mut c_void, st: St) -> i32;
-    fn qwen_hc_mid2h(d: *const c_void, ldd: i32, t: *mut c_void, post: *mut c_void, r: i32, inject: i32, st: St) -> i32;
-    fn qwen_hc_mix2h(g: *const c_void, x: *const c_void, scale: *const c_void, w1: *const c_void, mixed: *mut c_void, r: i32, st: St) -> i32;
     fn qwen_ple_commit(win: *mut c_void, nrm: *const c_void, n: i32, nd: *const c_void, st: St) -> i32;
     fn qwen_gdn_conv_segs(x: *const c_void, ldx: i64, nseg: i32, r0: *const i32, t: *const i32, state: *const *mut c_void,
                           w: *const c_void, y: *mut c_void, st: St) -> i32;
@@ -64,11 +54,6 @@ impl Segs {
     fn n(&self) -> i32 { self.r0.len() as i32 }
 }
 
-/// Select the kernels' model instantiation (shim/qwen_dims.cuh: 0 Qwen3.8, 1 Qwen4) for the whole process.
-pub fn set_variant(v: i32) {
-    extern "C" { fn qwen_set_variant(v: i32) -> i32; }
-    assert_eq!(unsafe { qwen_set_variant(v) }, 0, "qwen kernel variant {v}");
-}
 /// KV cache element type of a QSA cache tensor: None = fp8 + scales (the original kernels), Some(1) bf16, Some(2) fp32, Some(3) fp16.
 fn kv_wide(kc: &Tensor) -> Option<i32> {
     match kc.kind() { crate::rtorch::Kind::BFloat16 => Some(1), crate::rtorch::Kind::Float => Some(2), crate::rtorch::Kind::Half => Some(3), _ => None }
@@ -197,16 +182,8 @@ pub fn moe_experts_gate(x: &Tensor, r: i64, idx: &Tensor, w: &Tensor, tab: &Tens
     ok(unsafe { qwen_moe_experts_gate(p(x), x.stride()[0], r as i32, p(idx), p(w), p(tab), p(gl), gl.stride()[0], gcol as i32, p(dd), dd.stride()[0],
                                       p(out), p(ws), s, kmask, st()) }, "moe_experts_gate");
 }
-pub fn hc_ws_bytes(r: i64) -> i64 { unsafe { qwen_hc_ws_bytes(r as i32) as i64 } }
-#[allow(clippy::too_many_arguments)]
-pub fn hc_mix(x: &Tensor, r: i64, w1: &Tensor, w: &Tensor, inject: bool, up: &Tensor, mixed: &Tensor, post: Option<&Tensor>, ws: &Tensor) {
-    ok(unsafe { qwen_hc_mix(p(x), r as i32, p(w1), p(w), inject as i32, p(up), p(mixed), opt(post), p(ws), st()) }, "hc_mix");
-}
 pub fn hc_apply(x: &Tensor, post: &Tensor, y: &Tensor, r: i64) {
     ok(unsafe { qwen_hc_apply(p(x), p(post), p(y), r as i32, st()) }, "hc_apply");
-}
-pub fn ple_decode(packed: &Tensor, words: i64, bits: i32, head_bias: &Tensor, emb: &Tensor, r: i64) {
-    ok(unsafe { qwen_ple_decode(p(packed), words as i32, bits, p(head_bias), p(emb), r as i32, st()) }, "ple_decode");
 }
 #[allow(clippy::too_many_arguments)]
 pub fn ple_apply(x: &Tensor, key: &Tensor, value: &Tensor, nk1: &Tensor, nq1: &Tensor, nc1: &Tensor, conv: &Tensor, win: &Tensor,
@@ -310,27 +287,6 @@ pub fn exl3_multi(x: Option<&Tensor>, mix: Option<(&Tensor, &Tensor)>, xout: Opt
     ok(unsafe { qwen_exl3_multi(xp, ldx, mg, mn, opt(xout), m as i32, k as i32, lins.len() as i32, suh.as_ptr(), xh.as_ptr(), tr.as_ptr(),
                                 part.as_ptr(), nn.as_ptr(), ss.as_ptr(), svh.as_ptr(), y.as_ptr(), ldy.as_ptr(), bits.as_ptr(), flags, st()) }, "exl3_multi");
 }
-/// had_in of several linears from one read of x [M, K] fp32: xh[i] [M, K] fp16 with suh[i] (bitwise equal to exl3_had_in each).
-pub fn exl3_had_multi(x: &Tensor, suh: &[&Tensor], xh: &[&Tensor]) {
-    extern "C" { fn qwen_exl3_had_multi(x: *const c_void, ldx: i64, m: i32, k: i32, n: i32, suh: *const *const c_void, xh: *const *mut c_void, st: St) -> i32; }
-    let s: Vec<*const c_void> = suh.iter().map(|t| p(t) as *const c_void).collect();
-    let h: Vec<*mut c_void> = xh.iter().map(|t| p(t)).collect();
-    ok(unsafe { qwen_exl3_had_multi(p(x), x.stride()[0], x.size()[0] as i32, x.size()[1] as i32, suh.len() as i32, s.as_ptr(), h.as_ptr(), st()) }, "exl3_had_multi");
-}
-/// Prefill GDN conv / conv commit on the unfinished qkv projection (fp16 GEMM output `part` and its svh).
-pub fn gdn_conv_h(part: &Tensor, svh: &Tensor, sg: &Segs, w: &Tensor, y: &Tensor) {
-    extern "C" { fn qwen_gdn_conv_h(part: *const c_void, ldp: i64, svh: *const c_void, nseg: i32, r0: *const i32, t: *const i32, state: *const *mut c_void,
-                                    w: *const c_void, y: *mut c_void, st: St) -> i32; }
-    ok(unsafe { qwen_gdn_conv_h(p(part), part.stride()[0], p(svh), sg.n(), sg.r0.as_ptr(), sg.t.as_ptr(), sg.s.as_ptr(), p(w), p(y), st()) }, "gdn_conv_h");
-}
-pub fn gdn_conv_commit_h(part: &Tensor, svh: &Tensor, sg: &Segs) {
-    extern "C" { fn qwen_gdn_conv_commit_h(part: *const c_void, ldp: i64, svh: *const c_void, nseg: i32, r0: *const i32, t: *const i32,
-                                           state: *const *mut c_void, st: St) -> i32; }
-    ok(unsafe { qwen_gdn_conv_commit_h(p(part), part.stride()[0], p(svh), sg.n(), sg.r0.as_ptr(), sg.t.as_ptr(), sg.s.as_ptr(), st()) }, "gdn_conv_commit_h");
-}
-/// gdn_conv_h with the recurrence's prep fused (q / k normalized into ws, decay / beta too; y gets v only), then
-/// gdn_recur_segs_zq on the same ws: prefill chunks (> 16 rows) only, bitwise equal to conv + prep.
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 pub fn gdn_conv_prep_segs(x: &Tensor, sg: &Segs, w: &Tensor, y: &Tensor, ab: &Tensor, a_log: &Tensor, dt_bias: &Tensor, ws: &Tensor) {
     extern "C" { fn qwen_gdn_conv_prep_segs(x: *const c_void, ldx: i64, nseg: i32, r0: *const i32, t: *const i32, s: *const *mut c_void,
@@ -360,47 +316,7 @@ pub fn gdn_recur_segs_qp(y: &Tensor, ab: &Tensor, z: &Tensor, a_log: &Tensor, dt
                                        sg.r0.as_ptr(), sg.t.as_ptr(), sg.s.as_ptr(), p(out_tmp), p(out_planes), terms, write as i32, p(ws), st()) },
        "gdn_recur_segs_qp");
 }
-pub fn gdn_conv_hq(part: &Tensor, svh: &Tensor, sg: &Segs, w: &Tensor, y: &Tensor, ab: &Tensor, a_log: &Tensor, dt_bias: &Tensor, ws: &Tensor) {
-    extern "C" { fn qwen_gdn_conv_hq(part: *const c_void, ldp: i64, svh: *const c_void, nseg: i32, r0: *const i32, t: *const i32, state: *const *mut c_void,
-                                     w: *const c_void, y: *mut c_void, ab: *const c_void, ldab: i64, a_log: *const c_void, dt_bias: *const c_void,
-                                     ws: *mut c_void, st: St) -> i32; }
-    ok(unsafe { qwen_gdn_conv_hq(p(part), part.stride()[0], p(svh), sg.n(), sg.r0.as_ptr(), sg.t.as_ptr(), sg.s.as_ptr(), p(w), p(y), p(ab),
-                                 ab.stride()[0], p(a_log), p(dt_bias), p(ws), st()) }, "gdn_conv_hq");
-}
-#[allow(clippy::too_many_arguments)]
-pub fn gdn_recur_segs_zq(y: &Tensor, ab: &Tensor, zp: &Tensor, z_svh: &Tensor, a_log: &Tensor, dt_bias: &Tensor, norm: &Tensor, sg: &Segs,
-                         out: &Tensor, write: bool, ws: &Tensor) {
-    extern "C" { fn qwen_gdn_recur_segs_zq(y: *const c_void, ab: *const c_void, ldab: i64, z: *const c_void, ldz: i64, z_svh: *const c_void,
-                                           a_log: *const c_void, dt_bias: *const c_void, norm_w: *const c_void, nseg: i32, r0: *const i32, t: *const i32,
-                                           s: *const *mut c_void, out: *mut c_void, write: i32, ws: *mut c_void, st: St) -> i32; }
-    ok(unsafe { qwen_gdn_recur_segs_zq(p(y), p(ab), ab.stride()[0], p(zp), zp.stride()[0], p(z_svh), p(a_log), p(dt_bias), p(norm), sg.n(),
-                                       sg.r0.as_ptr(), sg.t.as_ptr(), sg.s.as_ptr(), p(out), write as i32, p(ws), st()) }, "gdn_recur_segs_zq");
-}
 pub fn gdn_ws_bytes(r: i64) -> i64 { unsafe { qwen_gdn_ws_bytes(r as i32) as i64 } }
-/// gdn_recur_segs with z the unfinished fp16 projection part (its svh): prefill chunks (> 16 rows) only.
-#[allow(clippy::too_many_arguments)]
-pub fn gdn_recur_segs_z(y: &Tensor, ab: &Tensor, zp: &Tensor, z_svh: &Tensor, a_log: &Tensor, dt_bias: &Tensor, norm: &Tensor, sg: &Segs,
-                        out: &Tensor, write: bool) {
-    extern "C" { fn qwen_gdn_recur_segs_z(y: *const c_void, ab: *const c_void, ldab: i64, z: *const c_void, ldz: i64, z_svh: *const c_void,
-                                          a_log: *const c_void, dt_bias: *const c_void, norm_w: *const c_void, nseg: i32, r0: *const i32, t: *const i32,
-                                          s: *const *mut c_void, nd: *const c_void, out: *mut c_void, write: i32, ws: *mut c_void, st: St) -> i32; }
-    let rows = sg.r0.iter().zip(&sg.t).map(|(a, b)| a + b).max().unwrap_or(0);
-    let ws = Tensor::empty([unsafe { qwen_gdn_ws_bytes(rows) } as i64], (crate::rtorch::Kind::Uint8, y.device()));
-    ok(unsafe { qwen_gdn_recur_segs_z(p(y), p(ab), ab.stride()[0], p(zp), zp.stride()[0], p(z_svh), p(a_log), p(dt_bias), p(norm), sg.n(),
-                                      sg.r0.as_ptr(), sg.t.as_ptr(), sg.s.as_ptr(), std::ptr::null_mut(), p(out), write as i32, p(&ws), st()) }, "gdn_recur_segs_z");
-}
-/// qsa_prep with q from q_proj's unfinished fp16 output (row stride of `qpart`) and its svh (prefill).
-#[allow(clippy::too_many_arguments)]
-pub fn qsa_prep_h(qpart: &Tensor, qsvh: &Tensor, kp: &Tensor, vp: &Tensor, ip: &Tensor, r: i64, pos0: &Tensor, qn: &Tensor, kn: &Tensor, iqn: &Tensor,
-                  q: &Tensor, gate: &Tensor, kc: &Tensor, ks: &Tensor, vc: &Tensor, vs: &Tensor, qi: &Tensor, ring: &Tensor, yarn: i32,
-                  mtab: &Tensor, mctl: &Tensor) {
-    extern "C" { fn qwen_qsa_prep_hm(qpart: *const c_void, ldqp: i64, qsvh: *const c_void, kp: *const c_void, vp: *const c_void, ip: *const c_void, r: i32,
-                                     pos0: *const c_void, qn: *const c_void, kn: *const c_void, iqn: *const c_void, q: *mut c_void, gate: *mut c_void,
-                                     kc: *mut c_void, ksc: *mut c_void, vc: *mut c_void, vsc: *mut c_void, qi: *mut c_void, ring: *mut c_void,
-                                     yarn: i32, mtab: *const c_void, mctl: *const c_void, st: St) -> i32; }
-    ok(unsafe { qwen_qsa_prep_hm(p(qpart), qpart.stride()[0], p(qsvh), p(kp), p(vp), p(ip), r as i32, p(pos0), p(qn), p(kn), p(iqn), p(q), p(gate),
-                                 p(kc), p(ks), p(vc), p(vs), p(qi), p(ring), yarn, p(mtab), p(mctl), st()) }, "qsa_prep_h");
-}
 pub fn f16_gemv(x: &Tensor, m: i64, w: &Tensor, k: i64, n: i64, y: &Tensor, ws: &Tensor) {
     ok(unsafe { qwen_f16_gemv(p(x), x.stride()[0], m as i32, p(w), k as i32, n as i32, p(y), y.stride()[0], p(ws), st()) }, "f16_gemv");
 }
@@ -415,19 +331,6 @@ pub fn hc_mid2_planes(d: &Tensor, planes: &Tensor, post: Option<&Tensor>, r: i64
     ok(unsafe { qwen_hc_mid2_planes(p(d), d.stride()[0] as i32, p(planes), opt(post), r as i32, inject as i32, terms, st()) }, "hc_mid2_planes");
 }
 pub fn hc_mix2(g: &Tensor, n: &Tensor, mixed: &Tensor, r: i64) { ok(unsafe { qwen_hc_mix2(p(g), p(n), p(mixed), r as i32, st()) }, "hc_mix2"); }
-pub fn hc_norm_h(x: &Tensor, r: i64, w1: &Tensor, n: &Tensor, scale: &Tensor) {
-    ok(unsafe { qwen_hc_norm_h(p(x), r as i32, p(w1), p(n), p(scale), st()) }, "hc_norm_h");
-}
-pub fn hc_mid2h(d: &Tensor, t: &Tensor, post: Option<&Tensor>, r: i64, inject: bool) {
-    ok(unsafe { qwen_hc_mid2h(p(d), d.stride()[0] as i32, p(t), opt(post), r as i32, inject as i32, st()) }, "hc_mid2h");
-}
-pub fn hc_upmix(t: &Tensor, up: &Tensor, x: &Tensor, scale: &Tensor, w1: &Tensor, mixed: &Tensor, r: i64) {
-    extern "C" { fn qwen_hc_upmix(t: *const c_void, up: *const c_void, x: *const c_void, scale: *const c_void, w1: *const c_void, mixed: *mut c_void, r: i32, st: St) -> i32; }
-    ok(unsafe { qwen_hc_upmix(p(t), p(up), p(x), p(scale), p(w1), p(mixed), r as i32, st()) }, "hc_upmix");
-}
-pub fn hc_mix2h(g: &Tensor, x: &Tensor, scale: &Tensor, w1: &Tensor, mixed: &Tensor, r: i64) {
-    ok(unsafe { qwen_hc_mix2h(p(g), p(x), p(scale), p(w1), p(mixed), r as i32, st()) }, "hc_mix2h");
-}
 pub fn exl3_finish_h(part: &Tensor, svh: &Tensor, y: &Tensor, m: i64, n: i64) {
     ok(unsafe { qwen_exl3_finish_h(p(part), p(svh), p(y), y.stride()[0], m as i32, n as i32, st()) }, "exl3_finish_h");
 }
@@ -437,9 +340,6 @@ pub fn q8_encode(w: &Tensor, n: i64, k: i64, q: &Tensor, s: &Tensor) {
 pub fn q8_ws_bytes(m: i64, n: i64, k: i64) -> i64 { unsafe { qwen_q8_ws_bytes(m as i32, n as i32, k as i32) as i64 } }
 pub fn q8_gemv(x: &Tensor, m: i64, q: &Tensor, s: &Tensor, k: i64, n: i64, y: &Tensor, ws: &Tensor) {
     ok(unsafe { qwen_q8_gemv(p(x), x.stride()[0], m as i32, p(q), p(s), k as i32, n as i32, p(y), y.stride()[0], p(ws), st()) }, "q8_gemv");
-}
-pub fn hc_apply_norm_h(x: &Tensor, post: &Tensor, y: &Tensor, w1: &Tensor, n: &Tensor, scale: &Tensor, r: i64) {
-    ok(unsafe { qwen_hc_apply_norm_h(p(x), p(post), p(y), p(w1), p(n), p(scale), r as i32, st()) }, "hc_apply_norm_h");
 }
 
 // ---- shared modules used by the Qwen4 (official FP8 checkpoint) path ----

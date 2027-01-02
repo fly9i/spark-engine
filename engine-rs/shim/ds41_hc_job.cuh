@@ -9,13 +9,14 @@
 #pragma once
 #include "pdl.cuh"
 #include "mhc_common.cuh"
+#include "ds41_hc_columns.cuh"
 #include <cuda_bf16.h>
 
 struct HcJob {
-  int kind;            // 0 none, 1 partial sums, 2 finalize
+  int kind;            // 0 none, 1/2 partial/final, 3/4 paired partial/final
   int ctas;            // the grid's first `ctas` CTAs run the job
   const __nv_bfloat16* h; const float* fn;   // kind 1: h [T, 4, D] BF16, fn [24, 4 D]
-  float* part;         // [160][T][25]
+  float* part;         // [160][T][25], or [T][160][25] for kinds 3 and 4
   int T, D;
   const float* scale; const float* base;     // kind 2
   float* pre; float* post; float* comb;
@@ -24,7 +25,18 @@ struct HcJob {
 namespace hcj {
 constexpr int HC = 4, MIX = 24, SLICES = 160, PTH = 64;
 // CTAs a job takes in a 256-thread grid
-__host__ __device__ inline int ctas(int kind, int T) { return kind == 1 ? T * (SLICES / 4) : kind == 2 ? T : 0; }
+__host__ __device__ inline int ctas(int kind, int T) {
+  if (kind == 1) return T * (SLICES / 4);
+  if (kind == 3) return ((T + 1) / 2) * (SLICES / 4);
+  return kind == 2 || kind == 4 ? T : 0;
+}
+inline bool valid(const HcJob& job) {
+  if (!job.kind) return true;
+  if (job.kind == 3 || job.kind == 4)
+    return job.T >= 2 && job.T <= 8 && job.D == ds41_columns::dim;
+  return (job.kind == 1 || job.kind == 2) && job.T > 0 && job.T <= 32 &&
+         job.D > 0 && (4LL * job.D) % (SLICES * 2 * PTH) == 0;
+}
 
 // hc_part_kernel<1, 64> for (token t, slice s) on the 64 threads tid of a group; red: the group's [2][25] floats.
 // Every thread of the CTA calls it (the __syncthreads are the CTA's).
@@ -69,7 +81,10 @@ __device__ __forceinline__ void fin_cta(const HcJob& j, int t) {
   const int S = SLICES, K = HC * j.D, T = j.T;
   for (int b = warp; b <= MIX; b += 8) {
     float v = 0.f;
-    for (int s = lane; s < S; s += 32) v += j.part[((long long)s * T + t) * (MIX + 1) + b];
+    for (int s = lane; s < S; s += 32) {
+      const int offset = j.kind == 4 ? t * S + s : s * T + t;
+      v += j.part[offset * (MIX + 1) + b];
+    }
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     if (lane == 0) ms[b] = v;
   }
@@ -88,7 +103,15 @@ __device__ __forceinline__ void fin_cta(const HcJob& j, int t) {
 __device__ __forceinline__ bool run(const HcJob& j) {
   if (j.kind == 0 || (int)blockIdx.x >= j.ctas) return false;
   pdl_wait();
-  if (j.kind == 1) part_cta(j, blockIdx.x); else fin_cta(j, blockIdx.x);
+  if (j.kind == 3) {
+    static_assert(SLICES == ds41_columns::slices && MIX + 1 == ds41_columns::terms);
+    const int pairs = (j.T + 1) / 2;
+    ds41_columns::partial<2, 4>(j.h, j.fn, j.part, j.T, 2 * (blockIdx.x % pairs), 4 * (blockIdx.x / pairs));
+  } else if (j.kind == 1) {
+    part_cta(j, blockIdx.x);
+  } else {
+    fin_cta(j, blockIdx.x);
+  }
   return true;
 }
 }  // namespace hcj

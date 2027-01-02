@@ -784,33 +784,14 @@ __global__ void combine_gate_v4_kernel(const float* __restrict__ y, const float*
     *(float4*) (out + (int64_t) r * ldo + d4 * 4) = make_float4(v.x + sg * dv.x, v.y + sg * dv.y, v.z + sg * dv.z, v.w + sg * dv.w);
 }
 
-__global__ void init_out_gate_kernel(int R, int H, const float* __restrict__ gl, int64_t ldg, int gcol,
-                                     const float* __restrict__ dd, int64_t ldd, float* __restrict__ out, int64_t ldo)
-{
-    const int r = blockIdx.x, d4 = blockIdx.y * 256 + threadIdx.x;
-    if (d4 * 4 >= H) return;
-    if (gl)
-    {
-        const float sg = 1.0f / (1.0f + expf(-gl[(int64_t) r * ldg + gcol]));
-        const float4 dv = *(const float4*) (dd + (int64_t) r * ldd + d4 * 4);
-        *(float4*) (out + (int64_t) r * ldo + d4 * 4) = make_float4(sg * dv.x, sg * dv.y, sg * dv.z, sg * dv.w);
-    }
-    else if (dd)
-        *(float4*) (out + (int64_t) r * ldo + d4 * 4) = *(const float4*) (dd + (int64_t) r * ldd + d4 * 4);
-    else
-        *(float4*) (out + (int64_t) r * ldo + d4 * 4) = make_float4(0.f, 0.f, 0.f, 0.f);
-}
-
-template <bool FUSE_COMBINE = false>
 __global__ __launch_bounds__(256, 2) void down_a16_v2_kernel(
     const int64_t* __restrict__ tab, int E, const int* __restrict__ gbase, int maxt, int topk,
-    const uint8_t* __restrict__ act, const float* __restrict__ sa, int K, int Nout, float* __restrict__ out,
-    const float* __restrict__ wt = nullptr, int64_t ldo = 0)
+    const uint8_t* __restrict__ act, const float* __restrict__ sa, int K, int Nout, float* __restrict__ out)
 {
     constexpr int WB = 128 * 64, AB = GT * 128;
     extern __shared__ __align__(16) uint8_t gsm[];
     __shared__ int srow[GT], spair[GT];
-    __shared__ float ssa[GT][17], ssw[16], swt[GT];
+    __shared__ float ssa[GT][17], ssw[16];
     const GG g = gg_at((int*) gbase, E, maxt);
     const int tile = blockIdx.y;
     if (tile >= g.hdr[0]) return;
@@ -826,7 +807,6 @@ __global__ __launch_bounds__(256, 2) void down_a16_v2_kernel(
         const int pp = tid < nv ? pl[p0 + tid] : -1;
         spair[tid] = pp;
         srow[tid] = pp;
-        if constexpr (FUSE_COMBINE) swt[tid] = pp >= 0 ? wt[pp] : 0.f;
     }
     const uint8_t* W0 = (const uint8_t*) tab[2 * E + e] + (int64_t) n0 * K;
     const uint8_t* W1 = W0 + (int64_t) 64 * K;
@@ -948,10 +928,7 @@ __global__ __launch_bounds__(256, 2) void down_a16_v2_kernel(
     {
         const int col = i >> 7, row = i & 127;
         if (col >= nv) break;
-        if constexpr (FUSE_COMBINE)
-            atomicAdd(out + (int64_t) (spair[col] / topk) * ldo + n0 + row, red[row * (GT + 1) + col] * swt[col]);
-        else
-            out[(int64_t) spair[col] * Nout + n0 + row] = red[row * (GT + 1) + col];
+        out[(int64_t) spair[col] * Nout + n0 + row] = red[row * (GT + 1) + col];
     }
 }
 
@@ -1296,8 +1273,7 @@ static int run_gemm(const float* x, int64_t ldx, int R, const int* idx, const fl
             static bool attr2 = false;
             if (!attr2)
             {
-                cudaFuncSetAttribute(down_a16_v2_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM_DN);
-                cudaFuncSetAttribute(down_a16_v2_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM_DN);
+                cudaFuncSetAttribute(down_a16_v2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SM_DN);
                 cudaFuncSetAttribute(up_a16_64x64_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SM_U64);
                 cudaFuncSetAttribute(up_a16_notot_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SM_DN);
                 attr2 = true;
@@ -1308,21 +1284,14 @@ static int run_gemm(const float* x, int64_t ldx, int R, const int* idx, const fl
             else
                 up_a16_64x64_kernel<<<dim3(I / 32, maxt), 256, SM_U64, st>>>(tab, E, w.grp, maxt, topk, w.actx, w.sax, H, I, w.h);
             quant_kernel<MODE><<<dim3(np, (I + 511) / 512), 128, 0, st>>>(w.h, I, I, w.acth, ldh_op, w.sah);
-            const char* fce = getenv("QWEN4_FP8_MOE_COMBINE");
-            const bool fuse_comb = !(fce && fce[0] == '0') && (H & 3) == 0 && (ldo & 3) == 0 && (!add || ((lda & 3) == 0 && (((uintptr_t) add & 15) == 0))) && (((uintptr_t) out & 15) == 0);
-            if (fuse_comb)
-            {
-                init_out_gate_kernel<<<dim3(R, (H / 4 + 255) / 256), 256, 0, st>>>(R, H, gl, ldg, gcol, add, lda, out, ldo);
-                down_a16_v2_kernel<true><<<dim3(H / 128, maxt), 256, SM_DN, st>>>(tab, E, w.grp, maxt, topk, w.acth, w.sah, I, H, out, wt, ldo);
-            }
-            else
-            {
-                down_a16_v2_kernel<false><<<dim3(H / 128, maxt), 256, SM_DN, st>>>(tab, E, w.grp, maxt, topk, w.acth, w.sah, I, H, w.y);
-                if (gl && (H & 3) == 0 && (lda & 3) == 0 && (ldo & 3) == 0 && (((uintptr_t) add & 15) == 0) && (((uintptr_t) out & 15) == 0))
-                    combine_gate_v4_kernel<<<dim3(R, (H / 4 + 255) / 256), 256, 0, st>>>(w.y, wt, topk, H, gl, ldg, gcol, add, lda, out, ldo);
-                else if (gl) combine_gate_kernel<<<dim3(R, (H + 255) / 256), 256, 0, st>>>(w.y, wt, topk, H, gl, ldg, gcol, add, lda, out, ldo);
-                else combine_kernel<<<dim3(R, (H + 255) / 256), 256, 0, st>>>(w.y, wt, topk, H, add, lda, out, ldo);
-            }
+            // Write each routed contribution to its own pair slot. The following
+            // kernels sum slots in top-k order and add the shared expert last.
+            // Inter-CTA floating-point atomics here made identical prompts diverge.
+            down_a16_v2_kernel<<<dim3(H / 128, maxt), 256, SM_DN, st>>>(tab, E, w.grp, maxt, topk, w.acth, w.sah, I, H, w.y);
+            if (gl && (H & 3) == 0 && (lda & 3) == 0 && (ldo & 3) == 0 && (((uintptr_t) add & 15) == 0) && (((uintptr_t) out & 15) == 0))
+                combine_gate_v4_kernel<<<dim3(R, (H / 4 + 255) / 256), 256, 0, st>>>(w.y, wt, topk, H, gl, ldg, gcol, add, lda, out, ldo);
+            else if (gl) combine_gate_kernel<<<dim3(R, (H + 255) / 256), 256, 0, st>>>(w.y, wt, topk, H, gl, ldg, gcol, add, lda, out, ldo);
+            else combine_kernel<<<dim3(R, (H + 255) / 256), 256, 0, st>>>(w.y, wt, topk, H, add, lda, out, ldo);
             return (int) cudaGetLastError();
         }
     }

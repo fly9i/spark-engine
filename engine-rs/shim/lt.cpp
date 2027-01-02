@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -426,6 +427,124 @@ static std::unordered_map<cudaStream_t, MxStreamBuf> g_mx_bufs;
 static inline int mx_bucket(int M) { return M <= 1024 ? 0 : M <= 2048 ? 1 : 2; }
 static inline int mx_bucket_m(int b) { return b == 0 ? 683 : b == 1 ? 1366 : 2731; }
 
+// DeepSeek V4.1 Flash, GB10, 1214 packed shards. The original warmed MX
+// plans from all three ranks, reduced to public cuBLASLt config attributes.
+// No library object or input data is serialized. Compare by attributes rather
+// than heuristic position, which may change with shape or library order.
+
+namespace ds41_profile {
+struct Algo {
+    uint32_t id, tile, split, reduction, custom, stages, cluster;
+};
+constexpr Algo algos[] = {
+    {67, 20, 1, 0, 22, 36, 0},
+    {67, 20, 1, 0, 23, 36, 0},
+    {67, 23, 1, 0, 15, 35, 0},
+    {67, 23, 1, 0, 23, 35, 0},
+    {67, 23, 1, 0, 31, 35, 0},
+    {67, 24, 1, 0, 22, 35, 0},
+    {67, 24, 1, 0, 23, 35, 0},
+    {67, 24, 1, 0, 30, 35, 0},
+    {67, 24, 1, 0, 31, 35, 0},
+    {70, 20, 1, 0, 0, 36, 0},
+    {70, 20, 1, 0, 0, 36, 2},
+    {70, 20, uint32_t(-2), 2, 0, 36, 0},
+};
+struct Shape {
+    int n, k, groups; // groups == 0: regular BF16 output, positive: grouped Q8
+    int plan[3][3];   // [rank][row bucket], -1 for unused shapes
+};
+constexpr Shape shapes[] = {
+    {1024, 4096, 2, {{-1, -1, -1}, {-1, -1, -1}, {10, 10, 10}}},
+    {1024, 4096, 3, {{10, 10, 10}, {10, 10, 10}, {-1, -1, -1}}},
+    {1024, 4096, 4, {{10, 10, 10}, {10, 10, 10}, {-1, -1, -1}}},
+    {1024, 4096, 8, {{10, 10, 10}, {10, 10, 10}, {10, 10, 10}}},
+    {1536, 5120, 0, {{11, 9, 7}, {11, 9, 6}, {0, 11, 7}}},
+    {1792, 5120, 0, {{2, 11, 11}, {5, 11, 11}, {5, 11, 11}}},
+    {2304, 5120, 0, {{11, 11, 11}, {11, 11, 11}, {-1, -1, -1}}},
+    {4096, 1280, 0, {{2, 9, 9}, {4, 9, 9}, {8, 9, 9}}},
+    {5120, 768, 0, {{9, 9, 11}, {9, 0, 11}, {9, 9, 11}}},
+    {5120, 1152, 0, {{9, 9, 9}, {9, 0, 11}, {-1, -1, -1}}},
+    {5120, 2048, 0, {{-1, -1, -1}, {-1, -1, -1}, {9, 9, 9}}},
+    {5120, 3072, 0, {{9, 2, 9}, {11, 2, 9}, {-1, -1, -1}}},
+    {5120, 4096, 0, {{9, 2, 9}, {9, 2, 9}, {-1, -1, -1}}},
+    {5120, 8192, 0, {{0, 3, 0}, {0, 11, 0}, {1, 3, 0}}},
+    {8192, 1280, 0, {{-1, -1, -1}, {-1, -1, -1}, {9, 9, 9}}},
+    {8512, 6144, 0, {{-1, -1, -1}, {-1, -1, -1}, {11, 11, 0}}},
+    {8544, 6144, 0, {{11, 11, 7}, {11, 11, 7}, {-1, -1, -1}}},
+    {12288, 1280, 0, {{9, 9, 9}, {9, 9, 9}, {-1, -1, -1}}},
+    {12800, 6144, 0, {{11, 11, 7}, {1, 11, 0}, {-1, -1, -1}}},
+    {16384, 1280, 0, {{9, 9, 9}, {9, 9, 9}, {-1, -1, -1}}},
+    {25536, 6144, 0, {{-1, -1, -1}, {-1, -1, -1}, {1, 9, 0}}},
+    {25600, 6144, 0, {{1, 3, 9}, {1, 3, 9}, {1, 3, 9}}},
+    {25632, 6144, 0, {{11, 9, 9}, {0, 9, 9}, {-1, -1, -1}}},
+    {32768, 1280, 0, {{9, 9, 9}, {9, 9, 9}, {9, 9, 9}}},
+};
+
+inline int plan_id(int rank, int bucket, int n, int k, int g) {
+    if (rank < 0 || rank > 2 || bucket < 0 || bucket > 2) return -1;
+    for (const auto& shape : shapes)
+        if (shape.n == n && shape.k == k && shape.groups == g)
+            return shape.plan[rank][bucket];
+    return -1;
+}
+} // namespace ds41_profile
+
+// Use a fixed profile at startup and never race timed candidates on a live
+// activation. DS41_PF_LT_STABLE=0 is the legacy v1 file / timed tuner.
+static bool mx_stable() {
+    static const bool on = !std::getenv("DS41_PF_LT_STABLE") || std::getenv("DS41_PF_LT_STABLE")[0] != '0';
+    return on;
+}
+
+static int config_id(const cublasLtMatmulAlgo_t& algo) {
+    uint32_t v[9]{};
+    size_t got = 0;
+    for (int j=0;j<9;j++) {
+        const size_t bytes = j>=7 ? 2 : 4;
+        auto attr = static_cast<cublasLtMatmulAlgoConfigAttributes_t>(j);
+        if (cublasLtMatmulAlgoConfigGetAttribute(&algo,attr,&v[j],bytes,&got)!=CUBLAS_STATUS_SUCCESS) return -1;
+    }
+    if (v[4] || v[7]) return -1;
+    int id = 0;
+    for (const auto& a : ds41_profile::algos) {
+        if (a.id==v[0] && a.tile==v[1] && a.split==v[2] && a.reduction==v[3]
+            && a.custom==v[5] && a.stages==v[6] && a.cluster==v[8]) return id;
+        ++id;
+    }
+    return -1;
+}
+
+static bool mx_log() {
+    static const bool log = std::getenv("DS41_PF_LT_LOG") && std::getenv("DS41_PF_LT_LOG")[0]=='1';
+    return log;
+}
+
+// Profile independent of heuristic order. New shapes use the first supported
+// non-split candidate. Never use a timed winner as a fallback.
+static int mx_choose(const cublasLtMatmulHeuristicResult_t* hr, int nr,
+                     int M, int N, int K, int groups, bool bf16) {
+    static const int rank = std::getenv("SPARK_TP_RANK") ? std::atoi(std::getenv("SPARK_TP_RANK")) : 0;
+    static const bool target = []{
+        cudaDeviceProp prop{}; int device=0;
+        return cublasLtGetVersion()==131100 && cudaGetDevice(&device)==cudaSuccess &&
+               cudaGetDeviceProperties(&prop,device)==cudaSuccess && prop.major==12 && prop.minor==1;
+    }();
+    const int desired = target && (bf16 || groups)
+        ? ds41_profile::plan_id(rank,mx_bucket(M),N,K,groups) : -1;
+    int selected = -1;
+    for (int i=0;i<nr;i++) {
+        if (hr[i].state!=CUBLAS_STATUS_SUCCESS || hr[i].workspaceSize > (32u<<20)) continue;
+        if (desired>=0 && config_id(hr[i].algo)==desired) { selected=i; break; }
+        uint32_t split=0; size_t len=0;
+        if (selected<0 && cublasLtMatmulAlgoConfigGetAttribute(&hr[i].algo,CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                &split,sizeof(split),&len)==CUBLAS_STATUS_SUCCESS && split<=1) selected=i;
+    }
+    if (mx_log()) fprintf(stderr,"[mx-fixed] M=%d N=%d K=%d G=%d bf16=%d ref=%d selected=%d config=%d\n",
+        M,N,K,groups,(int)bf16,desired,selected,selected<0?-1:config_id(hr[selected].algo));
+    return selected;
+}
+
 struct MxCacheRec {
     uint32_t magic;
     int32_t kind, bucket, N, K, G, bf16out;
@@ -444,6 +563,7 @@ static const char* mx_cache_path() {
     return def.c_str();
 }
 static void mx_cache_load_locked() {
+    if (mx_stable()) return;
     if (g_mx_cache_loaded) return;
     g_mx_cache_loaded = true;
     std::ifstream ifs(mx_cache_path(), std::ios::binary);
@@ -461,6 +581,7 @@ static void mx_cache_load_locked() {
     }
 }
 static void mx_cache_append_locked(int kind, int bucket, int N, int K, int G, int bf16out, const MxWarmBucket& wb) {
+    if (mx_stable()) return;
     MxCacheRec rec{};
     rec.magic = MX_CACHE_MAGIC;
     rec.kind = kind; rec.bucket = bucket; rec.N = N; rec.K = K; rec.G = G; rec.bf16out = bf16out;
@@ -520,10 +641,10 @@ static bool init_gq8_desc(MxPlan* p, int M, int N, int K, int G, int ld_out, voi
 }
 
 static bool tune_mx_plan(MxPlan* p, MxStreamBuf* buf, const void* aq, const void* as_, const void* w, const void* ws, void* y,
-                         int M, int N, int K, int bf16out, cudaStream_t st) {
+                         int M, int N, int K, int bf16out, cudaStream_t st, bool warm=false) {
     auto& r = runtime();
     const int k_blk = K >> 5;
-    const size_t tune_ws = buf->ws_cap;
+    const size_t tune_ws = mx_stable() ? (32ULL<<20) : buf->ws_cap;
     cublasLtMatmulPreference_t pref = nullptr;
     cublasLtMatmulPreferenceCreate(&pref);
     cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &tune_ws, sizeof(tune_ws));
@@ -533,6 +654,26 @@ static bool tune_mx_plan(MxPlan* p, MxStreamBuf* buf, const void* aq, const void
     cublasLtMatmulPreferenceDestroy(pref);
     if (hrc != CUBLAS_STATUS_SUCCESS || nres == 0) return false;
 
+    if (mx_stable()) {
+        const int i = mx_choose(hr,nres,M,N,K,0, bf16out);
+        if (i<0 || hr[i].workspaceSize>buf->ws_cap) return false;
+        if (!warm) {
+            p->algo=hr[i].algo;
+            p->ws_bytes=hr[i].workspaceSize;
+            p->use_lt=true;
+            return true;
+        }
+        // Load the selected kernel before any request starts.
+        const float alpha=1.f, beta=0.f;
+        if (ds41_swizzle_sf_u32(as_,buf->sa,M,k_blk,1,st)!=0 ||
+            ds41_swizzle_sf_u32(ws,buf->sb,N,k_blk,32,st)!=0) return false;
+        if (cublasLtMatmul(r.handle,p->op,&alpha,w,p->lA,aq,p->lB,&beta,
+                           y, p->lC, y, p->lC,&hr[i].algo,buf->ws,buf->ws_cap,st)!=CUBLAS_STATUS_SUCCESS) return false;
+        p->algo=hr[i].algo;
+        p->ws_bytes=hr[i].workspaceSize;
+        p->use_lt=true;
+        return true;
+    }
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0); cudaEventCreate(&e1);
     const float alpha = 1.f, beta = 0.f;
@@ -594,10 +735,10 @@ static bool tune_mx_plan(MxPlan* p, MxStreamBuf* buf, const void* aq, const void
 }
 
 static bool tune_gq8_plan(MxPlan* p, MxStreamBuf* buf, const void* aq, const void* as_, const void* w, const void* ws,
-                          void* yq, void* ysc, int M, int N, int K, int G, int ld_out, cudaStream_t st) {
+                          void* yq, void* ysc, int M, int N, int K, int G, int ld_out, cudaStream_t st, bool warm=false) {
     auto& r = runtime();
     const int k_blk = K >> 5, n_blk = N >> 5;
-    const size_t tune_ws = buf->ws_cap;
+    const size_t tune_ws = mx_stable() ? (32ULL<<20) : buf->ws_cap;
     cublasLtMatmulPreference_t pref = nullptr;
     cublasLtMatmulPreferenceCreate(&pref);
     cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &tune_ws, sizeof(tune_ws));
@@ -607,6 +748,26 @@ static bool tune_gq8_plan(MxPlan* p, MxStreamBuf* buf, const void* aq, const voi
     cublasLtMatmulPreferenceDestroy(pref);
     if (hrc != CUBLAS_STATUS_SUCCESS || nres == 0) return false;
 
+    if (mx_stable()) {
+        const int i = mx_choose(hr,nres,M,N,K,G, false);
+        if (i<0 || hr[i].workspaceSize>buf->ws_cap) return false;
+        if (!warm) {
+            p->algo=hr[i].algo;
+            p->ws_bytes=hr[i].workspaceSize;
+            p->use_lt=true;
+            return true;
+        }
+        // Load the selected kernel before any request starts.
+        const float alpha=1.f, beta=0.f;
+        if (ds41_swizzle_sf_strided_u32(as_,buf->sa,M,k_blk,G*k_blk,G,st)!=0 ||
+            ds41_swizzle_sf_w_grouped_u32(ws,buf->sb,N,k_blk,G,st)!=0) return false;
+        if (cublasLtMatmul(r.handle,p->op,&alpha,w,p->lA,aq,p->lB,&beta,
+                           nullptr, p->lC, yq, p->lD,&hr[i].algo,buf->ws,buf->ws_cap,st)!=CUBLAS_STATUS_SUCCESS) return false;
+        p->algo=hr[i].algo;
+        p->ws_bytes=hr[i].workspaceSize;
+        p->use_lt=true;
+        return true;
+    }
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0); cudaEventCreate(&e1);
     const float alpha = 1.f, beta = 0.f;
@@ -723,7 +884,7 @@ extern "C" int rs_lt_mxfp8_warm(int N, int K, int bf16out) {
                 MxWarmBucket wb{};
                 wb.valid = true;
                 if (init_mx_desc(p.get(), M, N, K, b16, buf->sb, buf->sa)) {
-                    if (tune_mx_plan(p.get(), buf, dA, dAs, dW, dWs, dY, M, N, K, b16, st)) {
+                    if (tune_mx_plan(p.get(), buf, dA, dAs, dW, dWs, dY, M, N, K, b16, st, true)) {
                         wb.use_lt = true;
                         wb.algo = p->algo;
                         wb.ws_bytes = p->ws_bytes;
@@ -790,7 +951,7 @@ extern "C" int rs_lt_mxfp8_grouped_q8_warm(int G, int N, int K) {
                 MxWarmBucket wb{};
                 wb.valid = true;
                 if (init_gq8_desc(p.get(), M, N, K, G, G * N, buf->sb, buf->sa, buf->sd)) {
-                    if (tune_gq8_plan(p.get(), buf, dA, dAs, dW, dWs, dYq, dYs, M, N, K, G, G * N, st)) {
+                    if (tune_gq8_plan(p.get(), buf, dA, dAs, dW, dWs, dYq, dYs, M, N, K, G, G * N, st, true)) {
                         wb.use_lt = true;
                         wb.algo = p->algo;
                         wb.ws_bytes = p->ws_bytes;
@@ -806,6 +967,108 @@ extern "C" int rs_lt_mxfp8_grouped_q8_warm(int G, int N, int K) {
     } catch (...) {
         return 1;
     }
+}
+
+// Optional single-call diagnostic. Same stream, real operands and scale layout.
+// Record counts only. Never alias the live output or replace its plan.
+static void mx_audit(const MxPlan& plan, const MxStreamBuf& buf,
+                     const void* w, const void* aq, const void* y,
+                     int M, int N, int K, int bf16, cudaStream_t st) {
+    static const bool audit = std::getenv("DS41_PF_LT_AUDIT") && std::getenv("DS41_PF_LT_AUDIT")[0]=='1';
+    if (!audit) return;
+    const bool gate = !bf16 && M>=256 && M<=258 && K==5120 && (N==1536 || N==2304);
+    const bool eg = bf16 && N==25600 && K==6144 && (M==1021 || M==1191);
+    if (!gate && !eg) return;
+    static std::map<std::tuple<int,int,int>,bool> checked;
+    if (!checked.emplace(std::make_tuple(M,N,K),true).second) return;
+    const size_t words=(size_t)M*N;
+    const size_t bytes=words*(bf16?2:4);
+    std::vector<uint32_t> ref((bytes+3)/4), alt((bytes+3)/4);
+    cublasLtMatmulHeuristicResult_t hr[6]{};
+    cublasLtMatmulPreference_t pref=nullptr;
+    if(cublasLtMatmulPreferenceCreate(&pref)!=CUBLAS_STATUS_SUCCESS) return;
+    cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,&buf.ws_cap,sizeof(size_t));
+    int nr=0;
+    auto& r=runtime();
+    auto rc=cublasLtMatmulAlgoGetHeuristic(r.handle,plan.op,plan.lA,plan.lB,plan.lC,plan.lC,pref,6,hr,&nr);
+    cublasLtMatmulPreferenceDestroy(pref);
+    void* scratch=nullptr;
+    if(rc!=CUBLAS_STATUS_SUCCESS || cudaMemcpyAsync(ref.data(),y,bytes,cudaMemcpyDeviceToHost,st)!=cudaSuccess ||
+       cudaStreamSynchronize(st)!=cudaSuccess || cudaMalloc(&scratch,bytes)!=cudaSuccess) return;
+    const float alpha=1.f,beta=0.f;
+    auto read16=[](const std::vector<uint32_t>& v,size_t j,bool b) {
+        if(b) return (v[j/2]>>(16*(j%2)))&65535u;
+        return (v[j]+32767u+((v[j]>>16)&1u))>>16;
+    };
+    for(int i=0;i<nr;i++) {
+        if(hr[i].workspaceSize>buf.ws_cap || hr[i].state!=CUBLAS_STATUS_SUCCESS) continue;
+        if(cublasLtMatmul(r.handle,plan.op,&alpha,w,plan.lA,aq,plan.lB,&beta,scratch,plan.lC,scratch,plan.lC,
+                          &hr[i].algo,buf.ws,buf.ws_cap,st)!=CUBLAS_STATUS_SUCCESS) continue;
+        if(cudaMemcpyAsync(alt.data(),scratch,bytes,cudaMemcpyDeviceToHost,st)!=cudaSuccess ||
+           cudaStreamSynchronize(st)!=cudaSuccess) break;
+        size_t diffs=0,rounded=0,first=words;
+        for(size_t j=0;j<words;j++) {
+            const bool d=read16(ref,j,bf16)!=read16(alt,j,bf16);
+            if(d) { ++rounded; if(first==words) first=j; }
+            diffs+=bf16?d:(ref[j]!=alt[j]);
+        }
+        fprintf(stderr,"[mx-audit] M=%d N=%d K=%d index=%d base=%d alt=%d diff=%zu bf16=%zu first=%zu\n",
+                M,N,K,i,config_id(plan.algo),config_id(hr[i].algo),diffs,rounded,first);
+    }
+    cudaFree(scratch);
+}
+extern "C" int ds41_sf_pair(const void*,const void*,void*,void*,int,int,int,int,int,void*,cudaStream_t);
+extern "C" int ds41_sf_check(const void*,const void*,void*,size_t,size_t,cudaStream_t);
+namespace {
+int sf_mode() {
+    static const int mode=[] {
+        const char* v=std::getenv("DS41_MX_SF");
+        if (!v) return 0;
+        if (!strcmp(v,"check2")) return -2;
+        if (!strcmp(v,"2")) return 2;
+        if (!strcmp(v,"check")) return -1;
+        return !strcmp(v,"1") ? 1 : 0;
+    }();
+    return mode;
+}
+
+// Both buffers are private to this stream. No change to the matmul plan,
+// workspace size, row count, or cold-path tuning.
+int prepare_sf(MxStreamBuf* buf, const void* a, const void* b, int m, int n,
+               int kb, int g, cudaStream_t st) {
+    auto original=[&](void* sa,void* sb) {
+        if (g==1) return ds41_swizzle_sf_u32(a,sa,m,kb,1,st)!=0 ||
+                        ds41_swizzle_sf_u32(b,sb,n,kb,32,st)!=0;
+        return ds41_swizzle_sf_strided_u32(a,sa,m,kb,kb*g,g,st)!=0 ||
+               ds41_swizzle_sf_w_grouped_u32(b,sb,n,kb,g,st)!=0;
+    };
+    const int mode=sf_mode();
+    if (!mode) return original(buf->sa,buf->sb);
+    int rc=ds41_sf_pair(a,b,buf->sa,buf->sb,m,n,kb/4,g,0,nullptr,st);
+    if (rc<0) return original(buf->sa,buf->sb);
+    if (rc) return 1;
+    if (mode<0) {
+        const size_t na=size_t((m+127)&~127)*g*kb, nb=size_t((n+127)&~127)*g*kb;
+        // Borrow the as yet unused Lt workspace, or a temporary buffer for large shapes.
+        void* ref=buf->ws;
+        const bool big=na+nb+4>buf->ws_cap;
+        if (big && cudaMalloc(&ref,na+nb+4)!=cudaSuccess) std::abort();
+        const int mismatch=original(ref,(char*)ref+na) ? -1 :
+            ds41_sf_check(buf->sa,buf->sb,ref,na,nb,st);
+        if (big) cudaFree(ref);
+        if (mismatch) {
+            fprintf(stderr,"[mx-sf] M=%d N=%d K=%d G=%d mismatch=%d\n",m,n,kb*32,g,mismatch);
+            std::abort();
+        }
+    }
+    static thread_local unsigned seen=0;
+    const unsigned flag=g==1?1:2;
+    if (!(seen&flag)) {
+        seen|=flag;
+        fprintf(stderr,"[mx-sf] M=%d N=%d K=%d G=%d mode=%d\n",m,n,kb*32,g,mode);
+    }
+    return 0;
+}
 }
 
 extern "C" int rs_lt_mxfp8(const void* aq, const void* as_, const void* w, const void* ws, void* y,
@@ -852,6 +1115,7 @@ extern "C" int rs_lt_mxfp8(const void* aq, const void* as_, const void* w, const
                     g_mx_plans.emplace(key, std::move(p));
                     if (!plan->use_lt) return 1;
                 } else {
+                    if (mx_log()) fprintf(stderr,"[mx-live] M=%d N=%d K=%d bf16=%d\n",M,N,K,bf16out);
                     buf = mx_buf_for(st, sa_sz, sb_sz, 0, 32ULL << 20);
                     if (!buf) return 1;
                     auto p = std::make_unique<MxPlan>();
@@ -865,8 +1129,7 @@ extern "C" int rs_lt_mxfp8(const void* aq, const void* as_, const void* w, const
             }
         }
 
-        if (ds41_swizzle_sf_u32(as_, buf->sa, M, k_blk, 1, st) != 0) return 1;
-        if (ds41_swizzle_sf_u32(ws, buf->sb, N, k_blk, 32, st) != 0) return 1;
+        if (prepare_sf(buf,as_,ws,M,N,k_blk,1,st)) return 1;
         void* dSB = buf->sb;
         void* dSA = buf->sa;
         const float alpha = 1.f, beta = 0.f;
@@ -875,6 +1138,7 @@ extern "C" int rs_lt_mxfp8(const void* aq, const void* as_, const void* w, const
         cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dSA, sizeof(dSA));
         const auto rc = cublasLtMatmul(r.handle, plan->op, &alpha, w, plan->lA, aq, plan->lB, &beta,
                                        y, plan->lC, y, plan->lC, &plan->algo, buf->ws, buf->ws_cap, st);
+        if (rc==CUBLAS_STATUS_SUCCESS) mx_audit(*plan,*buf,w,aq,y,M,N,K,bf16out,st);
         return rc == CUBLAS_STATUS_SUCCESS ? 0 : 1;
     } catch (...) {
         return 1;
@@ -926,6 +1190,7 @@ extern "C" int rs_lt_mxfp8_grouped_q8(const void* aq, const void* as_, const voi
                     g_gq8_plans.emplace(key, std::move(p));
                     if (!plan->use_lt) return 1;
                 } else {
+                    if (mx_log()) fprintf(stderr,"[mx-live-gq8] M=%d N=%d K=%d G=%d\n",M,N,K,G);
                     buf = mx_buf_for(st, sa_sz, sb_sz, sd_sz, 32ULL << 20);
                     if (!buf) return 1;
                     auto p = std::make_unique<MxPlan>();
@@ -939,8 +1204,7 @@ extern "C" int rs_lt_mxfp8_grouped_q8(const void* aq, const void* as_, const voi
             }
         }
 
-        if (ds41_swizzle_sf_strided_u32(as_, buf->sa, M, k_blk, G * k_blk, G, st) != 0) return 1;
-        if (ds41_swizzle_sf_w_grouped_u32(ws, buf->sb, N, k_blk, G, st) != 0) return 1;
+        if (prepare_sf(buf,as_,ws,M,N,k_blk,G,st)) return 1;
         void *dSB = buf->sb, *dSA = buf->sa, *dSD = buf->sd;
         const float alpha = 1.f, beta = 0.f;
         cublasStatus_t rc;
@@ -957,4 +1221,69 @@ extern "C" int rs_lt_mxfp8_grouped_q8(const void* aq, const void* as_, const voi
     } catch (...) {
         return 1;
     }
+}
+
+// Join the two existing, warmed projections without materializing the
+// intermediate row-major scale tensor. Use their exact descriptors, plan
+// IDs and workspace policy. Never tune on pre-swizzled input.
+extern "C" int rs_lt_toa_pair(const void* x,const void* xs,const void* wa,const void* sa,
+                              const void* wb,const void* sb,void* yq,void* out,
+                              int rows,int m,cudaStream_t st) {
+    try {
+        const int mode=sf_mode();
+        if ((mode!=2 && mode!=-2) || rows<=64 || m<rows || m>131072 || m-rows>2 ||
+            !x || !xs || !wa || !sa || !wb || !sb || !yq || !out ||
+            (uintptr_t(yq)&15u)) return 1;
+        cudaStreamCaptureStatus cs=cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st,&cs)!=cudaSuccess || cs!=cudaStreamCaptureStatusNone) return 1;
+        auto& r=runtime();
+        std::lock_guard<std::mutex> lk(g_mx_mu);
+        auto ia=g_gq8_plans.find(std::make_tuple(rows,1024,4096,8,8192));
+        auto ib=g_mx_plans.find(std::make_tuple(m,5120,8192,1));
+        if (ia==g_gq8_plans.end() || ib==g_mx_plans.end() ||
+            !ia->second->use_lt || !ib->second->use_lt) return 1;
+        const auto& a=*ia->second;
+        const auto& b=*ib->second;
+        const size_t ra=(rows+127)&~127, rb=(m+127)&~127;
+        auto* buf=mx_buf_for(st,std::max(ra*1024,rb*256),5120*256,ra*256,
+            std::max({a.ws_bytes,b.ws_bytes,size_t(16)<<20}));
+        if (!buf) return 1;
+        // Keep the stream buffer reserved until both consumers are enqueued.
+        // The first Lt epilogue writes sd. The second consumes the relayed
+        // sa and sb, and yq has the same two or fewer padded rows as before.
+        if (prepare_sf(buf,xs,sa,rows,1024,128,8,st)) return 1;
+        const float alpha=1.f,beta=0.f;
+        auto bind_scales=[&](const MxPlan& p) {
+            return cublasLtMatmulDescSetAttribute(p.op,CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                                  &buf->sb,sizeof(buf->sb))==CUBLAS_STATUS_SUCCESS &&
+                   cublasLtMatmulDescSetAttribute(p.op,CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                                  &buf->sa,sizeof(buf->sa))==CUBLAS_STATUS_SUCCESS;
+        };
+        if (!bind_scales(a) ||
+            cublasLtMatmulDescSetAttribute(a.op,CUBLASLT_MATMUL_DESC_D_OUT_SCALE_POINTER,
+                                            &buf->sd,sizeof(buf->sd))!=CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmul(r.handle,a.op,&alpha,wa,a.lA,x,a.lB,&beta,nullptr,a.lC,
+                           yq,a.lD,&a.algo,buf->ws,buf->ws_cap,st)!=CUBLAS_STATUS_SUCCESS) return 1;
+        if (ds41_sf_pair(buf->sd,sb,buf->sa,buf->sb,m,5120,64,1,rows,yq,st)!=0) return 1;
+        if (!bind_scales(b) ||
+            cublasLtMatmul(r.handle,b.op,&alpha,wb,b.lA,yq,b.lB,&beta,out,b.lC,
+                           out,b.lC,&b.algo,buf->ws,buf->ws_cap,st)!=CUBLAS_STATUS_SUCCESS) return 1;
+        mx_audit(b,*buf,wb,yq,out,m,5120,8192,1,st);
+        static thread_local bool seen=false;
+        if (!seen) {
+            seen=true;
+            fprintf(stderr,"[mx-sf] relay rows=%d M=%d mode=%d\n",rows,m,mode);
+        }
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+// Only accept the exact unsplit projection already tested at all three
+// local row counts. Unknown and native plans retain the dense path.
+extern "C" int rs_lt_first_query(int m) {
+    std::lock_guard<std::mutex> lk(g_mx_mu);
+    auto it = g_mx_plans.find(std::make_tuple(m, 32768, 1280, 1));
+    return it != g_mx_plans.end() && it->second->use_lt && config_id(it->second->algo) == 9;
 }

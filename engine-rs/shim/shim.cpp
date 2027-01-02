@@ -641,6 +641,9 @@ int glm53_rdma_arn_big_bf16_cuda(float*, long long, cudaStream_t);
 int glm53_rdma_arn_send_cuda(float*, long long, cudaStream_t);
 int glm53_rdma_arn_materialize_cuda(float*, long long, int, cudaStream_t);
 int glm53_rdma_arn_rows_cuda(const void*, void*, long long, int, cudaStream_t);
+int ds41_arn_ced_stream_cuda(const void*, int, int, int, void*, void*, void*, cudaStream_t);
+int ds41_arn_fields_cuda(const void*, void*, long long, const void*, void*, long long, int, cudaStream_t);
+int ds41_arn_ced_cuda(const void*, void*, const long long*, int, cudaStream_t);
 int glm53_rdma_arn_rows_bf16r_cuda(const float*, void*, long long, long long, cudaStream_t);
 int glm53_rdma_arn_rows_bf16r_b16_cuda(const void*, void*, long long, long long, cudaStream_t);
 int glm53_rdma_arn_rows_bf16r_comb_cuda(const void*, int, const int*, const float*, int, int, void*, long long, long long, cudaStream_t);
@@ -810,11 +813,31 @@ int rs_reduce_scatter_comm_async(void* in, void* out, int64_t numel_out) {
     if (!rdma_arn_on() || !g_comm_mode || (numel_out * 4) % 16) return -1;
     return on_comm([&](cudaStream_t s) { return glm53_rdma_arn_rows_cuda(in, out, numel_out * 4, 0, s); }, false);
 }
+int rs_ds41_ag_fields(const void* x, void* out, int64_t m, const void* s, void* scales, int64_t n, int group) {
+    if (!rdma_arn_on() || !g_comm_mode) return -1;
+    return on_comm([&](cudaStream_t stream) {
+        return ds41_arn_fields_cuda(x, out, m, s, scales, n, group, stream);
+    }, false);
+}
 int rs_sp_all_gather(const void* in, void* out, int64_t bytes, int async) {
     if (!rdma_arn_on() || bytes % 16) return -1;
     auto f = [&](cudaStream_t s) { return glm53_rdma_arn_rows_cuda(in, out, bytes, 1, s); };
     if (g_comm_mode) { const int r = on_comm(f, !async); return async ? r : (r == 0 ? 0 : -2); }
     if (async) return -1;
+    return f(cur_stream()) == 0 ? 0 : -2;
+}
+// Synchronous at the stream boundary, like rs_sp_all_gather(..., 0).
+// The launch wrapper consumes the CPU lengths before returning.
+int rs_ds41_ced_stream(const void* runs, int nr, int world, int rows, void* h, void* mix, void* cnt) {
+    if (!rdma_arn_on()) return -1;
+    auto f = [&](cudaStream_t s) { return ds41_arn_ced_stream_cuda(runs, nr, world, rows, h, mix, cnt, s); };
+    if (g_comm_mode) return on_comm(f, true);
+    return f(cur_stream()) == 0 ? 0 : -2;
+}
+int rs_ds41_ced_gather(const void* in, void* out, const long long* bytes, int world) {
+    if (!rdma_arn_on()) return -1;
+    auto f = [&](cudaStream_t s) { return ds41_arn_ced_cuda(in, out, bytes, world, s); };
+    if (g_comm_mode) return on_comm(f, true);
     return f(cur_stream()) == 0 ? 0 : -2;
 }
 int rs_sp_alltoall(const void* in, void* out, int64_t bytes, int async) {

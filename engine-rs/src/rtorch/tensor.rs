@@ -633,7 +633,19 @@ impl Tensor {
                 let rc = unsafe { rtorch_cast_contig(self.data_ptr(), dst.data_ptr(), self.kind as i32, dst.kind as i32, n as i64) };
                 assert_eq!(rc, 0, "rtorch_cast_contig failed: {rc}");
             } else {
-                assert!(self.shape.len() <= 8, "strided copy rank > 8");
+                // The CUDA copy descriptor has eight axes. Slice a shortest
+                // axis of higher-rank views on both sides, keeping strides
+                // (including broadcast zeros), offsets and stream order.
+                // Still images usually have a singleton temporal group.
+                if self.shape.len() > 8 {
+                    assert_eq!(self.shape, dst.shape, "strided copy shape mismatch");
+                    let (axis, &len) = self.shape.iter().enumerate().min_by_key(|&(_, n)| *n).unwrap();
+                    for i in 0..len {
+                        self.select(axis as i64, i)
+                            .copy_into_opt(&dst.select(axis as i64, i), non_blocking);
+                    }
+                    return;
+                }
                 let rc = unsafe {
                     rtorch_strided_copy(
                         self.data_ptr(), dst.data_ptr(),
@@ -826,3 +838,31 @@ macro_rules! impl_try_from_tensor_vec {
 }
 
 impl_try_from_tensor_vec!(u8, i8, i16, i32, i64, f32, f64, bool, half::f16, half::bf16);
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    #[test]
+    fn gpu_strided_copy_over_eight_axes() {
+        let gpu = Device::Cuda(0);
+        let v: Vec<_> = (0..1024i32).collect();
+        let x = Tensor::from_slice(&v).to_device(gpu).view([2; 10]);
+        let reversed = x.permute([9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+        let storage = Tensor::zeros([1026], (Kind::Float, gpu));
+        let mut dst = storage.narrow(0, 1, 1024).view([2; 10]).transpose(1, 6);
+        dst.copy_(&reversed);
+        let data = Vec::<f32>::try_from(storage.to_device(Device::Cpu)).unwrap();
+        assert_eq!((data[0], data[1025]), (0., 0.));
+        for i in 0..1024u32 {
+            let change = ((i >> 8) ^ (i >> 3)) & 1;
+            let source = (i ^ (change << 8) ^ (change << 3)).reverse_bits() >> 22;
+            assert_eq!(data[i as usize + 1], source as f32);
+        }
+
+        // Singleton time dimension broadcast twice, as in a still canvas.
+        let image = x.select(0, 1).select(0, 0).unsqueeze(0).expand([2; 9], false);
+        let pixels = Vec::<i32>::try_from(image.contiguous().view([-1]).to_device(Device::Cpu)).unwrap();
+        assert_eq!(pixels, v[512..768].repeat(2));
+    }
+}

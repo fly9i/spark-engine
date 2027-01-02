@@ -387,6 +387,17 @@ impl Cache {
     /// Segment size in tokens.
     pub(crate) fn seg_tokens(&self)->i64 {self.seg}
     pub(crate) fn entry_segs(&self,id:u64)->Option<&[u64]> {self.entries.iter().find(|e|e.id==id).map(|e|e.segs.as_slice())}
+    /// The cache owns the read lease until the writer has released all device rows.
+    pub(crate) fn writing(&self, tag: u64) -> bool {
+        self.pending.iter().any(|w| w.tag == tag && !w.done.load(Ordering::Acquire))
+    }
+    /// Identity only, including queued writes. Never authorizes a disk read or
+    /// implies that a second producer owns the original producer's segments.
+    pub(crate) fn checkpoint_id(&self, ids: &[i64], which: usize) -> Option<u64> {
+        if ids.len() < self.min { return None; }
+        let key = hash_ids(ids);
+        self.entries.iter().find(|e| e.key == key && e.len == ids.len() && e.which == which).map(|e| e.id)
+    }
     /// Evict least recently used entries until `extra` more bytes fit (never `protect`). Replicated.
     fn evict_to(&mut self,extra:u64,protect:Option<u64>) {
         while self.total+extra>self.cap {
@@ -528,8 +539,13 @@ impl Cache {
     /// The longest cached entry that is a prefix of `q` (strict, or exact when `exact_ok(which)`), longer than
     /// `longer_than` and at least `min_len`. Returns (entry id, length).
     pub(crate) fn lookup(&self,q:&[i64],longer_than:usize,min_len:usize,exact_ok:impl Fn(usize)->bool)->Option<(u64,usize)> {
+        self.lookup_where(q,longer_than,min_len,|len,which|len<q.len()||exact_ok(which))
+    }
+    /// Filter before matching. A longer checkpoint for another execution
+    /// shape must not mask a usable shorter entry with the same prefix.
+    pub(crate) fn lookup_where(&self,q:&[i64],longer_than:usize,min_len:usize,accept:impl Fn(usize,usize)->bool)->Option<(u64,usize)> {
         let pc=self;
-        let mut cands:Vec<&Entry>=pc.entries.iter().filter(|e|e.len<=q.len()&&(e.len<q.len()||exact_ok(e.which))&&e.len>longer_than&&e.len>=min_len
+        let mut cands:Vec<&Entry>=pc.entries.iter().filter(|e|e.len<=q.len()&&e.len>longer_than&&e.len>=min_len&&accept(e.len,e.which)
             &&e.state.load(Ordering::Acquire)==OK&&e.segs.iter().all(|s|pc.segs[s].state.load(Ordering::Acquire)==OK)).collect();
         if cands.is_empty() {return None;}
         cands.sort_by_key(|e|e.len);

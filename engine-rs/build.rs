@@ -124,7 +124,7 @@ fn main() {
         "rtorch_ops",
         "rdma_arn", "c12", "draft_q4", "ablate", "sampling", "vit_attn",
         "bf16_gemv", "fp8_b128", "bf16_gemm",
-        "ds41", "ds41_moe", "ds41_hc", "ds41_attn", "ds41_mx", "ds41_ops",
+        "ds41", "ds41_g12", "ds41_moe", "ds41_hc", "ds41_attn", "ds41_mx", "ds41_ops",
         "qwen_exl3", "qwen_gdn", "qwen_qsa", "qwen_moe", "qwen_hc", "qwen_hcx", "qwen_ple", "qwen_f16", "qwen_q8",
     ];
     let mut jobs: Vec<(String, Vec<String>, String, String)> = Vec::new();

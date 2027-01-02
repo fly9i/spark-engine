@@ -81,7 +81,7 @@ impl Mtp {
             && layers.iter().all(|l| l.attn.wkv.fp4.is_none() && l.attn.wkv.n() % 32 == 0)).then(|| {
             let ws: Vec<Tensor> = layers.iter().map(|l| l.attn.wkv.w.shallow_clone()).collect();
             let ss: Vec<Tensor> = layers.iter().map(|l| l.attn.wkv.s.shallow_clone()).collect();
-            Fp8W { w: Tensor::cat(&ws, 0).contiguous(), s: Tensor::cat(&ss, 0).contiguous(), fp4: None }
+            Fp8W { w: Tensor::cat(&ws, 0).contiguous(), s: Tensor::cat(&ss, 0).contiguous(), fp4: None, c7: None }
         });
         Mtp {
             layers,
@@ -122,6 +122,7 @@ pub struct MtpGraph {
     single: Option<MtpSingleGraph>,
     mid: Vec<[Tensor; 2]>, obuf: Vec<Tensor>, xf: Tensor, logits: Tensor, _keep: Vec<Tensor>,
     mk: Option<MarkovGraph>,
+    mk_margin: Option<MarkovGraph>,
 }
 
 /// The sequential part of a draft (DS41_DRAFT_GRAPH, default on) as one graph per B on top of the body graph's head
@@ -154,7 +155,7 @@ fn draft_seed(seed: u64, temp: f32, p0: i64) -> u64 {
 /// 3455 rows): expected acceptance 0.609 at 1.0, 0.619 at 0.6 / 0.7, 0.618 at 0.8, 0.601 at 1.1 (1 - TV: 0.622). Service
 /// A/B with fixed seeds (same 15 texts byte for byte in every arm): tokens per round 1.972 / 1.984 -> 2.013 / 2.022,
 /// 44.3 -> 45.5 tok/s. Default 0.7 (1 = the earlier behaviour).
-fn draft_tscale() -> f32 {
+pub(super) fn draft_tscale() -> f32 {
     static E: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *E.get_or_init(|| std::env::var("DS41_DRAFT_TSCALE").ok().and_then(|v| v.parse::<f32>().ok()).filter(|&x| x > 0.0).unwrap_or(0.7))
 }
@@ -184,8 +185,45 @@ pub fn spec_len(conf: &[f32], max: usize) -> usize {
     d
 }
 
+// Each graph owns h0 outside the graph pool. The first call fills all rows, subsequent calls
+// only update the variable prefix of each block. Noise *embeddings* are constant, but positions,
+// attention and all later hidden states must still be computed for every row.
+fn draft_static() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS41_DRAFT_STATIC").map_or(true, |v| v != "0"))
+}
+
+// Optional end-to-end replay assertion, including HC expansion, inter-sequence strides and
+// both stages. The extra collective is enabled explicitly on *all* ranks only in tests.
+fn check_draft_input(m: &Model, h0: &Tensor, ids: &[i64], bsz: usize) {
+    static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*CHECK.get_or_init(|| std::env::var("DS41_DRAFT_STATIC_CHECK").as_deref() == Ok("1")) { return; }
+    let rows = h0.size()[0];
+    let mut full = vec![m.c.dspark_noise; rows as usize];
+    for (dst, src) in full.chunks_exact_mut(rows as usize / bsz).zip(ids.chunks_exact(ids.len() / bsz)) {
+        dst[..src.len()].copy_from_slice(src);
+    }
+    let reference = m.embed(&super::kern::upload_i64(&full, m.dev))
+        .unsqueeze(1).expand([rows, m.c.hc, m.c.dim], false).contiguous();
+    assert!(h0.view_dtype(Kind::Uint8).equal(&reference.view_dtype(Kind::Uint8)));
+    eprintln!("[ds41-draft] static input exact: batch={bsz} rows={rows} dynamic={}", ids.len());
+}
+
+fn refresh_draft(h0: &mut Tensor, e: &Tensor, batch: usize) {
+    let (rows, hc, dim) = (h0.size()[0], h0.size()[1], h0.size()[2]);
+    let b = batch as i64;
+    if e.size()[0] == rows {
+        h0.copy_(&e.unsqueeze(1).expand([rows, hc, dim], false));
+    } else {
+        let real = e.size()[0] / b;
+        assert!(real > 0 && real * b == e.size()[0] && rows % b == 0);
+        h0.view([b, rows / b, hc, dim]).narrow(1, 0, real)
+            .copy_(&e.view([b, real, 1, dim]).expand([b, real, hc, dim], false));
+    }
+}
+
 /// What a verify changed, to roll back to any accepted length.
-pub struct Rollback { pos0: i64, n: i64, ring: Vec<Tensor>, saved: Option<Tensor> }
+pub struct Rollback { pos0: i64, n: i64, ring: Vec<Tensor>, saved: Option<Tensor>, epoch: Option<u64> }
 /// DS41_RING_FUSED (default on; 0: an index_select / index_copy per layer): the window rings' checkpoint and rollback of
 /// a speculative round in one launch each (kern::ring_save / ring_restore; the same bytes).
 fn ring_fused_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_RING_FUSED").map_or(true, |v| v != "0")) }
@@ -237,7 +275,7 @@ impl Model {
         let world = self.sp.world as i64;
         let rank = self.sp.rank as i64;
         let mut ws_ref = self.head_ws.borrow_mut();
-        let ws = ws_ref.get_or_insert_with(|| super::kern::HeadCoarseWs::new(c6.v, c6.k, world, self.dev));
+        let ws = ws_ref.get_or_insert_with(|| super::kern::HeadCoarseWs::new(c6, world, self.dev));
         let mut out = Vec::with_capacity(r);
         for a in (0..r).step_by(32) {
             let n = 32.min(r - a);
@@ -268,12 +306,11 @@ impl Model {
                 static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                 let c = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if c <= 20 || c % 50 == 0 {
-                    eprintln!("[ds41-head-c6] call {c} m={n} cand={cnts:?} ovf={ovf}");
+                    eprintln!("[ds41-head-c6] call {c} m={n} cand={cnts:?} ovf={} mask={:#010x}", u8::from(ovf != 0), ovf as u32);
                 }
             }
         }
-        static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *CHECK.get_or_init(|| std::env::var("DS41_VERIFY_HEAD_CHECK").as_deref() == Ok("1")) {
+        if super::kern::verify_head_check() {
             let exact = self.sample_rows(&self.logits_local(x), temps, keys);
             assert_eq!(out, exact, "DS41_VERIFY_HEAD_CHECK: coarse verify head diverged from exact C12 head!");
         }
@@ -375,14 +412,18 @@ impl Model {
         }
     }
 
-    /// Batched `mtp_seed` across multiple sequences (DS41_MTP_SEED_BATCH, default on): reads `main_proj` and
-    /// `mtp.{0..2}.attn.wkv` once (and runs one RDMA all-gather) instead of once per sequence. Bit-identical to
-    /// calling `mtp_seed` per sequence whenever total rows <= `wide_rows()` (up to 32 under DS41_BATCH_INVARIANT).
+    /// Seed accepted verification rows. Batching shares main_proj, its all-gather
+    /// and the draft KV projections across sequences.
     pub fn mtp_seed_batch(&self, seqs: &mut [&mut Seq], hids: &[Tensor], pos0s: &[i64]) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| std::env::var("DS41_MTP_SEED_BATCH").map_or(true, |v| v != "0"));
         let Some(mt) = &self.mtp else { return };
-        if !on || seqs.len() <= 1 {
+        // A single accepted path can itself exceed 16 rows. Keep verification
+        // projections on the same kernels as one-row decoding even when we
+        // bypass batching. Prefill calls mtp_seed directly and is unaffected.
+        let batched = on && seqs.len() > 1;
+        let _wide = (batched || super::kern::batch_inv_on()).then(super::kern::WideScope::new);
+        if !batched {
             for ((s, h), &p0) in seqs.iter_mut().zip(hids).zip(pos0s) {
                 self.mtp_seed(s, h, p0);
             }
@@ -402,7 +443,6 @@ impl Model {
         }
         let tot: i64 = keeps.iter().sum();
         if tot == 0 { return; }
-        let _wide = super::kern::WideScope::new();
         if tot > super::kern::wide_rows() {
             for ((s, h), &p0) in seqs.iter_mut().zip(hids).zip(pos0s) {
                 self.mtp_seed(s, h, p0);
@@ -463,17 +503,18 @@ impl Model {
         let c = &self.c;
         let dev = self.dev;
         let blk = c.dspark_block;
-        let mut ids = Vec::new();
+        let reuse = graph_on() && draft_static() && self.mtp_graphs.borrow().contains_key(&seqs.len());
+        let mut ids = Vec::with_capacity(if reuse { toks.len() } else { toks.len() * blk as usize });
         let mut posv = Vec::new();
         for (s, &t) in seqs.iter().zip(toks) {
             ids.push(t);
-            ids.extend(std::iter::repeat(c.dspark_noise).take(blk as usize - 1));
+            if !reuse { ids.extend(std::iter::repeat(c.dspark_noise).take(blk as usize - 1)); }
             posv.extend(s.pos..s.pos + blk);
         }
         let pos = super::kern::upload_i64(&posv, dev);
-        let e = self.embed(&super::kern::upload_i64(&ids, dev));                        // [R, dim]
+        let e = self.embed(&super::kern::upload_i64(&ids, dev)); // variable prefix on replay
         if graph_on() && draft_graph_on() && self.draft_debug.borrow().is_none() {
-            let out = self.mtp_draft_graph(seqs, &e, &pos, toks, temps, seeds);
+            let out = self.mtp_draft_graph(seqs, &e, &pos, toks, temps, seeds, &ids);
             static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *CHECK.get_or_init(|| std::env::var("DS41_DRAFT_GRAPH_CHECK").as_deref() == Ok("1")) {
                 // the eager loop on the same head logits (the body graph's outputs, untouched by the Markov graph)
@@ -493,7 +534,7 @@ impl Model {
             }
             return out;
         }
-        let (xf, logits) = if graph_on() { self.mtp_body_graph(seqs, &e, &pos, true) } else { self.mtp_body(seqs, &e, &pos, None) };
+        let (xf, logits) = if graph_on() { self.mtp_body_graph(seqs, &e, &pos, true, &ids) } else { self.mtp_body(seqs, &e, &pos, None) };
         let (d, cf) = self.markov_eager(seqs, &xf, &logits, toks, temps, seeds);
         (d, cf, vec![None; seqs.len()])
     }
@@ -692,7 +733,7 @@ impl Model {
 
     /// The drafts through the body graph and the Markov graph (MarkovGraph): same tokens and confidences as the eager
     /// loop of mtp_draft.
-    fn mtp_draft_graph(&self, seqs: &[&mut Seq], e: &Tensor, pos: &Tensor, toks: &[i64], temps: &[f32], seeds: &[u64]) -> (Vec<Vec<i64>>, Vec<Vec<f32>>, Vec<Option<super::tree::DraftBranch>>) {
+    fn mtp_draft_graph(&self, seqs: &[&mut Seq], e: &Tensor, pos: &Tensor, toks: &[i64], temps: &[f32], seeds: &[u64], ids: &[i64]) -> (Vec<Vec<i64>>, Vec<Vec<f32>>, Vec<Option<super::tree::DraftBranch>>) {
         use crate::tp::graph::{begin_pool, end, Owned};
         let (bsz, blk, dev) = (seqs.len(), self.c.dspark_block as usize, self.dev);
         assert!(bsz <= 64, "the Gumbel parameter rows hold 64 sequences");
@@ -702,38 +743,76 @@ impl Model {
         for j in 0..blk {
             for (b, s) in seqs.iter().enumerate() { kv[j * 64 + b] = crate::sampling::key(draft_seed(seeds[b], temps[b], s.pos), (s.pos + j as i64 + 1) as u64) as i64; }
         }
-        let _ = self.mtp_body_graph(seqs, e, pos, false);
+        let _ = self.mtp_body_graph(seqs, e, pos, false, ids);
         let mut graphs = self.mtp_graphs.borrow_mut();
         let g = graphs.get_mut(&bsz).expect("body graph");
-        if g.mk.is_none() {
-            super::mem::release();
-            let prev = Tensor::zeros([bsz as i64], (Kind::Int64, dev));
-            let tbuf = Tensor::zeros([64], (Kind::Float, dev));
-            let kbuf = Tensor::zeros([blk as i64 * 64], (Kind::Int64, dev));
-            let rows: Vec<Tensor> = (0..blk as i64).map(|j| Tensor::from_slice(&(0..bsz as i64).map(|b| b * blk as i64 + j).collect::<Vec<_>>()).to_device(dev)).collect();
-            let qloc = (rs_on() || stats_on() || ranks_on()).then(|| Tensor::zeros([blk as i64, bsz as i64, self.sp.v1 - self.sp.v0], (Kind::Float, dev)));
-            crate::rtorch::Cuda::synchronize(0);
-            begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
-            let out = self.markov_steps(&g.xf, &g.logits, &prev, &tbuf, &kbuf, &rows, qloc.as_ref(), true);
-            end().expect("capture end");
-            let mut keep = rows;
-            keep.push(g.xf.shallow_clone());
-            keep.push(g.logits.shallow_clone());
-            g.mk = Some(MarkovGraph { prev, temps: tbuf, keys: kbuf, out, qloc, g: Owned::take(), _keep: keep });
-            super::mem::occupy();
+        // The top-two graph reads both temperature and the per-position
+        // keys on every replay. The sample policy is calibrated only for
+        // the ordinary 0.7 draft scale. Never take the RS/diagnostic path.
+        let sampling = bsz <= 4 && temps.iter().any(|&t| t > 0.) && draft_tscale() == 0.7
+            && temps.iter().all(|t| *t == 0. || (0.2f32 * 0.7..=1.2f32 * 0.7).contains(t))
+            && !super::tree::spec_tree_on();
+        let mode = match bsz {
+            1 if sampling => super::tree::sample::mode(),
+            1 => super::tree::margin::mode(),
+            2..=4 if sampling => super::tree::batch_value::sample_mode(),
+            2..=4 => super::tree::batch_value::mode(),
+            _ => 0,
+        };
+        let eligible = mode > 0 && blk == 5 && (sampling || temps.iter().all(|&t| t == 0.0))
+            && !rs_on() && !stats_on() && !ranks_on();
+        // Retain the original graph for fallback and the exact comparison.
+        let use_margin = eligible && !super::tree::spec_tree_on()
+            && super::kern::markov_fused_on()
+            && std::env::var("DS41_MARKOV_FIN").map_or(true, |v| v != "0");
+        let mut run = |summary: bool| {
+            let slot = if summary { &mut g.mk_margin } else { &mut g.mk };
+            if slot.is_none() {
+                super::mem::release();
+                let prev = Tensor::zeros([bsz as i64], (Kind::Int64, dev));
+                let tbuf = Tensor::zeros([64], (Kind::Float, dev));
+                let kbuf = Tensor::zeros([blk as i64 * 64], (Kind::Int64, dev));
+                let rows: Vec<Tensor> = (0..blk as i64).map(|j| Tensor::from_slice(&(0..bsz as i64).map(|b| b * blk as i64 + j).collect::<Vec<_>>()).to_device(dev)).collect();
+                let qloc = (rs_on() || stats_on() || ranks_on()).then(|| Tensor::zeros([blk as i64, bsz as i64, self.sp.v1 - self.sp.v0], (Kind::Float, dev)));
+                crate::rtorch::Cuda::synchronize(0);
+                begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
+                let out = if summary {
+                    self.markov_margin(&g.xf, &g.logits, &prev, &tbuf, &kbuf, blk as i64)
+                } else { None }.unwrap_or_else(|| self.markov_steps(&g.xf, &g.logits, &prev, &tbuf, &kbuf, &rows, qloc.as_ref(), true));
+                end().expect("capture end");
+                let mut keep = rows;
+                keep.push(g.xf.shallow_clone());
+                keep.push(g.logits.shallow_clone());
+                *slot = Some(MarkovGraph { prev, temps: tbuf, keys: kbuf, out, qloc, g: Owned::take(), _keep: keep });
+                super::mem::occupy();
+            }
+            let mk = slot.as_mut().unwrap();
+            super::kern::upload_into(&mk.prev, toks);
+            super::kern::upload_into(&mk.temps, &tv);
+            super::kern::upload_into(&mk.keys, &kv);
+            mk.g.replay();
+            match &mk.qloc { Some(ql) => self.keep_draft_q(ql, temps), None => *self.draft_q.borrow_mut() = None }
+            let stride = mk.out.size()[2] as usize;
+            let host: Vec<f32> = Vec::<f32>::try_from(mk.out.to_device(Device::Cpu).view(-1)).unwrap();
+            (stride, host)
+        };
+        let old = (mode == 2 && use_margin).then(|| run(false));
+        let (stride, host) = run(use_margin);
+        if let Some((old_stride, old)) = old {
+            assert_eq!((old_stride, stride), (2, 4));
+            assert_eq!(old.len(), 2 * blk * bsz);
+            assert_eq!(host.len(), 4 * blk * bsz);
+            for j in 0..blk * bsz {
+                assert_eq!(old[2 * j].to_bits(), host[4 * j].to_bits(), "Markov id {j}");
+                assert_eq!(old[2 * j + 1].to_bits(), host[4 * j + 1].to_bits(), "Markov confidence {j}");
+            }
+            eprintln!("[ds41-margin] {blk} draft pairs exact b={bsz}");
         }
-        let mk = g.mk.as_mut().unwrap();
-        super::kern::upload_into(&mk.prev, toks);
-        super::kern::upload_into(&mk.temps, &tv);
-        super::kern::upload_into(&mk.keys, &kv);
-        mk.g.replay();
-        match &mk.qloc { Some(ql) => self.keep_draft_q(ql, temps), None => *self.draft_q.borrow_mut() = None }
-        let stride = mk.out.size()[2] as usize;
-        let host: Vec<f32> = Vec::<f32>::try_from(mk.out.to_device(Device::Cpu).view(-1)).unwrap();   // [blk, B, 2, 6, or 8]
         let mut drafts = vec![Vec::with_capacity(blk); bsz];
         let mut confs = vec![Vec::with_capacity(blk); bsz];
-        if stride == 6 || stride == 8 {
+        if stride == 4 || stride == 6 || stride == 8 {
             let mut branches: Vec<Option<super::tree::DraftBranch>> = (0..bsz).map(|_| Some(super::tree::DraftBranch {
+                raw_margin: eligible,
                 alt_toks: Vec::with_capacity(blk),
                 alt_margins: Vec::with_capacity(blk),
                 alt0_chain: Vec::with_capacity(blk.saturating_sub(1)),
@@ -750,7 +829,7 @@ impl Model {
                     let br = branches[b].as_mut().unwrap();
                     br.alt_toks.push(host[base + 2] as i64);
                     br.alt_margins.push(host[base + 3]);
-                    if j > 0 {
+                    if stride >= 6 && j > 0 {
                         br.alt0_chain.push(host[base + 4] as i64);
                         br.alt0_confs.push(host[base + 5]);
                     }
@@ -770,6 +849,67 @@ impl Model {
             }
             (drafts, confs, vec![None; bsz])
         }
+    }
+
+    // The second score is already available in the top-two kernel.
+    // Only the winning token advances. No alternate embeddings, extra
+    // model projections, or branch continuations are evaluated.
+    #[allow(clippy::too_many_arguments)]
+    fn markov_margin(
+        &self,
+        xf: &Tensor,
+        logits: &Tensor,
+        prev: &Tensor,
+        temps: &Tensor,
+        keys: &Tensor,
+        blk: i64,
+    ) -> Option<Tensor> {
+        let mt = self.mtp.as_ref().unwrap();
+        let c = &self.c;
+        let b = prev.size()[0];
+        let (world, rank) = (self.sp.world as i64, self.sp.rank as i64);
+        if !(1..=4).contains(&b) || blk != 5 || xf.size()[0] != b * blk || !super::kern::markov_fused_on() {
+            return None;
+        }
+        let conf_x = mt.conf.narrow(0, 0, c.dim);
+        let conf_m = mt.conf.narrow(0, c.dim, c.dspark_markov_rank);
+        let cf_x = xf.to_kind(Kind::Float).matmul(&conf_x).contiguous();
+        let out = Tensor::empty([blk, b, 4], (Kind::Float, self.dev));
+        let mut token = prev.shallow_clone();
+        for j in 0..blk {
+            let emb = mt.markov_embed.index_select(0, &token);
+            let packet = Tensor::empty([world, b, 4], (Kind::Float, self.dev));
+            let kj = keys.narrow(0, j * 64, 64);
+            let ran = match &mt.markov_fp4 {
+                Some((wq, ws)) => super::kern::markov_fp4_top2(
+                    &emb, wq, ws, logits, blk, j, b, self.sp.v0, temps, &kj, &packet, world, rank,
+                ),
+                None => super::kern::c12_markov_top2(
+                    &emb,
+                    &mt.markov_head,
+                    logits,
+                    blk,
+                    j,
+                    b,
+                    self.sp.v0,
+                    temps,
+                    &kj,
+                    &packet,
+                    world,
+                    rank,
+                ),
+            };
+            if !ran {
+                return None;
+            }
+            if world > 1 {
+                crate::tp::allreduce(&packet);
+            }
+            let next = Tensor::empty([b], (Kind::Int64, self.dev));
+            super::kern::markov_margin_fin(&packet, world, b, &emb, &conf_m, &cf_x, blk, j, &next, &out.get(j));
+            token = next;
+        }
+        Some(out)
     }
 
     /// The Markov / sampling / confidence steps of a draft on the device (captured by mtp_draft_graph): prev [B] the
@@ -931,14 +1071,22 @@ impl Model {
     }
 
     /// What a verify of `n` rows from the current position changes (window ring slots), to roll back later.
+    pub(super) fn pending_window(&self, seq: &Seq, n: i64, epoch: u64) -> Rollback {
+        static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ring = if *CHECK.get_or_init(|| std::env::var("DS41_WINDOW_CHECK").as_deref() == Ok("1")) {
+            seq.win.iter().map(Tensor::copy).collect()
+        } else { Vec::new() };
+        Rollback { pos0: seq.pos, n, ring, saved: None, epoch: Some(epoch) }
+    }
+
     pub fn spec_checkpoint(&self, seq: &Seq, n: i64) -> Rollback {
         let uniform = !seq.win.is_empty() && seq.win.len() <= 64
             && seq.win.iter().all(|r| r.is_contiguous() && r.size() == seq.win[0].size() && r.kind() == seq.win[0].kind());
         if ring_fused_on() && n <= self.c.window && uniform {
-            return Rollback { pos0: seq.pos, n, ring: Vec::new(), saved: Some(super::kern::ring_save(&seq.win, seq.pos, n)) };
+            return Rollback { pos0: seq.pos, n, epoch: None, ring: Vec::new(), saved: Some(super::kern::ring_save(&seq.win, seq.pos, n)) };
         }
         let slots = Tensor::arange_start(seq.pos, seq.pos + n, (Kind::Int64, self.dev)).remainder(self.c.window);
-        Rollback { pos0: seq.pos, n, ring: seq.win.iter().map(|r| r.index_select(0, &slots)).collect(), saved: None }
+        Rollback { pos0: seq.pos, n, epoch: None, ring: seq.win.iter().map(|r| r.index_select(0, &slots)).collect(), saved: None }
     }
 
     /// The window attention of stage i for every sequence's block rows: o [R, heads, head_dim].
@@ -988,13 +1136,13 @@ impl Model {
 
     /// The draft body through the per-B graphs (captured on first use).
     /// `copy_out` false: the graph's own output tensors (valid until its next replay).
-    fn mtp_body_graph(&self, seqs: &[&mut Seq], e: &Tensor, pos_now: &Tensor, copy_out: bool) -> (Tensor, Tensor) {
+    fn mtp_body_graph(&self, seqs: &[&mut Seq], e: &Tensor, pos_now: &Tensor, copy_out: bool, ids: &[i64]) -> (Tensor, Tensor) {
         use crate::tp::graph::{begin_pool, end, Owned};
         let _wide = super::kern::WideScope::new();
         let mt = self.mtp.as_ref().unwrap();
         let c = &self.c;
         let bsz = seqs.len();
-        let r = e.size()[0];
+        let r = pos_now.size()[0];
         let mut graphs = self.mtp_graphs.borrow_mut();
         if let Some(g) = graphs.get_mut(&bsz) {
             if let Some(sg) = &g.single {
@@ -1009,13 +1157,15 @@ impl Model {
                 super::kern::h2d(sg.desc_dev.data_ptr(), buf);
                 sg.fence[cur].record();
                 let _ = g.pos.copy_(pos_now);
-                let _ = g.h0.copy_(&e.unsqueeze(1).expand([r, c.hc, c.dim], false));
+                refresh_draft(&mut g.h0, e, bsz);
+                check_draft_input(self, &g.h0, ids, bsz);
                 sg.g.replay();
                 sg.calls.set(sg.calls.get() + 1);
                 return if copy_out { (g.xf.copy(), g.logits.copy()) } else { (g.xf.shallow_clone(), g.logits.shallow_clone()) };
             }
             let _ = g.pos.copy_(pos_now);
-            let _ = g.h0.copy_(&e.unsqueeze(1).expand([r, c.hc, c.dim], false));
+            refresh_draft(&mut g.h0, e, bsz);
+            check_draft_input(self, &g.h0, ids, bsz);
             for (i, layer) in mt.layers.iter().enumerate() {
                 g.s1[i].replay();
                 let [q, kv] = &g.mid[i];
@@ -1103,7 +1253,7 @@ impl Model {
             graphs.insert(bsz, MtpGraph {
                 pos, h0, s1: Vec::new(), s3: Vec::new(), fin: None,
                 single: Some(MtpSingleGraph { g: sg, desc_dev, slot, host, fence, calls: std::cell::Cell::new(1) }),
-                mid: Vec::new(), obuf: Vec::new(), xf, logits, _keep: keep, mk: None,
+                mid: Vec::new(), obuf: Vec::new(), xf, logits, _keep: keep, mk: None, mk_margin: None,
             });
             super::mem::occupy();
             return out;
@@ -1145,7 +1295,7 @@ impl Model {
         let fin = Owned::take();
         fin.replay();
         let out = if copy_out { (xf.copy(), logits.copy()) } else { (xf.shallow_clone(), logits.shallow_clone()) };
-        graphs.insert(bsz, MtpGraph { pos, h0, s1, s3, fin: Some(fin), single: None, mid, obuf, xf, logits, _keep: keep, mk: None });
+        graphs.insert(bsz, MtpGraph { pos, h0, s1, s3, fin: Some(fin), single: None, mid, obuf, xf, logits, _keep: keep, mk: None, mk_margin: None });
         super::mem::occupy();
         out
     }
@@ -1173,6 +1323,7 @@ impl Model {
         }
         let steps = max_extra.clamp(1, blk);
         let gkey = (bsz, steps);
+        let reuse = draft_static() && self.mtp_chain2_graphs.borrow().contains_key(&gkey);
         let scaled: Vec<f32> = temps.iter().map(|&t| t * draft_tscale()).collect();
         let temps = &scaled[..];
         let mut ids = Vec::with_capacity(bsz * blk2);
@@ -1182,7 +1333,7 @@ impl Model {
             assert!(d1[b].len() >= blk, "chain2 requires full block-1 drafts");
             ids.push(toks[b]);
             ids.extend_from_slice(&d1[b][..blk]);
-            ids.extend(std::iter::repeat(c.dspark_noise).take(blk - 1));
+            if !reuse { ids.extend(std::iter::repeat(c.dspark_noise).take(blk - 1)); }
             posv.extend(seqs[b].pos..seqs[b].pos + blk2 as i64);
             prev_d5.push(d1[b][blk - 1]);
         }
@@ -1210,7 +1361,8 @@ impl Model {
             super::kern::h2d(sg.desc_dev.data_ptr(), buf);
             sg.fence[cur].record();
             let _ = g.pos.copy_(&pos_now);
-            let _ = g.h0.copy_(&e.unsqueeze(1).expand([r, c.hc, c.dim], false));
+            refresh_draft(&mut g.h0, &e, bsz);
+            check_draft_input(self, &g.h0, &ids, bsz);
             sg.g.replay();
             sg.calls.set(sg.calls.get() + 1);
         } else {
@@ -1277,7 +1429,7 @@ impl Model {
             graphs.insert(gkey, MtpGraph {
                 pos, h0, s1: Vec::new(), s3: Vec::new(), fin: None,
                 single: Some(MtpSingleGraph { g: sg, desc_dev, slot, host, fence, calls: std::cell::Cell::new(1) }),
-                mid: Vec::new(), obuf: Vec::new(), xf, logits, _keep: keep, mk: None,
+                mid: Vec::new(), obuf: Vec::new(), xf, logits, _keep: keep, mk: None, mk_margin: None,
             });
             super::mem::occupy();
         }
@@ -1348,9 +1500,13 @@ impl Model {
 
     /// Keeps the first `keep` rows of the verified chunk and undoes the rest.
     pub fn spec_rollback(&self, seq: &mut Seq, rb: Rollback, keep: i64) {
+        if let Some(epoch) = rb.epoch {
+            self.commit_prefix(seq, rb.pos0, rb.n, epoch, keep, &rb.ring);
+        } else {
+            self.restore_ring(seq, &rb, keep);
+        }
         if keep >= rb.n { return; }
         let new_pos = rb.pos0 + keep;
-        self.restore_ring(seq, &rb, keep);
         // compressor open groups: the rows of the accepted positions of the (now) open group
         for (&src, (ks, ss)) in seq.cstate.iter_mut() {
             let ratio = self.c.compress[src];

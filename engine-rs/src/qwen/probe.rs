@@ -144,11 +144,6 @@ pub fn gen(dir: &Path, ids_path: &Path, n_new: usize, dump: Option<&Path>) {
     crate::rtorch::Cuda::synchronize(0);
     let pf = t1.elapsed().as_secs_f64();
     eprintln!("[qwen] prefill {} tokens {:.2}s ({:.0} tok/s)", ids.len(), pf, ids.len() as f64 / pf);
-    if let Some([h, c, t, ns]) = m.ngram_stats() {
-        let n = (h + c + t).max(1) as f64;
-        eprintln!("[qwen] n-gram rows (all prefills): hot {:.1}%  cache {:.1}%  table {:.1}%  pack {:.0} ms total",
-                  100.0 * h as f64 / n, 100.0 * c as f64 / n, 100.0 * t as f64 / n, ns as f64 / 1e6);
-    }
     let all = Tensor::cat(&logits, 0);
     if let Some(p) = dump {
         let keep: i64 = std::env::var("QWEN_DUMP_LAST").ok().and_then(|v| v.parse().ok()).unwrap_or(all.size()[0]);
@@ -283,7 +278,6 @@ fn batch_arm(m: &Model, prompts: &[Vec<i64>], rounds: usize, arm: &str, mut log:
     sync();
     eprintln!("[qwen-batch] arm '{}' {:?}: capture {:.0} ms", arm, pol, t_cap.elapsed().as_secs_f64() * 1e3);
     let t_all = Instant::now();
-    let ng0 = m.ngram_stats().unwrap_or_default();
     // second-best draft tokens of the chain being verified (QWEN_DRAFT_TOP2), logged with the round
     let mut round_alts: Option<Vec<Vec<i64>>> = None;
     let mut done_rounds = 0;
@@ -355,11 +349,6 @@ fn batch_arm(m: &Model, prompts: &[Vec<i64>], rounds: usize, arm: &str, mut log:
     let r = done_rounds as f64;
     eprintln!("[qwen-batch] arm '{}': {} seqs, {} rounds: {:.2} tok/round, {:.1} tok/s aggregate, {:.2} verify rows/seq/round, widths {:?}",
               arm, seqs.len(), done_rounds, toks as f64 / r, toks as f64 / dt, rows_v as f64 / r / seqs.len() as f64, &hist[1..]);
-    if let Some(ng) = m.ngram_stats() {
-        let rows = (ng[0] + ng[1] + ng[2]) - (ng0[0] + ng0[1] + ng0[2]);
-        eprintln!("[qwen-batch] arm '{}' n-gram pack: {:.3} ms per round, {:.0} rows per round ({:.0}% from the table)", arm,
-                  (ng[3] - ng0[3]) as f64 / 1e6 / r, rows as f64 / r, 100.0 * (ng[2] - ng0[2]) as f64 / rows.max(1) as f64);
-    }
     eprintln!("[qwen-batch] arm '{}' per round ms: verify + accept + commit + catch-up {:.2} host {:.2} draft steps {:.2}; lookup drafts in {} sequence-rounds",
               arm, ms[0] / r, ms[1] / r, ms[2] / r, look_rounds);
     let outs: Vec<&[i64]> = seqs.iter().zip(prompts).map(|(s, p)| &s.ids[p.len()..]).collect();

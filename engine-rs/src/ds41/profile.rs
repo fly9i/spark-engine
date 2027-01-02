@@ -6,6 +6,8 @@
 //! files only supply topology (`SPARK_TP_WORLD`), cluster endpoints, paths, and operational
 //! toggles rather than duplicating dozens of per-topology tuning knobs.
 
+pub(super) mod stage;
+
 /// Defaults shared by both TP2 and TP3 production serving.
 pub const SHARED_SERVE_DEFAULTS: &[(&str, &str)] = &[
     // Transport & memory hygiene (SPARK_* primary; legacy GLM53_* still respected if set)
@@ -18,7 +20,7 @@ pub const SHARED_SERVE_DEFAULTS: &[(&str, &str)] = &[
     ("SPARK_GRAPH_SHARED_WS", "1"),
     ("SPARK_RELEASE_FILE_CACHE", "1"),
     ("SPARK_HOST_TRIM", "1"),
-    // Core serving features & lossless prefill/decode kernels
+    // Historical service recipe. Some prefill paths change floating-point arithmetic.
     ("DS41_MOE_OUT_MB", "2048"),
     ("DS41_MTP", "1"),
     ("DS41_SPEC", "1"),
@@ -119,16 +121,46 @@ fn is_env_set(key: &str) -> bool {
     false
 }
 
+/// The reference rounds the grouped WO_A result to BF16 *before* it
+/// computes the block scale for WO_B. The direct Lt FP8 output can skip
+/// that step at M >= 256. Use the fused native BF16 -> MXFP8 epilogue.
+/// Set this before CUDA initialisation and cache identity construction.
+pub fn require_woa_bf16() {
+    const KEY: &str = "DS41_PF_LT_WOA";
+    if std::env::var_os(KEY).is_some_and(|v| v != "0") {
+        eprintln!("[ds41] ignoring {KEY} override to preserve WO_A BF16 rounding");
+    }
+    std::env::set_var(KEY, "0");
+}
+
 /// Apply built-in TP2 / TP3 serving defaults before any threads, CUDA contexts, or `OnceLock`s
 /// are initialized. Explicit process env overrides (e.g. `DS41_SERVE_EXTRA_ENV` or legacy
-/// `GLM53_*`) always win for diagnostics / ablation.
+/// `GLM53_*`) override supported defaults. Removed options are inert.
 pub fn apply_serve_defaults() {
+    require_woa_bf16();
     let world: usize = crate::tp::spark_env("TP_WORLD")
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
     let rank: usize = crate::tp::spark_env("TP_RANK")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    // Row probes copy tensors to the host and intentionally keep them
+    // until a diagnostic consumer drains them. A server has no such reader.
+    if std::env::var_os("DS41_DEBUG_ROWS").is_some() {
+        eprintln!("[ds41] DS41_DEBUG_ROWS is only available in offline probes");
+        std::env::remove_var("DS41_DEBUG_ROWS");
+    }
+    // Closing an encoder chunk with stale count rows could use a different
+    // request's clamp gate. The historical A/B switch is offline-only.
+    for key in ["DS41_HC_TF32", "DS41_WO_A_ACT", "DS41_TURN_TOKEN", "DS41_INV_CNT"] {
+        if std::env::var_os(key).is_some() {
+            eprintln!("[ds41] ignoring retired option {key}");
+            std::env::remove_var(key);
+        }
+    }
+    // Only the packaged 1214 candidate supplies its immutable table directory.
+    // Resolve the overlay here, before the legacy fallback and all OnceLocks.
+    stage::apply(world, rank);
     for &(k, v) in SHARED_SERVE_DEFAULTS.iter().chain(topology_defaults(world).iter()) {
         if !is_env_set(k) {
             std::env::set_var(k, v);

@@ -67,19 +67,6 @@ static void gemv_multi_mt(int M, int K, const qexl3::Multi& ml, cudaStream_t st)
 
 extern "C" {
 
-// had_in of up to 4 linears from one read of x [M, K] fp32 (any M): xh[i] [M, K] fp16 = had128(x * suh[i]) (bitwise equal to
-// qwen_exl3_had_in per linear)
-int qwen_exl3_had_multi(const void* x, int64_t ldx, int M, int K, int n, const void* const* suh, void* const* xh, cudaStream_t st)
-{
-    if (n < 1 || n > qexl3::MAXL || K % 128) return -1;
-    qexl3::Multi ml{};
-    ml.n = n;
-    for (int i = 0; i < n; ++i) { ml.suh[i] = (const half*) suh[i]; ml.xh[i] = (half*) xh[i]; }
-    int64_t warps = (int64_t) M * (K / 128);
-    qexl3::had_in_multi_kernel<<<(unsigned) ((warps * 32 + 255) / 256), 256, 0, st>>>((const float*) x, ldx, nullptr, nullptr, nullptr, M, K, ml);
-    return (int) cudaGetLastError();
-}
-
 // Up to 4 decode linears (M <= 64 rows) on the same input x [M, K] fp32 (or, with mg / mn non-null, on the HC mix of
 // g / n [M, 4K] fp32, also written to xout [M, K]): per linear i suh[i], trellis[i] (bits, all the same), svh[i], scratch
 // xh[i] [M, K] fp16 and part[i] [S[i], M, N[i]] fp32, output y[i] [M, N[i]] fp32 (row stride ldy[i]). silu (n = 2): y[0] gets

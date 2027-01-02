@@ -187,7 +187,7 @@ impl Policy {
             p.rag[0] = c[3];
         }
         // M4c (Qwen4): 3+ sequences draft at most 2 (service sweep 2026-12-05: c4 kmax 2 37.6 vs 3: 37.1, 10: 36.3 tok/s per stream)
-        if b >= 3 && q4_defaults() && std::env::var("QWEN_SPEC_KMAX").is_err() && p.theta.is_some() { p.kmax = p.kmax.min(2); p.k = p.k.min(p.kmax); }
+        if b >= 3 && std::env::var("QWEN_SPEC_KMAX").is_err() && p.theta.is_some() { p.kmax = p.kmax.min(2); p.k = p.k.min(p.kmax); }
         p.ragged = b > 1 && p.theta.is_some() && ragged_widths_on();
         p.rag[1] = pad_cost();
         p
@@ -974,21 +974,18 @@ impl BatchG {
 /// arms): c1 tok/s fixed k 1 / 2 / 3: 52.9 / 55.4 / 52.2, θ kmax 2 / 3 / 4 / 10: 55.0 / 55.2 / 54.8 / 55.2; c4 per stream fixed 1 / 2 / 3:
 /// 36.8 / 36.3 / 33.8, θ kmax 2 / 3 / 4 / 10: 36.9 / 36.8 / 36.7 / 36.3; no drafts 36.4 (c1) / 26.3 (c4). Round time c1 27.6 ms + about
 /// 3.7 ms per verified draft (2.2 verify row + 1.5 MTP draft step); acceptance d1 0.69, d2 | d1 0.40, d3 | d1 d2 0.28.
-fn q4_defaults() -> bool { cfg::get().arch == cfg::Arch::Qwen4 }
 fn default_cost() -> &'static str {
     // b = 1: base 28.2, per width 2.2, per draft step 1.5 (M5b curve 26.23 + 2.17 R; service sweep above); b = 4: base 38.1, 7.9 / width
     // M9: EXL3 backbone checkpoints keep 28.2. Their qwen-step curve is 18.6 + 2.30 R (FP8 checkpoint 25.6 + 2.31 R), but base 21.2
     // measured no gain in the service sweep (speed.sh ABBA, C1 0.5-1% behind 28.2 on prose / structured / code, C4 within noise)
-    if q4_defaults() { "28.2,3.3,2.2,1.9,1.5,0.15" } else { "37.3,10.6,2.55,2.25,1.08,0.15" }
+    "28.2,3.3,2.2,1.9,1.5,0.15"
 }
 impl Policy {
     /// `from_env` with the loaded model's defaults (after Model::load).
     pub fn for_model() -> Self {
         let mut p = Policy::from_env();
-        if q4_defaults() {
-            if std::env::var("QWEN_SPEC_K").is_err() { p.k = 2; }
-            if std::env::var("QWEN_SPEC_KMAX").is_err() && p.theta.is_some() { p.kmax = 3; }
-        }
+        if std::env::var("QWEN_SPEC_K").is_err() { p.k = 2; }
+        if std::env::var("QWEN_SPEC_KMAX").is_err() && p.theta.is_some() { p.kmax = 3; }
         p
     }
 }

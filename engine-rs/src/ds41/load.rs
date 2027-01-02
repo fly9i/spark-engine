@@ -6,7 +6,7 @@
 //! - MXFP4 (E2M1 pairs, low nibble first, one E8M0 scale per 32 along K): routed experts, kept packed;
 //! - E8M0 scales: 2^(byte-127).
 use memmap2::Mmap;
-use serde_json::Value;
+use crate::rtorch::layout;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -37,34 +37,27 @@ impl Drop for Checkpoint {
 }
 
 /// Bytes per O_DIRECT read of the shard loader (DS41_LOAD_CHUNK_MB, 64).
-fn chunk_bytes() -> usize { std::env::var("DS41_LOAD_CHUNK_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64) << 20 }
+fn chunk_bytes() -> usize {
+    std::env::var("DS41_LOAD_CHUNK_MB").ok().and_then(|v|v.parse::<usize>().ok())
+        .and_then(|mb|mb.checked_mul(1 << 20))
+        .filter(|&n|n >= ALIGN && n <= isize::MAX as usize - 2 * ALIGN)
+        .unwrap_or(64 << 20)
+}
 const ALIGN: usize = 4096;
 #[cfg(target_arch = "aarch64")] pub(super) const O_DIRECT: i32 = 0o200000;
 #[cfg(not(target_arch = "aarch64"))] pub(super) const O_DIRECT: i32 = 0o40000;
-
-fn header(path: &Path) -> (usize, serde_json::Map<String, Value>) {
-    use std::io::Read;
-    let mut f = File::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
-    let mut b8 = [0u8; 8];
-    f.read_exact(&mut b8).unwrap();
-    let n = u64::from_le_bytes(b8) as usize;
-    let mut h = vec![0u8; n];
-    f.read_exact(&mut h).unwrap();
-    let v: Value = serde_json::from_slice(&h).expect("safetensors header");
-    (8 + n, v.as_object().unwrap().clone())
-}
 
 fn elt(dtype: &str) -> usize {
     match dtype { "F32" | "I32" => 4, "BF16" | "F16" => 2, "F8_E4M3" | "F8_E8M0" | "I8" | "U8" => 1, "I64" => 8, d => panic!("dtype {d}") }
 }
 
 impl Checkpoint {
-    pub fn open(dir: &Path, dev: Device) -> Self { Self::open_opt(dir, dev, true) }
-    pub fn open_opt(dir: &Path, dev: Device, allow_prefetch: bool) -> Self {
-        let idx: Value = serde_json::from_reader(File::open(dir.join("model.safetensors.index.json")).expect("index")).unwrap();
-        let mut files: Vec<String> = idx["weight_map"].as_object().unwrap().values().map(|v| v.as_str().unwrap().to_string()).collect();
-        files.sort();
-        files.dedup();
+    pub fn open(dir: &Path, dev: Device) -> Self { Self::open_opt(dir, dev, true, None) }
+    pub(super) fn open_opt(dir: &Path, dev: Device, allow_prefetch: bool, split: Option<&super::cfg::Split>) -> Self {
+        let (idx, files) = layout::index(dir).expect("DS41 checkpoint index");
+        if let Some(sp) = split {
+            super::binding::check_split(&idx, sp).expect("DS41 shard ownership");
+        }
         let meta = &idx["metadata"]["ds41_shard"];
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -76,15 +69,14 @@ impl Checkpoint {
         let use_direct = ck.sliced && dev.is_cuda() && std::env::var("DS41_DIRECT_LOAD").map_or(true, |v| v != "0");
         for (fi, name) in files.iter().enumerate() {
             let path = dir.join(name);
-            let (base, h) = header(&path);
             let f = File::open(&path).unwrap();
             let map = unsafe { Mmap::map(&f) }.expect("mmap shard");
-            for (k, v) in h {
-                if k == "__metadata__" { continue; }
-                let off = v["data_offsets"].as_array().unwrap();
-                let (a, b) = (off[0].as_u64().unwrap() as usize, off[1].as_u64().unwrap() as usize);
-                let shape = v["shape"].as_array().unwrap().iter().map(|d| d.as_i64().unwrap()).collect();
-                ck.tensors.insert(k, TensorRef { file: fi, offset: base + a, len: b - a, dtype: v["dtype"].as_str().unwrap().into(), shape });
+            let entries = layout::parse(&map).unwrap_or_else(|e|panic!("{}: {e}",path.display()));
+            for e in entries {
+                layout::claim(&idx, name, &e.name, false).expect("checkpoint weight ownership");
+                let old = ck.tensors.insert(e.name, TensorRef { file: fi, offset: e.offset, len: e.len,
+                    dtype: e.dtype, shape: e.shape });
+                assert!(old.is_none(), "duplicate checkpoint tensor");
             }
             maps.push(map);
             ck.files.push(path.clone());
@@ -93,9 +85,10 @@ impl Checkpoint {
                 std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(&path).ok()
             } else { None });
         }
+        assert_eq!(ck.tensors.len(),idx["weight_map"].as_object().unwrap().len(),"incomplete DS41 index");
         ck.maps = std::sync::Arc::new(maps);
         if allow_prefetch && use_direct && std::env::var("DS41_LOAD_PREFETCH").map_or(true, |v| v != "0") {
-            *ck.prefetch.borrow_mut() = Some(Prefetch::start(&ck.files, dev));
+            *ck.prefetch.borrow_mut() = Some(Prefetch::start(&ck.files, &ck.maps, dev));
         }
         ck
     }
@@ -133,8 +126,9 @@ impl Checkpoint {
             assert_eq!(t.shape[0], n, "{k}: shard holds {} rows, {n} requested", t.shape[0]);
             return self.whole(k, kind);
         }
+        assert!(t.shape[0] > 0, "{k}: cannot slice an empty row dimension");
         let row_bytes = t.len / t.shape[0] as usize;
-        assert!(r0 >= 0 && r0 + n <= t.shape[0], "{k}: rows {r0}+{n} of {}", t.shape[0]);
+        assert!(r0 >= 0 && n >= 0 && r0.checked_add(n).is_some_and(|hi|hi <= t.shape[0]), "{k}: rows {r0}+{n} of {}", t.shape[0]);
         let src = &self.maps[t.file][t.offset + r0 as usize * row_bytes..t.offset + (r0 + n) as usize * row_bytes];
         let cols = (row_bytes / elt(&t.dtype)) as i64;
         let out = upload(src, &[n, cols], &t.dtype, kind, self.dev);
@@ -172,7 +166,7 @@ impl Checkpoint {
         }
         assert_eq!(t.shape.len(), 2, "{k}: column slice of a non-matrix");
         let (rows, cols) = (t.shape[0] as usize, t.shape[1] as usize);
-        assert!(c0 >= 0 && (c0 + n) as usize <= cols, "{k}: cols {c0}+{n} of {cols}");
+        assert!(c0 >= 0 && n >= 0 && c0.checked_add(n).is_some_and(|hi|hi as usize <= cols), "{k}: cols {c0}+{n} of {cols}");
         let e = elt(&t.dtype);
         let src = &self.maps[t.file][t.offset..t.offset + t.len];
         let mut buf = vec![0u8; rows * n as usize * e];
@@ -237,8 +231,11 @@ extern "C" { fn ds41_copy_bytes(dst: *mut std::ffi::c_void, src: *const std::ffi
 /// loaders, src/readahead.rs; this reader keeps whole files, the loader takes a file's tensors in no particular order).
 use crate::readahead::PageBuf;
 impl Prefetch {
-    fn start(files: &[PathBuf], dev: Device) -> Prefetch {
-        let lens: Vec<usize> = files.iter().map(|p| std::fs::metadata(p).map_or(0, |m| m.len() as usize)).collect();
+    fn start(files: &[PathBuf], maps: &[Mmap], dev: Device) -> Prefetch {
+        // Read exactly the lengths validated above. A failed independent
+        // metadata query must never publish a zero-length ready buffer.
+        assert_eq!(files.len(), maps.len());
+        let lens: Vec<usize> = maps.iter().map(|m|m.len()).collect();
         let cap = lens.iter().copied().max().unwrap_or(0).div_ceil(ALIGN) * ALIGN;
         let (tx_ready, ready) = std::sync::mpsc::channel();
         let (release, rx_release) = std::sync::mpsc::channel::<super::kern::Event>();

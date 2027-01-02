@@ -916,7 +916,7 @@ __global__ __launch_bounds__(128) void head_rescore_kernel(const float* __restri
                 else if (jj[slot] < C) val[(int64_t) m * C + jj[slot]] = -INFINITY;
             }
 }
-// certificate per row: the TOP-th largest exact candidate value >= thr[m] (every non-candidate's exact logit <= its bound <= thr[m])
+// certificate per row: the TOP-th largest exact candidate value > thr[m] (every non-candidate's exact logit <= its bound <= thr[m])
 // proves the candidates hold the exact top-TOP; otherwise ++*guard (the guarded exact head then recomputes all rows).
 __global__ __launch_bounds__(256) void head_cert_kernel(const float* __restrict__ val, int C, const int* __restrict__ cnt, const float* __restrict__ thr,
                                                        int top, int* guard, int* cert)
@@ -930,7 +930,8 @@ __global__ __launch_bounds__(256) void head_cert_kernel(const float* __restrict_
         unsigned T;
         int need;
         topk_threshold<4, 256>(sm, [&](int i) { return fkey(val[(int64_t) m * C + i]); }, n, top, 0, 0u, T, need);
-        ok = kfloat(T) >= thr[m];
+        // Equality may still hide a tied token outside the candidates.
+        ok = kfloat(T) > thr[m];
     }
     if (threadIdx.x == 0) { cert[m] = ok; if (!ok) atomicAdd(guard, 1); }
 }

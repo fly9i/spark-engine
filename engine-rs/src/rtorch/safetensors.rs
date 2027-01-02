@@ -43,47 +43,23 @@ fn dtype_str(k: Kind) -> &'static str {
 pub fn read_safetensors<P: AsRef<Path>>(path: P) -> Result<Vec<(String, Tensor)>, TchError> {
     let f = File::open(path.as_ref()).map_err(|e| TchError(format!("open safetensors: {e}")))?;
     let mmap = unsafe { memmap2::Mmap::map(&f) }.map_err(|e| TchError(format!("mmap safetensors: {e}")))?;
-    if mmap.len() < 8 {
-        return Err(TchError("safetensors file too short".into()));
-    }
-    let hlen = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
-    if 8 + hlen > mmap.len() {
-        return Err(TchError("safetensors header exceeds file size".into()));
-    }
-    let header: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(&mmap[8..8 + hlen]).map_err(|e| TchError(format!("safetensors json: {e}")))?;
-    let data = &mmap[8 + hlen..];
-    let mut out = Vec::with_capacity(header.len());
-    for (name, val) in header {
-        if name == "__metadata__" {
-            continue;
+    let mut entries = super::layout::parse(&mmap).map_err(|e| TchError(format!("safetensors: {e}")))?;
+    // Preserve the order originally returned by serde_json's default BTreeMap.
+    entries.sort_unstable_by(|a,b| a.name.cmp(&b.name));
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        let kind = parse_dtype(&e.dtype)?;
+        let t = Tensor::empty(&e.shape, (kind, Device::Cpu));
+        let expected = t.numel().checked_mul(kind.elt_size_in_bytes());
+        if expected != Some(e.len) {
+            return Err(TchError(format!("bad tensor size for {}", e.name)));
         }
-        let obj = val.as_object().ok_or_else(|| TchError(format!("bad entry {name}")))?;
-        let kind = parse_dtype(obj.get("dtype").and_then(|v| v.as_str()).unwrap_or(""))?;
-        let shape: Vec<i64> = obj
-            .get("shape")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| TchError(format!("missing shape for {name}")))?
-            .iter()
-            .map(|x| x.as_i64().unwrap_or(0))
-            .collect();
-        let offs = obj
-            .get("data_offsets")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| TchError(format!("missing data_offsets for {name}")))?;
-        let start = offs[0].as_u64().unwrap_or(0) as usize;
-        let end = offs[1].as_u64().unwrap_or(0) as usize;
-        if end > data.len() || start > end {
-            return Err(TchError(format!("out of bounds offsets for {name}")));
+        if e.len != 0 {
+            let src = &mmap[e.offset..e.offset + e.len];
+            // The checked source span exactly covers the allocated CPU tensor.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), t.data_ptr() as *mut u8, src.len()); }
         }
-        let t = Tensor::empty(&shape, (kind, Device::Cpu));
-        let nbytes = end - start;
-        if nbytes > 0 {
-            unsafe {
-                std::ptr::copy_nonoverlapping(data.as_ptr().add(start), t.data_ptr() as *mut u8, nbytes);
-            }
-        }
-        out.push((name, t));
+        out.push((e.name, t));
     }
     Ok(out)
 }
@@ -93,9 +69,14 @@ pub fn write_safetensors<S: AsRef<str>, T: std::borrow::Borrow<Tensor>, P: AsRef
     path: P,
 ) -> Result<(), TchError> {
     let mut cpu_bufs: Vec<(String, Kind, Vec<i64>, Vec<u8>)> = Vec::with_capacity(tensors.len());
+    let mut names = std::collections::BTreeSet::new();
     for (name, t) in tensors {
+        if name.as_ref() == "__metadata__" || !names.insert(name.as_ref()) {
+            return Err(TchError(format!("reserved or duplicate tensor {}",name.as_ref())));
+        }
         let tc = t.borrow().to_device(Device::Cpu).contiguous();
-        let nbytes = (tc.numel() as usize) * tc.kind().elt_size_in_bytes();
+        let nbytes = tc.numel().checked_mul(tc.kind().elt_size_in_bytes())
+            .ok_or_else(|| TchError("tensor size overflow".into()))?;
         let mut bytes = vec![0u8; nbytes];
         if nbytes > 0 {
             unsafe {
@@ -107,7 +88,7 @@ pub fn write_safetensors<S: AsRef<str>, T: std::borrow::Borrow<Tensor>, P: AsRef
     let mut header: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     let mut off = 0usize;
     for (name, kind, shape, bytes) in &cpu_bufs {
-        let end = off + bytes.len();
+        let end = off.checked_add(bytes.len()).ok_or_else(|| TchError("safetensors size overflow".into()))?;
         header.insert(
             name.clone(),
             serde_json::json!({

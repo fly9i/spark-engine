@@ -893,6 +893,7 @@ pub struct OutputSplitter {
     pub raw_content: String,
     pub reasoning_full: String,
     pub content_full: String,
+    #[cfg(test)]
     c_delta_emitted: usize,
 }
 
@@ -910,6 +911,7 @@ impl OutputSplitter {
             raw_content: prefilled_dsml.to_string(),
             reasoning_full: String::new(),
             content_full: String::new(),
+            #[cfg(test)]
             c_delta_emitted: 0,
         }
     }
@@ -927,11 +929,13 @@ impl OutputSplitter {
         }
     }
 
-    /// Feed generated token IDs; returns `(reasoning_delta, content_delta)` with trailing `<`
-    /// held back across batch boundaries when it could start `<｜DSML｜`.
-    pub fn push(&mut self, tk: &BpeTokenizer, ids: &[i64]) -> (String, String) {
+    /// Feed a verified delta up to and including the first token
+    /// completing a stop string. Do not decode or account for the rest
+    /// of that batch. Reasoning and DSML are separate from content.
+    pub(super) fn push_until(&mut self, tk: &BpeTokenizer, ids: &[i64],
+                             stops: &mut super::stops::Stops) -> (String, usize, Option<usize>) {
         let mut r_delta = String::new();
-        for &id in ids {
+        for (j, &id) in ids.iter().enumerate() {
             if id == self.eos_id {
                 continue;
             }
@@ -961,10 +965,21 @@ impl OutputSplitter {
                 self.raw_content.push_str(&raw_piece);
                 if !self.in_dsml {
                     let piece = self.dec_c.push(bytes);
+                    let offset = self.content_full.len();
                     self.content_full.push_str(&piece);
+                    if let Some(cut) = stops.push(offset, &piece) {
+                        return (r_delta, j + 1, Some(cut));
+                    }
                 }
             }
         }
+        (r_delta, ids.len(), None)
+    }
+
+    /// Whole-batch interface used by the tokenizer's streaming tests.
+    #[cfg(test)]
+    pub fn push(&mut self, tk: &BpeTokenizer, ids: &[i64]) -> (String, String) {
+        let (r_delta, _, _) = self.push_until(tk, ids, &mut super::stops::Stops::new(&[]));
         let safe = self.safe_content_len();
         let c_delta = if safe > self.c_delta_emitted {
             let out = self.content_full[self.c_delta_emitted..safe].to_string();

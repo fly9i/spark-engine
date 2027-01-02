@@ -1,12 +1,7 @@
-// Qwen MoE: softmax top-k routing (Qwen3.8: top-10 of 512 experts, Qwen4: top-8 of 256; template on the model's dims,
-// qwen_dims.cuh) and the shared expert's small kernels. The routed experts: EXL3 experts are the shared EXL3 MoE
-// (moe_exl3.cuh; Qwen3.8: config moex::QwenMoe; Qwen4's X6 6-bit experts (M12): moex::Qwen4Moe); Qwen4's official FP8
-// (128 x 128 block-scaled) experts are another backend (fp8_b128.cu, src/qwen/model.rs Experts::Fp8B128).
+// Qwen4 top-8 of 256 experts. X6 uses Qwen4Moe, block-scaled FP8 uses fp8_b128.cu.
 #include "moe_exl3.cuh"
 #include "qwen_dims.cuh"
 
-static_assert(moex::QwenMoe::E == qdims::Q38::MOE_E && moex::QwenMoe::TOPK == qdims::Q38::MOE_TOPK && moex::QwenMoe::H == qdims::Q38::D,
-              "moex::QwenMoe is Qwen3.8's routed-expert config");
 static_assert(moex::Qwen4Moe::E == qdims::Q4::MOE_E && moex::Qwen4Moe::TOPK == qdims::Q4::MOE_TOPK && moex::Qwen4Moe::H == qdims::Q4::D,
               "moex::Qwen4Moe is Qwen4's routed-expert config");
 
@@ -17,7 +12,7 @@ template <class M>
 __global__ __launch_bounds__(M::MOE_E) void route_kernel(const float* __restrict__ logits, int* __restrict__ idx,
                                                          float* __restrict__ w, int64_t ld = M::MOE_E)
 {
-    constexpr int E = M::MOE_E, TOPK = M::MOE_TOPK, NW = E / 32;   // NW warps (16 for Qwen3.8)
+    constexpr int E = M::MOE_E, TOPK = M::MOE_TOPK, NW = E / 32;   // NW warps (8 for Qwen4)
     static_assert(E % 32 == 0 && E <= 1024);
     __shared__ float sv[E];
     __shared__ float red_v[NW];
@@ -148,26 +143,21 @@ int qwen_moe_gate_scale(const void* gl, int64_t ldg, int col, const void* d, voi
     qmoe::gate_scale_kernel<<<(R * N + 255) / 256, 256, 0, st>>>((const float*) gl, ldg, col, (const float*) d, (float*) out, R, N);
     return (int) cudaGetLastError();
 }
-// EXL3 routed experts: Qwen3.8 (moex::QwenMoe) or Qwen4 (moex::Qwen4Moe, M12)
+// Qwen4 X6 routed experts.
 size_t qwen_moe_ws_bytes(int R, int S)
 {
-    if (qdims::g_variant == qdims::Q38::VARIANT) return moex::ws_bytes<moex::QwenMoe>(R, S);
-    if (qdims::g_variant == qdims::Q4::VARIANT) return moex::ws_bytes<moex::Qwen4Moe>(R, S);
-    return 0;
+    return moex::ws_bytes<moex::Qwen4Moe>(R, S);
 }
 int qwen_moe_experts(const void* x, int64_t ldx, int R, const void* idx, const void* w, const void* tab,
                      const void* add, void* out, void* ws, int S, int kmask, cudaStream_t st)
 {
-    if (qdims::g_variant == qdims::Q38::VARIANT) return moex::experts<moex::QwenMoe>(x, ldx, R, idx, w, tab, add, out, ws, S, st, nullptr, kmask);
-    if (qdims::g_variant == qdims::Q4::VARIANT) return moex::experts<moex::Qwen4Moe>(x, ldx, R, idx, w, tab, add, out, ws, S, st, nullptr, kmask);
-    return -2;
+    return moex::experts<moex::Qwen4Moe>(x, ldx, R, idx, w, tab, add, out, ws, S, st, nullptr, kmask);
 }
 // M12 (Qwen4): qwen_moe_experts with the shared expert's gate folded into the combine: out = routed sum + sigmoid(gl[r, gcol]) *
 // dd[r] (gl row stride ldg, dd row stride ldd); bitwise qwen_moe_experts with add = qwen_moe_gate_scale(gl, ldg, gcol, dd).
 int qwen_moe_experts_gate(const void* x, int64_t ldx, int R, const void* idx, const void* w, const void* tab, const void* gl, int64_t ldg,
                           int gcol, const void* dd, int64_t ldd, void* out, void* ws, int S, int kmask, cudaStream_t st)
 {
-    if (qdims::g_variant != qdims::Q4::VARIANT) return -2;
     const moex::GateFold gf{(const float*) gl, ldg, gcol, (const float*) dd, ldd};
     return moex::experts<moex::Qwen4Moe>(x, ldx, R, idx, w, tab, nullptr, out, ws, S, st, nullptr, kmask, &gf);
 }

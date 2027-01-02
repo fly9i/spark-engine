@@ -33,11 +33,14 @@ pub struct PageBuf { p: *mut u8, n: usize }
 unsafe impl Send for PageBuf {}
 impl PageBuf {
     pub fn new(n: usize) -> PageBuf {
+        Self::try_new(n).unwrap_or_else(|| panic!("mmap {n} B"))
+    }
+    pub(crate) fn try_new(n: usize) -> Option<PageBuf> {
         const PROT_RW: i32 = 3; const MAP_PRIVATE_ANON: i32 = 0x22; const MADV_HUGEPAGE: i32 = 14;
         let p = unsafe { mmap(std::ptr::null_mut(), n, PROT_RW, MAP_PRIVATE_ANON, -1, 0) };
-        assert!(!p.is_null() && p as isize != -1, "mmap {n} B");
+        if p.is_null() || p as isize == -1 { return None; }
         unsafe { madvise(p, n, MADV_HUGEPAGE); }
-        PageBuf { p: p as *mut u8, n }
+        Some(PageBuf { p: p as *mut u8, n })
     }
     pub fn as_mut(&mut self) -> &mut [u8] { unsafe { std::slice::from_raw_parts_mut(self.p, self.n) } }
 }

@@ -1,4 +1,4 @@
-//! Qwen3.8-Flash-Next (qwen4_exp, EXL3 4.05 bpw) on one GB10: kernels in shim/qwen_*.cu.
+//! Qwen4-35B-A3B on one GB10. Kernels live in shim/qwen_*.cu.
 pub mod cfg;
 pub mod ffi;
 pub mod load;

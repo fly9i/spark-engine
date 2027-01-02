@@ -112,7 +112,7 @@ pub fn apply_marked(layer: usize, y: &Tensor) { if let Some(a) = get() { if a.co
 /// streams themselves (and the drafter's features) are never edited. SPARK_ABLATE_CLAMP_STATS=<dir> (rank0, eager
 /// prefill only, while <dir>/ON exists): append every site's raw projections z.D^T (f32, [rows, k]) to
 /// <dir>/L<layer>-<site>.f32 (site 2 = final) and each call's row count to <dir>/calls.txt (at layer 0 site 0), for
-/// calibration. Independent of SPARK_ABLATE / SPARK_ABLATE_OPROJ.
+/// calibration. Independent of SPARK_ABLATE.
 /// Optional `target` [layers, 2, k] / `target_final` [k]: a triggered component (outside [tau_lo, tau]) is moved to the
 /// target (e.g. the harmless median) instead of the nearest threshold: z - sum_j [c_j outside] (c_j - target_j) d_j.
 /// SPARK_ABLATE_CLAMP_MIN=m (default 1 = every triggered site edits): count gate over the sublayer inputs of one forward
@@ -211,6 +211,16 @@ impl Clamp {
             a.count = unsafe { a.count.add(off as usize) };
         }
         Some(a)
+    }
+    /// Run only the resetting first site on dictionary rows. The returned
+    /// count storage has to outlive the kernel, and never aliases a pass.
+    pub(crate) fn first_scratch(&self, ln: &Tensor, rows: i64) -> Option<(ClampArgs, Option<Tensor>)> {
+        if ROW_BASE.with(|b| b.get()) != 0 || self.site(ln)? != (0, 0) || rows < 1 { return None; }
+        let mut a = self.mhc_args(ln, rows)?;
+        if a.reset != 1 || a.k <= 0 { return None; }
+        let count = (!a.count.is_null()).then(|| Tensor::empty([rows], (Kind::Int, ln.device())));
+        if let Some(t) = &count { a.count = t.data_ptr() as *mut i32; }
+        Some((a, count))
     }
     /// The count gate's per-row counters (None without the gate): DS41's sequence-parallel encoder gathers each rank's
     /// rows of them back so every rank holds the whole pass's counts, as when every rank ran every row.
@@ -329,51 +339,6 @@ pub fn clamp_test() {
 /// The final hidden with the clamp applied when configured (returns z itself otherwise).
 pub fn clamp_final(z: Tensor) -> Tensor {
     match clamp() { Some(c) => { let z = if z.kind() == Kind::Float && z.is_contiguous() { z } else { z.to_kind(Kind::Float).contiguous() }; c.apply_final(&z); z } None => z }
-}
-
-/// y [..., hidden] fp32 (unit column stride) in place: y - D^T D y for the rows of d [k, hidden] (one launch).
-fn project_rows(y: &Tensor, d: &Tensor) {
-    extern "C" { fn spark_ablate_rows_k(y: *mut std::ffi::c_void, ld: i64, r: i32, d: *const std::ffi::c_void, dim: i32, k: i32, st: *mut std::ffi::c_void) -> i32;
-                 fn rs_current_stream() -> *mut std::ffi::c_void; }
-    assert_eq!(y.kind(), Kind::Float);
-    let s = y.size();
-    let (r, dim) = (s[..s.len() - 1].iter().product::<i64>(), s[s.len() - 1]);
-    assert_eq!(y.stride()[y.dim() - 1], 1);
-    if r == 0 { return; }
-    assert_eq!(unsafe { spark_ablate_rows_k(y.data_ptr(), y.stride()[y.dim() - 2], r as i32, d.data_ptr(), dim as i32, d.size()[0] as i32, rs_current_stream()) }, 0, "ablate rows");
-}
-
-/// SPARK_ABLATE_OPROJ=<file.safetensors> (independent of SPARK_ABLATE): tensor `directions` [layers, hidden], row L =
-/// sqrt(a_L) d_L (zero row: layer L unedited). Only the attention o_proj of layer L is edited, W -> W - a_L d_L d_L^T W
-/// (at load for dense weights, on the outputs at run time for SPX ones): a per-layer rank-1 edit of the form the dealign
-/// o_proj transplant uses (recovered offline from the donor's weights).
-pub struct OprojEdit { d: Tensor, rows: Vec<bool> }
-unsafe impl Sync for OprojEdit {}
-pub fn oproj() -> Option<&'static OprojEdit> {
-    static O: OnceLock<Option<OprojEdit>> = OnceLock::new();
-    O.get_or_init(|| {
-        let path = std::env::var("SPARK_ABLATE_OPROJ").ok().filter(|p| !p.is_empty())?;
-        let t = Tensor::read_safetensors(&path).unwrap_or_else(|e| panic!("SPARK_ABLATE_OPROJ {path}: {e}"));
-        let d = t.iter().find(|(k, _)| k == "directions").unwrap_or_else(|| panic!("SPARK_ABLATE_OPROJ {path}: no `directions`")).1
-            .to_kind(Kind::Float).to_device(Device::Cuda(0)).contiguous();
-        let norms: Vec<f32> = Vec::try_from(d.norm_scalaropt_dim(2, [1i64].as_slice(), false).to_device(Device::Cpu)).unwrap();
-        let rows: Vec<bool> = norms.iter().map(|&n| n > 0.0).collect();
-        eprintln!("[ablate] {path}: o_proj edits in {} of {} layers (scale^2 per layer {:?})", rows.iter().filter(|&&b| b).count(), rows.len(),
-                  norms.iter().map(|n| (n * n * 1000.0).round() / 1000.0).collect::<Vec<_>>());
-        Some(OprojEdit { d, rows })
-    }).as_ref()
-}
-impl OprojEdit {
-    pub fn covers(&self, layer: usize) -> bool { self.rows.get(layer).copied().unwrap_or(false) }
-    fn row(&self, layer: usize) -> Tensor { self.d.narrow(0, layer as i64, 1) }
-    /// In place on o_proj outputs y [..., hidden] fp32.
-    pub fn apply(&self, layer: usize, y: &Tensor) { if self.covers(layer) { project_rows(y, &self.row(layer)); } }
-    /// The edited dense o_proj weight W [hidden, in] (same kind).
-    pub fn ortho_out(&self, layer: usize, w: &Tensor) -> Tensor {
-        if !self.covers(layer) { return w.shallow_clone(); }
-        let wf = w.to_kind(Kind::Float); let d = self.row(layer).to_device(w.device());
-        (&wf - d.tr().matmul(&d.matmul(&wf))).to_kind(w.kind())
-    }
 }
 
 // ---- direction extraction: per-layer block inputs at the last prompt row ----

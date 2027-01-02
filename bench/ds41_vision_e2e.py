@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LicenseRef-MITNC-1.0
-"""DeepSeek-V4.1 image input end to end (OpenAI front end): answers checked against known image content. Needs pillow.
+"""DS41 image input end to end (OpenAI front end): answers checked against known image content.
 
-  ds41_vision_e2e.py [base_url, default http://127.0.0.1:8888/v1] [chart.png|-] [boundary]
+  python vision_e2e.py [base_url] [chart.png|-] [boundary]
     1. a rendered card with a random code and a color: the model must read the code and name the color;
     2. a follow-up turn on the same conversation: the image span is part of the reused prefix (timing prefix_hit_tokens,
        no image encoded again);
     3. two images in one message (the card and a second card): the model must read both codes in order;
     4. a real chart (optional path): free-form description, printed for a look;
-    5. a video part: rejected with 400 when SPARK_MM_STRICT=1, or gracefully omitted with 200 by default.
+    5. a video part: rejected with 400.
   boundary: also an image after about 3.7K / 4.8K tokens of new random text (each run its own, so nothing comes from the
   prefix cache of an earlier run), the same prefix asked three times.
 """
-import os;os.environ['NO_PROXY']=os.environ['no_proxy']='*'
+import os; os.environ['NO_PROXY'] = os.environ['no_proxy'] = '*'
 import base64, io, json, random, string, sys, time, urllib.error, urllib.request
 
 from PIL import Image, ImageDraw, ImageFont
@@ -70,6 +70,7 @@ def main():
           {"type": "text", "text": "What code is written in this image, and what color is the rectangle on the left? Answer briefly."}]
     out, _, dt = ask(q1)
     a = text(out)
+    initial_length = out["usage"]["prompt_tokens"]
     turn1 = [{"role": "user", "content": q1}, {"role": "assistant", "content": a}]
     r1 = code1 in a and "red" in a.lower()
     ok &= r1
@@ -77,7 +78,7 @@ def main():
 
     out, _, dt = ask("How many digits does that code contain? Answer with one number.", history=turn1)
     a, tm = text(out), timing(out)
-    r2 = "4" in a and (tm.get("prefix_hit_tokens") or 0) > 0 and not tm.get("mm_encoded_tokens")
+    r2 = "4" in a and reused_image(tm, initial_length)
     ok &= r2
     print(f"[2] {dt:.1f}s {'PASS' if r2 else 'FAIL'} want 4, prefix hit, nothing encoded: {a!r}; prefix_hit_tokens {tm.get('prefix_hit_tokens')}, "
           f"mm_encoded_tokens {tm.get('mm_encoded_tokens')}")
@@ -103,11 +104,15 @@ def main():
     return ok
 
 
+def reused_image(tm, minimum):
+    # An encoder-cache hit alone can give zero encoded rows and zero KV reuse.
+    hit = tm.get("prefix_hit_tokens")
+    encoded = tm.get("mm_encoded_tokens")
+    return type(hit) is int and hit >= minimum > 0 and type(encoded) is int and encoded == 0
+
+
 def boundary_test(n_words, seed):
-    """Text before an image, then the same prefix with other questions. n_words 2450: the image (~3700..4540) crosses the
-    4096-token prefill chunk boundary (the second request restores the 3584 checkpoint before it and encodes it again,
-    rows over two chunks); 3150: the image (~4750..5590) holds the 5120 checkpoint (restored mid-span, the rest of the
-    span from a fresh encode)."""
+    """Place the image across the 4096 or 5120 boundary, then change only the question."""
     rng2 = random.Random(seed)
     words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet"]
     filler = " ".join(rng2.choice(words) for _ in range(n_words))
@@ -121,17 +126,22 @@ def boundary_test(n_words, seed):
                                    ("Repeat the code from the image, then its last digit.", code)]):
         out, _, dt = ask(msgs(q))
         a, tm = text(out), timing(out)
-        # the first request must really encode the image, or a prefix cached by an earlier run hides the path under test
-        r = want.lower() in a.lower() and (i > 0 or (tm.get("mm_encoded_tokens") or 0) > 0)
+        # The first request must really encode the image. On a fork, require
+        # a hit through the image, allowing for the short trailing question
+        # and the chat template (at most 64 tokens in these fixtures).
+        n = out["usage"]["prompt_tokens"]
+        cache_ok = reused_image(tm, n - 64) if i else (tm.get("mm_encoded_tokens") or 0) > 0
+        r = want.lower() in a.lower() and cache_ok
         good &= r
         print(f"[{n_words}.{i}] {dt:.1f}s {'PASS' if r else 'FAIL'} want {want}: {a!r}; prompt {out['usage']['prompt_tokens']}, "
               f"prefix_hit_tokens {tm.get('prefix_hit_tokens')}, mm_encoded_tokens {tm.get('mm_encoded_tokens')}")
     return good
 
 
-ok = main()
-if len(sys.argv) > 3 and sys.argv[3] == "boundary":
-    ok = boundary_test(2450, random.randrange(1 << 32)) and ok
-    ok = boundary_test(3150, random.randrange(1 << 32)) and ok
-print("ALL PASS" if ok else "SOME FAILED")
-sys.exit(0 if ok else 1)
+if __name__ == "__main__":
+    ok = main()
+    if len(sys.argv) > 3 and sys.argv[3] == "boundary":
+        ok = boundary_test(2450, random.randrange(1 << 32)) and ok
+        ok = boundary_test(3150, random.randrange(1 << 32)) and ok
+    print("ALL PASS" if ok else "SOME FAILED")
+    sys.exit(0 if ok else 1)

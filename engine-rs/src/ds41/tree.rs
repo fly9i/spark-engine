@@ -4,11 +4,26 @@
 //! stored in topological order (`parents[0] = -1`, `parents[u] < u`). When a sequence has no alternate branches,
 //! `is_chain()` is true and verification takes the existing linear path with zero overhead.
 
-/// DS41_SPEC_TREE (default on; 0 off): allow low-confidence draft steps to add top-2 alternate branches
+pub(super) mod joint;
+pub(super) mod margin;
+pub(super) mod sample;
+pub(super) mod batch_value;
+mod value;
+pub(super) use value::try_leaf;
+
+// This policy reuses the main chain's top-two packet and deliberately
+// keeps the expensive alternate Markov chains disabled.
+pub(super) fn leaf_requested() -> bool {
+    static LEAF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEAF.get_or_init(|| std::env::var("DS41_SPEC_TREE").as_deref() == Ok("leaf"))
+}
+pub(super) fn value_mode() -> u8 { value::mode() }
+
+/// DS41_SPEC_TREE (default on, 0 off, leaf for one margin sibling in serve): allow low-confidence draft steps to add top-2 alternate branches
 /// (plus alt0's Markov continuation chain) into a verified tree when the cost model predicts higher tok/ms.
 pub fn spec_tree_on() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("DS41_SPEC_TREE").map_or(true, |v| v != "0"))
+    *E.get_or_init(|| std::env::var("DS41_SPEC_TREE").map_or(true, |v| v != "0" && v != "leaf"))
 }
 
 /// Maximum batch size for tree branching (DS41_TREE_MAX_BATCH, default 1: c1 has the most GPU headroom for extra
@@ -47,6 +62,7 @@ pub fn alt1_chain_on() -> bool {
 /// Top-2 draft branch candidates captured for one sequence alongside DSpark's primary chain.
 #[derive(Clone, Debug)]
 pub struct DraftBranch {
+    pub raw_margin: bool, // unmodified greedy head, valid for the margin model
     /// 2nd-best token at each primary step `j = 0..blk` (parent is primary step `j - 1`, or root for `j == 0`).
     pub alt_toks: Vec<i64>,
     /// Score margin `val1 - val2` at each primary step `j = 0..blk` (`>= 0`; large/inf means negligible alt).
@@ -180,6 +196,17 @@ pub enum PhysCost {
 }
 
 impl PhysCost {
+    /// Compare the coefficients that actually drive each rank's local
+    /// row allocation. JSON number conversion must not round a boundary.
+    pub(super) fn config_bits(self) -> Vec<u64> {
+        match self {
+            Self::Coupon { t0, c_seq, c_exp, c_lin, c_ctx, rho } =>
+                [t0, c_seq, c_exp, c_lin, c_ctx, rho].map(f64::to_bits).to_vec(),
+            Self::Depth { t0, c_seq, row_b1_lo, row_b1_hi, row_batch, alpha, c_ctx } =>
+                [t0, c_seq, row_b1_lo, row_b1_hi, row_batch, alpha, c_ctx].map(f64::to_bits).to_vec(),
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         let t = s.trim();
         if t.is_empty() || t == "0" || t.eq_ignore_ascii_case("off") {
@@ -207,6 +234,27 @@ impl PhysCost {
         }
         let rho = if v.len() >= 6 && v[5] > 0.0 && v[5] < 1.0 { v[5] } else { 8.0 / 128.0 };
         Some(Self::Coupon { t0: v[0], c_seq: v[1], c_exp: v[2], c_lin: v[3], c_ctx: v[4], rho })
+    }
+
+    fn ordered_cost(self, b: usize, max_ctx: i64, fast: bool) -> impl FnMut(usize) -> f64 {
+        let mut prev = b;
+        let mut sum = 0.0;
+        move |r| {
+            if let Self::Depth { t0, c_seq, row_batch, alpha, c_ctx, .. } = self {
+                if b > 1 {
+                    debug_assert!(r >= prev);
+                    let bf = b as f64;
+                    if prev == b { sum = row_batch * bf; }
+                    for k in prev+1..=r { sum += row_batch * (k as f64 / bf).powf(alpha - 1.0); }
+                    prev = r;
+                    let t0 = if fast { (t0 - 2.8).max(8.0) } else { t0 };
+                    let l = max_ctx.max(0) as f64;
+                    let ctx = if c_ctx > 0.0 && l > 0.0 { c_ctx * (l / (l + 16384.0)) } else { 0.0 };
+                    return t0 + c_seq * bf + sum + ctx;
+                }
+            }
+            self.eval(b, r, max_ctx, fast)
+        }
     }
 
     pub fn eval(&self, b: usize, r: usize, max_ctx: i64, is_fastpath: bool) -> f64 {
@@ -301,6 +349,62 @@ pub fn build_trees_ex(
     let tree_ok = spec_tree_on() && b <= tree_max_batch();
     let scale = tree_scale();
     let max_nodes = tree_max_nodes();
+    let head = if b == 1 && phys_cfg.is_some_and(|(_,_,fast)| !fast) {
+        branches[0].as_ref().filter(|br| margin::eligible(temps[0], &confs[0], br))
+    } else { None };
+
+    // Pure paths can be priced without constructing and dropping a tree pool.
+    let (step_at, step_ms) = step_cfg;
+    let mut steps: Vec<(usize, f64)> = Vec::new();
+    if step_ms > 0.0 && step_at < max_rows {
+        steps.push((step_at, step_ms));
+    }
+    for &(th, ms) in extra_steps {
+        if ms > 0.0 && th < max_rows {
+            if let Some(ex) = steps.iter_mut().find(|(t, _)| *t == th) {
+                ex.1 += ms;
+            } else {
+                steps.push((th, ms));
+            }
+        }
+    }
+    steps.sort_by_key(|&(th, _)| th);
+
+    if let Some((phys, _, is_fastpath)) = phys_cfg {
+        if !is_fastpath && !spec_tree_on() && b == 1 && sample::in_range(temps[0])
+            && sample::mode() != 0 {
+            if let Some(br) = &branches[0] {
+                let cap = max_rows.min(rooms[0].saturating_add(1));
+                if let Some(t) = sample::select(toks[0], &drafts[0], &confs[0], br, temps[0], calib(temps[0]), phys, cap, &steps) {
+                    return t;
+                }
+            }
+        }
+        if !is_fastpath && !spec_tree_on() && (2..=4).contains(&b) {
+            let sampling = temps.iter().any(|&t| t > 0.);
+            let mode = if sampling { batch_value::sample_mode() } else { batch_value::mode() };
+            if mode != 0 {
+                let tail: Option<&dyn Fn(f32) -> (f64, f64)> = if sampling { Some(&calib) } else { None };
+                if let Some(t) = batch_value::select(toks, drafts, confs, branches, rooms, temps, max_rows, phys, &steps, tail) {
+                    if sampling {
+                        static NOTE: std::sync::Once = std::sync::Once::new();
+                        NOTE.call_once(|| eprintln!("[ds41-sample-batch] keyed margins and joint prefix selection"));
+                    }
+                    if mode == 2 {
+                        let kind = if sampling { "sample-batch" } else { "batch-value" };
+                        eprintln!("[ds41-{kind}] b={b} rows={}", t.iter().map(VerifyTree::len).sum::<usize>());
+                    }
+                    return t;
+                }
+            }
+        }
+        if let Some(br) = head.filter(|_| !tree_ok && value::mode() != 0) {
+            let cap = max_rows.min(rooms[0].saturating_add(1));
+            if let Some(t) = value::select(toks[0], &drafts[0], &confs[0], br, phys, cap, &steps) {
+                return t;
+            }
+        }
+    }
 
     // Per-sequence pool of potential nodes; entry 0 is always the already-selected root.
     let mut pools: Vec<Vec<Cand>> = Vec::with_capacity(b);
@@ -316,7 +420,10 @@ pub fn build_trees_ex(
         let mut p_main = Vec::with_capacity(m);
         let mut acc = 1.0f64;
         for j in 0..m {
-            let p_step = 1.0 / (1.0 + (-(a * confs[s][j] as f64 + bb)).exp());
+            let p_step = match head {
+                Some(br) => margin::main(confs[s][j], j, br),
+                None => 1.0 / (1.0 + (-(a * confs[s][j] as f64 + bb)).exp()),
+            };
             acc *= p_step;
             let parent_key = if j == 0 { 0 } else { main_keys[j - 1] };
             let key = pool.len();
@@ -332,17 +439,19 @@ pub fn build_trees_ex(
                 for j in 0..nb {
                     let alt = br.alt_toks[j];
                     let margin = br.alt_margins[j];
-                    if alt < 0 || alt == drafts[s][j] || !margin.is_finite() || margin < 0.0 || margin > 4.0 {
+                    if alt < 0 || alt == drafts[s][j] || !margin.is_finite() || margin < 0.0 || if head.is_some() { margin >= 8.0 } else { margin > 4.0 } {
                         continue;
                     }
                     let p_parent = if j == 0 { 1.0 } else { p_main[j - 1].1 };
                     let p1 = p_main[j].0;
-                    if p1 > tree_max_p1() {
+                    if head.is_none() && p1 > tree_max_p1() {
                         continue;
                     }
                     let denom = if temps[s] > 0.0 { temps[s].max(0.25) as f64 } else { 1.0 };
                     let ratio = (-(margin as f64) / denom).exp().min(1.0);
-                    let p_alt = p_parent * (1.0 - p1).min(p1 * ratio) * tscale;
+                    let p_alt = if head.is_some() {
+                        p_parent * (1.0 - p1) * margin::rescue(confs[s][j], margin)
+                    } else { p_parent * (1.0 - p1).min(p1 * ratio) * tscale };
                     if p_alt <= 0.01 {
                         continue;
                     }
@@ -413,35 +522,28 @@ pub fn build_trees_ex(
 
     let mut total_rows = b;
     let mut has_any_branch = false;
-    let (step_at, step_ms) = step_cfg;
-    let mut steps: Vec<(usize, f64)> = Vec::new();
-    if step_ms > 0.0 && step_at < max_rows {
-        steps.push((step_at, step_ms));
-    }
-    for &(th, ms) in extra_steps {
-        if ms > 0.0 && th < max_rows {
-            if let Some(ex) = steps.iter_mut().find(|(t, _)| *t == th) {
-                ex.1 += ms;
-            } else {
-                steps.push((th, ms));
+    if let Some((phys, max_ctx, is_fastpath)) = phys_cfg {
+        let phys = if head.is_some() { margin::price(phys) } else { phys };
+        // A high-scoring alternate can put a greedy search under a
+        // smaller row cap, excluding an otherwise better wide path.
+        if tree_ok && temps.iter().all(|&t| t == 0.0) && joint::enabled() {
+            if let Some(t) = joint::select(&pools, max_rows, max_nodes, phys, max_ctx, is_fastpath, &steps) {
+                return t;
             }
         }
-    }
-    steps.sort_by_key(|&(th, _)| th);
-
-    if let Some((phys, max_ctx, is_fastpath)) = phys_cfg {
-        // Exchange-Argument global exact argmax_R search on the stateless submodular MoE physics curve:
-        // For any fixed total row count R = B + D, selecting the top-D available candidates in descending
-        // marginal acceptance probability uniquely maximizes expected accepted tokens G*(R). Evaluating all
-        // feasible R in [B, row_lim] guarantees the global optimum across concave costs and step thresholds.
-        let eval_cost = |r: usize, branched: bool| -> f64 {
-            let base_ms = phys.eval(b, r, max_ctx, is_fastpath);
+        // Greedy on the available frontier. With no branches and
+        // monotone path masses this maximizes gain for every row count.
+        // Search visits each R in increasing order. Reuse the exact ordered
+        // prefix of the depth sum instead of recomputing R-B powers per trial.
+        let mut depth_cost = phys.ordered_cost(b, max_ctx, is_fastpath);
+        let mut eval_cost = |r: usize, branched: bool| -> f64 {
+            let base_ms = depth_cost(r);
             let pen: f64 = if branched { 0.0 } else { steps.iter().filter(|&&(th, _)| r > th).map(|&(_, ms)| ms).sum() };
             base_ms + pen
         };
         let mut gain = b as f64;
         let mut best_rate = gain / eval_cost(total_rows, false);
-        let mut best_trees = trees.clone();
+        let mut best_len = vec![1usize; b];
 
         loop {
             let row_lim = if has_any_branch { max_rows.min(16) } else { max_rows };
@@ -488,10 +590,15 @@ pub fn build_trees_ex(
             let cur_rate = gain / eval_cost(total_rows, has_any_branch);
             if cur_rate > best_rate {
                 best_rate = cur_rate;
-                best_trees = trees.clone();
+                for (n, tree) in best_len.iter_mut().zip(&trees) { *n = tree.len(); }
             }
         }
-        trees = best_trees;
+        // Only appends occur during search, so prefixes are immutable.
+        for (tree, n) in trees.iter_mut().zip(best_len) {
+            tree.ids.truncate(n);
+            tree.parents.truncate(n);
+            tree.depths.truncate(n);
+        }
     } else {
         let (mut gain, mut cost) = (b as f64, base + (seq_c + row_c) * b as f64);
         let mut crossed = vec![false; steps.len()];
@@ -644,6 +751,7 @@ mod tests {
     #[test]
     fn high_confidence_stays_pure_chain() {
         let br = DraftBranch {
+            raw_margin: false,
             alt_toks: vec![90, 91, 92, 93, 94],
             alt_margins: vec![5.0, 5.0, 5.0, 5.0, 5.0],
             alt0_chain: vec![95, 96],
@@ -673,6 +781,7 @@ mod tests {
     fn uncertain_step_branches_and_accepts_alt_chain() {
         // Step 0 has conf=0.0 (p1=0.5) and tiny margin=0.1 -> alt0 + alt0_chain should be included.
         let br = DraftBranch {
+            raw_margin: false,
             alt_toks: vec![20, 21, 22],
             alt_margins: vec![0.1, 3.0, 3.0],
             alt0_chain: vec![201, 202],
@@ -792,6 +901,16 @@ mod tests {
     }
 
     #[test]
+    fn phys_cost_handshake_uses_effective_coefficients() {
+        let bits = |s| PhysCost::parse(s).map(PhysCost::config_bits);
+        assert_eq!(bits("off"), bits("0"));
+        assert_eq!(bits("1,2,3,4,5"), bits("1.0, 2,3,4,5,0.0625"));
+        assert_ne!(bits("1,2,3,4,5"), bits("1.0000000000000002,2,3,4,5"));
+        assert_eq!(bits("depth:1,2,3,4,5,1,7"), bits("DEPTH:1,2,3,4,5,2,7"));
+        assert_ne!(bits("depth:1,2,3,4,5,0.5,7"), bits("1,2,3,4,5,0.5"));
+    }
+
+    #[test]
     fn phys_cost_submodular_global_exact_argmax_and_ctx_monotonicity() {
         let phys = PhysCost::Coupon { t0: 18.52, c_seq: 4.86, c_exp: 60.25, c_lin: 0.46, c_ctx: 2.8, rho: 8.0 / 128.0 };
         // Strict diminishing marginal row cost (MoE coupon-collector submodularity)
@@ -829,5 +948,18 @@ mod tests {
         // Longer context raises base cost, so optimal draft count is monotonically >= short context
         let c_long = build_trees_ex(&toks, &drafts, &confs_mid, &br, &rooms, &temps, 10, (28.0, 1.0, 2.8), Some((phys, 131072, false)), (usize::MAX, 0.0), &[], calib);
         assert!(c_long[0].len() >= a[0].len(), "longer context must never shorten optimal draft length");
+    }
+}
+
+#[test]
+fn ordered_depth_cost_preserves_every_bit() {
+    let p = PhysCost::Depth { t0: 25., c_seq: 3.6, row_b1_lo: 2.75, row_b1_hi: 3.65, row_batch: 3.15, alpha: 0.78, c_ctx: 2.8 };
+    for b in 1..=8 {
+        for ctx in [0, 17, 65536, 1048576] {
+            for fast in [false, true] {
+                let mut cost = p.ordered_cost(b, ctx, fast);
+                for r in b..=64 { assert_eq!(cost(r).to_bits(), p.eval(b, r, ctx, fast).to_bits()); }
+            }
+        }
     }
 }

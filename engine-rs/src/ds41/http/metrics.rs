@@ -335,9 +335,9 @@ impl Metrics {
             push_u64(&mut out, "spark_decode_rounds_total", "Total speculative decode verification rounds executed by the engine.", "counter", u("decode_rounds"));
             push_f64(&mut out, "spark_decode_round_seconds_total", "Cumulative wall-clock seconds spent in decode verification rounds.", "counter", f("decode_round_seconds_total"));
             push_f64(&mut out, "spark_decode_round_ewma_ms", "Exponentially weighted moving average decode round latency in milliseconds.", "gauge", f("decode_round_ewma_ms"));
-            push_f64(&mut out, "spark_decode_plan_host_seconds_total", "Cumulative host CPU seconds spent in plan_verify_trees (lookup + spec tree planning).", "counter", f("decode_plan_host_seconds_total"));
-            push_f64(&mut out, "spark_decode_plan_host_ewma_ms", "EWMA host CPU time of plan_verify_trees in milliseconds (healthy < 0.5 ms).", "gauge", f("decode_plan_host_ewma_ms"));
-            push_f64(&mut out, "spark_decode_plan_host_max_ms", "Peak observed host CPU time of plan_verify_trees in milliseconds.", "gauge", f("decode_plan_host_max_ms"));
+            push_f64(&mut out, "spark_decode_plan_host_seconds_total", "Cumulative host seconds spent on proposals and verification tree planning.", "counter", f("decode_plan_host_seconds_total"));
+            push_f64(&mut out, "spark_decode_plan_host_ewma_ms", "EWMA host time for proposals and verification tree planning in milliseconds.", "gauge", f("decode_plan_host_ewma_ms"));
+            push_f64(&mut out, "spark_decode_plan_host_max_ms", "Peak host time for proposals and verification tree planning in milliseconds.", "gauge", f("decode_plan_host_max_ms"));
 
             if let Some(ed) = s.get("engram_dist").and_then(|v| v.as_object()) {
                 let eu = |k: &str| ed.get(k).and_then(|v| v.as_u64()).unwrap_or(0);

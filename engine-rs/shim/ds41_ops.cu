@@ -5,11 +5,13 @@
 //   (cos/sin in FP32 like Rope::at), products and sums rounded separately like the libtorch expression
 //   re*c - im*s, re*s + im*c (inverse: s -> -s); the first d - rd dims are copied. Out of place.
 #include "ds41_pdl.cuh"
+#include "gumbel.cuh"
 #include "ablate_clamp.cuh"
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <vector>
 
@@ -320,6 +322,144 @@ __global__ void rms_norm_cl2_kernel(const __nv_bfloat16* __restrict__ x, const _
 }
 
 
+// The prefill clamp has three directions. Use one row per CTA and keep
+// their 48 coefficients per thread until the gate is known. The lane,
+// warp and cross-warp reduction trees are identical to rms_norm_cl2_q8.
+// Consume the rows from the end, where the producer left cache lines.
+namespace rms3 {
+__device__ __forceinline__ float warp_sum(float x) {
+#pragma unroll
+  for (int d = 16; d; d >>= 1) x += __shfl_xor_sync(0xffffffffu, x, d);
+  return x;
+}
+
+template<bool Write>
+__global__ __launch_bounds__(320) void norm_q8(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ y, uint8_t* __restrict__ yq, uint8_t* __restrict__ ys,
+    int rows, float eps, SparkClamp cl) {
+  constexpr int N = 5120, W = 320, K = 3;
+  pdl_entry();
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int row = (int)gridDim.x - 1 - (int)blockIdx.x;
+  const int base = row * (N / 8);
+  const bool live = row < rows;
+  __shared__ float sums[10], inv, partial[K][10], excess[K];
+  uint4 xx[2];
+#pragma unroll
+  for (int u = 0; u < 2; ++u)
+    xx[u] = live ? reinterpret_cast<const uint4*>(x)[base + t + u * W] : make_uint4(0, 0, 0, 0);
+  float s = 0.f;
+#pragma unroll
+  for (int u = 0; u < 2; ++u) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float a = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&xx[u])[j]);
+      s += a * a;
+    }
+  }
+  s = warp_sum(s);
+  if (lane == 0) sums[warp] = s;
+  __syncthreads();
+  if (!warp) {
+    const float sum = warp_sum(lane < 10 ? sums[lane] : 0.f);
+    if (!lane) inv = rsqrtf(sum / N + eps);
+  }
+  __syncthreads();
+  float z[2][8], acc[K] = {};
+  float4 dirs[2][K][2];
+#pragma unroll
+  for (int u = 0; u < 2; ++u) {
+    const int i = t + u * W;
+    const uint4 ww = reinterpret_cast<const uint4*>(w)[i];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float a = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&xx[u])[j]);
+      const float b = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&ww)[j]);
+      z[u][j] = __fmul_rn(b, __fmul_rn(a, inv));
+    }
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+#pragma unroll
+      for (int f = 0; f < 2; ++f) {
+        float4 d = __ldg(reinterpret_cast<const float4*>(cl.d + k * N + i * 8) + f);
+        dirs[u][k][f] = d;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[k] += z[u][4 * f + j] * reinterpret_cast<const float*>(&d)[j];
+      }
+    }
+  }
+#pragma unroll
+  for (int k = 0; k < K; ++k) {
+    const float p = warp_sum(acc[k]);
+    if (!lane) partial[k][warp] = p;
+  }
+  __syncthreads();
+  if (!warp && live) {
+    float e[K];
+    bool hit = false;
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+      const float c = warp_sum(lane < 10 ? partial[k][lane] : 0.f);
+      if (!lane) {
+        hit |= c > cl.tau[k] || c < cl.lo[k];
+        e[k] = spark_clamp_excess(cl, k, c);
+      }
+    }
+    if (!lane) {
+      bool allow = true;
+      if (cl.count) {
+        const int count = (cl.reset ? 0 : cl.count[row]) + static_cast<int>(hit);
+        cl.count[row] = count;
+        allow = count >= cl.min;
+      }
+#pragma unroll
+      for (int k = 0; k < K; ++k) excess[k] = allow ? e[k] : 0.f;
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int u = 0; u < 2; ++u) {
+    const int ix = base + t + u * W;
+    if (live) {
+      // Keep zero products, signed zeros and the original subtraction order.
+#pragma unroll
+      for (int k = 0; k < K; ++k) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+          z[u][j] -= excess[k] * reinterpret_cast<const float*>(&dirs[u][k][j / 4])[j & 3];
+      }
+    }
+    float v[8], a = 0.f;
+    uint4 b;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const __nv_bfloat16 h = __float2bfloat16(live ? z[u][j] : 0.f);
+      reinterpret_cast<__nv_bfloat16*>(&b)[j] = h;
+      v[j] = __bfloat162float(h);
+      a = fmaxf(a, fabsf(v[j]));
+    }
+    if constexpr (Write) reinterpret_cast<uint4*>(y)[ix] = b;
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
+    const unsigned bits = __float_as_uint(fmaxf(a, 1.e-4f) * (1.f / 448.f));
+    const unsigned e = ((bits >> 23) & 255u) + ((bits & 0x7fffff) != 0);
+    // s is a positive power of two or +Inf. Its reciprocal is exact,
+    // including the subnormal at e=254. This file is built without FTZ.
+    const float ri = __frcp_rn(__uint_as_float(e << 23));
+    uint2 result;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float a0 = fminf(fmaxf(__fmul_rn(v[2*j], ri), -448.f), 448.f);
+      const float a1 = fminf(fmaxf(__fmul_rn(v[2*j+1], ri), -448.f), 448.f);
+      reinterpret_cast<uint16_t*>(&result)[j] = __nv_fp8x2_e4m3(make_float2(a0, a1)).__x;
+    }
+    reinterpret_cast<uint2*>(yq)[ix] = result;
+    if ((lane & 3) == 0) ys[ix >> 2] = static_cast<uint8_t>(e);
+  }
+}
+} // namespace rms3
+
 // Fused rms_norm_cl2 + MXFP8 act_quant_fp8 (DS41_NORM_Q8=1): exact bitwise match to rms_norm_cl2_kernel followed by
 // act_quant_fp8_kernel. When WRITE_Y=true also writes BF16 y (for FfnQ8 where router still reads BF16); when WRITE_Y=false
 // skips BF16 write (for attn_norm -> qakv). Handles pad_rows >= rows by writing zero-quantized tail rows.
@@ -453,7 +593,7 @@ __global__ void rms_norm_cl2_q8_kernel(const __nv_bfloat16* __restrict__ x, cons
 // Full SM occupancy across small batch sizes, zero clamp register pressure when HAS_CLAMP=false, and supports
 // 16-byte-aligned strided 2D slices (e.g., qakv.narrow(1, 0, 1280)) without a contiguous() copy.
 // 100% bitwise identical to rms_norm_vec_kernel followed by act_quant_fp8_kernel.
-template <bool HAS_CLAMP, int KM, bool WRITE_Y>
+template <bool HAS_CLAMP, int KM, bool WRITE_Y, int SHARE = 0>
 __global__ void rms_norm_q8_1row_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
                                         __nv_bfloat16* __restrict__ y, uint8_t* __restrict__ yq, uint8_t* __restrict__ ys,
                                         int rows, int pad_rows, int n, int x_ld, float eps, SparkClamp cl) {
@@ -469,7 +609,11 @@ __global__ void rms_norm_q8_1row_kernel(const __nv_bfloat16* __restrict__ x, con
 #pragma unroll
     for (int u = 0; u < 2; ++u) {
       const int i = threadIdx.x + u * blockDim.x;
-      v[u] = i < nv ? xr[i] : make_uint4(0, 0, 0, 0);
+      // AG is [rank, row, share]. Only the address changes, never the logical
+      // vector index or the original lane's order of accumulation.
+      int offset = i;
+      if constexpr (SHARE != 0) offset += (i / (SHARE / 8)) * ((rows - 1) * (SHARE / 8));
+      v[u] = i < nv ? xr[offset] : make_uint4(0, 0, 0, 0);
       const __nv_bfloat16* e = reinterpret_cast<const __nv_bfloat16*>(&v[u]);
 #pragma unroll
       for (int j = 0; j < 8; ++j) { const float f = __bfloat162float(e[j]); s += f * f; }
@@ -720,6 +864,37 @@ __global__ void mtp_seed_kv_commit_kernel(const __nv_bfloat16* __restrict__ kv_a
   winl[slot * d + j] = __float2bfloat16(float(f8) * sc);
 }
 
+// Each warp applies the same 32 rotary pairs to R consecutive heads
+// of a token. The plain prefix is untouched. Do not contract the
+// independent products into FMAs or move the final BF16 rounding.
+template<int R>
+__global__ void rope_share(__nv_bfloat16* x, const int64_t* __restrict__ pos,
+                           const float* __restrict__ freqs, int rows, int heads, int d, int inverse) {
+  pdl_entry();
+  const int pair = threadIdx.x & 31;
+  const int tile = (blockDim.x * blockIdx.x + threadIdx.x) >> 5;
+  const int per = (heads + R-1) / R;
+  const int row = tile / per, start = (tile - row*per)*R;
+  if (row >= rows) return;
+  const auto angle = __fmul_rn(float(pos[row]), freqs[pair]);
+  const float cs = cosf(angle), sn = inverse ? -sinf(angle) : sinf(angle);
+  auto* p = reinterpret_cast<__nv_bfloat162*>(x +
+      ((long long)row*heads + start)*d + (d-64)) + pair;
+  __nv_bfloat162 v[R];
+#pragma unroll
+  for (int h = 0; h < R; ++h)
+    if (start + h < heads) v[h] = p[h*(d/2)];
+#pragma unroll
+  for (int h = 0; h < R; ++h) {
+    if (start + h >= heads) continue;
+    const float2 z = __bfloat1622float2(v[h]);
+    p[h*(d/2)] = __floats2bfloat162_rn(
+        __fsub_rn(__fmul_rn(z.x, cs), __fmul_rn(z.y, sn)),
+        __fadd_rn(__fmul_rn(z.x, sn), __fmul_rn(z.y, cs)));
+  }
+}
+
+
 // grid (rows, H): one CTA per (row, head), one thread per rotary pair; the plain dims are copied
 __global__ void rope_kernel(const __nv_bfloat16* x, const int64_t* __restrict__ pos, const float* __restrict__ freqs,
                             __nv_bfloat16* y, int H, int d, int rd, int inverse) {
@@ -802,15 +977,106 @@ __global__ void rope_act_quant_q8_kernel(const __nv_bfloat16* __restrict__ x, co
   oq[e] = __nv_fp8_e4m3(fminf(fmaxf(v / sc, -448.f), 448.f)).__x;
   if (lane == 0) os[b] = (uint8_t)eb;
 }
+// For a finite score, ordered is its monotone IEEE-754 order key, with
+// both zeros equal. Keep all 32 bits of the peak. Each other score is
+// the unsigned distance to that peak, followed by the nine-bit id.
+// This is exact even across exponents or signs. Distances >= 2^23
+// sort after every encodable expert. A sentinel inside the requested
+// prefix, or any non-finite value, sends the row to the original path.
+template<int Count>
+__device__ __forceinline__ bool route_words(const float (&scores)[12], unsigned& peak,
+                                             unsigned& mine, unsigned& sixth, unsigned& last) {
+  static_assert(Count == 6 || Count == 7);
+  constexpr unsigned full = 0xffffffffu;
+  const unsigned lane = threadIdx.x & 31;
+  bool finite = true;
+  unsigned words[12];
+  peak = 0;
+#pragma unroll
+  for (int j = 0; j < 12; ++j) {
+    const float v = scores[j];
+    finite &= isfinite(v);
+    const unsigned raw = __float_as_uint(v == 0.f ? 0.f : v);
+    words[j] = raw ^ ((raw >> 31) ? full : 0x80000000u);
+    peak = max(peak, words[j]);
+  }
+  if (!__all_sync(full, finite)) return false;
+  peak = __reduce_max_sync(full, peak);
+#pragma unroll
+  for (int j = 0; j < 12; ++j) {
+    const unsigned d = peak - words[j];
+    const unsigned id = lane + 32 * j;
+    words[j] = d < (1u << 23) ? (d << 9) | id : full;
+  }
+  mine = 0;
+#pragma unroll
+  for (int k = 0; k < Count; ++k) {
+    unsigned x[4] = {words[0], words[1], words[2], words[3]};
+#pragma unroll
+    for (int j = 4; j < 12; ++j) x[j & 3] = min(x[j & 3], words[j]);
+    last = __reduce_min_sync(full, min(min(x[0], x[1]), min(x[2], x[3])));
+#pragma unroll
+    for (int j = 0; j < 12; ++j) if (words[j] == last) words[j] = full;
+    if (lane == (unsigned)k) mine = last;
+    if (k == 5) sixth = last;
+  }
+  // Even the largest valid distance and expert 383 leave 128 spare codes.
+  return last != full;
+}
+
+__device__ __forceinline__ float route_value(unsigned peak, unsigned word) {
+  const unsigned key = peak - (word >> 9);
+  return __uint_as_float(key ^ ((key >> 31) ? 0x80000000u : 0xffffffffu));
+}
+
+constexpr int kRouteWarps = 2;
+
+inline bool route_prefill(int t, int e, int k) {
+  static const bool use = std::getenv("DS41_ROUTE_PREFILL") && std::getenv("DS41_ROUTE_PREFILL")[0] == '1';
+  if (!use || t <= 32 || e != 384 || k != 6) return false;
+  static const int notice = fprintf(stderr, "ds41: prefill route with exact peak distance\n");
+  (void)notice;
+  return true;
+}
+
+// For malformed rows, keep ids unique and in range. Rank NaNs with
+// -infinity, after all finite scores. Poison only already selected keys
+// with a NaN so comparisons skip them even when all other scores are
+// -infinity. With K <= E the lowest unselected id always beats every
+// padding slot. Leave the raw weights untouched: nonfinite inputs may
+// still produce nonfinite weights and must not silently become zeros.
+__device__ __forceinline__ int route_take(float (&b)[12], int lane) {
+  float bv = -INFINITY;
+  int bi = 0x7fffffff;
+#pragma unroll
+  for (int m = 0; m < 12; ++m) {
+    const int e = lane + 32 * m;
+    if (b[m] > bv || (b[m] == bv && e < bi)) { bv = b[m]; bi = e; }
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) {
+    const float v = __shfl_xor_sync(0xffffffffu, bv, o);
+    const int e = __shfl_xor_sync(0xffffffffu, bi, o);
+    if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
+  }
+  return bi;
+}
+
 // MoE routing (model.py Gate, sqrtsoftplus): s = sqrt(softplus(logit)) (softplus threshold 20 like torch), experts =
 // top-k of s + bias (descending; lower index first on ties), weights = s[experts] / (sum + 1e-20) (k > 1) * scale.
 // One warp per row, E <= 384 (12 per lane), k <= 8.
+template <bool MASKED, bool R32 = false, bool Words = false>
 __global__ void route_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int64_t* __restrict__ idx,
-                             float* __restrict__ wts, int T, int E, int K, float scale) {
+                             float* __restrict__ wts, int T, int E, int K, float scale,
+                             const float* __restrict__ visual, const uint8_t* __restrict__ mask) {
   pdl_entry();
   const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (row >= T) return;
+  if constexpr (Words) { E = 384; K = 6; }
+  if constexpr (MASKED) { if (mask[row]) bias = visual; }
   constexpr int PER = 12;
+  __shared__ float tile[Words ? kRouteWarps * 384 : 1];
+  float* scratch = tile + (Words ? (threadIdx.x >> 5) * 384 : 0);
   float sc[PER], b[PER];
 #pragma unroll
   for (int i = 0; i < PER; ++i) {
@@ -819,39 +1085,261 @@ __global__ void route_kernel(const float* __restrict__ logits, const float* __re
       const float x = logits[(long long)row * E + e];
       sc[i] = sqrtf(x > 20.f ? x : log1pf(expf(x)));
       b[i] = sc[i] + bias[e];
+      if constexpr (Words) scratch[e] = sc[i];
     } else { sc[i] = 0.f; b[i] = -INFINITY; }
   }
+  if constexpr (Words) {
+    constexpr unsigned full = 0xffffffffu;
+    unsigned peak, mine, sixth, last;
+    if (route_words<6>(b, peak, mine, sixth, last)) {
+      const unsigned id = lane < 6 ? (mine & 511u) : 0;
+      float my_score = 0.f;
+      __syncwarp();
+      my_score = scratch[id];
+      float sum = 0.f;
+#pragma unroll
+      for (int k = 0; k < 6; ++k) sum += __shfl_sync(full, my_score, k);
+      const float weight = (my_score / (sum + 1e-20f)) * scale;
+      if constexpr (R32) {
+        uint32_t* out = reinterpret_cast<uint32_t*>(idx) + row * 8;
+        const unsigned y = __shfl_down_sync(full, id, 1);
+        const unsigned z = __shfl_down_sync(full, id, 2);
+        if (lane < 6) out[lane] = __float_as_uint(weight);
+        if (lane == 0 || lane == 3) out[6 + lane / 3] = id | (y << 9) | (z << 18);
+      } else if (lane < 6) {
+        idx[(long long)row * 6 + lane] = id;
+        wts[(long long)row * 6 + lane] = weight;
+      }
+      return;
+    }
+  }
+  // Retain the original shuffle reduction for wide or exceptional rows.
+#pragma unroll
+  for (int i = 0; i < PER; ++i) b[i] = fmaxf(b[i], -INFINITY);
   float picked[8]; int pid[8];
   for (int k = 0; k < K; ++k) {
-    float bv = -INFINITY; int bi = 0x7fffffff;
-#pragma unroll
-    for (int i = 0; i < PER; ++i) { const int e = lane + 32 * i; if (b[i] > bv || (b[i] == bv && e < bi)) { bv = b[i]; bi = e; } }
-    for (int o = 16; o; o >>= 1) {
-      const float ov = __shfl_xor_sync(0xffffffffu, bv, o); const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-    }
+    const int bi = route_take(b, lane);
     pid[k] = bi;
     float s = 0.f;
     // (static indices: a dynamic index would put sc / b in local memory)
 #pragma unroll
-    for (int i = 0; i < PER; ++i) if (lane + 32 * i == bi) { s = sc[i]; b[i] = -INFINITY; }
+    for (int i = 0; i < PER; ++i) if (lane + 32 * i == bi) { s = sc[i]; b[i] = __int_as_float(0x7fc00000); }
     picked[k] = __shfl_sync(0xffffffffu, s, bi & 31);
   }
   if (lane == 0) {
     float sum = 0.f;
     for (int k = 0; k < K; ++k) sum += picked[k];
     for (int k = 0; k < K; ++k) {
-      idx[(long long)row * K + k] = pid[k];
-      wts[(long long)row * K + k] = (K > 1 ? picked[k] / (sum + 1e-20f) : picked[k]) * scale;
+      const float weight = (K > 1 ? picked[k] / (sum + 1e-20f) : picked[k]) * scale;
+      if constexpr (R32) {
+        // Six unchanged FP32 words plus two triples of expert IDs, 9 bits each.
+        auto* dst = reinterpret_cast<uint32_t*>(idx) + row * 8;
+        dst[k] = __float_as_uint(weight);
+        if (k == 2 || k == 5) dst[6 + k / 3] = pid[k-2] | (pid[k-1] << 9) | (pid[k] << 18);
+      } else {
+        idx[(long long)row * K + k] = pid[k];
+        wts[(long long)row * K + k] = weight;
+      }
     }
   }
 }
+template<bool Mask, bool R32 = false>
+inline int route_many(const float* x, const float* b, int64_t* ids, float* weights, int t,
+                      float scale, const float* visual, const uint8_t* mask, cudaStream_t st) {
+  const dim3 grid((t - 1) / kRouteWarps + 1);
+  return (int)pdl_launch((route_kernel<Mask, R32, true>), grid, dim3(kRouteWarps * 32), 0, st,
+                         x, b, ids, weights, t, 384, 6, scale, visual, mask);
+}
 // Fast decode/verify route kernel (T <= 32, E <= 384, K <= 8): 1 warp (32 threads) per row,
-// 12 experts per lane in registers -> ZERO __syncthreads(), ZERO smem, STACK:0, 100% bitwise identical to route_kernel.
-__global__ __launch_bounds__(32) void route_small_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
-                                                         int64_t* __restrict__ idx, float* __restrict__ wts,
-                                                         int T, int E, int K, float scale) {
+// Unpack only real rows after all in-order gathers. The optional set is the
+// sorted-unique cache input, reduced to 12 words per rank per layer.
+template<bool SET>
+__global__ void r32_unpack(const uint32_t* src, int64_t* ids, uint32_t* w, uint32_t* bits, int n) {
+  __shared__ uint32_t seen[12];
+  if constexpr (SET) {
+    if (threadIdx.x < 12) seen[threadIdx.x] = 0;
+    __syncthreads();
+  }
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    const int r = i / 6, k = i % 6;
+    const int id = (src[r * 8 + 6 + k / 3] >> (9 * (k % 3))) & 511;
+    ids[i] = id;
+    w[i] = src[r * 8 + k];
+    if constexpr (SET) { if (id < 384) atomicOr(&seen[id / 32], 1u << (id % 32)); }
+  }
+  if constexpr (SET) {
+    __syncthreads();
+    if (threadIdx.x < 12 && seen[threadIdx.x]) atomicOr(&bits[threadIdx.x], seen[threadIdx.x]);
+  }
+}
+
+// One warp, 384 experts, no score truncation. Only reduce the index among
+// ties for the winning float. Normalize both zeros to the same sortable key.
+// Keep the original fallback for NaNs, infinities and other shapes.
+template<bool Mirror, bool Advice = false>
+__device__ __forceinline__ bool route_six(const float (&sc)[12], const float (&bb)[12], int row,
+    int64_t* idx, float* wts, float scale, int64_t* ih, float* wh) {
+  constexpr unsigned full = 0xffffffffu;
+  const int lane = threadIdx.x;
+  bool valid = true;
+#pragma unroll
+  for (int m = 0; m < 12; ++m) valid &= isfinite(bb[m]);
+  if (!__all_sync(full, valid)) return false;
+  unsigned bits[12];
+#pragma unroll
+  for (int m = 0; m < 12; ++m) {
+    const unsigned raw = __float_as_uint(bb[m] == 0.0f ? 0.0f : bb[m]);
+    bits[m] = raw ^ ((raw >> 31) ? full : 0x80000000u);
+  }
+  float sum = 0.f, mine = 0.f, boundary = 0.f;
+  int id = 0;
+#pragma unroll 1
+  for (int k = 0; k < 6; ++k) {
+    unsigned v[4] = {};
+    int p[4] = {};
+#pragma unroll
+    for (int m = 0; m < 12; ++m) {
+      const int i = m & 3;
+      if (bits[m] > v[i]) p[i] = lane + m * 32;
+      v[i] = max(v[i], bits[m]);
+    }
+    const unsigned key = __reduce_max_sync(full, max(max(v[0], v[1]), max(v[2], v[3])));
+    int local = 384;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      if (v[i] == key) local = min(local, p[i]);
+    }
+    const int win = __reduce_min_sync(full, local);
+    float own = 0.f;
+#pragma unroll
+    for (int m = 0; m < 12; ++m) {
+      if (lane + m * 32 == win) {
+        own = sc[m];
+        bits[m] = 0;
+      }
+    }
+    float value;
+    if constexpr (Advice) {
+      value = __uint_as_float(key ^ ((key >> 31) ? 0x80000000u : full));
+      boundary = value;
+    } else {
+      value = __shfl_sync(full, own, win & 31);
+      sum += value;
+    }
+    if (lane == k) {
+      id = win;
+      mine = value;
+    }
+  }
+  if constexpr (Advice) {
+    // The next largest key is the best rejected expert. No index or
+    // seventh output is needed. Write the signed gap only to the host.
+    unsigned next = 0;
+#pragma unroll
+    for (int i = 0; i < 12; ++i) next = max(next, bits[i]);
+    const unsigned key = __reduce_max_sync(full, next);
+    const float seventh = __uint_as_float(key ^ ((key >> 31) ? 0x80000000u : full));
+    if (lane < 6) {
+      ih[row * 6 + lane] = id;
+      wh[row * 6 + lane] = mine - (0.5f * boundary + 0.5f * seventh);
+    }
+    return true;
+  }
+  if (lane < 6) {
+    const int at = row * 6 + lane;
+    const float weight = (mine / (sum + 1e-20f)) * scale;
+    idx[at] = id;
+    wts[at] = weight;
+    if constexpr (Mirror) {
+      ih[at] = id;
+      wh[at] = weight;
+    }
+  }
+  return true;
+}
+
+inline bool route_redux(int E, int K) {
+  static const bool use = std::getenv("DS41_ROUTE_REDUX") && std::getenv("DS41_ROUTE_REDUX")[0] == '1';
+  return use && E == 384 && K == 6;
+}
+
+// One history slice per graph and layer. While predicting, all CTAs read
+// the completed residual [0,384). Only CTA zero writes the uncorrected
+// forecast [384,768). The real router consumes it on the same stream.
+__device__ __forceinline__ void route_ahead_row(
+    const float* logits, const float* bias, int64_t* ih, float* wh, float* history, int out) {
+  const int row = blockIdx.x, lane = threadIdx.x;
+  float sc[12], bb[12];
+#pragma unroll
+  for (int m = 0; m < 12; ++m) {
+    const int e = lane + 32 * m;
+    const float x = static_cast<const volatile float*>(logits)[row * 384 + e];
+    const float s = sqrtf(x > 20.f ? x : log1pf(expf(x)));
+    sc[m] = s;
+    const float error = history ? static_cast<const volatile float*>(history)[e] : 0.f;
+    bb[m] = (s + __ldg(bias + e)) + error;
+    if (history && row == 0) history[384 + e] = s;
+  }
+  if (!route_six<false, true>(sc, bb, out, nullptr, nullptr, 1.f, ih, wh) && lane < 6) {
+    ih[out * 6 + lane] = -1;
+    wh[out * 6 + lane] = 0.f;
+  }
+}
+
+__global__ __launch_bounds__(32) void route_ahead_kernel(
+    const float* logits, const float* bias, int64_t* ih, float* wh, float* history) {
   pdl_entry();
+  route_ahead_row(logits, bias, ih, wh, history, blockIdx.x);
+}
+
+// During CED replay mark real demand independently of every prediction.
+// A block per row. 12 bitmap words + 384 non-negative FP32 maxima in a
+// single buffer replace the prior T*6 int64 download. Duplicate expert
+// suggestions commute. A non-finite suggestion cannot hide a real id.
+__global__ __launch_bounds__(32) void route_window_kernel(
+    const int64_t* top, const float* logits, const float* bias,
+    unsigned* packet, int rows, bool last) {
+  pdl_entry();
+  const int row = blockIdx.x, lane = threadIdx.x;
+  if (lane < 6) {
+    const int64_t id = static_cast<const volatile int64_t*>(top)[row*6 + lane];
+    if (id >= 0 && id < 384) atomicOr(packet + (id >> 5), 1u << (id & 31));
+  }
+  if (last && row + 1 != rows) return;
+  // Each lane consumes exactly the element it produced. The staging
+  // arrays are per CTA and never alias the actual route.
+  __shared__ int64_t ids[6];
+  __shared__ float gap[6];
+  route_ahead_row(logits, bias, ids, gap, nullptr, 0);
+  if (lane < 6 && ids[lane] >= 0 && ids[lane] < 384 && gap[lane] > 0.f && isfinite(gap[lane]))
+    atomicMax(packet + 12 + ids[lane], __float_as_uint(gap[lane]));
+}
+
+
+// All target layers are adjacent columns of a single projection.
+// Use integer reductions so the order of row CTAs cannot affect a tie.
+// Each producer consumes its own element. No cross-lane shared access.
+__global__ __launch_bounds__(32) void route_bridge_kernel(
+    const float* logits, const float* bias, unsigned* packet, int layers) {
+  pdl_entry();
+  const int layer = blockIdx.x % layers, lane = threadIdx.x;
+  __shared__ int64_t ids[6];
+  __shared__ float gap[6];
+  route_ahead_row(logits, bias + layer*384, ids, gap, nullptr, 0);
+  if (lane < 6 && ids[lane] >= 0 && ids[lane] < 384 && gap[lane] > 0.f && isfinite(gap[lane])) {
+    const int k = layer*384 + ids[lane];
+    const unsigned q = __float2uint_rn(fminf(65535.f, gap[lane]*4096.f));
+    atomicMax(packet + k, q);
+    atomicAdd(packet + layers*384 + k, q);
+  }
+}
+
+template<bool Mirror, bool Redux, bool Observe = false, bool Enter = true>
+__device__ __forceinline__ void route_pick(const float* __restrict__ logits, const float* __restrict__ bias,
+                                                         int64_t* __restrict__ idx, float* __restrict__ wts,
+                                                         int T, int E, int K, float scale, int64_t* ih, float* wh, float* history = nullptr) {
+  if constexpr (Enter) pdl_entry();
   const int row = blockIdx.x;
   if (row >= T) return;
   const int lane = threadIdx.x;
@@ -860,7 +1348,7 @@ __global__ __launch_bounds__(32) void route_small_kernel(const float* __restrict
   for (int m = 0; m < 12; ++m) {
     const int e = lane + m * 32;
     if (e < E) {
-      const float x = __ldg(logits + (long long)row * E + e);
+      const float x = static_cast<const volatile float*>(logits)[(long long)row * E + e];
       const float s = sqrtf(x > 20.f ? x : log1pf(expf(x)));
       sc[m] = s;
       bb[m] = s + __ldg(bias + e);
@@ -869,39 +1357,208 @@ __global__ __launch_bounds__(32) void route_small_kernel(const float* __restrict
       bb[m] = -INFINITY;
     }
   }
+  if constexpr (Observe) {
+    // Do not modify the actual router's scores, order or output buffer.
+    if (row == 0) {
+#pragma unroll
+      for (int m = 0; m < 12; ++m) {
+        const int e = lane + 32 * m;
+        const volatile float* prev = history;
+        const float delta = sc[m] - prev[384 + e];
+        const float v = 0.875f * prev[e] + 0.125f * delta;
+        history[e] = isfinite(v) ? v : 0.f;
+      }
+    }
+  }
+  if constexpr (Redux) {
+    if (E == 384 && K == 6 && route_six<Mirror>(sc, bb, row, idx, wts, scale, ih, wh)) return;
+  }
+  // Give every input (including NaN, tied with -inf) a nonzero
+  // ordered word. Zero is exclusively for a removed or padded id.
+  // A strict comparison within a lane keeps the lowest physical id.
+  constexpr unsigned full = 0xffffffffu;
+  unsigned words[12];
+#pragma unroll
+  for (int m = 0; m < 12; ++m) {
+    const float v = fmaxf(bb[m], -INFINITY);
+    const unsigned raw = __float_as_uint(v == 0.f ? 0.f : v);
+    const unsigned word = raw ^ ((raw >> 31) ? full : 0x80000000u);
+    words[m] = lane + 32 * m < E ? word : 0u;
+  }
   __shared__ int pid[8];
   __shared__ float picked[8];
   for (int k = 0; k < K; ++k) {
-    float bv = bb[0]; int bi = lane;
+    unsigned best = words[0];
+    int local = lane;
 #pragma unroll
     for (int m = 1; m < 12; ++m) {
-      if (bb[m] > bv) { bv = bb[m]; bi = lane + m * 32; }
+      if (words[m] > best) local = lane + 32 * m;
+      best = max(best, words[m]);
     }
-#pragma unroll
-    for (int o = 16; o; o >>= 1) {
-      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-    }
-    const int win = bi;
+    const unsigned peak = __reduce_max_sync(full, best);
+    const int win = __reduce_min_sync(full, best == peak ? local : 384);
     float my_sc = 0.f;
     if ((win & 31) == lane) {
       const int wm = win >> 5;
 #pragma unroll
       for (int m = 0; m < 12; ++m) {
-        if (m == wm) { my_sc = sc[m]; bb[m] = -INFINITY; }
+        if (m == wm) { my_sc = sc[m]; words[m] = 0; }
       }
     }
     const float pk = __shfl_sync(0xffffffffu, my_sc, win & 31);
     if (lane == 0) { pid[k] = win; picked[k] = pk; }
   }
-  if (lane == 0) {
+  if constexpr (Mirror) {
+    // Preserve the order of the original K serial FP32 additions. The same
+    // computed register is written to the device and pinned memory.
+    __syncwarp();
+    if (lane < K) {
+      float sum = 0.f;
+      for (int k = 0; k < K; ++k) sum += picked[k];
+      const long long at = (long long)row * K + lane;
+      const float v = (K > 1 ? picked[lane] / (sum + 1e-20f) : picked[lane]) * scale;
+      idx[at] = ih[at] = pid[lane];
+      wts[at] = wh[at] = v;
+    }
+  } else if (lane == 0) {
     float sum = 0.f;
     for (int k = 0; k < K; ++k) sum += picked[k];
     for (int k = 0; k < K; ++k) {
       idx[(long long)row * K + k] = pid[k];
       wts[(long long)row * K + k] = (K > 1 ? picked[k] / (sum + 1e-20f) : picked[k]) * scale;
     }
+  }
+}
+
+template<bool Redux>
+__global__ __launch_bounds__(32) void route_small_kernel(const float* logits, const float* bias, int64_t* idx,
+                                                         float* w, int T, int E, int K, float scale) {
+  route_pick<false, Redux>(logits,bias,idx,w,T,E,K,scale,nullptr,nullptr);
+}
+template<bool Redux>
+__global__ __launch_bounds__(32) void route_mirror_kernel(const float* logits, const float* bias, int64_t* idx,
+                                                          float* w, int T, int E, int K, float scale,
+                                                          int64_t* ih, float* wh) {
+  route_pick<true, Redux>(logits,bias,idx,w,T,E,K,scale,ih,wh);
+}
+__global__ __launch_bounds__(32) void route_observe_kernel(const float* logits, const float* bias,
+      int64_t* idx, float* w, int T, float scale, int64_t* ih, float* wh, float* history) {
+  route_pick<true, true, true>(logits, bias, idx, w, T, 384, 6, scale, ih, wh, history);
+}
+// Read-only bases for predicting optional reads of the next layer.
+// A route scale of 1.5 is checked by the loader, so 4*w is six
+// times the normalized gate weight. Nothing is added to actual logits.
+struct RoutePrior {
+  const int64_t* ids;
+  const float* weights;
+  const __nv_bfloat16* coeff;
+};
+__device__ __forceinline__ float route_correct(float x, int row, int e, RoutePrior p) {
+  const volatile int64_t* ids = p.ids + row * 6;
+  const volatile float* weights = p.weights + row * 6;
+  __shared__ int chosen[6];
+  __shared__ float gain[6];
+  const int lane = e;
+  if (lane < 6) {
+    const auto raw = static_cast<uint64_t>(ids[lane]);
+    const float w = weights[lane] * 4.f;
+    chosen[lane] = raw < 384 ? int(raw) : 0;
+    gain[lane] = raw < 384 && isfinite(w) ? w * w : 0.f;
+  }
+  __syncthreads();
+  float r = 0.f;
+#pragma unroll
+  for (int k = 0; k < 6; ++k) {
+    const int id = chosen[k];
+    const float factor = gain[k];
+    r += __bfloat162float(__ldg(p.coeff + id * 384 + e)) * factor;
+  }
+  return x + r;
+}
+
+// Decode: parallelize all 384 sqrt-softplus evaluations for each row.
+// The first warp selects and sums in the original top-six order. Only
+// the residual owner writes a given history slot, even on fallback.
+template<bool Advice, bool Mirror, bool Prior = false>
+__global__ __launch_bounds__(384) void route_block_kernel(
+    const float* logits, const float* bias, int64_t* idx, float* wts,
+    int T, float scale, int64_t* ih, float* wh, float* history, RoutePrior prior) {
+  static_assert(!Prior || Advice);
+  constexpr unsigned full = 0xffffffffu;
+  __shared__ float score[Advice ? 1 : 384];
+  __shared__ float joined[384];
+  const int row = blockIdx.x, e = threadIdx.x;
+  pdl_entry();
+  float x = static_cast<const volatile float*>(logits)[row * 384 + e];
+  if constexpr (Prior) x = route_correct(x, row, e, prior);
+  const float sc = sqrtf(x > 20.f ? x : log1pf(expf(x)));
+  float v = sc + __ldg(bias + e);
+  if constexpr (Advice) {
+    const float err = history ? static_cast<const volatile float*>(history)[e] : 0.f;
+    v += err;
+    if (history && row == 0) history[384 + e] = sc;
+  } else {
+    score[e] = sc;
+    if (history && row == 0) {
+      const volatile float* h = history;
+      const float r = .875f * h[e] + .125f * (sc - h[384 + e]);
+      history[e] = isfinite(r) ? r : 0.f;
+    }
+  }
+  joined[e] = v;
+  __syncthreads();
+  if (e >= 32) return;
+  float biased[12];
+#pragma unroll
+  for (int j = 0; j < 12; ++j) biased[j] = joined[e + 32 * j];
+  unsigned peak, mine, sixth, last;
+  if (route_words<Advice ? 7 : 6>(biased, peak, mine, sixth, last)) {
+    const unsigned id = e < 6 ? (mine & 511u) : 0;
+    const int at = row * 6 + e;
+    if constexpr (Advice) {
+      if (e < 6) {
+        ih[at] = id;
+        wh[at] = route_value(peak, mine) - (.5f * route_value(peak, sixth) + .5f * route_value(peak, last));
+      }
+    } else {
+      const float s = score[id];
+      float sum = 0.f;
+#pragma unroll
+      for (int i = 0; i < 6; ++i) sum += __shfl_sync(full, s, i);
+      if (e < 6) {
+        const float w = (s / (sum + 1e-20f)) * scale;
+        idx[at] = id;
+        wts[at] = w;
+        if constexpr (Mirror) { ih[at] = id; wh[at] = w; }
+      }
+    }
+    return;
+  }
+  float raw[12];
+#pragma unroll
+  for (int j = 0; j < 12; ++j) raw[j] = Advice ? 0.f : score[e + 32 * j];
+  if (!route_six<Mirror, Advice>(raw, biased, row, idx, wts, scale, ih, wh)) {
+    if constexpr (Advice) {
+      if (e < 6) { ih[row * 6 + e] = -1; wh[row * 6 + e] = 0.f; }
+    } else {
+      route_pick<Mirror, false, false, false>(logits, bias, idx, wts, T, 384, 6, scale, ih, wh);
+    }
+  }
+}
+
+inline bool route_block() {
+  static const bool use = std::getenv("DS41_ROUTE_BLOCK") && std::getenv("DS41_ROUTE_BLOCK")[0] == '1';
+  if (!use || !route_redux(384, 6)) return false;
+  static const int notice = fprintf(stderr, "ds41: 384-way route with exact peak distance\n");
+  (void)notice;
+  return true;
+}
+
+__global__ void route_transfer_kernel(const int64_t* __restrict__ idx, const float* __restrict__ w,
+                                       int64_t* __restrict__ ih, float* __restrict__ wh, int n) {
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    ih[i] = idx[i];
+    wh[i] = w[i];
   }
 }
 
@@ -1150,6 +1807,16 @@ __global__ void ring_restore_kernel(RingPtrs r, const uint4* __restrict__ saved,
   for (int i = threadIdx.x; i < row16; i += blockDim.x) dst[i] = src[i];
   pdl_trigger();
 }
+// A verified linear prefix already has its KV in each layer's distinct graph output.
+// Pass pointers by value: no device descriptor allocation or separate upload.
+__global__ void ring_prefix_kernel(RingPtrs rings, RingPtrs kv, long long pos0, int w, int row16) {
+  const int l = blockIdx.x, j = blockIdx.y;
+  uint4* dst = (uint4*)rings.p[l] + ((pos0 + j) % w) * row16;
+  const uint4* src = (const uint4*)kv.p[l] + j * row16;
+  pdl_wait();
+  for (int i = threadIdx.x; i < row16; i += blockDim.x) dst[i] = src[i];
+  pdl_trigger();
+}
 // DS41_MID_GRAPH: win_commit_kernel for the rows of several sequences in one launch (row i of kv into its sequence's
 // ring rings[i], slot pos[i] % w; at most 16 rows, all of them kept); rings is a device array rewritten before each replay
 __global__ void win_commit_rows_kernel(const unsigned long long* __restrict__ rings, const __nv_bfloat16* __restrict__ kv,
@@ -1204,6 +1871,17 @@ int ds41_win_commit_rows(const void* rings, const void* kv, const int64_t* pos, 
   pdl_launch(win_commit_rows_kernel, dim3(t), dim3(64), 0, st, (const unsigned long long*)rings, (const __nv_bfloat16*)kv, pos, w, d);
   return (int)cudaGetLastError();
 }
+int ds41_ring_prefix(void* const* rings, void* const* kv, int L, long long pos0, int n, int w, long long row_bytes, cudaStream_t st) {
+  if (L < 1 || L > 64 || n < 1 || n > w || row_bytes % 16 || row_bytes < 16) return 1;
+  RingPtrs r{}, k{};
+  for (int l = 0; l < L; ++l) {
+    if (((uintptr_t)rings[l] | (uintptr_t)kv[l]) & 15) return 2;
+    r.p[l] = rings[l];
+    k.p[l] = kv[l];
+  }
+  pdl_launch(ring_prefix_kernel, dim3(L, n), dim3(64), 0, st, r, k, pos0, w, (int)(row_bytes / 16));
+  return (int)cudaGetLastError();
+}
 int ds41_ring_save(void* const* rings, int L, void* out, long long pos0, int n, int w, long long row_bytes, cudaStream_t st) {
   if (L < 1 || L > 64 || n < 1 || n > w || row_bytes % 16 || ((uintptr_t)out & 15)) return 1;
   RingPtrs r; for (int l = 0; l < L; ++l) { if ((uintptr_t)rings[l] & 15) return 2; r.p[l] = rings[l]; }
@@ -1217,14 +1895,113 @@ int ds41_ring_restore(void* const* rings, int L, const void* saved, long long po
   pdl_launch(ring_restore_kernel, dim3(L, n - j0), dim3(64), 0, st, r, (const uint4*)saved, pos0, n, j0, w, (int)(row_bytes / 16));
   return (int)cudaGetLastError();
 }
+int ds41_route_vl(const float* logits, const float* bias, const float* visual, const uint8_t* mask,
+                  int64_t* idx, float* w, int T, int E, int K, float scale, cudaStream_t st) {
+  if (T < 1) return 0;
+  if (E > 384 || K > 8 || K < 1 || K > E) return 1;
+  if (route_prefill(T, E, K)) return route_many<true>(logits, bias, idx, w, T, scale, visual, mask, st);
+  pdl_launch((route_kernel<true>), dim3((T + 3) / 4), dim3(128), 0, st, logits, bias, idx, w, T, E, K, scale, visual, mask);
+  return (int)cudaGetLastError();
+}
+int ds41_route_r32(const float* x, const float* b, const float* vis, const uint8_t* mask,
+                   int64_t* out, int t, int rows, float scale, cudaStream_t st) {
+  if (t < 1 || t > rows || ((vis == nullptr) != (mask == nullptr))) return 1;
+  if (rows > t) {
+    cudaError_t err = cudaMemsetAsync(out + t * 4, 0, (rows - t) * 32, st);
+    if (err != cudaSuccess) return (int)err;
+  }
+  if (route_prefill(t, 384, 6)) {
+    if (vis) return route_many<true, true>(x, b, out, nullptr, t, scale, vis, mask, st);
+    return route_many<false, true>(x, b, out, nullptr, t, scale, nullptr, nullptr, st);
+  }
+  if (vis) pdl_launch((route_kernel<true, true>), dim3((t+3)/4), dim3(128), 0, st,
+                      x,b,out,(float*)nullptr,t,384,6,scale,vis,mask);
+  else pdl_launch((route_kernel<false, true>), dim3((t+3)/4), dim3(128), 0, st,
+                  x,b,out,(float*)nullptr,t,384,6,scale,vis,mask);
+  return (int)cudaGetLastError();
+}
+int ds41_r32_unpack(const uint32_t* src,int64_t* ids,uint32_t* w,uint32_t* bits,int rows,cudaStream_t st) {
+  if (rows < 1) return 1;
+  const int n = rows * 6;
+  if (bits) r32_unpack<true><<<(n+255)/256,256,0,st>>>(src,ids,w,bits,n);
+  else r32_unpack<false><<<(n+255)/256,256,0,st>>>(src,ids,w,nullptr,n);
+  return (int)cudaGetLastError();
+}
+// Only request an alias of a cudaHostAlloc buffer before capture.
+// A platform without host mapping continues to use asynchronous D2H.
+uint8_t* ds41_route_alias(uint8_t* p) {
+  void* alias = nullptr;
+  const cudaError_t e = cudaHostGetDevicePointer(&alias, p, 0);
+  if (e != cudaSuccess) {
+    if (e == cudaErrorNotSupported || e == cudaErrorInvalidValue) (void)cudaGetLastError();
+    return nullptr;
+  }
+  return static_cast<uint8_t*>(alias);
+}
+int ds41_route_bridge(const float* logits, const float* bias, unsigned* packet,
+                      int rows, int layers, cudaStream_t st) {
+  if (!packet || !logits || !bias || rows != 127 || (layers != 8 && layers != 12)) return 1;
+  return (int)pdl_launch(route_bridge_kernel, dim3(rows * layers), dim3(32), 0, st,
+                         logits, bias, packet, layers);
+}
+
+int ds41_route_window(const int64_t* top, const float* logits, const float* bias,
+                       unsigned* packet, int rows, int last, cudaStream_t st) {
+  if (!top || !packet || !logits || !bias || rows < 65 || rows > 128) return 1;
+  return (int)pdl_launch(route_window_kernel, dim3(rows), dim3(32), 0, st,
+                         top, logits, bias, packet, rows, last != 0);
+}
+
+int ds41_route_ahead(const float* logits, const float* bias, int64_t* ih, float* wh,
+                      int t, float* history, cudaStream_t st) {
+  if (!ih || !wh || !logits || !bias || t < 1 || t > 32) return 1;
+  if (route_block()) {
+    return (int)pdl_launch((route_block_kernel<true, false>), dim3(t), dim3(384), 0, st, logits, bias,
+                           static_cast<int64_t*>(nullptr), static_cast<float*>(nullptr), t, 1.f, ih, wh, history, RoutePrior{});
+  }
+  return (int)pdl_launch(route_ahead_kernel, dim3(t), dim3(32), 0, st, logits, bias, ih, wh, history);
+}
+int ds41_route_prior(const float* logits, const float* bias, int64_t* ih, float* wh, int t,
+                      float* history, const int64_t* ids, const float* weights, const uint8_t* table, cudaStream_t st) {
+  if (!ih || !wh || !logits || !bias || !ids || !weights || !table || t < 1 || t > 32 || !route_block()) return 1;
+  RoutePrior prior{ids, weights, reinterpret_cast<const __nv_bfloat16*>(table)};
+  return (int)pdl_launch((route_block_kernel<true, false, true>), dim3(t), dim3(384), 0, st, logits, bias,
+                         static_cast<int64_t*>(nullptr), static_cast<float*>(nullptr), t, 1.f, ih, wh, history, prior);
+}
+int ds41_route_mirror(const float* logits, const float* bias, int64_t* idx, float* w,
+                      int T, int E, int K, float scale, int64_t* ih, float* wh, float* history, cudaStream_t st) {
+  if (!ih || !wh || T < 1 || T > 32 || E > 384 || K > 8 || K < 1 || K > E) return 1;
+  if (E == 384 && K == 6 && route_block()) {
+    return (int)pdl_launch((route_block_kernel<false, true>), dim3(T), dim3(384), 0, st,
+                           logits, bias, idx, w, T, scale, ih, wh, history, RoutePrior{});
+  }
+  if (history) {
+    if (E != 384 || K != 6 || !route_redux(E, K)) return 1;
+    return (int)pdl_launch(route_observe_kernel, dim3(T), dim3(32), 0, st,
+                           logits, bias, idx, w, T, scale, ih, wh, history);
+  }
+  pdl_launch((route_redux(E, K) ? route_mirror_kernel<true> : route_mirror_kernel<false>), dim3(T), dim3(32), 0, st, logits, bias, idx, w, T, E, K, scale, ih, wh);
+  return (int)cudaGetLastError();
+}
+int ds41_route_transfer(const int64_t* idx, const float* w, int64_t* ih, float* wh, int n, cudaStream_t st) {
+  if (!ih || !wh || n < 1 || n > 512) return 1;
+  route_transfer_kernel<<<1,128,0,st>>>(idx,w,ih,wh,n);
+  return (int)cudaGetLastError();
+}
 int ds41_route(const float* logits, const float* bias, int64_t* idx, float* w, int T, int E, int K, float scale, cudaStream_t st) {
   if (T < 1) return 0;
-  if (E > 384 || K > 8 || K < 1) return 1;
+  if (E > 384 || K > 8 || K < 1 || K > E) return 1;
   static const bool fast_route = !(std::getenv("DS41_ROUTE_FAST") && std::getenv("DS41_ROUTE_FAST")[0] == '0');
   if (fast_route && T <= 32) {
-    pdl_launch(route_small_kernel, dim3(T), dim3(32), 0, st, logits, bias, idx, w, T, E, K, scale);
+    if (E == 384 && K == 6 && route_block()) {
+      return (int)pdl_launch((route_block_kernel<false, false>), dim3(T), dim3(384), 0, st, logits, bias,
+                             idx, w, T, scale, static_cast<int64_t*>(nullptr), static_cast<float*>(nullptr),
+                             static_cast<float*>(nullptr), RoutePrior{});
+    }
+    pdl_launch((route_redux(E, K) ? route_small_kernel<true> : route_small_kernel<false>), dim3(T), dim3(32), 0, st, logits, bias, idx, w, T, E, K, scale);
   } else {
-    pdl_launch(route_kernel, dim3((T + 3) / 4), dim3(128), 0, st, logits, bias, idx, w, T, E, K, scale);
+    if (route_prefill(T, E, K)) return route_many<false>(logits, bias, idx, w, T, scale, nullptr, nullptr, st);
+    pdl_launch((route_kernel<false>), dim3((T + 3) / 4), dim3(128), 0, st, logits, bias, idx, w, T, E, K, scale, (const float*)nullptr, (const uint8_t*)nullptr);
   }
   return (int)cudaGetLastError();
 }
@@ -1355,6 +2132,17 @@ int ds41_rms_norm_cl(const void* x, const void* w, void* y, int rows, int n, flo
   pdl_launch(rms_norm_vec_kernel, dim3(rows), dim3(threads), 0, st, (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (__nv_bfloat16*)y, n, eps, c);
   return (int)cudaGetLastError();
 }
+int ds41_rms_shards_q8(const void* x, const void* w, void* y, void* yq, void* ys, int rows, int share, float eps, cudaStream_t st) {
+  if (rows < 2 || rows > 32 || (share != 608 && share != 896)) return -1;
+  static const bool on = !(std::getenv("DS41_NORM_Q8") && std::getenv("DS41_NORM_Q8")[0] == '0');
+  if (!on || std::getenv("DS41_RMS_GENERIC")) return -1;
+  SparkClamp c{};
+  if (share == 608)
+    pdl_launch((rms_norm_q8_1row_kernel<false, 1, true, 608>), dim3(rows), dim3(96), 0, st, (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (__nv_bfloat16*)y, (uint8_t*)yq, (uint8_t*)ys, rows, rows, 1280, share, eps, c);
+  else
+    pdl_launch((rms_norm_q8_1row_kernel<false, 1, true, 896>), dim3(rows), dim3(96), 0, st, (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (__nv_bfloat16*)y, (uint8_t*)yq, (uint8_t*)ys, rows, rows, 1280, share, eps, c);
+  return (int)cudaGetLastError();
+}
 int ds41_rms_norm_cl_q8(const void* x, const void* w, void* y, void* yq, void* ys, int rows, int pad_rows, int n, int x_ld, float eps, const SparkClamp* cl, cudaStream_t st) {
   if (pad_rows < rows || pad_rows < 1) return 0;
   static const bool on = !(std::getenv("DS41_NORM_Q8") && std::getenv("DS41_NORM_Q8")[0] == '0');
@@ -1372,6 +2160,24 @@ int ds41_rms_norm_cl_q8(const void* x, const void* w, void* y, void* yq, void* y
       if (y) pdl_launch((rms_norm_q8_1row_kernel<true, 4, true>), dim3(pad_rows), dim3(threads), 0, st, (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (__nv_bfloat16*)y, (uint8_t*)yq, (uint8_t*)ys, rows, pad_rows, n, x_ld, eps, c);
       else pdl_launch((rms_norm_q8_1row_kernel<true, 4, false>), dim3(pad_rows), dim3(threads), 0, st, (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (__nv_bfloat16*)nullptr, (uint8_t*)yq, (uint8_t*)ys, rows, pad_rows, n, x_ld, eps, c);
     }
+    return (int)cudaGetLastError();
+  }
+  static const bool rows3 = [] {
+    const char* e = std::getenv("DS41_NORM_ROWS");
+    return e && e[0] == '1' && !e[1];
+  }();
+  if (rows3 && n == 5120 && rows > 0 && pad_rows <= (1 << 20) && c.k == 3 &&
+      c.tau && c.lo && !(reinterpret_cast<uintptr_t>(c.d) & 15)) {
+    if (y)
+      pdl_launch((rms3::norm_q8<true>), dim3(pad_rows), dim3(320), 0, st,
+                 (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (__nv_bfloat16*)y, (uint8_t*)yq,
+                 (uint8_t*)ys, rows, eps, c);
+    else
+      pdl_launch((rms3::norm_q8<false>), dim3(pad_rows), dim3(320), 0, st,
+                 (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (__nv_bfloat16*)nullptr, (uint8_t*)yq,
+                 (uint8_t*)ys, rows, eps, c);
+    static const int report = std::fprintf(stderr, "[ds41] ordered RMSNorm K=3, 5120 columns\n");
+    (void)report;
     return (int)cudaGetLastError();
   }
   if (y) pdl_launch((rms_norm_cl2_q8_kernel<4, true>), dim3((pad_rows + 1) / 2), dim3(threads), 0, st, (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (__nv_bfloat16*)y, (uint8_t*)yq, (uint8_t*)ys, rows, pad_rows, n, eps, c);
@@ -1407,6 +2213,31 @@ int ds41_mtp_seed_kv_commit(const void* kv_all, const void* const* ws, const flo
 int ds41_rope(const void* x, const int64_t* pos, const float* freqs, void* y, int rows, int H, int d, int rd, int inverse, cudaStream_t st) {
   if (rows < 1) return 0;
   if (rd % 2 || rd > d || d % 8 || (d - rd) % 8 || rd / 2 > 128) return 1;
+  static const bool share = std::getenv("DS41_ROPE_SHARE") &&
+                            std::getenv("DS41_ROPE_SHARE")[0] == '1';
+  // Restrict the fast path to the large, in-place rotations. Separate
+  // CTAs per head still win on small decode batches. Even row strides
+  // and an aligned base are required for paired BF16 accesses.
+  if (share && x == y && rd == 64 && d <= 512 && H >= 4 && H <= 64 &&
+      rows >= (H >= 16 ? 128 : 256) && rows <= (1 << 22) &&
+      (reinterpret_cast<uintptr_t>(y) & 3) == 0) {
+    static const bool logged = [] {
+      std::fprintf(stderr, "[ds41] RoPE reuses angles across heads\n");
+      return true;
+    }();
+    (void)logged;
+    auto* out = static_cast<__nv_bfloat16*>(y);
+    const int r = H >= 32 ? 16 : (H >= 8 ? 8 : 4);
+    const int tiles = rows * ((H + r - 1) / r);
+    const dim3 grid((tiles + 3) / 4), block(128);
+    if (r == 16)
+      pdl_launch(rope_share<16>, grid, block, 0, st, out, pos, freqs, rows, H, d, inverse);
+    else if (r == 8)
+      pdl_launch(rope_share<8>, grid, block, 0, st, out, pos, freqs, rows, H, d, inverse);
+    else
+      pdl_launch(rope_share<4>, grid, block, 0, st, out, pos, freqs, rows, H, d, inverse);
+    return (int)cudaGetLastError();
+  }
   pdl_launch(rope_kernel, dim3(dim3(rows, H)), dim3(128), 0, st, (const __nv_bfloat16*)x, pos, freqs, (__nv_bfloat16*)y, H, d, rd, inverse);
   return (int)cudaGetLastError();
 }
@@ -1419,6 +2250,7 @@ int ds41_rope_act_quant(const void* x, const int64_t* pos, const float* freqs, v
   return (int)cudaGetLastError();
 }
 __global__ void bias_silu_bf16_kernel(const float* __restrict__ x, const float* __restrict__ b, __nv_bfloat16* __restrict__ out, int rows, int cols) {
+  pdl_entry();
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int total = rows * cols;
   if (idx >= total) return;
@@ -1427,6 +2259,7 @@ __global__ void bias_silu_bf16_kernel(const float* __restrict__ x, const float* 
 }
 
 __global__ void axpy_bias_kernel(const float* __restrict__ base, const float* __restrict__ delta, const float* __restrict__ b, float* __restrict__ out, float alpha, int rows, int cols) {
+  pdl_entry();
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int total = rows * cols;
   if (idx >= total) return;
@@ -1531,5 +2364,364 @@ extern "C" int ds41_markov_step_fin(const float* packet, int world, int B, const
                                     const float* cf_x, int blk, int j, int64_t* next_out, float* out_j, cudaStream_t st) {
   if (B < 1 || world < 1 || rank_dim < 1) return 1;
   pdl_launch(markov_step_fin_kernel, dim3(B), dim3(32), 0, st, packet, world, B, (const __nv_bfloat16*)emb, conf_m, rank_dim, cf_x, blk, j, next_out, out_j);
+  return (int)cudaGetLastError();
+}
+
+
+// Greedy DS41 draft. The rank-local top pair is already in the TP
+// packet. Keep the confidence reduction identical to markov_step_fin.
+// One warp per sequence, no materialized confidence products or stack.
+__global__ __launch_bounds__(32) void ds41_margin_fin_kernel(
+    const float* __restrict__ packet, int world, int B,
+    const __nv_bfloat16* __restrict__ emb, const float* __restrict__ conf_m, int rank_dim,
+    const float* __restrict__ cf_x, int blk, int j,
+    int64_t* __restrict__ next_out, float* __restrict__ out_j) {
+  pdl_entry();
+  const int b = blockIdx.x, lane = threadIdx.x;
+  float sum = 0.f;
+  const __nv_bfloat16* erow = emb + (long long)b * rank_dim;
+  for (int i = lane; i < rank_dim; i += 32) sum += __bfloat162float(erow[i]) * conf_m[i];
+#pragma unroll
+  for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+  if (lane == 0) {
+    // Preserve strict '>' across ranks exactly, including signed zero
+    // and ties. The winning local runner-up is the only second element
+    // that can still beat another rank's first.
+    const int row = b * 4;
+    int win = 0;
+    float first = packet[row];
+    for (int r = 1; r < world; ++r) {
+      const float v = packet[(r * B + b) * 4];
+      if (v > first) { first = v; win = r; }
+    }
+    const float* w = packet + (win * B + b) * 4;
+    float second = w[2], id = w[3];
+    for (int r = 0; r < world; ++r) {
+      if (r == win) continue;
+      const float* p = packet + (r * B + b) * 4;
+      if (p[1] >= 0.f && (id < 0.f || gumbel_better(p[0], (int)p[1], second, (int)id))) {
+        second = p[0]; id = p[1];
+      }
+    }
+    next_out[b] = (int64_t)w[1];
+    out_j[row] = w[1];
+    out_j[row + 1] = cf_x[b * blk + j] + sum;
+    out_j[row + 2] = id;
+    out_j[row + 3] = id >= 0.f && isfinite(first) && isfinite(second) ? (first - second) : 1e30f;
+  }
+}
+
+extern "C" int ds41_margin_fin(const float* packet, int world, int B, const void* emb, const float* conf_m, int rank_dim,
+                               const float* cf_x, int blk, int j, int64_t* next_out, float* out_j, cudaStream_t st) {
+  if (B < 1 || world < 1 || rank_dim < 1 || j < 0 || j >= blk) return 1;
+  pdl_launch(ds41_margin_fin_kernel, dim3(B), dim3(32), 0, st, packet, world, B, (const __nv_bfloat16*)emb,
+             conf_m, rank_dim, cf_x, blk, j, next_out, out_j);
+  return (int)cudaGetLastError();
+}
+
+// Checkpoint -> MX. Each half warp permutes one 4x4 block of 32-bit words.
+namespace {
+__global__ void mx_swizzle(const uint32_t* src, uint32_t* dst, int words) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < words) dst[i] = src[(i & ~15) | ((i & 3) << 2) | ((i & 12) >> 2)];
+}
+
+// One warp owns a tile. Four lanes per row, no tensor-sized temporaries.
+// Raw indices are local to this blob. Ordering is immaterial to the reader.
+__global__ void mx_s2_encode(const uint8_t* src, uint8_t* dst, int nt, int steps, int cap, int* stats) {
+  const int t = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, l = threadIdx.x & 31;
+  if (t >= nt) return;
+  constexpr unsigned full = 0xffffffffu;
+  int lo = 255, hi = 0;
+  const uint8_t* x = src + t * steps * 32 + l;
+  for (int s=0; s<steps; ++s) {
+    const int b = x[s*32];
+    lo = min(lo,b);
+    hi = max(hi,b);
+  }
+  for (int j=1; j<=2; j*=2) {
+    lo = min(lo,__shfl_xor_sync(full,lo,j));
+    hi = max(hi,__shfl_xor_sync(full,hi,j));
+  }
+  const bool raw = __any_sync(full,hi-lo > 3);
+  int ri = -1;
+  if (raw && !l) ri = atomicAdd(stats,1);
+  ri = __shfl_sync(full,ri,0);
+  if (ri >= cap) return; // host retries with the exact count
+  auto* d = dst + t * 16;
+  if (!(l & 3)) d[l/4] = lo;
+  if (!l) { reinterpret_cast<int*>(d)[2] = ri; reinterpret_cast<int*>(d)[3] = 0; }
+  auto* codes = dst + nt * 16;
+  for (int s=0; s<steps; ++s) {
+    const int b = x[s*32];
+    int c = min(3,b-lo) << ((l & 3)*2);
+    c |= __shfl_xor_sync(full,c,1);
+    c |= __shfl_xor_sync(full,c,2);
+    if (!(l & 3)) codes[(t*steps+s)*8+l/4] = c;
+    if (raw) codes[nt*steps*8+(ri*steps+s)*32+l] = b;
+  }
+}
+
+// Read the actual blob back, including raw offsets. No second decoded tensor.
+__global__ void mx_s2_check(const uint8_t* src, const uint8_t* dst, int nt, int steps, int cap, int* stats) {
+  if (stats[0] > cap) return;
+  const int t = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, l = threadIdx.x & 31;
+  if (t >= nt) return;
+  const auto* d = dst+t*16;
+  const auto* codes = dst+nt*16;
+  const int ri = reinterpret_cast<const int*>(d)[2];
+  if (ri < -1 || ri >= stats[0]) { atomicExch(stats+1,1); return; }
+  int mismatch = 0;
+  for (int s=0; s<steps; ++s) {
+    const int val = ri < 0 ? d[l/4] + ((codes[(t*steps+s)*8+l/4] >> (2*(l&3))) & 3)
+                           : codes[nt*steps*8+(ri*steps+s)*32+l];
+    mismatch |= val != src[(t*steps+s)*32+l];
+  }
+  if (mismatch) atomicExch(stats+1,1);
+}
+}
+extern "C" int ds41_mx_swizzle(const uint32_t* src,uint32_t* dst,int words,cudaStream_t st) {
+  if (words < 16 || words%16) return 1;
+  mx_swizzle<<<(words+255)/256,256,0,st>>>(src,dst,words);
+  return (int)cudaGetLastError();
+}
+extern "C" int ds41_mx_encode(const uint8_t* src,uint8_t* dst,int nt,int steps,int cap,int* stats,cudaStream_t st) {
+  if (nt <= 0 || steps <= 0 || cap < 0 || cap > nt) return 1;
+  mx_s2_encode<<<(nt+7)/8,256,0,st>>>(src,dst,nt,steps,cap,stats);
+  auto err = cudaGetLastError();
+  if (err != cudaSuccess) return (int)err;
+  mx_s2_check<<<(nt+7)/8,256,0,st>>>(src,dst,nt,steps,cap,stats);
+  return (int)cudaGetLastError();
+}
+
+// TOA compressor, two consecutive rows per group, 512 FP32 values
+// followed by 512 FP32 scores per row. Match rtorch_small softmax,
+// independent products, and reduce_dim_small from +0. In particular,
+// do not replace the divisions with a sigmoid or merge the multiply-add.
+namespace {
+__device__ __forceinline__ __nv_bfloat16 toa_collapse(float a, float sa, float b, float sb) {
+  float mx = -INFINITY;
+  if (sa > mx) mx = sa;
+  if (sb > mx) mx = sb;
+  const float u = expf(sa - mx), v = expf(sb - mx);
+  const float den = __fadd_rn(__fadd_rn(0.f, u), v);
+  const float wa = __fmul_rn(a, u / den);
+  const float wb = __fmul_rn(b, v / den);
+  const float z = __fadd_rn(__fadd_rn(0.f, wa), wb);
+  return __float2bfloat16_rn(z);
+}
+__global__ void toa_pair_kernel(const float* __restrict__ x,
+                                __nv_bfloat16* __restrict__ out) {
+  pdl_entry();
+  const int group = blockIdx.x >> 1;
+  const int col = (blockIdx.x & 1) * 256 + threadIdx.x;
+  const float* p = x + (long long)group * 2048 + col;
+  const float a = p[0], sa = p[512], b = p[1024], sb = p[1536];
+  out[(long long)group * 512 + col] = toa_collapse(a, sa, b, sb);
+}
+}
+extern "C" int ds41_toa_pair(const float* x, void* out, int rows, cudaStream_t stream) {
+  if (rows <= 0 || (rows & 1)) return (int)cudaErrorInvalidValue;
+  return (int)pdl_launch(toa_pair_kernel, dim3(rows), dim3(256), 0, stream, x, (__nv_bfloat16*)out);
+}
+
+// Preserve the raw FP32 inputs of an unpaired head/tail, cross-rank
+// boundaries and odd checkpoint cuts. Each escape consists of one
+// 1024-float [values|scores] row packed as four 512-BF16 rows. The
+// all-gather moves bytes, so this never converts FP32 to BF16.
+namespace {
+struct PairPacket {
+  int n, l, world, phase, count;
+  int cuts[8];
+  __host__ __device__ int pairs() const { return l / 2; }
+  __host__ __device__ int width() const { return pairs() + 4 * (2 + count); }
+  bool valid() const {
+    if ((world != 2 && world != 3) || n < 1 || n > (1 << 20) ||
+        l != (n + world - 1) / world || l <= 64 || phase < 0 || phase > 1 ||
+        count < 0 || count > 8 || width() >= 4 * l) return false;
+    for (int i = 0; i < count; ++i) {
+      if (cuts[i] < 0 || cuts[i] >= n - 1 || ((cuts[i] + phase) & 1)) return false;
+    }
+    return true;
+  }
+};
+static_assert(sizeof(PairPacket) == 13 * sizeof(int));
+
+__global__ void toa_pack_edges(const float* __restrict__ x,
+                               __nv_bfloat16* __restrict__ dst, PairPacket g, int rank) {
+  pdl_entry();
+  const int lo = rank * g.l;
+  const int nr = min(g.l, g.n - lo);
+  const int tid = threadIdx.x;
+  const int b = blockIdx.x;
+  if (b < 2 * g.pairs()) {
+    const int j = ((lo + g.phase) & 1) + 2 * (b >> 1);
+    const int col = (b & 1) * 256 + tid;
+    __nv_bfloat16 z = __float2bfloat16_rn(0.f);
+    if (j + 1 < nr) {
+      const float* p = x + (long long)j * 1024 + col;
+      z = toa_collapse(p[0], p[512], p[1024], p[1536]);
+    }
+    dst[(long long)(b >> 1) * 512 + col] = z;
+  } else {
+    const int escape = b - 2 * g.pairs();
+    const int j = escape == 0 ? 0 : (escape == 1 ? nr - 1 : g.cuts[escape - 2] - lo);
+    auto* out = reinterpret_cast<uint4*>(dst + (long long)g.pairs() * 512);
+    // Clear unowned cuts explicitly; never transmit allocator bytes.
+    out[escape * 256 + tid] = (j >= 0 && j < nr)
+        ? reinterpret_cast<const uint4*>(x + (long long)j * 1024)[tid]
+        : make_uint4(0,0,0,0);
+  }
+}
+
+__global__ void toa_unpack_edges(const __nv_bfloat16* __restrict__ packets,
+                                 const float* __restrict__ k, const float* __restrict__ s,
+                                 __nv_bfloat16* __restrict__ out, PairPacket g) {
+  pdl_entry();
+  const int i = blockIdx.x >> 1;
+  const int col = (blockIdx.x & 1) * 256 + threadIdx.x;
+  const int first = 2 * i - g.phase;
+  const int rank = first < 0 ? 0 : first / g.l;
+  const int loc = first - rank * g.l;
+  const auto* p = packets + (long long)rank * g.width() * 512;
+  __nv_bfloat16 z;
+  if (first >= 0 && loc + 1 < g.l) {
+    z = p[(long long)(loc / 2) * 512 + col];
+  } else {
+    const auto* left = reinterpret_cast<const float*>(p + (long long)g.pairs() * 512) + col;
+    const auto* right = first < 0 ? left : left + g.width() * 256;
+    const float a = first < 0 ? k[col] : left[1024];
+    const float sa = first < 0 ? s[col] : left[1536];
+    z = toa_collapse(a, sa, right[0], right[512]);
+  }
+  out[(long long)i * 512 + col] = z;
+}
+}
+extern "C" int ds41_toa_pack_edges(const float* x, void* dst, const PairPacket* plan, int rank, cudaStream_t st) {
+  if (!plan || !plan->valid() || rank < 0 || rank >= plan->world || !x || !dst) return (int)cudaErrorInvalidValue;
+  return (int)pdl_launch(toa_pack_edges, dim3(2 * plan->pairs() + 2 + plan->count), dim3(256), 0, st,
+                         x, (__nv_bfloat16*)dst, *plan, rank);
+}
+extern "C" int ds41_toa_unpack_edges(const void* src, const float* k, const float* s, void* dst,
+                                     const PairPacket* plan, cudaStream_t st) {
+  if (!plan || !plan->valid() || !src || !k || !s || !dst) return (int)cudaErrorInvalidValue;
+  const int pairs = (plan->phase + plan->n) / 2;
+  return (int)pdl_launch(toa_unpack_edges, dim3(2 * pairs), dim3(256), 0, st,
+                         (const __nv_bfloat16*)src, k, s, (__nv_bfloat16*)dst, *plan);
+}
+
+// Expand a destination's reduced token dictionary directly to the
+// encoder streams. Padded rows must be positive zero in every stream.
+namespace {
+__global__ void ds41_embed_expand_kernel(const uint4* __restrict__ dict,
+                                         const int64_t* __restrict__ lookup,
+                                         uint4* __restrict__ out,int width) {
+  constexpr int D=640;
+  const auto id=lookup[blockIdx.x];
+  if(id < -1 || id >= width) __trap();
+  auto* row=out+(long long)blockIdx.x*4*D;
+  #pragma unroll
+  for(int i=threadIdx.x;i<D;i+=320){
+    uint4 v=id>=0?dict[id*D+i]:make_uint4(0,0,0,0);
+    #pragma unroll
+    for(int j=0;j<4;++j)row[j*D+i]=v;
+  }
+}
+} // namespace
+extern "C" int ds41_embed_expand(const void* emb,const void* index,void* out,
+                                  int n,int width,cudaStream_t st) {
+  if(!emb||!index||!out||n<=0||n>(1<<20)||width<=0||width>(1<<20)||
+     ((uintptr_t(emb)|uintptr_t(out))&15)||(uintptr_t(index)&7))return 1;
+  ds41_embed_expand_kernel<<<n,320,0,st>>>(static_cast<const uint4*>(emb),
+      static_cast<const int64_t*>(index),static_cast<uint4*>(out),width);
+  return (int)cudaGetLastError();
+}
+
+// Exact refinement of the token dictionary for projected, *unrotated* Q.
+// A split reduction in QAKV can give different BF16 values to identical
+// inputs even in one matrix. Retain every exception in position order.
+// QAKV is never moved before that projection. KV stays at its original row.
+namespace {
+__global__ void first_q_diff(const uint4* __restrict__ qa, const int64_t* __restrict__ index,
+                             const int64_t* __restrict__ first, int* __restrict__ differs,
+                             int m, int padded, int real, int live) {
+  const int tid = threadIdx.x, lane = tid & 31;
+  const int row = blockIdx.x * 8 + (tid >> 5);
+  if (row >= m) return;
+  if (row % padded >= real) {
+    if (!lane) differs[row] = 0;
+    return;
+  }
+  const int64_t key = index[row];
+  const int64_t ref = (key >= 0 && key < live) ? first[key] : -1;
+  if (ref < 0 || ref >= m || ref % padded >= real) {
+    if (!lane) differs[row] = -1;
+    return;
+  }
+  unsigned diff = 0;
+  if (row != ref) {
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+      const uint4 a = qa[row * 224 + lane + 32 * i], b = qa[ref * 224 + lane + 32 * i];
+      diff |= (a.x ^ b.x) | (a.y ^ b.y) | (a.z ^ b.z) | (a.w ^ b.w);
+    }
+  }
+  const int any = __any_sync(0xffffffffu, diff != 0);
+  if (!lane) differs[row] = any;
+}
+
+// Each block of 256 flags has its own exclusive scan. All eight
+// warp totals are ready before any warp advances the block base.
+__global__ void first_q_order(const int64_t* __restrict__ index, const int64_t* __restrict__ first,
+                              const int* __restrict__ differs, int64_t* __restrict__ ord,
+                              int64_t* __restrict__ source, int* __restrict__ count,
+                              int m, int padded, int real, int live) {
+  __shared__ int sums[8];
+  const int t=threadIdx.x, lane=t&31, warp=t>>5;
+  int base=live;
+  for (int i=t; i<live; i+=256) source[i]=first[i];
+  // Padding slots of the last GEMM read row zero. Its values are never consumed.
+  for (int i=live+t; i<m; i+=256) source[i]=0;
+  __syncthreads();
+  for (int off=0;off<m;off+=256) {
+    const int row=off+t;
+    const int flag=row<m?differs[row]:0;
+    if (__syncthreads_or(flag<0)) { if (!t) *count=-1; return; }
+    const unsigned mask=__ballot_sync(0xffffffffu,flag!=0);
+    if (!lane) sums[warp]=__popc(mask);
+    __syncthreads();
+    int prefix=0, total=0;
+#pragma unroll
+    for (int j=0;j<8;++j) {
+      const int n=sums[j];
+      if(j<warp) prefix+=n;
+      total+=n;
+    }
+    if (row<m) {
+      if (flag) {
+        const int dst=base+prefix+__popc(mask&((1u<<lane)-1));
+        if (dst<m) source[dst]=row;
+        ord[row]=dst;
+      } else {
+        ord[row]=row%padded<real ? index[row] : 0;
+      }
+    }
+    base+=total;
+    __syncthreads();
+  }
+  if (!t) *count = base<=m ? base : -1;
+}
+}
+extern "C" int ds41_first_query_map(const void* qa, const void* index, const void* first,
+                                     void* flags, void* ord, void* source, void* count,
+                                     int m, int padded, int real, int live, cudaStream_t st) {
+  if (!qa || !index || !first || !flags || !ord || !source || !count ||
+      m<=0 || m>32768 || padded<1 || m%padded || real<1 || real>padded ||
+      live<1 || live>(m/padded)*real || ((uintptr_t)qa&15u)) return -1;
+  first_q_diff<<<(m+7)/8,256,0,st>>>((const uint4*)qa,(const int64_t*)index,
+       (const int64_t*)first,(int*)flags,m,padded,real,live);
+  if (auto e=cudaGetLastError();e!=cudaSuccess) return (int)e;
+  first_q_order<<<1,256,0,st>>>((const int64_t*)index,(const int64_t*)first,
+       (const int*)flags,(int64_t*)ord,(int64_t*)source,(int*)count,m,padded,real,live);
   return (int)cudaGetLastError();
 }

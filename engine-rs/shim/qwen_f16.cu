@@ -1,4 +1,4 @@
-// Skinny GEMV with F16 weights for Qwen3.8 decode / verify rows (M <= 64): y[m, n] = sum_k x[m, k] * W[n, k]
+// Skinny GEMV with F16 weights for Qwen decode / verify rows (M <= 64): y[m, n] = sum_k x[m, k] * W[n, k]
 // (W row-major [N, K], the checkpoint's Linear orientation; x fp32). K split in fixed slices summed in order.
 // Warp = NJ output rows of W (4 up to 16 x rows, 2 up to 32, 1 up to 64: one weight pass), lanes read 16 bytes
 // (8 halves) per row per step; block = 4 warps. Per element the same sums for any NJ / MR (batch-independent).

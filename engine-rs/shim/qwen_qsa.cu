@@ -1,7 +1,6 @@
-// QSA (Qwen sparse attention): HQ q heads / 2 kv heads of 256 (Qwen3.8 24, Qwen4 16: the kernels that depend on it are
-// templates on the model's dims, qwen_dims.cuh; shapes below for Qwen3.8) (first 64 dims
+// Qwen4 sparse attention with 16 Q heads and 2 KV heads of width 256 (first 64 dims
 // NeoX-rotated, theta 1e7), Gemma RMSNorm (1 + w) on q and k, sigmoid output gate interleaved per head
-// in q_proj ([q 256 | gate 256] x 24). KV cache FP8 E4M3 with one fp32 scale per (token, kv head), or (the `_w` entries,
+// in q_proj ([q 256 | gate 256] x 16). KV cache FP8 E4M3 with one fp32 scale per (token, kv head), or (the `_w` entries,
 // KV type KV = __nv_bfloat16 / __half / float: Qwen4's QWEN_KV) the K / V values themselves, read by attn_w_kernel (fp32 math).
 // Indexer: 4 heads x 128 queries (Gemma norm + rope), one raw key per token pooled per 4-token group
 // (mean -> bf16 -> Gemma norm -> rope at the group's first position), scores sum_h relu(q_h . k_g) / sqrt(128).
@@ -14,7 +13,6 @@
 #include <cstdlib>
 #include <cmath>
 #include <type_traits>
-#include "qwen_exl3.cuh"
 #include "qwen_dims.cuh"
 
 namespace qqsa {
@@ -72,11 +70,9 @@ __device__ __forceinline__ float warp_sum(float v)
 }
 
 // One warp per (row, head-slot): slots 0..23 q heads, 24..25 k heads, 26..29 indexer q heads, 30 raw idx key.
-// qp [R, 12288] fp32 (q_proj), kp/vp [R, 512], ip [R, 640] (index_qk_proj).
-// Outputs: q [R, 24, 256] fp32 (normed + roped), gate [R, 24, 256] fp32 (sigmoid applied),
+// qp [R, 8192] fp32 (q_proj), kp/vp [R, 512], ip [R, 640] (index_qk_proj).
+// Outputs: q [R, 16, 256] fp32 (normed + roped), gate [R, 16, 256] fp32 (sigmoid applied),
 // K/V cache rows written at pos (fp8 + scale), qi [R, 4, 128] fp32, raw ring [RING, 128] fp32.
-// qpart (prefill, may be null): q_proj's unfinished fp16 output [R, 12288] (row stride ldqp) with its svh: each q-head warp
-// finishes its 4 Hadamard blocks (q 256 | gate 256) into shared memory (exl3 finish_h: bitwise equal), qp unused.
 // KV: the cache element type (uint8_t: fp8 e4m3 + per-(token, head) scale; __nv_bfloat16 / __half / float: the values, no scale).
 // fp16 (M7): round to nearest, finite values saturate at +-65504 instead of becoming inf (NaN stays NaN).
 template <class KV> __device__ __forceinline__ KV kv_cvt(float x) { return (KV) x; }
@@ -92,11 +88,10 @@ __global__ __launch_bounds__(256) void prep_kernel(const float* __restrict__ qp,
                             float* __restrict__ q, float* __restrict__ gate,
                             KV* __restrict__ kc, float* __restrict__ ksc, KV* __restrict__ vc, float* __restrict__ vsc,
                             float* __restrict__ qi, float* __restrict__ ring,
-                            const half* __restrict__ qpart = nullptr, int64_t ldqp = 0, const half* __restrict__ qsvh = nullptr, int yarn = 0,
+                            int yarn = 0,
                             const int* __restrict__ mtab = nullptr, const int* __restrict__ mctl = nullptr)
 {
     constexpr int HQ = Q<M>::HQ, SLOTS = Q<M>::SLOTS, QW = Q<M>::QW;
-    __shared__ float qsm[8][512];
     int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     if (warp >= R * SLOTS) return;
     const int pos0 = *pos0p;
@@ -106,23 +101,6 @@ __global__ __launch_bounds__(256) void prep_kernel(const float* __restrict__ qp,
         bool isq = slot < HQ;
         int h = isq ? slot : slot - HQ;
         const float* src = isq ? qp + (int64_t) r * QW + h * 512 : kp + (int64_t) r * 512 + h * D;
-        if (isq && qpart)
-        {
-            float* sm = qsm[threadIdx.x >> 5];
-            #pragma unroll
-            for (int b = 0; b < 4; ++b)
-            {
-                const uint2 u = *(const uint2*) (qpart + (int64_t) r * ldqp + (h * 4 + b) * 128 + lane * 4);
-                const float2 x0 = __half22float2(*(const __half2*) &u.x), x1 = __half22float2(*(const __half2*) &u.y);
-                float v4[4] = {0.f, 0.f, 0.f, 0.f};
-                v4[0] += x0.x; v4[1] += x0.y; v4[2] += x1.x; v4[3] += x1.y;
-                qexl3::fwht128(v4, lane);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) sm[b * 128 + lane * 4 + i] = v4[i] * __half2float(qsvh[(h * 4 + b) * 128 + lane * 4 + i]);
-            }
-            __syncwarp();
-            src = sm;
-        }
         float v[8];
         #pragma unroll
         for (int i = 0; i < 8; ++i) v[i] = src[lane + 32 * i];   // element e = lane + 32 i
@@ -241,7 +219,7 @@ __global__ void pool_kernel(const float* __restrict__ ring, const float* __restr
 }
 
 // Sparse attention. Row r attends to tokens sel[r][0..cnt[r]) (sel null: all tokens 0..pos).
-// grid (R, HK, SPLITS), block GQ * 32 threads = GQ warps = the GQ q heads of this kv head (Qwen3.8: 12, 384 threads).
+// Each KV head uses eight warps, one per query head.
 // Each warp keeps an online softmax over its split's tokens; partials (m, l, acc[256]) to scratch.
 constexpr int SPLIT_TOK = 128;
 template <class M>
@@ -1912,7 +1890,7 @@ static void rope_init(cudaStream_t st, double orig)
     static bool done = false;
     if (done) return;
     qqsa::inv_freq_init_kernel<<<1, 32, 0, st>>>();
-    // YaRN table (host, double): HF _compute_yarn_parameters with dim 64, base 1e7, factor 4, original `orig` (Qwen3.8 262144)
+    // YaRN table (host, double): HF _compute_yarn_parameters with dim 64, base 1e7, factor 4, original `orig`
     const double base = 1e7, factor = 4.0, dim = qqsa::ROT;
     auto corr = [&](double rot) { return dim * log(orig / (rot * 2.0 * M_PI)) / (2.0 * log(base)); };
     double low = floor(corr(32.0)), high = ceil(corr(1.0));
@@ -1947,23 +1925,7 @@ int qwen_qsa_prep_m(const void* qp, const void* kp, const void* vp, const void* 
         (const float*) qp, (const float*) kp, (const float*) vp, (const float*) ip, R, (const int*) pos0,
         (const __nv_bfloat16*) qn, (const __nv_bfloat16*) kn, (const __nv_bfloat16*) iqn,
         (float*) q, (float*) gate, (uint8_t*) kc, (float*) ksc, (uint8_t*) vc, (float*) vsc, (float*) qi, (float*) ring,
-        nullptr, 0, nullptr, yarn, (const int*) mtab, (const int*) mctl);
-    return (int) cudaGetLastError();    });
-}
-int qwen_qsa_prep_hm(const void* qpart, int64_t ldqp, const void* qsvh, const void* kp, const void* vp, const void* ip, int R, const void* pos0,
-                     const void* qn, const void* kn, const void* iqn, void* q, void* gate,
-                     void* kc, void* ksc, void* vc, void* vsc, void* qi, void* ring, int yarn, const void* mtab, const void* mctl,
-                     cudaStream_t st)
-{
-    return qwen_dispatch([&](auto m) {
-    using M = decltype(m);
-    rope_init(st, M::NATIVE_CTX);
-    int warps = R * qqsa::Q<M>::SLOTS, threads = 256;
-    qqsa::prep_kernel<M><<<(warps * 32 + threads - 1) / threads, threads, 0, st>>>(
-        nullptr, (const float*) kp, (const float*) vp, (const float*) ip, R, (const int*) pos0,
-        (const __nv_bfloat16*) qn, (const __nv_bfloat16*) kn, (const __nv_bfloat16*) iqn,
-        (float*) q, (float*) gate, (uint8_t*) kc, (float*) ksc, (uint8_t*) vc, (float*) vsc, (float*) qi, (float*) ring,
-        (const half*) qpart, ldqp, (const half*) qsvh, yarn, (const int*) mtab, (const int*) mctl);
+        yarn, (const int*) mtab, (const int*) mctl);
     return (int) cudaGetLastError();    });
 }
 // prep with a wide KV cache: kvt 1 = bf16, 2 = fp32, 3 = fp16 (kc / vc [cap, 2, 256] of that type; ksc / vsc unused)
@@ -1981,7 +1943,7 @@ int qwen_qsa_prep_w(const void* qp, const void* kp, const void* vp, const void* 
             (const float*) qp, (const float*) kp, (const float*) vp, (const float*) ip, R, (const int*) pos0,
             (const __nv_bfloat16*) qn, (const __nv_bfloat16*) kn, (const __nv_bfloat16*) iqn,
             (float*) q, (float*) gate, (KV*) kc, nullptr, (KV*) vc, nullptr, (float*) qi, (float*) ring,
-            nullptr, 0, nullptr, yarn, (const int*) mtab, (const int*) mctl);
+            yarn, (const int*) mtab, (const int*) mctl);
     };
     if (kvt == 1) go((__nv_bfloat16*) nullptr); else if (kvt == 2) go((float*) nullptr); else if (kvt == 3) go((__half*) nullptr);
     else return (int) cudaErrorInvalidValue;
@@ -2122,7 +2084,7 @@ int qwen_qsa_attn_flb_p(const void* q, int R, const void* pos0, const void* sel,
 int qwen_qsa_pool_m(const void* ring, const void* ip, int R, const void* pos0, const void* ikn, void* pooled, int yarn,
                     const void* mtab, const void* mctl, cudaStream_t st)
 {
-    qwen_dispatch([&](auto m) { rope_init(st, decltype(m)::NATIVE_CTX); return 0; });
+    rope_init(st, qdims::Q4::NATIVE_CTX);
     qqsa::pool_kernel<<<R, 32, 0, st>>>((const float*) ring, (const float*) ip, R, (const int*) pos0, (const __nv_bfloat16*) ikn,
                                          (__nv_bfloat16*) pooled, yarn, (const int*) mtab, (const int*) mctl);
     return (int) cudaGetLastError();
@@ -2143,25 +2105,9 @@ int qwen_qsa_prep(const void* qp, const void* kp, const void* vp, const void* ip
     return (int) cudaGetLastError();    });
 }
 
-int qwen_qsa_prep_h(const void* qpart, int64_t ldqp, const void* qsvh, const void* kp, const void* vp, const void* ip, int R, const void* pos0,
-                    const void* qn, const void* kn, const void* iqn, void* q, void* gate,
-                    void* kc, void* ksc, void* vc, void* vsc, void* qi, void* ring, cudaStream_t st)
-{
-    return qwen_dispatch([&](auto m) {
-    using M = decltype(m);
-    rope_init(st, M::NATIVE_CTX);
-    int warps = R * qqsa::Q<M>::SLOTS, threads = 256;
-    qqsa::prep_kernel<M><<<(warps * 32 + threads - 1) / threads, threads, 0, st>>>(
-        nullptr, (const float*) kp, (const float*) vp, (const float*) ip, R, (const int*) pos0,
-        (const __nv_bfloat16*) qn, (const __nv_bfloat16*) kn, (const __nv_bfloat16*) iqn,
-        (float*) q, (float*) gate, (uint8_t*) kc, (float*) ksc, (uint8_t*) vc, (float*) vsc, (float*) qi, (float*) ring,
-        (const half*) qpart, ldqp, (const half*) qsvh);
-    return (int) cudaGetLastError();    });
-}
-
 int qwen_qsa_pool(const void* ring, const void* ip, int R, const void* pos0, const void* ikn, void* pooled, cudaStream_t st)
 {
-    qwen_dispatch([&](auto m) { rope_init(st, decltype(m)::NATIVE_CTX); return 0; });
+    rope_init(st, qdims::Q4::NATIVE_CTX);
     qqsa::pool_kernel<<<R, 32, 0, st>>>((const float*) ring, (const float*) ip, R, (const int*) pos0, (const __nv_bfloat16*) ikn, (__nv_bfloat16*) pooled);
     return (int) cudaGetLastError();
 }
@@ -2257,8 +2203,8 @@ int qwen_qsa_select(const void* qi, const void* pooled, int R, const void* pos0,
         qqsa::score_kernel<<<g1, 256, 0, st>>>((const float*) qi, (const __nv_bfloat16*) pooled, R, (const int*) pos0, ld, (float*) scores);
     }
     // M5b: score3_kernel (bitwise score_tc_kernel, q split once per 32 rows) for Qwen4; QWEN4_QSA_SCORE=tc (read per launch):
-    // score_tc_kernel (Qwen3.8 always: its kernels unchanged)
-    else if (qdims::g_variant == qdims::Q4::VARIANT && !(getenv("QWEN4_QSA_SCORE") && getenv("QWEN4_QSA_SCORE")[0] == 't'))
+    // score_tc_kernel.
+    else if (!(getenv("QWEN4_QSA_SCORE") && getenv("QWEN4_QSA_SCORE")[0] == 't'))
     {
         static bool attr = false;
         if (!attr) { cudaFuncSetAttribute(qqsa::score3_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, qqsa::S3_SMEM); attr = true; }

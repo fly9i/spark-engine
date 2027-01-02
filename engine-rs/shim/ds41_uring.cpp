@@ -15,6 +15,7 @@
 #include <linux/io_uring.h>
 #include <mutex>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <thread>
@@ -50,12 +51,37 @@ static inline int sys_io_uring_register(int fd, unsigned opcode, void* arg, unsi
 
 static constexpr uint64_t CANCEL_UD_BIT = (1ULL << 63);
 
+// Every expert piece begins and ends on a 4 KiB boundary. Re-read
+// a partial final page from its aligned start, never from a short tail.
+// A permanently truncated file must fail instead of looping or publishing
+// an incomplete slot. The worker pool and CQ fallback use the same reader.
+static int read_expert_piece(int fd, uint8_t* dst, uint64_t offset, size_t len) {
+    constexpr size_t align = 4096;
+    size_t done = 0;
+    unsigned interrupted = 0, stalled = 0;
+    while (done < len) {
+        const size_t left = len - done;
+        const ssize_t n = pread(fd, dst + done, left, (off_t)(offset + done));
+        if (n == (ssize_t)left) return 0;
+        if (n < 0) {
+            if (errno == EINTR && ++interrupted <= 128) continue;
+            return -errno;
+        }
+        if (n == 0 || (size_t)n > left) return -EIO;
+        const size_t advance = (size_t)n & ~(align - 1);
+        if (!advance && ++stalled > 2) return -EIO;
+        if (advance) stalled = 0;
+        done += advance;
+    }
+    return 0;
+}
+
 struct TagTrack {
     uint64_t key = 0;
     uint8_t* buf = nullptr;
     int remaining = 0;
     bool canceled = false;
-    uint32_t done_mask = 0;
+    uint64_t done_mask = 0;
 };
 
 struct Ds41Uring {
@@ -92,15 +118,27 @@ struct Ds41Uring {
     uint32_t max_tag_seen = 0;
     std::vector<TagTrack> tags;
 
+    // io_uring_enter may accept a positive prefix of the SQ. Keep
+    // submitting while progress is possible. A transient backpressure
+    // result leaves the rest in pending_sq for the next poll.
     int flush_sq() {
-        if (pending_sq == 0) return 0;
-        int r = sys_io_uring_enter(rfd, pending_sq, 0, 0);
-        if (r < 0) return -errno;
-        pending_sq -= (uint32_t)r;
-        return r;
+        int submitted = 0;
+        while (pending_sq) {
+            const int r = sys_io_uring_enter(rfd, pending_sq, 0, 0);
+            if (r == 0 || (r < 0 && (errno == EAGAIN || errno == EBUSY))) break;
+            if (r < 0 || (uint32_t)r > pending_sq) {
+                fprintf(stderr, "[ds41-uring] submit failed count=%d pending=%u err=%d\n",
+                        r, pending_sq, r < 0 ? errno : EIO);
+                abort();
+            }
+            submitted += r;
+            pending_sq -= (uint32_t)r;
+        }
+        return submitted;
     }
 
     struct io_uring_sqe* acquire_sqe() {
+        unsigned stalled = 0;
         while (true) {
             uint32_t head = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
             uint32_t tail = *sq_tail;
@@ -108,7 +146,16 @@ struct Ds41Uring {
                 uint32_t idx = tail & *sq_mask;
                 return &sqes[idx];
             }
-            flush_sq();
+            if (flush_sq() == 0) {
+                if (++stalled > 128) {
+                    fprintf(stderr, "[ds41-uring] no free SQ entry after retries\n");
+                    abort();
+                }
+                // The bounded wait is only reached on an already full SQ.
+                usleep(1000);
+            } else {
+                stalled = 0;
+            }
         }
     }
 
@@ -145,56 +192,53 @@ struct Ds41Uring {
             int res = cqe->res;
             h++;
             in_flight_sqes--;
-            if (ud & CANCEL_UD_BIT) {
-                continue;
+            const bool cancel = (ud & CANCEL_UD_BIT) != 0;
+            const uint32_t tag = (uint32_t)((ud & ~CANCEL_UD_BIT) >> 16);
+            const int pc = (int)(ud & 0xFFFFu);
+            if (tag >= tags.size() || pc >= n_pieces || tags[tag].remaining <= 0) {
+                fprintf(stderr, "[ds41-uring] invalid completion tag=%u piece=%d\n", tag, pc);
+                abort();
             }
-            uint32_t tag = (uint32_t)(ud >> 16);
-            int pc = (int)(ud & 0xFFFFu);
-            if (tag < tags.size()) {
-                TagTrack& tr = tags[tag];
-                if (pc >= 0 && pc < 32) {
-                    tr.done_mask |= (1u << pc);
-                }
-                if (!tr.canceled) {
-                    size_t off = (size_t)pc * piece;
-                    size_t expect = (stride - off < piece) ? (stride - off) : piece;
-                    if (res != (int)expect) {
-                        // Fallback synchronous pread for any partial/retry read so data is always 100% intact
-                        size_t done = (res > 0) ? (size_t)res : 0;
-                        uint64_t foff = tr.key * (uint64_t)stride + (uint64_t)off;
-                        while (done < expect) {
-                            ssize_t n = pread(fd, tr.buf + off + done, expect - done, (off_t)(foff + done));
-                            if (n <= 0) {
-                                fprintf(stderr, "[ds41-uring] fatal pread fallback key=%llu pc=%d err=%d\n",
-                                        (unsigned long long)tr.key, pc, errno);
-                                abort();
-                            }
-                            done += (size_t)n;
-                        }
+            TagTrack& tr = tags[tag];
+            if (!cancel && pc < 64) tr.done_mask |= (1ULL << pc);
+            if (!cancel && !tr.canceled) {
+                const size_t off = (size_t)pc * piece;
+                const size_t expect = (stride - off < piece) ? (stride - off) : piece;
+                if (res != (int)expect) {
+                    // The original DMA has completed. Retry this whole
+                    // piece, including any unaligned tail, at its origin.
+                    const int rc = read_expert_piece(fd, tr.buf + off, tr.key * stride + off, expect);
+                    if (rc != 0) {
+                        fprintf(stderr, "[ds41-uring] fatal pread fallback key=%llu pc=%d err=%d\n",
+                                (unsigned long long)tr.key, pc, -rc);
+                        abort();
                     }
                 }
-                tr.remaining--;
-                if (tr.remaining == 0) {
-                    out_tags[out_n++] = tag;
-                }
             }
+            // A tag may be reassigned only after both reads and cancel
+            // commands using the old identity have retired, in either order.
+            if (--tr.remaining == 0) out_tags[out_n++] = tag;
         }
         __atomic_store_n(cq_head, h, __ATOMIC_RELEASE);
         return out_n;
     }
 
-    int submit_expert(uint64_t key, void* buf, uint32_t tag) {
+    int submit_expert(uint64_t key, void* buf, uint32_t tag, uint32_t fixed_index) {
         if (tag >= tags.size()) tags.resize((size_t)tag + 16);
         if (tag + 1 > max_tag_seen) max_tag_seen = tag + 1;
+        if (tags[tag].remaining != 0) {
+            fprintf(stderr, "[ds41-uring] resubmitted busy tag=%u\n", tag);
+            abort();
+        }
         tags[tag] = TagTrack{key, (uint8_t*)buf, n_pieces, false, 0};
         for (int pc = 0; pc < n_pieces; ++pc) {
             struct io_uring_sqe* sqe = acquire_sqe();
             size_t off = (size_t)pc * piece;
             size_t len = (stride - off < piece) ? (stride - off) : piece;
             memset(sqe, 0, sizeof(*sqe));
-            if (fixed_bufs && (int)tag < fixed_buf_count) {
+            if (fixed_bufs && fixed_index < (uint32_t)fixed_buf_count) {
                 sqe->opcode = IORING_OP_READ_FIXED;
-                sqe->buf_index = (uint16_t)tag;
+                sqe->buf_index = (uint16_t)fixed_index;
             } else {
                 sqe->opcode = IORING_OP_READ;
             }
@@ -216,12 +260,13 @@ struct Ds41Uring {
         tr.canceled = true;
         int sent = 0;
         for (int pc = 0; pc < n_pieces; ++pc) {
-            if (pc < 32 && (tr.done_mask & (1u << pc))) continue;
+            if (pc < 64 && (tr.done_mask & (1ULL << pc))) continue;
             struct io_uring_sqe* sqe = acquire_sqe();
             memset(sqe, 0, sizeof(*sqe));
             sqe->opcode = IORING_OP_ASYNC_CANCEL;
             sqe->addr = ((uint64_t)tag << 16) | (uint64_t)pc;
-            sqe->user_data = CANCEL_UD_BIT;
+            sqe->user_data = CANCEL_UD_BIT | sqe->addr;
+            tr.remaining++;
             commit_sqe();
             sent++;
         }
@@ -233,7 +278,12 @@ struct Ds41Uring {
 
 extern "C" {
 
+int ds41_read_expert_piece(int fd, void* dst, uint64_t offset, size_t len) {
+    return read_expert_piece(fd, static_cast<uint8_t*>(dst), offset, len);
+}
+
 void* ds41_uring_open(const char* path, size_t stride_bytes, size_t piece_bytes, int sq_entries) {
+    if (!piece_bytes || !stride_bytes || (stride_bytes - 1) / piece_bytes > 0xFFFFu) return nullptr;
     int fd = open(path, O_RDONLY | O_DIRECT);
     if (fd < 0) return nullptr;
     struct io_uring_params p;
@@ -285,7 +335,7 @@ void* ds41_uring_open(const char* path, size_t stride_bytes, size_t piece_bytes,
     u->defer_taskrun = (p.flags & IORING_SETUP_DEFER_TASKRUN) != 0;
     u->stride = stride_bytes;
     u->piece = piece_bytes;
-    u->n_pieces = (int)((stride_bytes + piece_bytes - 1) / piece_bytes);
+    u->n_pieces = 1 + (int)((stride_bytes - 1) / piece_bytes);
     u->sq_ptr = sq_ptr;
     u->sq_sz = sq_sz;
     u->cq_ptr = cq_ptr;
@@ -324,7 +374,13 @@ int ds41_uring_register_bufs(void* ctx, void* const* ptrs, int n, size_t len) {
 }
 
 int ds41_uring_submit_expert(void* ctx, uint64_t key, void* buf, uint32_t tag) {
-    return static_cast<Ds41Uring*>(ctx)->submit_expert(key, buf, tag);
+    return static_cast<Ds41Uring*>(ctx)->submit_expert(key, buf, tag, tag);
+}
+
+// Keep CQ identity independent of buffer placement. Completion,
+// cancellation and wait-min scans still operate over the small tag range.
+int ds41_uring_submit_page(void* ctx, uint64_t key, void* buf, uint32_t tag, uint32_t fixed_index) {
+    return static_cast<Ds41Uring*>(ctx)->submit_expert(key, buf, tag, fixed_index);
 }
 
 int ds41_uring_cancel_tag(void* ctx, uint32_t tag) {
@@ -336,34 +392,84 @@ int ds41_uring_flush(void* ctx) {
     return static_cast<Ds41Uring*>(ctx)->flush_sq();
 }
 
-int ds41_uring_poll(void* ctx, uint32_t* out_tags, int max_out, int wait_min_cqe) {
+// A caller may overlap the consumer of a byte prefix with the last few
+// reads. A partial tag stays in flight, owned by this ring, until the
+// ordinary completion is returned. Never report a canceled or recycled
+// tag. drain_cq has finished all synchronous short-read repairs before
+// any prefix is observable. The ring and its tag vector have one owner.
+static int poll_experts(void* ctx, uint32_t* out_tags, int max_out, int wait_min_cqe,
+                        const TagTrack* prefix = nullptr, uint64_t mask = 0, int* early = nullptr) {
     auto* u = static_cast<Ds41Uring*>(ctx);
-    if (u->defer_taskrun && wait_min_cqe <= 0 && (u->in_flight_sqes > 0 || u->pending_sq > 0)) {
-        uint32_t to_sub = u->pending_sq;
-        int r = sys_io_uring_enter(u->rfd, to_sub, 0, IORING_ENTER_GETEVENTS);
-        if (r > 0 && to_sub > 0) {
-            u->pending_sq = (uint32_t)r >= u->pending_sq ? 0 : (u->pending_sq - (uint32_t)r);
+    auto enter = [&](unsigned minimum) {
+        const unsigned pending = u->pending_sq;
+        int n = sys_io_uring_enter(u->rfd, pending, minimum, IORING_ENTER_GETEVENTS);
+        if (n >= 0 && (unsigned)n <= pending) {
+            u->pending_sq -= (unsigned)n;
+            return n;
         }
-    }
+        if (n < 0 && (errno == EAGAIN || errno == EBUSY)) return -1;
+        fprintf(stderr, "[ds41-uring] poll failed count=%d pending=%u err=%d\n",
+                n, pending, n < 0 ? errno : EIO);
+        abort();
+    };
+    if (u->defer_taskrun && wait_min_cqe <= 0 && u->in_flight_sqes > 0) enter(0);
     int n = u->drain_cq(out_tags, max_out);
-    if (n > 0 || wait_min_cqe <= 0 || u->in_flight_sqes <= 0) {
+    auto prefix_done = [&] {
+        if (!prefix || prefix->remaining <= 0 || prefix->canceled || (prefix->done_mask & mask) != mask)
+            return false;
+        *early = 1;
+        return true;
+    };
+    if (prefix_done() || n > 0 || wait_min_cqe <= 0 || u->in_flight_sqes <= 0) {
         if (u->pending_sq > 0) u->flush_sq();
         return n;
     }
     // Sleep until at least one complete expert finishes (avoiding waking on every single 1 MiB piece CQE).
+    int stalled = 0;
     while (n == 0 && u->in_flight_sqes > 0) {
         int want = u->min_active_remaining();
+        if (prefix) {
+            const int missing = __builtin_popcountll(mask & ~prefix->done_mask);
+            if (missing && want > missing) want = missing;
+        }
         if (wait_min_cqe > want) want = wait_min_cqe;
         int mw = want < u->in_flight_sqes ? want : u->in_flight_sqes;
-        uint32_t to_sub = u->pending_sq;
-        int r = sys_io_uring_enter(u->rfd, to_sub, (unsigned)mw, IORING_ENTER_GETEVENTS);
-        if (r > 0 && to_sub > 0) {
-            u->pending_sq = (uint32_t)r >= u->pending_sq ? 0 : (u->pending_sq - (uint32_t)r);
-        }
+        const int before = u->in_flight_sqes;
+        int r = enter((unsigned)mw);
         n = u->drain_cq(out_tags, max_out);
-        if (r < 0 && n == 0) break;
+        if (prefix_done()) break;
+        if (r <= 0 && u->in_flight_sqes == before) {
+            if (++stalled > 128) {
+                fprintf(stderr, "[ds41-uring] no completions after repeated waits\n");
+                abort();
+            }
+            usleep(1000);
+        } else {
+            stalled = 0;
+        }
     }
     return n;
+}
+
+int ds41_uring_poll(void* ctx, uint32_t* out_tags, int max_out, int wait_min_cqe) {
+    return poll_experts(ctx, out_tags, max_out, wait_min_cqe);
+}
+
+// A negative return means that this request cannot be observed early.
+// It does not drain completions. The owner continues with ordinary poll.
+int ds41_uring_poll_prefix(void* ctx, uint32_t* out_tags, int max_out,
+                           uint32_t tag, uint64_t key, const void* buf, size_t bytes, int* early) {
+    if (!early) return -1;
+    *early = 0;
+    auto* u = static_cast<Ds41Uring*>(ctx);
+    if (!u || !out_tags || max_out <= 0 || tag >= u->tags.size() ||
+        !bytes || !u->piece || bytes >= u->stride || u->n_pieces > 64) return -1;
+    const TagTrack& t = u->tags[tag];
+    if (t.key != key || t.buf != buf || !buf || t.canceled || t.remaining <= 0) return -1;
+    const size_t count = (bytes - 1) / u->piece + 1;
+    if (count >= (size_t)u->n_pieces || count >= 64) return -1;
+    const uint64_t mask = (uint64_t(1) << count) - 1;
+    return poll_experts(ctx, out_tags, max_out, 1, &t, mask, early);
 }
 
 int ds41_uring_in_flight(void* ctx) {
@@ -413,6 +519,9 @@ constexpr size_t ENG_SLOT_BYTES = ENG_SLOT_PAGES * ENG_PAGE;
 constexpr size_t ENG_FALLBACK_BYTES = 64 * ENG_PAGE;  // 256 KiB fallback for rare long merged runs
 
 struct EngramJob {
+    // p0 and np are expressed in the same unit for the entire job.
+    // Registered buffers keep their original 4 KiB alignment and size.
+    size_t unit = ENG_PAGE;
     int fd = -1;
     const EngramRunC* runs = nullptr;
     size_t n_runs = 0;
@@ -512,7 +621,7 @@ struct EngramWorker {
     }
 
     static inline bool run_items_covered(const EngramJob& job, const EngramRunC& run, size_t got) {
-        const uint64_t base = run.p0 * ENG_PAGE;
+        const uint64_t base = run.p0 * job.unit;
         for (uint32_t j = run.lo; j < run.hi; ++j) {
             const EngramItemC& it = job.items[j];
             if (it.addr < base) return false;
@@ -523,7 +632,7 @@ struct EngramWorker {
     }
 
     static inline void copy_run_items(const EngramJob& job, const EngramRunC& run, const uint8_t* src) {
-        const uint64_t base = run.p0 * ENG_PAGE;
+        const uint64_t base = run.p0 * job.unit;
         for (uint32_t j = run.lo; j < run.hi; ++j) {
             const EngramItemC& it = job.items[j];
             const size_t a = (size_t)(it.addr - base);
@@ -575,7 +684,7 @@ struct EngramWorker {
                 size_t k = slot_run[slot];
                 const EngramRunC& run = job.runs[k];
                 uint8_t* buf = slab + (size_t)slot * ENG_SLOT_BYTES;
-                size_t expect = (size_t)run.np * ENG_PAGE;
+                size_t expect = (size_t)run.np * job.unit;
                 bool ok = true;
                 if (res != (int)expect) {
                     // Valid non-4K-aligned EOF tail page: if CQE already covered every requested item, no retry needed.
@@ -583,7 +692,7 @@ struct EngramWorker {
                         ok = true;
                     } else {
                         // Retry from 4K-aligned offset 0 so O_DIRECT alignment requirements always hold.
-                        ssize_t got = pread_full(job.fd, buf, expect, run.p0 * ENG_PAGE);
+                        ssize_t got = pread_full(job.fd, buf, expect, run.p0 * job.unit);
                         if (got < 0 || !run_items_covered(job, run, (size_t)got)) {
                             job.err.store(res < 0 ? res : -EIO, std::memory_order_relaxed);
                             ok = false;
@@ -654,10 +763,10 @@ struct EngramWorker {
                     break;
                 }
                 const EngramRunC& run = job.runs[k];
-                size_t bytes = (size_t)run.np * ENG_PAGE;
-                if (run.np > ENG_SLOT_PAGES || bytes > ENG_SLOT_BYTES) {
+                size_t bytes = (size_t)run.np * job.unit;
+                if (bytes > ENG_SLOT_BYTES) {
                     if (bytes <= ENG_FALLBACK_BYTES) {
-                        ssize_t got = pread_full(job.fd, big_buf, bytes, run.p0 * ENG_PAGE);
+                        ssize_t got = pread_full(job.fd, big_buf, bytes, run.p0 * job.unit);
                         if (got < 0 || !run_items_covered(job, run, (size_t)got)) {
                             job.err.store(-EIO, std::memory_order_relaxed);
                         } else {
@@ -666,7 +775,7 @@ struct EngramWorker {
                     } else {
                         uint8_t* tmp = nullptr;
                         if (posix_memalign((void**)&tmp, ENG_PAGE, bytes) == 0) {
-                            ssize_t got = pread_full(job.fd, tmp, bytes, run.p0 * ENG_PAGE);
+                            ssize_t got = pread_full(job.fd, tmp, bytes, run.p0 * job.unit);
                             if (got < 0 || !run_items_covered(job, run, (size_t)got)) {
                                 job.err.store(-EIO, std::memory_order_relaxed);
                             } else {
@@ -693,7 +802,7 @@ struct EngramWorker {
                     sqe->opcode = IORING_OP_READ;
                 }
                 sqe->fd = job.fd;
-                sqe->off = run.p0 * ENG_PAGE;
+                sqe->off = run.p0 * job.unit;
                 sqe->addr = (uint64_t)(slab + (size_t)slot * ENG_SLOT_BYTES);
                 sqe->len = (uint32_t)bytes;
                 sqe->user_data = (uint64_t)slot;
@@ -778,11 +887,12 @@ struct EngramUringPool {
         return ok;
     }
 
-    int run(int fd, const EngramRunC* runs, size_t n_runs, const EngramItemC* items, uint8_t* wbuf, uint8_t* sbuf) {
+    int run(int fd, const EngramRunC* runs, size_t n_runs, const EngramItemC* items, uint8_t* wbuf, uint8_t* sbuf, size_t unit = ENG_PAGE) {
         if (!ok || disabled.load(std::memory_order_acquire)) return -1;
         if (fd < 0) return -EBADF;
         std::lock_guard<std::mutex> call_lk(call_mu);
         EngramJob job;
+        job.unit = unit;
         job.fd = fd;
         job.runs = runs;
         job.n_runs = n_runs;
@@ -823,6 +933,32 @@ EngramUringPool* get_engram_pool(int n_workers, int qd) {
 }
 
 } // namespace
+
+// Only use the more compact plan when this particular direct IO file
+// reports support. Failures and unsupported filesystems use full pages.
+int ds41_uring_engram_unit(int fd, int requested) {
+#if defined(STATX_DIOALIGN) && defined(AT_EMPTY_PATH)
+    if (requested != 512 && requested != 1024 && requested != 2048) return ENG_PAGE;
+    struct statx st{};
+    if (statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &st) == 0 &&
+        (st.stx_mask & STATX_DIOALIGN) && st.stx_dio_mem_align && st.stx_dio_offset_align &&
+        ENG_PAGE % st.stx_dio_mem_align == 0 && requested % st.stx_dio_offset_align == 0) {
+        return requested;
+    }
+#endif
+    return ENG_PAGE;
+}
+
+int ds41_uring_engram_sectors(
+    int fd, const EngramRunC* runs, size_t n_runs,
+    const EngramItemC* items, uint8_t* wbuf, uint8_t* sbuf,
+    int n_workers, int qd_per_worker, int unit) {
+    if (!n_runs) return 0;
+    if (unit != 512 && unit != 1024 && unit != 2048 && unit != 4096) return -EINVAL;
+    EngramUringPool* p = get_engram_pool(n_workers, qd_per_worker);
+    if (!p) return -1;
+    return p->run(fd, runs, n_runs, items, wbuf, sbuf, (size_t)unit);
+}
 
 int ds41_uring_engram_gather(
     int fd,

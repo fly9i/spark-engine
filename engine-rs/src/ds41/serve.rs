@@ -1,22 +1,26 @@
 //! `ds41-serve <ckpt> <socket> <engram_hash.json>`: DeepSeek-V4.1-Flash serving loop, TP over the ranks of
-//! GLM53_TP_WORLD (docs/07 D5). Same newline-JSON protocol as the GLM / Qwen serve loops, so serve/ds41_server.py
-//! reuses the OpenAI front end:
+//! SPARK_TP_WORLD. The Rust ds41-http front end uses newline-delimited JSON:
 //!   request  {"id","prompt_ids","max_new","stop_token_ids","temperature","seed"[,"mm"]} | {"cancel":id} | {"id","stats":true}
 //!            ("mm": image canvases and the salted placeholder runs they fill, crate::mm_canvas; DS41_VISION=1, super::vision)
-//!   replies  {"id","queued":true} | {"id","delta":[ids]} | {"id","done":true,"token_ids",...timings}
+//!   replies  {"id","queued":true} | {"id","delta":[ids][,"prefix_hit_tokens"]} | {"id","done":true,"token_ids",...timings}
 //! Rank 0 owns the socket and the schedule; every step it sends the same command to the other ranks over a TCP control
-//! channel (GLM53_MASTER_ADDR, port GLM53_MASTER_PORT + 31), and all ranks run the same forward (the collectives line
+//! channel (SPARK_MASTER_ADDR, port SPARK_MASTER_PORT + 31), and all ranks run the same forward (the collectives line
 //! up); the logits are identical on every rank after the vocabulary sum, rank 0 samples.
-//! v0: no speculative decoding, one token per decoding sequence per step, sequences in turn; prompts in chunks of
-//! DS41_PREFILL_CHUNK (2048) interleaved with decode steps. Stores (DS41_SERVE_STORES) keep their committed history: a
-//! prompt extending a store's history only prefills the suffix (the state at any position is complete, so the
-//! continuation is exact).
+//! Admission, chunked prefill and speculative decoding share the same loop.
 //! KV pool (crate::kv_pool, VMM): the context-proportional state of every store (compressed KV and index keys) lives in
 //! one budget sized after the warm-up from the memory the allocator does not need (the smallest over the ranks); the
 //! allocator's cap is lowered by it, so the engine's footprint stays fixed. A store's lease grows at admission to the
 //! request's prompt + max_new (DS41_KV_GRANULE tokens granules); idle stores give theirs back (LRU, their prefixes stay
 //! on the NVMe prefix cache) when it runs short, else the request waits. A request may use up to the whole budget
 //! (DS41_SERVE_CAP: an optional lower per-request limit; the model's 1M positions at most).
+mod prefill_share;
+mod handoff;
+mod prompt_snapshot;
+mod prompt_image;
+mod restore_fork;
+mod active_prefix;
+mod vision_reuse;
+mod control_ids;
 use super::model::{Model, Seq};
 use super::pcache;
 use crate::pcache_core::{self, Snapshot};
@@ -34,12 +38,37 @@ use crate::rtorch::{Device, Kind, Tensor};
 fn env_i64(k: &str, d: i64) -> i64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
 
 /// `segs`: the prefix cache segments holding exactly this store's rows (its lineage, crate::pcache_core).
-struct Store { seq: Seq, lease: Option<crate::kv_pool::Lease>, history: Vec<i64>, lookup_idx: super::lookup::HistoryIndex, busy: bool, used: u64, segs: Vec<u64> }
+struct Store {
+    seq: Seq,
+    lease: Option<crate::kv_pool::Lease>,
+    history: Vec<i64>,
+    lookup_idx: super::lookup::HistoryIndex,
+    busy: bool,
+    used: u64,
+    segs: Vec<u64>,
+    sealed: bool,
+    relay: Vec<handoff::Relay>,
+    // Only the leader binds an image. Its lifetime is the same as
+    // the seal, even when the frame has not been reassigned yet.
+    sealed_picture: Option<prompt_image::Picture>,
+    // One interior encoder state per single-image frame, never persisted.
+    picture_cut: Option<std::rc::Rc<handoff::Relay>>,
+}
+
+impl Store {
+    fn unseal(&mut self) {
+        self.sealed = false;
+        self.sealed_picture = None;
+        self.picture_cut = None;
+    }
+}
 
 /// Before a store's rows are reset, overwritten or unmapped: no background prefix cache write may still read them.
 fn pc_fence(pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], s: usize) {
     if let Some(p) = pc.as_mut() { p.fence(s as u64); }
     stores[s].segs.clear();
+    stores[s].relay.clear();
+    stores[s].unseal();
 }
 
 /// Sets store `s`'s lease to `cap` tokens (grow: new rows zeroed; shrink: only after a reset) and re-attaches its views;
@@ -110,42 +139,42 @@ fn pick_admission(
     mut order: impl FnMut(usize) -> Vec<usize>,
     mut fit: impl FnMut(usize, i64) -> Option<Vec<usize>>,
 ) -> Option<AdmissionPlan> {
-    pick_admission_ranked(waits_ms, needs, aging_ms, None, &mut order, &mut fit)
+    pick_admission_ranked(waits_ms, needs, aging_ms, None, |_| false, &mut order, &mut fit)
 }
 
 fn pick_admission_ranked(
     waits_ms: &[f64], needs: &[i64], aging_ms: f64,
-    scores: Option<&[(u32, u32)]>, // (prefix_hit_flag, affinity_milli)
+    scores: Option<&[u32]>, // affinity_milli
+    mut hit: impl FnMut(usize) -> bool,
     mut order: impl FnMut(usize) -> Vec<usize>,
     mut fit: impl FnMut(usize, i64) -> Option<Vec<usize>>,
 ) -> Option<AdmissionPlan> {
     if waits_ms.is_empty() || waits_ms.len() != needs.len() { return None; }
     let allow_skip = waits_ms[0] < aging_ms;
-    if let Some(sc) = scores {
-        if allow_skip && waits_ms.len() >= 2 && sc.len() == waits_ms.len() {
-            let mut idxs: Vec<usize> = (0..waits_ms.len()).collect();
-            idxs.sort_by(|&a, &b| sc[b].cmp(&sc[a]).then_with(|| a.cmp(&b)));
-            for qi in idxs {
-                let need = needs[qi];
-                for s in order(qi) {
-                    if let Some(evictions) = fit(s, need) {
-                        return Some(AdmissionPlan { queue_idx: qi, store: s, need, evictions });
-                    }
-                }
-            }
-            return None;
-        }
-    }
-    for qi in 0..waits_ms.len() {
-        if qi > 0 && !allow_skip { return None; }
+    let mut plan = |qi: usize| {
         let need = needs[qi];
-        for s in order(qi) {
-            if let Some(evictions) = fit(s, need) {
-                return Some(AdmissionPlan { queue_idx: qi, store: s, need, evictions });
+        order(qi).into_iter().find_map(|store| {
+            let evictions = fit(store, need)?;
+            Some(AdmissionPlan { queue_idx: qi, store, need, evictions })
+        })
+    };
+    if let Some(sc) = scores.filter(|v| allow_skip && waits_ms.len() >= 2 && v.len() == waits_ms.len()) {
+        // Equivalent to sorting on (hit, affinity, FIFO). Resolve the
+        // expensive part lazily: once a feasible hit wins, no remaining
+        // candidate can beat it. Only the first feasible miss can win.
+        let mut idxs: Vec<usize> = (0..waits_ms.len()).collect();
+        idxs.sort_unstable_by_key(|&i| (std::cmp::Reverse(sc[i]), i));
+        let mut fallback = None;
+        for qi in idxs {
+            if hit(qi) {
+                if let Some(p) = plan(qi) { return Some(p); }
+            } else if fallback.is_none() {
+                fallback = plan(qi);
             }
         }
+        return fallback;
     }
-    None
+    (0..if allow_skip { waits_ms.len() } else { 1 }).find_map(plan)
 }
 
 #[cfg(test)]
@@ -283,17 +312,31 @@ fn vis_record_main_stream(mm: &Option<crate::mm_canvas::MmState>) {
     }
 }
 
+/// Only the first chunk needs to carry a hit. Text stops may close the
+/// HTTP response before the terminal message, even on a complete cache hit.
+fn reply_delta(id: &Value, out: &[i64], sent: usize, hit: usize) -> Value {
+    let mut msg = json!({"id": id, "delta": &out[sent..]});
+    if sent == 0 && hit != 0 {
+        msg["prefix_hit_tokens"] = json!(hit);
+    }
+    msg
+}
+
 struct Active {
+    stop_text: Option<Box<super::http::stop_hint::Cursor>>,
     id: Value, store: usize, prompt: Vec<i64>, done_prompt: usize, max_new: usize, stop_ids: Vec<i64>, temp: f32, seed: u64,
     out: Vec<i64>, sent: usize, hit: usize, t_queue: Instant, queue_ms: f64, prefill_ms: f64, t_first: Option<Instant>, cancelled: bool,
     rounds: usize, drafted: usize, accepted: usize, pf_started: bool,
     /// prefix cache: a checkpoint is saved after this many prompt tokens (where the prompt diverges from a cached or held
     /// prompt: e.g. an agent's shared system prompt and tools before each new conversation's first message)
     fork_at: usize,
+    encoder: bool,
+    shared: prefill_share::Stamp,
     /// where the prefix came from (log)
     src: &'static str,
     /// image input (rank 0): canvases and their encoded spans waiting for the chunks that consume them
     mm: Option<crate::mm_canvas::MmState>,
+    picture: Option<prompt_image::Picture>,
     /// remote vision offload (when DS41_VISION_RANK != 0): unique request tag + segments already shipped to vis_rank
     mm_uid: u64,
     mm_sent: HashSet<(usize, usize)>,
@@ -394,10 +437,141 @@ fn chain2_conf_bias() -> &'static [f32] {
         }
         Some((fast_d, fast_c))
     }
+// Stable-path candidates can come from different sources in the same
+// batch. Keep the all-or-nothing MTP decision and the original tree,
+// verification, and commit logic on every rank.
+#[allow(clippy::too_many_arguments)]
+fn stable_drafts(
+    stores: &mut [Store], active: &[Active], dec: &[(usize, usize)], rooms: &[usize],
+    vocab: i64, cap: usize, table: Option<&super::http::stop_hint::Table>,
+    patterns: Option<&super::pattern::Patterns>, origins: &mut [&'static str; super::repeat::pack::STREAMS],
+    horizon: &mut Option<usize>, partial: &mut Option<(Vec<Vec<i64>>, Vec<Vec<f32>>)>,
+) -> Option<(Vec<Vec<i64>>, Vec<Vec<f32>>)> {
+    static ALIGN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let edit = *ALIGN.get_or_init(|| std::env::var("DS41_LOOKUP_ALIGN").as_deref() == Ok("1"));
+    static MIX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let mix = (2..=4).contains(&dec.len()) && *MIX.get_or_init(||
+        std::env::var("DS41_LOOKUP_MIX").as_deref() == Ok("1"));
+    let align = edit && (dec.len() == 1 || super::lookup::group::edits(
+        dec.len(), super::lookup::group::mode(), super::repeat::batch_on()));
+    let mut ds = Vec::with_capacity(dec.len());
+    let mut cs = Vec::with_capacity(dec.len());
+    let mut missed = false;
+    for (b, &(st, i)) in dec.iter().enumerate() {
+        let st = &mut stores[st];
+        let a = &active[i];
+        let mut offer = || {
+            if st.lookup_idx.fp_cooldown != 0 || a.mm.is_some() { return None; }
+            let k = cap.min(rooms[b]);
+            let (source, (mut d, mut c)) = if let Some(pair) = super::repeat::draft(&a.out, k, super::lookup::lookup_window()) {
+                ("cycle", pair)
+            } else if let Some((d, c, edited)) = super::lookup::copy_plan(
+                &mut st.lookup_idx, &st.history, *a.out.last()?, k, 0., true,
+                align.then_some(a.out.as_slice()),
+            ) {
+                (if edited { "edit" } else { "copy" }, (d, c))
+            } else {
+                let p = patterns.filter(|p| dec.len() <= p.batch)?;
+                ("series", p.draft(&a.out, k)?)
+            };
+            if d.is_empty() || d.len() > k || d.len() != c.len()
+                || d.iter().any(|&t| t < 0 || t >= vocab) || c.iter().any(|x| !x.is_finite()) {
+                return None;
+            }
+            if let (Some(table), Some(cursor)) = (table, &a.stop_text) {
+                let bound = cursor.bound(table, &mut d, &mut c);
+                if dec.len() == 1 { *horizon = bound; }
+            }
+            Some((source, d, c))
+        };
+        let Some((source, d, c)) = offer() else {
+            if !mix { return None; }
+            missed = true;
+            ds.push(Vec::new());
+            cs.push(Vec::new());
+            continue;
+        };
+        origins[b] = source;
+        ds.push(d);
+        cs.push(c);
+    }
+    if missed {
+        // Very short, ambiguous matches stay with the normal draft.
+        for (d, c) in ds.iter_mut().zip(cs.iter_mut()) {
+            if d.len() < 5 || c[0] < 2.4 { d.clear(); c.clear(); }
+        }
+        if ds.iter().any(|p| !p.is_empty()) { *partial = Some((ds, cs)); }
+        None
+    } else {
+        Some((ds, cs))
+    }
+}
+// Gumbel keys are a function of each request's seed and target position.
+// Only the proposal and the chosen widths are sent to the other ranks.
+// Use the same gate on both sides before entering the sized verifier.
+fn keyed_shape(temps: &[f32]) -> bool {
+    use super::lookup::{group, keyed};
+    verify_split_on() && group::sampled(temps, group::mode(), keyed::mode(), super::repeat::batch_on())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn keyed_proposal(
+    stores: &mut [Store], active: &[Active], dec: &[(usize, usize)], temps: &[f32],
+    rooms: &[usize], vocab: i64, window: usize, world: usize, warm: bool,
+    table: Option<&super::http::stop_hint::Table>, patterns: Option<&super::pattern::Patterns>,
+    origins: &mut [&'static str; super::repeat::pack::STREAMS],
+) -> Option<(Vec<Vec<i64>>, Vec<Vec<f32>>)> {
+    use super::lookup::{group, keyed};
+    if !keyed_shape(temps) { return None; }
+    let b = dec.len();
+    let max = super::lookup::lookup_fast_max();
+    let limit = inv_rows().min(spec_max_rows());
+    let cap = if b == 1 {
+        limit.min(window).min(if warm { 64 } else { 32 }).saturating_sub(1).min(max)
+    } else {
+        super::repeat::pack::cap(world, b, limit, window, max, warm)?
+    };
+    let mode = keyed::mode();
+    let series = patterns.filter(|p| group::mode() == 2 && mode == 2 && b <= p.batch);
+    let mut ds = Vec::with_capacity(b);
+    let mut cs = Vec::with_capacity(b);
+    for (j, &(slot, i)) in dec.iter().enumerate() {
+        let st = &mut stores[slot];
+        let a = &active[i];
+        let k = cap.min(rooms[j]);
+        if a.mm.is_some() || st.lookup_idx.fp_cooldown != 0 || k < 5 { return None; }
+        let primary = keyed::propose(&mut st.lookup_idx, &st.history,
+            &a.out, k, super::lookup::lookup_window(), mode);
+        let (mut d, mut c, source) = group::offer(primary, || series?.draft(&a.out, k), k, vocab)?;
+        if let (Some(table), Some(cursor)) = (table, &a.stop_text) {
+            let _ = cursor.bound(table, &mut d, &mut c);
+        }
+        origins[j] = source;
+        ds.push(d);
+        cs.push(c);
+    }
+    if b == 1 {
+        let take = super::repeat::width_to(world, &cs[0], rooms[0], spec_calib(temps[0]), 3, false)?;
+        ds[0].truncate(take);
+        cs[0].truncate(take);
+    } else {
+        // A weak or short proposal (including an early stop) returns the
+        // whole pack to MTP. Never splice just one lane into sampled MTP.
+        let widths = super::repeat::pack::choose(world, &cs, rooms, limit, spec_calib(1.), warm)?;
+        super::repeat::pack::trim(&mut ds, &mut cs, &widths);
+    }
+    Some((ds, cs))
+}
+fn can_trim_terminal(trees: &[super::tree::VerifyTree]) -> bool {
+    if !super::spec_tail::enabled() { return false; }
+    let rows = if super::kern::inv_attn_split_on() { inv_rows() } else { 16 };
+    super::spec_tail::eligible(trees, rows)
+}
+
     fn spec_draft_branches(
         m: &Model, stores: &mut [Store], sidx: &[usize], toks: &[i64], temps: &[f32], seeds: &[u64],
         fastpath: Option<(Vec<Vec<i64>>, Vec<Vec<f32>>)>,
-        mut timing: Option<&mut SpecDraftTiming>,
+        limit: Option<usize>, mut timing: Option<&mut SpecDraftTiming>,
     ) -> (Vec<Vec<i64>>, Vec<Vec<f32>>, Vec<Option<super::tree::DraftBranch>>) {
         let diag = super::spec::rs_on() || super::spec::stats_on() || super::spec::ranks_on();
         // L2 fast-path: rank 0 decided and broadcast the exact fast-path drafts in `sdraft`, so every rank skips
@@ -416,6 +590,14 @@ fn chain2_conf_bias() -> &'static [f32] {
             }
             return (fast_d, fast_c, vec![None; sidx.len()]);
         }
+    // No proposal can fit. Use the normal target forward, sampling and
+    // commit below. The controller supplies one common limit to every rank.
+    if limit == Some(0) && !diag {
+        let seqs = seqs_of(stores, sidx);
+        m.prefetch_layer0_early(toks);
+        m.engram_early(&seqs, toks);
+        return (vec![Vec::new(); sidx.len()], vec![Vec::new(); sidx.len()], vec![None; sidx.len()]);
+    }
     let t_draft1 = timing.is_some().then(Instant::now);
     let (mut drafts, mut confs, branches) = {
         let seqs = seqs_of(stores, sidx);
@@ -437,7 +619,7 @@ fn chain2_conf_bias() -> &'static [f32] {
         m.prefetch_layer0_early(&early);
     }
     let blk = m.c.dspark_block as usize;
-    if dspark_chain2_on() && !diag && sidx.len() <= chain2_max_batch() && blk > 0 {
+    if dspark_chain2_on() && !diag && limit.is_none() && sidx.len() <= chain2_max_batch() && blk > 0 {
         let min_p = chain2_min_p();
         let max_extra = chain2_max_d().saturating_sub(blk);
         let bias = chain2_conf_bias();
@@ -475,6 +657,24 @@ fn chain2_conf_bias() -> &'static [f32] {
     }
     (drafts, confs, branches)
 }
+// Diagnostic only. For a verified three-row greedy chain, replacing
+// the second draft with a sibling can gain one root match or lose the
+// second accepted draft. Never read the rejected parent's continuation.
+// A stop at the root does not consume a draft. No token IDs are logged.
+fn root_sibling_delta(
+    tree: &super::tree::VerifyTree, alt: i64, vocab: i64, accepted: i64,
+    last: Option<i64>, eos: &[i64], stops: &[i64],
+) -> Option<i8> {
+    if tree.len() != 3 || !tree.is_chain() || !(0..vocab).contains(&alt)
+        || alt == tree.ids[1] { return None; }
+    match accepted {
+        0 => Some(i8::from(last? == alt && !eos.contains(&alt) && !stops.contains(&alt))),
+        1 => Some(0),
+        2 => Some(-1),
+        _ => None,
+    }
+}
+
 /// Apply deterministic Prompt Lookup extension/override (identical on every rank) and build verification trees.
 /// For solo wide verbatim fastpaths (`> 31` drafts, `<= window - 1`, not `DS41_BATCH_INVARIANT`), returns the full
 /// chain directly for eager prefill-backed verification (`Model::forward`).
@@ -483,11 +683,36 @@ fn plan_verify_trees(
     stores: &mut [Store], sidx: &[usize], toks: &[i64],
     drafts: &mut [Vec<i64>], confs: &mut [Vec<f32>], branches: &mut [Option<super::tree::DraftBranch>],
     rooms: &[usize], temps: &[f32], vocab: i64, window: usize,
-    is_fastpath: bool, cost_override: Option<(f64, f64, f64)>,
+    is_fastpath: bool, cost_override: Option<(f64, f64, f64)>, sized_copy: bool,
 ) -> Vec<super::tree::VerifyTree> {
     let diag = super::spec::rs_on() || super::spec::stats_on() || super::spec::ranks_on();
     static FIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let fixed = *FIXED.get_or_init(|| std::env::var("DS41_SPEC_MIN_P").is_ok());
+    if sized_copy {
+        // The leader has already sized this chain. Validate the
+        // advertised shape independently before touching any KV.
+        let b = sidx.len();
+        let bound = inv_rows().min(spec_max_rows());
+        assert!(is_fastpath && !diag && !fixed && super::kern::inv_attn_split_on()
+            && (b == 1 || ((2..=4).contains(&b) && super::repeat::batch_on()))
+            && [drafts.len(), temps.len(), toks.len(), rooms.len()].iter().all(|&n| n == b));
+        let mut total = 0;
+        let keyed = keyed_shape(temps);
+        for i in 0..b {
+            let n = drafts[i].len();
+            assert!((temps[i] == 0. || keyed) && n > 0 && n <= rooms[i] && n < window && n < bound
+                && (!keyed || n < 64)
+                && (b == 1 || n < 32));
+            total += n + 1;
+        }
+        assert!(total <= bound && (b == 1 || total <= 32 || matches!(total, 48 | 64)));
+        return drafts.iter().zip(toks).map(|(d, &root)| {
+            let mut ids = Vec::with_capacity(d.len() + 1);
+            ids.push(root);
+            ids.extend_from_slice(d);
+            super::tree::VerifyTree::chain(ids)
+        }).collect();
+    }
     if is_fastpath && !diag && !fixed && !super::kern::batch_inv_on() && sidx.len() == 1 && drafts[0].len() > 31 {
         let take = drafts[0].len().min(rooms[0]).min(window.saturating_sub(1));
         if take > 31 {
@@ -507,28 +732,26 @@ fn plan_verify_trees(
             _ => 5,
         };
         for b in 0..sidx.len() {
-            let orig_prefix = drafts[b].clone();
-            let orig_confs = confs[b].clone();
+            use super::lookup::LookupEdit;
             let st = &mut stores[sidx[b]];
-            super::lookup::apply_lookup_indexed(&mut st.lookup_idx, &st.history, toks[b], &mut drafts[b], &mut confs[b], rooms[b], lcap, temps[b]);
-            // Guard against multimodal image placeholder IDs in history leaking into lookup drafts/branches.
-            if drafts[b].iter().any(|&tok| tok < 0 || tok >= vocab) {
-                drafts[b] = orig_prefix.clone();
-                confs[b] = orig_confs;
-            }
-            // If lookup overrode inside DSpark's original prefix, drop DSpark's stale alt candidates for this sequence.
-            let kept_orig = drafts[b].len() >= orig_prefix.len() && drafts[b][..orig_prefix.len()] == orig_prefix[..];
-            if !kept_orig { branches[b] = None; }
-            else if sidx.len() <= super::tree::tree_max_batch() {
-                if let Some(lb) = super::lookup::find_lookup_branch_indexed(&mut st.lookup_idx, &st.history, toks[b], &drafts[b], &confs[b], rooms[b], temps[b]) {
-                    if lb.1.iter().all(|&tok| tok >= 0 && tok < vocab) {
-                        if let Some(br) = branches[b].as_mut() {
+            let edit = super::lookup::edit_lookup(&mut st.lookup_idx, &st.history, toks[b],
+                &mut drafts[b], &mut confs[b], rooms[b], lcap, temps[b], Some(vocab));
+            if edit == LookupEdit::Replace || st.seq.pos + 32 > st.seq.cap {
+                // The original alternatives assumed the original prefix.
+                branches[b] = None;
+            } else if let Some(br) = branches[b].as_mut() {
+                // Preserve the original Vec<f32> equality semantics for NaNs.
+                br.raw_margin &= edit == LookupEdit::Keep && !confs[b].iter().any(|x| x.is_nan());
+                if sidx.len() <= super::tree::tree_max_batch() {
+                    if let Some(lb) = super::lookup::find_lookup_branch_indexed(
+                        &mut st.lookup_idx, &st.history, toks[b], &drafts[b], &confs[b], rooms[b], temps[b],
+                    ) {
+                        if lb.1.iter().all(|&tok| tok >= 0 && tok < vocab) {
                             br.lookup_branch = Some(lb);
                         }
                     }
                 }
             }
-            if st.seq.pos + 32 > st.seq.cap { branches[b] = None; }
         }
     } else {
         for br in branches.iter_mut() { *br = None; }
@@ -549,6 +772,23 @@ fn plan_verify_trees(
         let max_ctx = sidx.iter().map(|&st| stores[st].seq.pos).max().unwrap_or(0);
         (phys, max_ctx, is_fastpath)
     });
+    // A margin packet contains a runner-up without requesting a second
+    // Markov continuation. The full verifier still owns every commit.
+    if super::tree::leaf_requested() && sidx.len() == 1 && temps[0] == 0.0 && !is_fastpath
+        && super::tree::value_mode() == 2 && super::tree::margin::mode() > 0
+        && super::kern::batch_inv_on() && crate::tp::world().world == 3
+        && matches!(phys_cfg, Some((super::tree::PhysCost::Depth { .. }, _, false)))
+    {
+        if let Some(br) = &branches[0] {
+            let cap = spec_max_rows().min(rooms[0].saturating_add(1));
+            if let Some(t) = super::tree::try_leaf(toks[0], &drafts[0], &confs[0], br, vocab, cap,
+                                                   super::tree::tree_max_nodes(), spec_cost_steps()) {
+                static NOTE: std::sync::Once = std::sync::Once::new();
+                NOTE.call_once(|| eprintln!("[ds41-leaf] verifying one extra margin candidate"));
+                return vec![t];
+            }
+        }
+    }
     super::tree::build_trees_ex(toks, drafts, confs, branches, rooms, temps, spec_max_rows(), cost_use, phys_cfg, (step_at, spec_row_step_ms()), spec_cost_steps(), spec_calib)
 }
 fn spec_verify(m: &Model, stores: &mut [Store], sidx: &[usize], rows: &[Vec<i64>]) -> (Tensor, SpecPending) {
@@ -556,17 +796,29 @@ fn spec_verify(m: &Model, stores: &mut [Store], sidx: &[usize], rows: &[Vec<i64>
     spec_verify_trees(m, stores, sidx, &trees)
 }
 fn use_coarse_verify(m: &Model) -> bool { !verify_need_full() && m.head_c6_ready() }
+// A configured long lookup can also produce a chain in the 33..64
+// invariant range. Keep it inside WideScope with the same arithmetic
+// as a short chain. The legacy non-invariant wide copy remains eager.
+fn eager_chain(rows: usize, window: i64, stable_limit: usize) -> bool {
+    rows > 32.max(stable_limit) && rows as i64 <= window
+}
 fn spec_verify_trees(m: &Model, stores: &mut [Store], sidx: &[usize], trees: &[super::tree::VerifyTree]) -> (Tensor, SpecPending) {
+    let epoch = if sidx.len() == 1 && trees[0].is_chain() {
+        m.deferred_epoch(&stores[sidx[0]].seq, trees[0].len())
+    } else { None };
     let rbs: Vec<_> = sidx.iter().zip(trees).map(|(&i, t)| {
         let n = if t.is_chain() { t.len() as i64 } else { (t.max_depth() + 1) as i64 };
-        m.spec_checkpoint(&stores[i].seq, n)
+        match epoch {
+            Some(e) => m.pending_window(&stores[i].seq, n, e),
+            None => m.spec_checkpoint(&stores[i].seq, n),
+        }
     }).collect();
     let p0: Vec<i64> = sidx.iter().map(|&i| stores[i].seq.pos).collect();
     let hlen: Vec<usize> = sidx.iter().map(|&i| stores[i].history.len()).collect();
     let wide_prefill = sidx.len() == 1
         && trees[0].is_chain()
-        && trees[0].len() > 32
-        && (trees[0].len() as i64) <= m.c.window;
+        && eager_chain(trees[0].len(), m.c.window,
+                       if super::kern::inv_attn_split_on() { inv_rows() } else { 0 });
     let (lg, hid, tstates) = if wide_prefill {
         // Wide prefill-backed copy verification (33..=512 rows <= c.window): runs eager prefill GEMM/MoE
         // (`Model::forward`) with zero extra CUDA graph capture and exact coarse-to-fine head verification.
@@ -576,11 +828,12 @@ fn spec_verify_trees(m: &Model, stores: &mut [Store], sidx: &[usize], trees: &[s
         (lg, hid, vec![None])
     } else {
         let mut seqs = seqs_of(stores, sidx);
-        if use_coarse_verify(m) {
-            m.with_skip_head(|| m.forward_trees_local(&mut seqs, trees))
+        let mut forward = || if epoch.is_some() {
+            m.deferred_forward(&mut seqs, &trees[0].ids)
         } else {
             m.forward_trees_local(&mut seqs, trees)
-        }
+        };
+        if use_coarse_verify(m) { m.with_skip_head(forward) } else { forward() }
     };
     for (&i, t) in sidx.iter().zip(trees) {
         if t.is_chain() { stores[i].history.extend_from_slice(&t.ids); }
@@ -974,6 +1227,11 @@ impl Ctrl {
     fn send(&mut self, v: &Value) {
         if let Ctrl::Lead(ps) = self { let line = format!("{v}\n"); for p in ps.iter_mut() { p.write_all(line.as_bytes()).expect("ctrl send"); } }
     }
+    fn send_frame(&mut self, frame: &[u8]) {
+        if let Ctrl::Lead(ps) = self {
+            for p in ps { p.write_all(frame).expect("ctrl frame"); }
+        }
+    }
     fn send_to(&mut self, rank: usize, v: &Value, raw: &[u8]) {
         if let Ctrl::Lead(ps) = self {
             let line = format!("{v}\n");
@@ -988,6 +1246,32 @@ impl Ctrl {
     fn recv_raw(&mut self, n: usize) -> Vec<u8> {
         match self { Ctrl::Follow(r) => { let mut b = vec![0u8; n]; r.read_exact(&mut b).expect("ctrl recv_raw"); b } _ => unreachable!() }
     }
+    /// Every peer sees the same complete list before any rank can reject
+    /// the configuration. A follower-only panic before a GPU ACK leaves
+    /// the remaining ranks waiting for a participant that already exited.
+    fn check_config(&mut self, cfg: &Value, world: usize) {
+        if world <= 1 { return; }
+        let configs = self.gather_broadcast(cfg);
+        assert_eq!(configs.len(), world, "DS41 incomplete startup config exchange");
+        for (rank, other) in configs.iter().enumerate().skip(1) {
+            if *other == configs[0] { continue; }
+            let base = configs[0].as_object().expect("rank 0 configuration");
+            let peer = other.as_object().expect("peer configuration");
+            let mut fields = base.keys().chain(peer.keys())
+                .filter(|k| base.get(*k) != peer.get(*k)).collect::<Vec<_>>();
+            fields.sort_unstable();
+            fields.dedup();
+            panic!("DS41 startup config mismatch between rank 0 and rank {rank}: {fields:?}");
+        }
+    }
+    // Advice is used only for IO. Agree before graphs capture any table
+    // pointer. Core model and collective configuration must still match.
+    fn agree_advice(&mut self, digest: Option<&str>, world: usize) -> bool {
+        let peers = self.gather_broadcast(&json!(digest));
+        assert_eq!(peers.len(), world, "DS41 incomplete advisory exchange");
+        peers.windows(2).all(|v| v[0] == v[1])
+    }
+
     /// Startup all-to-all JSON gather-broadcast across ranks (used for peer mesh endpoint discovery).
     fn gather_broadcast(&mut self, my_val: &Value) -> Vec<Value> {
         match self {
@@ -1021,15 +1305,92 @@ impl Ctrl {
 /// One row-graph / draft-graph warm-up item (DS41_WARM_DEFER: the batched shapes captured after the engine is ready).
 #[derive(Clone)]
 enum Warm { Draft(usize), Chain2(usize), Rows(Vec<usize>) }
+// Warm and budget the same two Markov variants. A draft item already
+// covers the body and its ordinary head. Charge one additional unit
+// when warm-up requests both heads (including conservative fallbacks).
+fn other_draft_temp(b: usize) -> Option<f32> {
+    let greedy = (b == 1 && super::tree::margin::mode() != 0)
+        || ((2..=4).contains(&b) && super::tree::batch_value::mode() != 0);
+    let sample = (b == 1 && super::tree::sample::mode() != 0)
+        || ((2..=4).contains(&b) && super::tree::batch_value::sample_mode() != 0);
+    ((greedy || sample) && !super::tree::spec_tree_on())
+        .then_some(if greedy && sample { 1.5 } else { 1.0 })
+}
+
+fn warm_reserve(
+    plan: &[Warm],
+    mut ordinary: HashSet<usize>,
+    extra: impl Fn(usize) -> bool,
+) -> usize {
+    plan.iter().map(|w| match w {
+        Warm::Rows(lens) => usize::from(ordinary.insert(lens.iter().sum())),
+        Warm::Draft(b) => 1 + usize::from(extra(*b)),
+        Warm::Chain2(_) => 1,
+    }).sum()
+}
+
+// A batch can outgrow the prewarmed graph grid even if every sequence
+// fits (a 16/16/16/6 copy, or a 7-way 39-row MTP step). Limit only the
+// draft tail of those chains. The plan is rank-independent even during
+// deferred warm-up. Checking the local LRU here could split the ranks.
+#[derive(Clone, Copy)]
+struct WarmWidths(u64);
+impl WarmWidths {
+    fn new(planned: &HashSet<usize>, enabled: bool) -> Self {
+        if !enabled || !planned.contains(&32) { return Self(0); }
+        let mut mask = 0;
+        for &rows in planned {
+            if (32..=64).contains(&rows) { mask |= 1u64 << (rows - 1); }
+        }
+        Self(mask)
+    }
+
+    fn fit(self, trees: &mut [super::tree::VerifyTree], cursor: usize) -> usize {
+        if self.0 == 0 { return 0; }
+        let total: usize = trees.iter().map(|t| t.len()).sum();
+        if !(33..=64).contains(&total) || trees.len() > 32 { return 0; }
+        let allowed = self.0 & (u64::MAX >> (64 - total));
+        let target = 64 - allowed.leading_zeros() as usize;
+        if target == total || !trees.iter().all(|t| t.is_chain()) { return 0; }
+        // Shorten the longest chain first. Rotate equal lengths by a
+        // committed position shared by the scheduler and all followers.
+        let batch = trees.len();
+        let start = cursor % batch;
+        for _ in target..total {
+            let index = (start..start + batch).map(|i| i % batch)
+                .max_by_key(|&i| trees[i].len()).unwrap();
+            let t = &mut trees[index];
+            debug_assert!(t.len() > 1);
+            t.ids.pop();
+            t.parents.pop();
+            t.depths.pop();
+        }
+        total - target
+    }
+}
+
+// Build the same ordered list on every rank from the agreed plan,
+// never from a local graph cache. Keys > 8 always use the ordinary graph.
+fn missing_copy_totals(planned: &HashSet<usize>, limit: usize, wide: bool) -> Vec<usize> {
+    (9..=limit.min(32))
+        .chain([48, 64].into_iter().filter(|_| wide))
+        .filter(|n| !planned.contains(n))
+        .collect()
+}
+
 /// The tokens the warm-up feeds store i.
 fn warm_toks(n: usize) -> Vec<i64> { (0..n as i64).map(|i| 1234 + i).collect() }
 /// Runs `w` on `stores` (the warm-up's stores, or the small private ones of the deferred items): the draft of B stores,
 /// or a verify (plain forward without speculation) of `lens` rows per store, committing one row each.
 fn warm_run(m: &Model, stores: &mut [Store], w: &Warm, spec: bool) -> usize {
+    let _priming = super::expert_cache::priming();
     let toks = warm_toks(stores.len());
     match w {
         Warm::Draft(b) => {
             let sidx: Vec<usize> = (0..*b).collect();
+            if let Some(temp) = other_draft_temp(*b) {
+                let _ = spec_draft(m, stores, &sidx, &toks[..*b], &vec![temp; *b], &vec![0; *b]);
+            }
             spec_draft(m, stores, &sidx, &toks[..*b], &vec![0.0; *b], &vec![0; *b]).0[0].len()
         }
         Warm::Chain2(b) => {
@@ -1059,16 +1420,14 @@ fn warm_run(m: &Model, stores: &mut [Store], w: &Warm, spec: bool) -> usize {
 /// The private stores of the deferred warm-up items (small KV of their own, outside the pool), primed with 64 tokens
 /// like the warm-up's.
 fn warm_stores(m: &Model, n: usize) -> Vec<Store> {
-    let mut st: Vec<Store> = (0..n).map(|_| Store { seq: m.new_seq(1024), lease: None, history: vec![], lookup_idx: super::lookup::HistoryIndex::default(), busy: false, used: 0, segs: vec![] }).collect();
+    let _priming = super::expert_cache::priming();
+    let mut st: Vec<Store> = (0..n).map(|_| Store { seq: m.new_seq(1024), lease: None, history: vec![], lookup_idx: super::lookup::HistoryIndex::default(), busy: false, used: 0, segs: vec![], sealed: false, sealed_picture: None, picture_cut: None, relay: Vec::new() }).collect();
     let ids: Vec<i64> = (0..64).map(|i| 1000 + (i * 7919) % 100000).collect();
-    for s in 0..n { let _ = step(m, &mut st, s, &ids, true, true, &[], None); }
+    for s in 0..n { let _ = step(m, &mut st, s, &ids, true, true, &[], None, false); }
     st
 }
-/// Graph memory set aside per graph of the deferred warm-up when the KV pool is sized (DS41_WARM_GRAPH_MB;
-/// default 56 MiB without expert_cache after DecodeGraph dead-tensor cleanup where 38 graphs use ~1.5 GiB,
-/// 104 MiB with expert_cache where CacheGraph vsplit_t holds ~95 MiB/graph).
-fn warm_graph_bytes(_has_cache: bool) -> i64 {
-    // Both TP3 DecodeGraph (~40 MiB/graph) and slimmed TP2 CacheGraph (~48 MiB/graph) fit cleanly under 56 MiB/graph.
+/// Reserve per new graph unit outside the KV pool.
+fn warm_graph_bytes() -> i64 {
     std::env::var("DS41_WARM_GRAPH_MB").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(56) << 20
 }
 
@@ -1078,7 +1437,7 @@ fn warm_graph_bytes(_has_cache: bool) -> i64 {
 /// one closes with the decoder replay (Model::prefill_ced); the logits of other chunks are not computed.
 /// `vis`: the image rows of this chunk (rank 0; crate::mm_canvas::MmState::chunk_rows).
 #[allow(clippy::too_many_arguments)]
-fn step(m: &Model, stores: &mut [Store], s: usize, ids: &[i64], reset: bool, last: bool, ck: &[i64], vis: Option<(Vec<i64>, Tensor)>) -> Tensor {
+fn step(m: &Model, stores: &mut [Store], s: usize, ids: &[i64], reset: bool, last: bool, ck: &[i64], vis: Option<(Vec<i64>, Tensor)>, resume: bool) -> Tensor {
     if reset { m.reset_seq(&mut stores[s].seq); stores[s].history.clear(); stores[s].lookup_idx.clear(); }
     stores[s].seq.ck_req = ck.to_vec();
     stores[s].seq.vis = vis;
@@ -1088,31 +1447,56 @@ fn step(m: &Model, stores: &mut [Store], s: usize, ids: &[i64], reset: bool, las
     let img = ids.iter().any(|&t| crate::mm_canvas::is_salted(t));
     let seq = &stores[s].seq;
     let ced = super::model::ced_on() && (seq.dec_pos != seq.pos || ids.len() > 8 || img);
-    let (lg, hid) = if ced {
-        match m.prefill_ced(&mut stores[s].seq, ids, last) {
-            Some(x) => (m.logits(&x), m.last_hidden.borrow_mut().take()),
-            None => (Tensor::zeros([1, 1], (crate::rtorch::Kind::Float, m.dev)), None),
-        }
-    } else if ids.len() <= 8 && !img {
-        let (lg, hid) = m.forward_rows(&mut [&mut stores[s].seq], &[ids.to_vec()]);
-        (lg.narrow(0, lg.size()[0] - 1, 1), hid)
-    } else {
-        let x = m.forward(&mut stores[s].seq, ids, Some(&[ids.len() as i64 - 1]));
-        (m.logits(&x), m.last_hidden.borrow_mut().take())
+    let Store { seq, lookup_idx, history, .. } = &mut stores[s];
+    // Appending prompt rows is unconditional on success. Keep the
+    // buffer immutable until the target forward and scoped read finish.
+    history.extend_from_slice(ids);
+    let mut forward = || {
+        let (lg, hid) = if ced {
+            match m.prefill_ced_step(seq, ids, last, resume) {
+                Some(x) => (m.logits(&x), m.last_hidden.borrow_mut().take()),
+                None => (Tensor::zeros([1, 1], (crate::rtorch::Kind::Float, m.dev)), None),
+            }
+        } else if ids.len() <= 8 && !img {
+            let (lg, hid) = m.forward_rows(&mut [&mut *seq], &[ids.to_vec()]);
+            (lg.narrow(0, lg.size()[0] - 1, 1), hid)
+        } else {
+            let x = m.forward(seq, ids, Some(&[ids.len() as i64 - 1]));
+            (m.logits(&x), m.last_hidden.borrow_mut().take())
+        };
+        if let Some(h) = hid { let p0 = seq.pos - h.size()[0]; m.mtp_seed(seq, &h, p0); }
+        lg
     };
-    if let Some(h) = hid { let p0 = stores[s].seq.pos - h.size()[0]; m.mtp_seed(&mut stores[s].seq, &h, p0); }
-    stores[s].history.extend_from_slice(ids);
-    stores[s].seq.ck_req.clear();
+    static INDEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let overlap = *INDEX.get_or_init(|| std::env::var("DS41_LOOKUP_OVERLAP").as_deref() == Ok("1")
+        && spec_on() && super::lookup::prompt_lookup_on());
+    let lg = if overlap && !super::mem::is_warming() && m.mtp.is_some() && (m.sp.rank == 0 || ctrl_local_on()) {
+        lookup_idx.during_prompt(history, last, ids.len(), forward)
+    } else { forward() };
+    seq.ck_req.clear();
     lg
 }
 /// Every rank, after a prefill chunk: save the checkpoints captured inside it (ascending), as chunk-end saves would.
-fn pc_save_caps(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], s: usize) {
-    let caps = std::mem::take(&mut stores[s].seq.ck_cap);
+fn pc_save_caps(rules: super::stable_prefill::Rules, image_end: Option<i64>, m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], s: usize) {
+    let mut caps = std::mem::take(&mut stores[s].seq.ck_cap);
+    if let Some(p) = image_end {
+        // Remove the memory-only capture before the disk writer sees it.
+        let st = &mut stores[s];
+        st.picture_cut = caps.remove(&p).and_then(|cap| {
+            let (fixed, meta) = m.pcache_fixed_at(&st.seq, p, &cap, true)?;
+            Some(std::rc::Rc::new(handoff::Relay::retain(p as usize,
+                super::stable_prefill::ENCODER, &fixed, &meta)))
+        });
+    }
     let Some(p) = pc.as_mut() else { return };
     for (pos, cap) in caps {
         let Store { seq, history, segs, .. } = &mut stores[s];
-        let Some((fixed, meta)) = m.pcache_fixed_at(seq, pos, &cap) else { continue };
-        let _ = p.save(Snapshot { ids: &history[..pos as usize], which: 0, rows: m.pcache_rows(seq), fixed, meta }, s as u64, segs);
+        let Some((fixed, meta)) = m.pcache_fixed_at(seq, pos, &cap, rules.encoder) else { continue };
+        let which = rules.kind(pos as usize);
+        let relay = rules.encoder
+            .then(|| handoff::Relay::retain(pos as usize, which, &fixed, &meta));
+        let id = p.save(Snapshot { ids: &history[..pos as usize], which, rows: m.pcache_rows(seq), fixed, meta }, s as u64, segs);
+        if let Some(r) = relay { r.publish(id, p, stores, s); }
     }
 }
 
@@ -1154,11 +1538,12 @@ fn pc_restore_begin(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut
     };
     pc_fence(pc, stores, s);
     m.reset_seq_keeping_prefix(&mut stores[s].seq, keep_tokens);
-    stores[s].history.clear();
-    if keep_tokens == 0 {
-        stores[s].lookup_idx.clear();
-    }
-    stores[s].segs.clear();
+    // The old history is still available to pop just the forked tail.
+    // Finish re-checks the actual number of skipped tokens on success.
+    let st = &mut stores[s];
+    st.lookup_idx.before_restore(&st.history, keep_tokens as usize);
+    st.history.clear();
+    st.segs.clear();
     let Some(p) = pc.as_mut() else { return pcache_core::Loading::failed("prefix cache off"); };
     let rows = m.pcache_rows(&stores[s].seq);
     p.start_skip(id, keep_segs, &rows, &std::collections::HashMap::new(), &pcache::HOST, m.dev, true)
@@ -1181,7 +1566,9 @@ fn pc_restore_finish(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mu
     if all {
         let segs_v = segs.unwrap();
         let total_segs = segs_v.len();
-        stores[s].history = ids.to_vec();
+        // pc_restore_begin emptied this buffer, preserving its allocation.
+        stores[s].history.clear();
+        stores[s].history.extend_from_slice(ids);
         stores[s].lookup_idx.retain_prefix(&stores[s].history, keep_tokens);
         stores[s].segs = segs_v;
         eprintln!("[ds41-serve] pcache restore of {} tokens into store {s} in {:.0} ms (reused {skipped}/{total_segs} segs, {read_mib:.1} MiB read)", ids.len(), t0.elapsed().as_secs_f64() * 1e3);
@@ -1194,6 +1581,25 @@ fn pc_restore_finish(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mu
         if let Some(p) = pc.as_mut() { p.drop_entry(id); }
     }
     all
+}
+
+// A one- or two-token fork step still needs older committed context
+// when preparing the *next* n-gram. Use the same slice on all ranks.
+fn engram_left(prompt: &[i64], start: usize) -> &[i64] {
+    &prompt[start.saturating_sub(3)..start]
+}
+
+#[test]
+fn short_fork_lookahead_keeps_its_left_context() {
+    let prompt = [7, 8, 9, -1, 4, 5, 6, 7];
+    for prefix in 0..=prompt.len() {
+        for width in 0..=prompt.len() - prefix {
+            let end = prefix + width;
+            let mut t = engram_left(&prompt, prefix).to_vec();
+            t.extend_from_slice(&prompt[prefix..end]);
+            assert_eq!(engram_left(&prompt, end), &t[t.len().saturating_sub(3)..]);
+        }
+    }
 }
 
 /// Fork checkpoint position for `prompt`: the longest prefix shared with a cached prompt or a store's history that the
@@ -1211,15 +1617,18 @@ struct RestoreOutcome { done_prompt: usize, hit: usize, src: &'static str }
 fn restore_outcome(ok: bool, len: usize) -> RestoreOutcome {
     if ok { RestoreOutcome { done_prompt: len, hit: len, src: "disk" } } else { RestoreOutcome { done_prompt: 0, hit: 0, src: "cold" } }
 }
-fn pc_save(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], s: usize) {
+fn pc_save(m: &Model, pc: &mut Option<pcache_core::Cache>, stores: &mut [Store], s: usize, which: usize) {
     if let Some(p) = pc.as_mut() {
         let Store { seq, history, segs, .. } = &mut stores[s];
-        let (fixed, meta) = m.pcache_fixed(seq);
-        let _ = p.save(Snapshot { ids: history, which: 0, rows: m.pcache_rows(seq), fixed, meta }, s as u64, segs);
+        let encoder = which != 0;
+        let (fixed, meta) = m.pcache_fixed(seq, encoder);
+        let relay = encoder.then(|| handoff::Relay::retain(history.len(), which, &fixed, &meta));
+        let id = p.save(Snapshot { ids: history, which, rows: m.pcache_rows(seq), fixed, meta }, s as u64, segs);
+        if let Some(r) = relay { r.publish(id, p, stores, s); }
     }
 }
 /// The prefix cache's startup agreement over the control connections.
-fn pc_open(rank: usize, world: usize, ctrl: &mut Ctrl, ckpt: &Path, hash: &Path) -> Option<pcache_core::Cache> {
+fn pc_open(rank: usize, world: usize, ctrl: &mut Ctrl, ckpt: &Path, hash: &Path, generation: &str) -> Option<pcache_core::Cache> {
     /// A follower's control connection as a byte stream: reads through its line reader (nothing buffered is lost)
     struct Buffered<'a>(&'a mut BufReader<TcpStream>);
     impl std::io::Read for Buffered<'_> { fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { self.0.read(b) } }
@@ -1228,9 +1637,9 @@ fn pc_open(rank: usize, world: usize, ctrl: &mut Ctrl, ckpt: &Path, hash: &Path)
         fn flush(&mut self) -> std::io::Result<()> { self.0.get_mut().flush() }
     }
     match ctrl {
-        Ctrl::Solo => pcache::open(rank, world, ckpt, hash, pcache_core::Link::Solo),
-        Ctrl::Lead(ps) => pcache::open(rank, world, ckpt, hash, pcache_core::Link::Lead(ps.iter_mut().map(|p| p as &mut dyn pcache_core::Duplex).collect())),
-        Ctrl::Follow(r) => { let mut b = Buffered(r); pcache::open(rank, world, ckpt, hash, pcache_core::Link::Follow(&mut b)) }
+        Ctrl::Solo => pcache::open(rank, world, ckpt, hash, generation, pcache_core::Link::Solo),
+        Ctrl::Lead(ps) => pcache::open(rank, world, ckpt, hash, generation, pcache_core::Link::Lead(ps.iter_mut().map(|p| p as &mut dyn pcache_core::Duplex).collect())),
+        Ctrl::Follow(r) => { let mut b = Buffered(r); pcache::open(rank, world, ckpt, hash, generation, pcache_core::Link::Follow(&mut b)) }
     }
 }
 
@@ -1244,41 +1653,158 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     // image input: DeepSeek-ViT (~1.2 GiB + warm-up working set). Hosted on `vis_rank` (rank 1 by default in TP2
     // expert-cache mode to balance memory with rank 0 and unlock +150-200 hot expert slots; rank 0 otherwise).
     let vis_on = super::vision::enabled();
+    let reuse = vision_reuse::mode();
     let vis_rank = super::vision::target_rank(tp.world, super::expert_cache::enabled());
+    let n_stores = env_i64("DS41_SERVE_STORES", 4) as usize;
+    let granule = env_i64("DS41_KV_GRANULE", 256);
+    let (chunk, chunk_idle) = pcache::prefill_widths();
+    let share = prefill_share::mode();
+    let active_request = active_prefix::requested();
+    let stable = std::env::var("DS41_STABLE_PREFILL").as_deref() == Ok("1");
+    let share_active = active_request && share != 0 && stable && super::kern::inv_cnt_on();
+    let restore_mode = restore_fork::mode(stable, super::kern::inv_attn_split_on());
+    let snapshots = prompt_snapshot::mode(stable);
+    let picture_request = prompt_image::requested();
+    let id_mode = control_ids::mode();
+    let mut control_ids = control_ids::Pipe::new(id_mode);
+    if id_mode != 0 { eprintln!("[ds41-control-ids] rank{} mode={id_mode}", tp.rank); }
+    let fixed_cut = pcache::fixed_cut();
+    let strict = match std::env::var("DS41_STRICT_PREFIX").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+        _ => panic!("DS41_STRICT_PREFIX must be 0 or 1"),
+    };
+    let rules = super::stable_prefill::Rules::new(stable, chunk_idle, pcache::min_tokens(), pcache::requested())
+        .fixed_cut(fixed_cut);
+    if stable {
+        eprintln!("[ds41-stable-prefill] rank{} width={chunk_idle}", tp.rank);
+        if fixed_cut {
+            eprintln!("[ds41-fixed-cut] rank{} schedule_min={} storage={} disk_min={}", tp.rank,
+                super::stable_prefill::DEFAULT_MIN, pcache::requested(), pcache::min_tokens());
+        }
+    }
+    if super::ahead::price_enabled() {
+        eprintln!("[ds41-excache] rank{} price speculative reads by layer window", tp.rank);
+    }
+    let mut ctrl = Ctrl::open(tp.rank, tp.world);
+    // Cache initialization and prefix-cache discovery already use blocking
+    // exchanges. Reject incompatible control flow before either side starts
+    // loading weights. Rank-specific locations, slot budgets, and the
+    // leader's requested speculative row cap may legitimately differ.
+    if tp.world > 1 {
+        let load_cfg = json!({
+            "pcache": [pcache::requested(), stable, pcache::min_tokens(), share, snapshots],
+            "control_ids": id_mode,
+            "expert_prewarm": std::env::var("DS41_EXPERT_PREWARM").map_or(true,|v|v!="0"),
+            "expert_ordered": std::env::var("DS41_EXPERT_ORDERED").map_or(true,|v|v!="0"),
+            "expert_heat": std::env::var("DS41_EXPERT_HEAT").ok(),
+            "expert_slack": std::env::var("DS41_EXPERT_SLACK").ok(),
+            "expert_verify_prefix": std::env::var("DS41_EXPERT_VERIFY_PREFIX").ok(),
+            "expert_verify_fill": std::env::var("DS41_EXPERT_VERIFY_FILL").ok(),
+            "expert_verify_waves": std::env::var("DS41_EXPERT_VERIFY_WAVES").ok(),
+            "expert_warm_keep": std::env::var("DS41_EXPERT_WARM_KEEP").as_deref() == Ok("1"),
+            "expert_episodes": std::env::var("DS41_EXPERT_EPISODES").ok(),
+            "expert_scan_history": std::env::var("DS41_EXPERT_SCAN_HISTORY").ok(),
+            "moe_pack12": std::env::var("DS41_MOE_PACK12").ok(),
+            "mx_panels": std::env::var("DS41_MX_PANELS").ok(),
+            "route_prefill": std::env::var("DS41_ROUTE_PREFILL").ok(),
+            "route_block": std::env::var("DS41_ROUTE_BLOCK").ok(),
+            "route_redux": std::env::var("DS41_ROUTE_REDUX").ok(),
+            "gap": super::ahead::gap(),
+            "gap_price": super::ahead::price_enabled(),
+            "window_scan": super::window_scan::config(),
+            "feedback": super::ahead::feedback(),
+            "expert_cache": super::expert_cache::enabled(),
+            "vision": vis_on,
+            "vision_rank": vis_rank,
+            "mtp": std::env::var("DS41_MTP").as_deref() == Ok("1"),
+            "kv_packed": super::model::kv_packed_env(),
+            "batch_invariant": super::kern::batch_inv_on(),
+            "inv_rows": inv_rows(),
+            "stores": n_stores,
+            "granule": granule,
+            "chunk": chunk,
+            "chunk_idle": chunk_idle,
+            "verify_coarse": super::kern::verify_head_coarse_on(),
+            "draft_value": super::tree::value_mode(),
+            "draft_leaf": super::tree::leaf_requested(),
+            "spec_tail": super::spec_tail::enabled(),
+            "window_late": std::env::var("DS41_WINDOW_LATE").as_deref() == Ok("1"),
+            "ced_last": std::env::var("DS41_CED_LAST").ok(),
+        });
+        let mut load_cfg = load_cfg;
+        load_cfg["fixed_plans"] = json!(pcache::fixed_plans());
+        load_cfg["stable_cut"] = json!(fixed_cut);
+        load_cfg["strict_prefix"] = json!(strict);
+        load_cfg["vision_reuse"] = json!(reuse);
+        load_cfg["image_snapshot"] = json!(picture_request);
+        load_cfg["restore_fork"] = json!(restore_mode);
+        load_cfg["share_active"] = json!(share_active);
+        // Rank-local selection and planning must agree before any rank
+        // can skip the draft or choose a different verification shape.
+        load_cfg["lookup_stable"] = json!(super::repeat::enabled());
+        load_cfg["spec_phys_bits"] = json!(super::tree::spec_phys().map(|v| v.config_bits()));
+        load_cfg["inv_cnt"] = json!(super::kern::inv_cnt_on());
+        ctrl.check_config(&load_cfg, tp.world);
+    }
+    use super::binding::Binding;
+    let binding = Binding::preflight(ckpt, hash, tp.rank, tp.world, super::expert_cache::enabled(),
+                                super::expert_cache::cache_s2_on());
+    let members = ctrl.gather_broadcast(&Binding::message(&binding, tp.rank, false));
+    let generation = Binding::agree(&members, tp.world).expect("DS41 checkpoint preflight");
     let want_vision = vis_on && tp.rank == vis_rank;
     let vis_meta = (vis_on && tp.rank == 0).then(|| super::vision::VisionMeta::load(&ckpt));
     if vis_on && tp.rank == 0 && vis_rank != 0 {
         eprintln!("[ds41-vision] offloading vision encoder to rank{vis_rank} (TP{} memory balance; override with DS41_VISION_RANK=0)", tp.world);
     }
     let cfg_dir = ckpt.to_path_buf();
-    let (m, vision) = Model::load_then(ckpt, tp.rank, tp.world, usize::MAX, Some(hash), dev,
+    let (mut m, vision) = Model::load_then(ckpt, tp.rank, tp.world, usize::MAX, Some(hash), dev,
                                        move |t| want_vision.then(|| super::vision::Vision::load(t, &cfg_dir)));
-    let n_stores = env_i64("DS41_SERVE_STORES", 4) as usize;
-    let granule = env_i64("DS41_KV_GRANULE", 256);
-    // 8192: two 4096-token sub-chunks per step (Model::prefill_ced, DS41_CED_SUB), their routed experts in one call --
-    // the same bits as 4096-token chunks (10-25: cold ~29.6k-token prompts 7345 -> ~7120 ms; 8192 one-piece chunks were
-    // slower: 1285 vs 1159 tok/s at 8k, before the sub-chunks)
-    let chunk = env_i64("DS41_PREFILL_CHUNK", 8192) as usize;
-    // DS41_PREFILL_CHUNK_IDLE (default 16384 unless DS41_PREFILL_CHUNK is explicitly set to a non-default value):
-    // when no sequence is decoding, prefill runs 4 x 4096 grouped sub-chunks (one routed-expert pass / 16K);
-    // when decodes are active, prefill stays at `chunk` (8192) to keep decode ITL low.
-    let chunk_idle = match std::env::var("DS41_PREFILL_CHUNK_IDLE").ok().and_then(|v| v.parse::<i64>().ok()) {
-        Some(v) => v.max(chunk as i64) as usize,
-        None => {
-            let custom_chunk = std::env::var("DS41_PREFILL_CHUNK").is_ok() && chunk != 8192;
-            if custom_chunk { chunk } else { 16384.max(chunk) }
+    let tail_stride = if fixed_cut { m.tail_stride(chunk_idle) } else { None };
+    let half = tail_stride.is_some() && stable;
+    assert!(!strict || half, "DS41_STRICT_PREFIX requires stable native text prefill");
+    let rules = rules.with_tail(tail_stride).with_half(half).with_strict(strict);
+    eprintln!("[ds41-prefix] rank{} strict={strict}", tp.rank);
+    if let Some(sub) = tail_stride {
+        eprintln!("[ds41-stable-prefill] rank{} text tail stride={sub}", tp.rank);
+    }
+    if tp.world > 1 && super::ahead::gap().is_some() {
+        if !ctrl.agree_advice(m.ahead.as_ref().map(|g| g.signature()), tp.world) {
+            eprintln!("[ds41-ahead] ranks disagree on optional table, using native projection on all ranks");
+            m.ahead = None;
         }
-    };
+    }
     let kv_admit_extra = env_i64("DS41_KV_ADMIT_EXTRA", 2048).max(0);
     let kv_grow_tokens = env_i64("DS41_KV_GROW_TOKENS", 8192).max(granule);
     let admit_aging_ms = env_i64("DS41_ADMIT_AGING_MS", 2000).max(0) as f64;
     let restore_tick_ms = env_i64("DS41_RESTORE_TICK_MS", 5).max(1) as u64;
     let eos: Vec<i64> = std::env::var("DS41_EOS").unwrap_or_else(|_| "1".into()).split(',').map(|v| v.parse().unwrap()).collect();
+    let mut bank = prompt_snapshot::Bank::new(&m, snapshots, n_stores);
+    // Images need a complete, byte-checked canvas. Never bind a disk
+    // restoration or a partially encoded canvas to a fresh image seal.
+    let pictures = picture_request && snapshots != 0 && vis_on
+        && pcache::min_tokens() >= 1024 && m.c.dim == 5120 && chunk_idle >= 1024;
     // warm-up stores: their own small KV (the pool is sized after the warm-up)
     let warm_cap = (chunk_idle as i64 + 1024 + granule - 1) / granule * granule;
-    let mut stores: Vec<Store> = (0..n_stores).map(|_| Store { seq: m.new_seq(warm_cap), lease: None, history: vec![], lookup_idx: super::lookup::HistoryIndex::default(), busy: false, used: 0, segs: vec![] }).collect();
-    let mut ctrl = Ctrl::open(tp.rank, tp.world);
-    let mut pc = if pcache::requested() { pc_open(tp.rank, tp.world, &mut ctrl, ckpt, hash) } else { None };
+    let mut stores: Vec<Store> = (0..n_stores).map(|_| Store { seq: m.new_seq(warm_cap), lease: None, history: vec![], lookup_idx: super::lookup::HistoryIndex::default(), busy: false, used: 0, segs: vec![], sealed: false, sealed_picture: None, picture_cut: None, relay: Vec::new() }).collect();
+    // Pattern drafting is leader-only. Followers get the exact proposal
+    // through the normal sdraft payload, including any confidence values.
+    let stop_dec = if tp.rank == 0 { super::http::stop_hint::Table::open() } else { None };
+    let patterns = if tp.rank == 0 && super::kern::batch_inv_on() {
+        super::pattern::Patterns::open(ckpt, m.c.vocab)
+    } else { None };
+    let members = ctrl.gather_broadcast(&Binding::message(&binding, tp.rank, true));
+    assert_eq!(Binding::agree(&members, tp.world).expect("DS41 checkpoint recheck"), generation);
+    drop(binding);
+    eprintln!("[ds41-input] rank{} generation={generation}", tp.rank);
+    let mut pc = if pcache::requested() {
+        let inputs = pcache::input_key(&generation, m.ahead.as_ref().map(|a| a.signature()),
+            m.expert_cache.as_ref().and_then(|c| c.retention_digest));
+        pc_open(tp.rank, tp.world, &mut ctrl, ckpt, hash, &inputs)
+    } else { None };
+    if tp.rank == 0 && pcache::requested() && pc.is_none() {
+        eprintln!("[ds41-pcache] storage unavailable, keeping final-token prefill split");
+    }
     let pc_min = pcache::min_tokens();
     let (al, rs) = crate::tp::graph::memory();
     eprintln!("[ds41-serve] rank{} loaded in {:.0}s; {n_stores} stores; prefill chunk {chunk}/{chunk_idle}; CUDA allocated {:.1} GiB, reserved {:.1} GiB",
@@ -1289,11 +1815,22 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     let spec = spec_on() && m.mtp.is_some();
     super::spec::agree_flags(tp.rank, dev);
     let (max_rows, clamped) = spec_rows_agree(tp.rank, dev);
+    let copy_grid = spec && super::repeat::enabled() && super::repeat::rate_mode() == 3;
+    let copy_limit = if copy_grid {
+        let streams = if super::repeat::batch_on() {
+            n_stores.min(spec_max_batch()).min(super::repeat::pack::STREAMS)
+        } else { 1 };
+        let each = super::lookup::lookup_fast_max().saturating_add(1).min(m.c.window as usize);
+        max_rows.min(inv_rows()).min(each.saturating_mul(streams)).min(32)
+    } else { 0 };
+    let warm_copy = copy_grid && inv_rows() >= 64 && max_rows >= 64
+        && std::env::var("DS41_LOOKUP_WARM").as_deref() == Ok("1");
     if tp.rank == 0 && super::kern::batch_inv_on() {
         if let Some(r) = clamped { eprintln!("[ds41-serve] warning: DS41_SPEC_MAX_ROWS={r} clamped to {} (DS41_BATCH_INVARIANT=1 covers calls of up to {} rows)", inv_rows(), inv_rows()); }
-        eprintln!("[ds41-serve] batch invariance on: decode / verify calls of up to {} rows are bit-identical to single-stream; draft rows capped at {max_rows} per call", inv_rows());
+        eprintln!("[ds41-serve] batch invariance on: row limit {}, wide split attention {}, draft rows capped at {max_rows} per call",
+                  inv_rows(), super::kern::inv_attn_split_on());
     }
-    // One-time startup consistency guard with all-rank ACK: fail fast before warm-up/ready if any TP rank disagrees
+    // Compare the effective post-load configuration on all ranks: fail fast before warm-up/ready if any TP rank disagrees
     // on control, speculative planning, or lookup knobs.
     if tp.world > 1 {
         let (sc_b, sc_s, sc_r) = spec_cost();
@@ -1304,6 +1841,13 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             "ctrl_check": ctrl_check_on(),
             "spec": spec,
             "spec_tree": super::tree::spec_tree_on(),
+            "tree_joint": super::tree::joint::enabled(),
+            "margin": super::tree::margin::mode(),
+            "sample_margin": super::tree::sample::mode(),
+            "draft_scale_bits": super::spec::draft_tscale().to_bits(),
+            "batch_value": [super::tree::batch_value::mode(), super::tree::batch_value::sample_mode()],
+            "tree_max_p1": super::tree::tree_max_p1().to_bits(),
+            "markov_fin": std::env::var("DS41_MARKOV_FIN").ok(),
             "tree_max_batch": super::tree::tree_max_batch(),
             "tree_scale_bits": super::tree::tree_scale().to_bits(),
             "tree_max_nodes": super::tree::tree_max_nodes(),
@@ -1334,15 +1878,31 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             "spec_stats": super::spec::stats_on(),
             "spec_ranks": super::spec::ranks_on(),
             "verify_split": verify_split_on(),
-            "pf_slice": super::model::pf_slice(),
-            "pf_pipe_opt": super::model::pf_pipe_opt(),
-            "pf_idx_async": super::model::pf_idx_async_on(),
-            "pf_woa_mx": super::model::pf_woa_mx(),
-            "pf_hc_s8": super::model::pf_hc_s8(),
-            "pf_hc_fuse": super::model::pf_hc_fuse(),
         });
         let mut my_cfg = my_cfg;
+        my_cfg["text_tail_stride"] = json!(tail_stride);
+        my_cfg["text_tail_half"] = json!(half);
+        my_cfg["text_encoder_checkpoint"] = json!(rules.for_request(true).endpoint());
+        let coarse = use_coarse_verify(&m);
         if let Some(m) = my_cfg.as_object_mut() {
+            // These options affect tree shapes, commit protocol or the
+            // number of collectives. Fail before any rank enters warmup.
+            m.insert("warm_copy".into(), json!(warm_copy));
+            m.insert("copy_limit".into(), json!(copy_limit));
+            m.insert("batch_copy".into(), json!(super::repeat::batch_on()));
+            m.insert("keyed_copy".into(), json!(super::lookup::keyed::mode()));
+            m.insert("lookup_group".into(), json!(super::lookup::group::mode()));
+            m.insert("lookup_fast_max".into(), json!(super::lookup::lookup_fast_max()));
+            m.insert("verify_head".into(), json!(coarse));
+            m.insert("verify_head_check".into(), json!(coarse && super::kern::verify_head_check()));
+            m.insert("verify_head_local".into(), json!(coarse && super::kern::verify_head_local()));
+            m.insert("pf_slice".into(), json!(super::model::pf_slice()));
+            m.insert("pf_pipe_opt".into(), json!(super::model::pf_pipe_opt()));
+            m.insert("pf_idx_async".into(), json!(super::model::pf_idx_async_on()));
+            m.insert("pf_woa_mx".into(), json!(super::model::pf_woa_mx()));
+            m.insert("pf_hc_s8".into(), json!(super::model::pf_hc_s8()));
+            m.insert("pf_hc_fuse".into(), json!(super::model::pf_hc_fuse()));
+            m.insert("inv_attn_split".into(), json!(super::kern::inv_attn_split_on()));
             m.insert("pf_attn_stg".into(), json!(super::kern::pf_attn_stg_enabled()));
             m.insert("pf_attn_hwdq".into(), json!(super::kern::pf_attn_hwdq_enabled()));
             m.insert("pf_sh_q8".into(), json!(super::model::pf_sh_q8()));
@@ -1350,22 +1910,9 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             m.insert("spec_cost_steps_bits".into(), json!(spec_cost_steps().iter().map(|&(th, ms)| (th, ms.to_bits())).collect::<Vec<_>>()));
             m.insert("spec_alpha_bits".into(), json!(super::tree::spec_alpha().to_bits()));
         }
-        if tp.rank == 0 {
-            ctrl.send(&json!({"op": "cfg_check", "cfg": my_cfg}));
-        } else {
-            let v = ctrl.recv();
-            assert_eq!(v["op"].as_str(), Some("cfg_check"), "expected startup cfg_check");
-            assert_eq!(
-                v["cfg"], my_cfg,
-                "DS41 startup config mismatch between rank 0 and rank {}! All TP ranks must share identical control/spec/lookup env vars.",
-                tp.rank
-            );
-        }
-        // All-rank ACK barrier: rank 0 cannot proceed to warm-up/ready until every follower passed `cfg_check`.
-        let ack = Tensor::ones([1], (Kind::Float, dev));
-        crate::tp::allreduce(&ack);
-        assert_eq!(ack.double_value(&[]).round() as usize, tp.world, "DS41 startup cfg_check ACK failed");
+        ctrl.check_config(&my_cfg, tp.world);
     }
+    if spec { super::lookup::prepare_global(); }
     // memory budget (ds41/mem.rs): cap, warm up within it, then occupy the rest of the budget; every rank runs the
     // same steps. First the row graphs serving uses (DS41_WARM_GRAPHS, default on; captured now instead of in the first
     // requests): one store with 1..8 rows (prompt tails, verify), B stores with the same 1..drafts+1 rows each (batched
@@ -1374,11 +1921,13 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     super::mem::set_cap(tp.rank);
     let mut deferred: Vec<Warm> = Vec::new();
     let deferred_graphs: usize;
+    let warm_widths: WarmWidths;
     {
         let tw = Instant::now();
+        let priming = super::expert_cache::priming();
         super::mem::warming(true);
         let ids: Vec<i64> = (0..chunk_idle as i64).map(|i| 1000 + (i * 7919) % 100000).collect();
-        for s in 0..n_stores { let _ = step(&m, &mut stores, s, &ids[..64.min(ids.len())], true, true, &[], None); }
+        for s in 0..n_stores { let _ = step(&m, &mut stores, s, &ids[..64.min(ids.len())], true, true, &[], None, false); }
         // the vision encoder at its largest image (rank 0; no collectives): kernels chosen, its working set cached
         if let Some(v) = &vision { let _ = v.span(&Tensor::zeros([1, 1302, 1302, 3], (Kind::Uint8, dev))); }
         let warm_graphs = std::env::var("DS41_WARM_GRAPHS").map_or(true, |v| v != "0");
@@ -1412,22 +1961,53 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             }
             v
         };
+        let mut planned = HashSet::new();
         for b in (1..=n_stores).rev() {
             if !warm_graphs && b < n_stores { break; }
             if defer && b > 1 { continue; }
             let spec_b = spec && b <= spec_max_batch();
             if spec_b { nd = nd.max(warm_run(&m, &mut stores, &Warm::Draft(b), spec)); }
-            for w in plan_b(b, nd).iter().filter(|w| !matches!(w, Warm::Draft(_))) { warm_run(&m, &mut stores, w, spec); }
+            for w in plan_b(b, nd) {
+                match &w {
+                    Warm::Draft(_) => continue,
+                    Warm::Rows(l) => { planned.insert(l.iter().sum::<usize>()); }
+                    Warm::Chain2(_) => (),
+                }
+                warm_run(&m, &mut stores, &w, spec);
+            }
         }
-        if defer { deferred = (2..=n_stores).rev().flat_map(|b| plan_b(b, nd)).collect(); }
-        // the graphs those items will capture: a draft graph per batch size, a row graph per new total row count (the
-        // row graphs are keyed by the total; the startup items captured 1..=8)
-        let mut seen: std::collections::HashSet<usize> = plan_b(1, nd).iter().filter_map(|w| match w { Warm::Rows(l) => Some(l.iter().sum()), _ => None }).collect();
-        deferred_graphs = deferred.iter().filter(|w| match w { Warm::Draft(_) | Warm::Chain2(_) => true, Warm::Rows(l) => seen.insert(l.iter().sum()) }).count();
-        let _ = step(&m, &mut stores, 0, &ids, true, true, &[], None);
+        if defer {
+            deferred = (2..=n_stores).rev().flat_map(|b| plan_b(b, nd)).collect();
+            for w in &deferred {
+                if let Warm::Rows(l) = w { planned.insert(l.iter().sum::<usize>()); }
+            }
+        }
+        // Ordinary MTP tops out at 24 rows on a four-store TP2. Copy
+        // planning can also return any total from 25 through 32.
+        if warm_graphs {
+            for n in missing_copy_totals(&planned, copy_limit, warm_copy) {
+                planned.insert(n);
+                let w = Warm::Rows(vec![n]);
+                if defer { deferred.push(w); } else { warm_run(&m, &mut stores, &w, spec); }
+            }
+        }
+        warm_widths = WarmWidths::new(&planned, spec && warm_graphs && super::model::graph_on()
+            && super::spec_tail::enabled() && super::kern::inv_attn_split_on() && inv_rows() >= 64);
+        ctrl.check_config(&json!({"verify_warm_widths": warm_widths.0}), tp.world);
+        // Initial one-store graphs can be deferred chains, which do not
+        // cover an ordinary batch with the same total. Local cache state
+        // affects this rank's reservation only, never the warm-up calls.
+        deferred_graphs = warm_reserve(&deferred, m.warm_row_totals(), |b| other_draft_temp(b).is_some());
+        // Use the same explicit IO path as requests on every rank. This
+        // avoids faulting random warm-up rows into both checkpoint maps.
+        if ids.len() >= 256 && std::env::var("DS41_WARM_DIRECT").as_deref() == Ok("1") && super::engram::io::explicit() {
+            m.engram_prefetch(&[], &ids);
+        }
+        let _ = step(&m, &mut stores, 0, &ids, true, true, &[], None, false);
         for st in stores.iter_mut() { st.seq = m.new_seq_fixed(); st.history.clear(); }
         crate::rtorch::Cuda::synchronize(0);
         super::mem::warming(false);
+        drop(priming);
         eprintln!("[ds41-serve] rank{} warm-up in {:.1}s", tp.rank, tw.elapsed().as_secs_f64());
     }
     // loading and the warm-up are done: drop the file pages of the original checkpoint (m.tables maps all its files; rank 0
@@ -1444,7 +2024,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     let chunk_min: u64 = 2 << 20;
     let slack = (arrs.len() * n_stores) as i64 * chunk_min as i64 * 2;
     // (the deferred warm-up's graphs: their memory stays under the cap, outside the pool)
-    let wgb = warm_graph_bytes(m.expert_cache.is_some());
+    let wgb = warm_graph_bytes();
     let spare = (super::mem::spare() - deferred_graphs as i64 * wgb).max(0);
     if !deferred.is_empty() {
         eprintln!("[ds41-serve] rank{} deferred warm-up: {} items, {deferred_graphs} graphs, {:.2} GiB set aside", tp.rank, deferred.len(),
@@ -1477,20 +2057,13 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
               tp.rank, pool.vmm_bytes() as f64 / (1u64 << 30) as f64, per);
     super::mem::no_ballast();
     super::mem::report(tp.rank);
+    // Validate and fault in the optional read-only exponent index at
+    // startup. It is shared with the explicit IO and distributed paths.
+    if std::env::var_os("DS41_ENGRAM_SCALES").is_some_and(|v| !v.is_empty()) && m.hash.is_some() {
+        for &l in &m.c.engram_layers { let _ = super::engram::io::table(&m.tables, l); }
+    }
     if super::engram_dist::enabled() {
         if let Some(hs) = &m.hash {
-            let (listener, port) = if tp.world > 1 {
-                super::engram_dist::bind_listener().map(|(l, p)| (Some(l), p)).unwrap_or((None, 0))
-            } else {
-                (None, 0)
-            };
-            let my_ep = json!({ "port": port, "ips": super::engram_dist::local_ipv4s() });
-            let all_ep = ctrl.gather_broadcast(&my_ep);
-            let peer_endpoints: Vec<(u16, Vec<String>)> = all_ep.iter().map(|v| {
-                let pt = v["port"].as_u64().unwrap_or(0) as u16;
-                let ips = v["ips"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
-                (pt, ips)
-            }).collect();
             // Guarantee >= DS41_ENGRAM_FREE_FLOOR_GB (default 7.2 GiB) free RAM per node even after deferred CUDA
             // graph captures, 128K prefill peak (~3.7 GiB transient scratch + host anon), and OS page cache settle.
             // Note: `pool.vmm_bytes()` is ALREADY eagerly created & pinned via `cuMemCreate(PINNED)` before
@@ -1506,6 +2079,21 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             } else {
                 safe_budget
             };
+            // Even a rank without cache budget must join the endpoint
+            // exchange. Never publish a listener it cannot serve.
+            let host = super::engram_dist::can_host(hs.head_dim, &m.c.engram_layers, budget_bytes);
+            let (listener, port) = if host && tp.world > 1 {
+                super::engram_dist::bind_listener().map(|(l, p)| (Some(l), p)).unwrap_or((None, 0))
+            } else {
+                (None, 0)
+            };
+            let my_ep = json!({ "port": port, "ips": super::engram_dist::local_ipv4s() });
+            let all_ep = ctrl.gather_broadcast(&my_ep);
+            let peer_endpoints: Vec<(u16, Vec<String>)> = all_ep.iter().map(|v| {
+                let pt = v["port"].as_u64().unwrap_or(0) as u16;
+                let ips = v["ips"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+                (pt, ips)
+            }).collect();
             let _ = super::engram_dist::init(
                 tp.rank,
                 tp.world,
@@ -1527,7 +2115,8 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
         let mut pending: Option<SpecPending> = None;
         let mut round_ts: (Vec<f32>, Vec<u64>) = (Vec::new(), Vec::new());   // this round's temperatures / seeds (sdraft)
         let mut wstores: Vec<Store> = Vec::new();
-        let mut remote_vis: HashMap<(u64, usize, usize), (Tensor, Option<VisGate>)> = HashMap::new();
+        let mut remote_vis: HashMap<(u64, usize, usize), vision_reuse::Pending> = HashMap::new();
+        let mut vis_rx = vision_reuse::Receiver::default();
         let mut f_restore: Option<(usize, u64, pcache_core::Loading, Vec<i64>, Instant)> = None;
         // DS41_CTRL_STATS=1: per op, host time blocked in ctrl.recv and spent handling it; printed every 300 speculative
         // rounds (only waits right after an sdraft/sverify/scommit count, i.e. inside a decode loop)
@@ -1550,21 +2139,11 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                     let uid = v["req"].as_u64().unwrap();
                     let ii = v["ii"].as_u64().unwrap() as usize;
                     let si = v["si"].as_u64().unwrap() as usize;
-                    let h = v["h"].as_i64().unwrap();
-                    let w = v["w"].as_i64().unwrap();
                     let nbytes = v["bytes"].as_u64().unwrap() as usize;
                     let buf = ctrl.recv_raw(nbytes);
-                    if let Some(vis_enc) = &vision {
-                        // Launch remote ViT encode asynchronously on the side stream so decode/prefill on
-                        // other ranks or prior chunks are not stalled while vis_rank encodes the image.
-                        let stream = unsafe { spark_side_stream_enter() };
-                        let span = vis_enc.span_from_bytes(h, w, &buf);
-                        let g = VisGate::new();
-                        let rc = unsafe { cudaEventRecord(g.ev, stream) };
-                        assert_eq!(rc, 0, "remote vision event record");
-                        unsafe { spark_side_stream_leave() };
-                        remote_vis.insert((uid, ii, si), (span, Some(g)));
-                    }
+                    let enc = vision.as_ref().expect("remote vision encoder missing");
+                    let pending = vis_rx.receive(reuse, enc, &v, &buf);
+                    assert!(remote_vis.insert((uid, ii, si), pending).is_none());
                 }
                 Some("vis_clear") => {
                     let uid = v["req"].as_u64().unwrap();
@@ -1576,7 +2155,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                     remote_vis.retain(|&(u, _, _), _| u != uid);
                 }
                 Some("fwd") => {
-                    let ids: Vec<i64> = v["ids"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect();
+                    let ids = control_ids.recv(&mut ctrl, &v);
                     let (st, reset) = (v["store"].as_u64().unwrap() as usize, v["reset"].as_bool().unwrap_or(false));
                     if reset { pc_fence(&mut pc, &mut stores, st); }
                     let ck: Vec<i64> = v["ck"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
@@ -1617,8 +2196,11 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                             }
                         } else { None }
                     } else { None };
-                    let _ = step(&m, &mut stores, st, &ids, reset, v["last"].as_bool().unwrap_or(true), &ck, vis);
-                    pc_save_caps(&m, &mut pc, &mut stores, st);
+                    if let Some(b) = &m.bridge { b.arm(if v["bridge"].as_bool().unwrap_or(false) { ids.len() } else { 0 }); }
+                    let _ = step(&m, &mut stores, st, &ids, reset, v["last"].as_bool().unwrap_or(true), &ck, vis, v["resume"].as_bool().unwrap_or(false));
+                    if let Some(b) = &m.bridge { b.arm(0); }
+                    let request = rules.for_request(v["encoder"].as_bool().unwrap_or(false));
+                    pc_save_caps(request, v["image_end"].as_i64(), &m, &mut pc, &mut stores, st);
                 }
                 Some("dec") => {
                     let sidx: Vec<usize> = v["stores"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
@@ -1627,7 +2209,8 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 }
                 Some("pf") => {
                     let ids = |k: &str| -> Vec<i64> { v[k].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect() };
-                    m.engram_prefetch(&ids("prev"), &ids("next"));
+                    let next = control_ids.recv(&mut ctrl, &v);
+                    m.engram_prefetch_step(&ids("prev"), &next, v["resume"].as_bool().unwrap_or(false));
                 }
                 Some("sdraft") => {
                     let sidx: Vec<usize> = v["stores"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
@@ -1675,14 +2258,26 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                     let cost_override: Option<(f64, f64, f64)> = v.get("cost").and_then(|c| c.as_array()).and_then(|a| {
                         (a.len() == 3).then(|| Some((a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?))).flatten()
                     });
-                    let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds, fastpath, None);
+                    let limit = v.get("draft_limit").map(|x| x.as_u64().expect("draft_limit") as usize);
+                    let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds, fastpath, limit, None);
                     if let Some(rooms) = v["rooms"].as_array() {
                         // DS41_CTRL_LOCAL: the rest of the round here, as rank 0 does it
                         let rooms: Vec<usize> = rooms.iter().map(|x| x.as_u64().unwrap() as usize).collect();
                         let stops: Vec<Vec<i64>> = v["stops"].as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect()).collect();
                         assert_eq!(rooms.len(), sidx.len(), "sdraft rooms batch mismatch");
                         assert_eq!(stops.len(), sidx.len(), "sdraft stops batch mismatch");
-                        let trees = plan_verify_trees(&mut stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps, m.c.vocab, m.c.window as usize, is_fastpath, cost_override);
+                        let mut trees = plan_verify_trees(&mut stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps, m.c.vocab, m.c.window as usize, is_fastpath, cost_override, v["sized_copy"].as_bool().unwrap_or(false));
+                        if let Some(offers) = v.get("offers") {
+                            let ids: Vec<Vec<i64>> = serde_json::from_value(offers.clone()).expect("sdraft offers");
+                            super::repeat::blend(&mut trees, &ids, &rooms, &temps, m.c.vocab,
+                                                 inv_rows().min(spec_max_rows()), m.c.window as usize);
+                        }
+                        if can_trim_terminal(&trees) {
+                            for (t, s) in trees.iter_mut().zip(&stops) {
+                                super::spec_tail::trim(t, s, &[]);
+                            }
+                        }
+                        warm_widths.fit(&mut trees, stores[sidx[0]].seq.pos as usize);
                         if ctrl_check_on() {
                             let w = ctrl.recv();
                             let theirs: Vec<Vec<i64>> = w["rows"].as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect()).collect();
@@ -1736,7 +2331,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 Some("restore_begin") => {
                     let sidx = v["store"].as_u64().unwrap() as usize;
                     let id = v["id"].as_u64().unwrap();
-                    let ids: Vec<i64> = v["ids"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect();
+                    let ids = control_ids.recv(&mut ctrl, &v).into_owned();
                     let t0 = Instant::now();
                     let ld = pc_restore_begin(&m, &mut pc, &mut stores, sidx, id);
                     f_restore = Some((sidx, id, ld, ids, t0));
@@ -1752,7 +2347,41 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                     assert_eq!(st, sidx, "restore_finish store");
                     let _ = pc_restore_finish(&m, &mut pc, &mut stores, st, ld, id, &ids, t0);
                 }
-                Some("save") => pc_save(&m, &mut pc, &mut stores, v["store"].as_u64().unwrap() as usize),
+                Some("prefix_writable") => {
+                    let to = v["store"].as_u64().unwrap();
+                    let evict = v["evict"].as_array().unwrap();
+                    let ok = pc.as_ref().is_none_or(|p| !p.writing(to)
+                        && evict.iter().all(|i| !p.writing(i.as_u64().unwrap())));
+                    let _ = pcache_core::agree(ok, m.dev);
+                }
+                Some("handoff") => {
+                    let ids = control_ids.recv(&mut ctrl, &v);
+                    let field = |k: &str| v[k].as_u64().unwrap() as usize;
+                    let id = if v["image"].as_bool() == Some(true) { None } else { Some(v["id"].as_u64().unwrap()) };
+                    let _ = handoff::install(&m, &mut pc, &mut stores, field("from"), field("store"), id, &ids);
+                }
+                Some("resume_prompt") => {
+                    let ids = control_ids.recv(&mut ctrl, &v);
+                    let st = v["store"].as_u64().unwrap() as usize;
+                    let from = v["from"].as_u64().expect("prompt source") as usize;
+                    let _ = bank.resume(&m, &mut pc, &mut stores, from, st, &ids, v["image"].as_bool() == Some(true));
+                }
+                Some("fork_prompt") => {
+                    let field = |k: &str| v[k].as_u64().unwrap() as usize;
+                    bank.fork(&m, &mut pc, &mut stores, field("from"), field("store"), field("n"));
+                }
+                Some("snapshot") | Some("rewind") => {
+                    let st = v["store"].as_u64().unwrap() as usize;
+                    let n = v["n"].as_u64().unwrap() as usize;
+                    if v["op"] == "snapshot" {
+                        let slot = v["slot"].as_u64().expect("snapshot slot") as usize;
+                        bank.save(&m, &mut stores, st, n, slot, None, v["encoder"].as_bool().unwrap_or(false));
+                    } else { bank.rewind(&m, &mut pc, &mut stores, st, n); }
+                }
+                Some("prefill_copy") => prefill_share::apply(&m, &mut pc, &mut stores, &v, share),
+                Some("restore_copy") => prefill_share::apply(&m, &mut pc, &mut stores, &v, restore_mode),
+                Some("save") => pc_save(&m, &mut pc, &mut stores, v["store"].as_u64().unwrap() as usize,
+                    rules.for_request(v["encoder"].as_bool().unwrap_or(false)).endpoint()),
                 Some("kv") => assert!(kv_set(&m, &mut stores, v["store"].as_u64().unwrap() as usize, v["cap"].as_i64().unwrap()), "KV pool: follower grow failed"),
                 Some("evict") => kv_evict(&m, &mut pc, &mut stores, v["store"].as_u64().unwrap() as usize),
                 Some("quit") => { if let Some(p) = pc.as_mut() { p.shutdown(10); } return }
@@ -1778,24 +2407,31 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     eprintln!("[ds41-serve] ready on {} (max context {cap})", socket.display());
     // clients: replies go back to the connection each request came from (crate::serve_conns, M10)
     let (conns, rx) = crate::serve_conns::listen(listener);
-    let mut queue: VecDeque<(Value, Vec<i64>, usize, Vec<i64>, f32, u64, Instant, Option<crate::mm_canvas::MmState>, u64)> = VecDeque::new();
+    let mut queue: VecDeque<(Value, Vec<i64>, usize, Vec<i64>, f32, u64, Instant, Option<crate::mm_canvas::MmState>, u64, Option<Box<super::http::stop_hint::Cursor>>)> = VecDeque::new();
     let mut active: Vec<Active> = Vec::new();
     let mut tick = 0u64;
     let mut vis_uid = 0u64;
+    let mut vis_tx = vision_reuse::Sender::new(if m.c.dim <= 5120 { reuse } else { 0 });
     let mut turn = 0usize;
     #[allow(clippy::too_many_arguments)]
-    let run = |ctrl: &mut Ctrl, pc: &mut Option<pcache_core::Cache>, stores: &mut Vec<Store>, s: usize, ids: &[i64], reset: bool, last: bool, ck: &[i64],
-               vis: Option<(Vec<i64>, Tensor)>, remote_vis_meta: Option<(u64, Vec<[u64; 5]>, Vec<[u64; 2]>)>| -> Tensor {
-        let mut msg = json!({"op": "fwd", "store": s, "ids": ids, "reset": reset, "last": last, "ck": ck});
+    let run = |ctrl: &mut Ctrl, pipe: &mut control_ids::Pipe, serial: u64, at: usize, pc: &mut Option<pcache_core::Cache>, stores: &mut Vec<Store>, s: usize, ids: &[i64], reset: bool, last: bool, ck: &[i64],
+               vis: Option<(Vec<i64>, Tensor)>, remote_vis_meta: Option<(u64, Vec<[u64; 5]>, Vec<[u64; 2]>)>, bridge: bool, resume: bool, request: super::stable_prefill::Rules, image_end: Option<i64>| -> Tensor {
+        let mut msg = json!({"op": "fwd", "store": s, "reset": reset, "last": last, "ck": ck});
         if let Some((uid, slices, drops)) = remote_vis_meta {
             msg["vis_req"] = json!(uid);
             msg["vis_slices"] = json!(slices);
             msg["vis_drop"] = json!(drops);
         }
-        ctrl.send(&msg);
+        if let Some(end) = image_end { msg["image_end"] = json!(end); }
+        if request.encoder { msg["encoder"] = json!(true); }
+        if resume { msg["resume"] = json!(true); }
+        if bridge { msg["bridge"] = json!(true); }
+        pipe.send(ctrl, msg, ids, serial, at);
         if reset { pc_fence(pc, stores, s); }
-        let lg = step(&m, stores, s, ids, reset, last, ck, vis);
-        pc_save_caps(&m, pc, stores, s);
+        if let Some(b) = &m.bridge { b.arm(if bridge { ids.len() } else { 0 }); }
+        let lg = step(&m, stores, s, ids, reset, last, ck, vis, resume);
+        if let Some(b) = &m.bridge { b.arm(0); }
+        pc_save_caps(request, image_end, &m, pc, stores, s);
         lg
     };
     // Prefill/decode time sharing while both exist (one 8K chunk runs ~1.5 s and blocks decoders):
@@ -1823,6 +2459,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     let spec_log_path = std::env::var("DS41_SPEC_LOG").ok();
     let mut spec_log_file = None;
     let mut online_cost = OnlineCostModel::new(spec_cost());
+    let mut fresh_restore: Option<restore_fork::Ready> = None;
     loop {
         let t_loop = Instant::now();
         if let Some(p) = pc.as_mut() { p.poll(); }
@@ -1862,8 +2499,15 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             let v: Value = match serde_json::from_str(line.trim()) { Ok(v) => v, Err(e) => { conns.send(cid, &json!({"done": true, "error": format!("bad json: {e}")})); continue; } };
             if v.get("shutdown").is_some() { ctrl.send(&json!({"op": "quit"})); if let Some(p) = pc.as_mut() { p.shutdown(10); } return; }
             if let Some(c) = v.get("cancel") {
-                for a in active.iter_mut() { if &a.id == c { a.cancelled = true; } }
-                queue.retain(|q| { if &q.0 == c { conns.send(q.8, &json!({"id": c, "done": true, "cancelled": true, "token_ids": []})); false } else { true } });
+                let cancel = crate::serve_conns::cancellation(cid, c);
+                for a in active.iter_mut() {
+                    if cancel(a.conn, &a.id) { a.cancelled = true; }
+                }
+                queue.retain(|q| {
+                    if !cancel(q.8, &q.0) { return true; }
+                    conns.send(q.8, &json!({"id": c, "done": true, "cancelled": true, "token_ids": []}));
+                    false
+                });
                 continue;
             }
             if v.get("stats").is_some() {
@@ -1910,58 +2554,113 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             }
             let seed = v["seed"].as_u64().unwrap_or(0);
             conns.send(cid, &json!({"id": v["id"], "queued": true}));
-            queue.push_back((v["id"].clone(), ids, max_new, stop, temp, seed, Instant::now(), mm, cid));
+            let stop_text = stop_dec.as_ref().and_then(|t| t.cursor(&v));
+            queue.push_back((v["id"].clone(), ids, max_new, stop, temp, seed, Instant::now(), mm, cid, stop_text));
         }
         // ---- admit: scan the queue FIFO (aging bounds skipping): a request that fits a free store is admitted even when
         // an earlier request is waiting for KV; each request prefers the idle store sharing the longest committed prefix,
         // else the least recently used idle store
         if active.is_empty() { kv_pressure = false; }
+        // One pass only, before any subsequent prefill or decode. A new
+        // cancel/disconnect received above invalidates the offer.
+        let recent = fresh_restore.take().and_then(|ready| {
+            active.iter().position(|a| ready.owner(a.store, a.mm_uid, a.done_prompt,
+                !a.cancelled && a.mm.is_none() && a.out.is_empty() && a.src == "disk"))
+                .map(|idx| (idx, ready))
+        });
         loop {
             if kv_pressure { break; }
             let free: Vec<usize> = (0..stores.len()).filter(|&i| !stores[i].busy).collect();
             if free.is_empty() || queue.is_empty() { break; }
+            let scan = rules.scan(queue.len());
+            let request: Vec<_> = queue.iter().map(|q| rules.for_request(
+                half && q.7.is_none() && super::stable_prefill::plain(&q.1))).collect();
             let any_restoring = active.iter().any(|a| a.restore.is_some());
             let waits: Vec<f64> = queue.iter().map(|q| q.6.elapsed().as_secs_f64() * 1e3).collect();
             let needs: Vec<i64> = queue.iter().map(|q| kv_initial_need(q.1.len(), q.2, kv_admit_extra, granule)).collect();
+            // At most one missed image survives this admission scan.
+            // Nothing is kept for blocked or cancelled requests between rounds.
+            let missed = std::cell::OnceCell::new();
+            let exact = |qi: usize| {
+                let media = queue[qi].7.as_ref();
+                if snapshots == 0 || (media.is_some() && !pictures) { return None; }
+                scan.snapshot(qi, || {
+                    let ids = &queue[qi].1;
+                    let (owner, pic) = bank.find(&stores, ids, media.is_some(), || {
+                        let mm = media?;
+                        if !free.iter().any(|&s| plan_lease_fit(&stores, s, needs[qi], granule).is_some()) {
+                            return None;
+                        }
+                        prompt_image::Picture::load(mm, ids.len())
+                    });
+                    if let Some(pic) = pic { let _ = missed.set((qi, pic)); }
+                    owner
+                })
+            };
+            // Resolve a handoff once per queue item, before admission can
+            // reclaim the donor. No disk reader is needed for this match.
+            let ram = |qi: usize, i: usize| bank.prefix(&stores[i], i, &queue[qi].1, request[qi]);
+            let memo: Vec<_> = (0..queue.len()).map(|_| std::cell::OnceCell::new()).collect();
+            let relay = |qi: usize| {
+                *memo[qi].get_or_init(|| {
+                    if !request[qi].encoder || exact(qi).is_some() { return None; }
+                    let p = pc.as_ref()?;
+                    let prompt = &queue[qi].1;
+                    let sealed = free.iter().map(|&i| ram(qi, i)).max().unwrap_or(0);
+                    let disk = scan.lookup_for(qi, prompt, sealed, request[qi],
+                        |x, l, m, ok| p.lookup_where(x, l, m, ok));
+                    handoff::select(&stores, p, request[qi], prompt, sealed, disk)
+                })
+            };
             let plan = {
                 let order = |qi: usize| -> Vec<usize> {
                     let prompt = &queue[qi].1;
                     let mut fs = free.clone();
-                    let best_ram_hit = fs.iter().map(|&i| {
-                        let h = &stores[i].history;
-                        if !h.is_empty() && h.len() < prompt.len() && prompt.starts_with(h) { h.len() } else { 0 }
-                    }).max().unwrap_or(0);
+                    // An exact prompt can keep its own lease even while another
+                    // store is waiting for a disk restore. Try normal order
+                    // after it if pressure prevents retaining this lease.
+                    if let Some(st) = exact(qi) {
+                        if stores[st].busy {
+                            // Read the immutable prompt from a live owner into
+                            // an idle lease. No disk-reader reservation.
+                            fs.sort_by_key(|&i| (stores[i].sealed, stores[i].used, i));
+                            return fs;
+                        }
+                        if any_restoring { return vec![st]; }
+                        fs.sort_by_key(|&i| (i != st, stores[i].used, i));
+                        return fs;
+                    }
+                    // Planning against the donor excludes it from the victim
+                    // list. A private target, if available, is picked below.
+                    if let Some((from, _, _)) = relay(qi) { return vec![from]; }
+                    let best_ram_hit = fs.iter().map(|&i| ram(qi, i)).max().unwrap_or(0);
                     let disk_segs: &[u64] = pc.as_ref()
-                        .and_then(|p| p.lookup(prompt, best_ram_hit, pc_min, |_| false))
+                        .and_then(|p| scan.lookup_for(qi, prompt, best_ram_hit, request[qi], |x, l, m, ok| p.lookup_where(x, l, m, ok)))
                         .and_then(|(pid, _)| pc.as_ref().and_then(|p| p.entry_segs(pid)))
                         .unwrap_or(&[]);
                     if !disk_segs.is_empty() {
                         // A longer disk checkpoint will be restored: prefer the idle store already holding
                         // the longest matching prefix of that checkpoint's KV segments (zero-read reuse).
-                        fs.sort_by_key(|&i| (std::cmp::Reverse(shared_seg_prefix(&stores[i].segs, disk_segs)), stores[i].used, i));
+                        fs.sort_by_key(|&i| (std::cmp::Reverse(shared_seg_prefix(&stores[i].segs, disk_segs)),
+                            stores[i].sealed, stores[i].used, i));
                     } else {
                         fs.sort_by_key(|&i| {
-                            let h = &stores[i].history;
-                            let ok = !h.is_empty() && h.len() < prompt.len() && prompt.starts_with(h);
-                            (std::cmp::Reverse(if ok { h.len() } else { 0 }), stores[i].used, i)
+                            (std::cmp::Reverse(ram(qi, i)), stores[i].sealed, stores[i].used, i)
                         });
                     }
                     // While an NVMe restore is already in flight, hold back another queued request that also has a
                     // longer NVMe prefix hit rather than silently degrading it to a cold prefill; non-hitting requests
                     // in the queue can still be admitted immediately.
                     if any_restoring && pc.is_some() {
-                        let best_hit = fs.first().map_or(0, |&i| {
-                            let h = &stores[i].history;
-                            if !h.is_empty() && h.len() < prompt.len() && prompt.starts_with(h) { h.len() } else { 0 }
-                        });
-                        if pc.as_ref().and_then(|p| p.lookup(prompt, best_hit, pc_min, |_| false)).is_some() {
+                        let best_hit = fs.first().map_or(0, |&i| ram(qi, i));
+                        if pc.as_ref().and_then(|p| scan.lookup_for(qi, prompt, best_hit, request[qi], |x, l, m, ok| p.lookup_where(x, l, m, ok))).is_some() {
                             return Vec::new();
                         }
                     }
                     fs
                 };
                 let fit = |s: usize, need: i64| -> Option<Vec<usize>> { plan_lease_fit(&stores, s, need, granule) };
-                let aff_scores: Option<Vec<(u32, u32)>> = if admit_affinity_on() && queue.len() >= 2 && waits[0] < admit_aging_ms && !active.is_empty() {
+                let aff_scores: Option<Vec<u32>> = if admit_affinity_on() && queue.len() >= 2 && waits[0] < admit_aging_ms && !active.is_empty() {
                     let act_fps: Vec<[u64; 4]> = active.iter().filter(|a| !a.cancelled).map(|a| {
                         let tail = if a.out.len() >= 16 { &a.out[..] } else { &a.prompt[..] };
                         token_fingerprint(tail)
@@ -1970,59 +2669,213 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                         None
                     } else {
                         Some(queue.iter().map(|q| {
-                            let p = &q.1;
-                            let has_ram = free.iter().any(|&i| {
-                                let h = &stores[i].history;
-                                !h.is_empty() && h.len() < p.len() && p.starts_with(h)
-                            });
-                            let has_disk = !has_ram && pc.as_ref().and_then(|pc| pc.lookup(p, 0, pc_min, |_| false)).is_some();
-                            let hit_flag = if has_ram || has_disk { 1u32 } else { 0u32 };
-                            let qfp = token_fingerprint(p);
-                            let sum_j: u32 = act_fps.iter().map(|afp| fp_jaccard_milli(&qfp, afp)).sum();
-                            (hit_flag, sum_j / act_fps.len() as u32)
+                            let qfp = token_fingerprint(&q.1);
+                            act_fps.iter().map(|afp| fp_jaccard_milli(&qfp, afp)).sum()
                         }).collect())
                     }
                 } else {
                     None
                 };
-                pick_admission_ranked(&waits, &needs, admit_aging_ms, aff_scores.as_deref(), order, fit)
+                let has_prefix = |qi: usize| {
+                    let p = &queue[qi].1;
+                    exact(qi).is_some() || free.iter().any(|&i| ram(qi, i) != 0) || relay(qi).is_some()
+                        || pc.as_ref().and_then(|pc| scan.lookup_for(qi, p, 0, request[qi], |x, l, m, ok| pc.lookup_where(x, l, m, ok))).is_some()
+                };
+                pick_admission_ranked(&waits, &needs, admit_aging_ms, aff_scores.as_deref(), has_prefix, order, fit)
             };
             let Some(plan) = plan else { break; };
             let best = plan.store;
+            // The lease plan never evicts its own target. A grow keeps its rows.
+            let source = exact(plan.queue_idx).filter(|&i| i == best || stores[i].busy);
+            if let Some(i) = source {
+                assert!(!stores[best].busy && !plan.evictions.contains(&i));
+            }
+            let prompt = &queue[plan.queue_idx].1;
+            let policy = request[plan.queue_idx];
+            let owner = best;
+            // A private destination must fit without eviction. When it grows,
+            // conservatively reserve another granule per active stream.
+            let spare = |sealed: bool| {
+                free.iter().copied().filter(|&i| {
+                    if i == owner || (sealed && !bank.spare(&stores, i))
+                        || pc.as_ref().is_some_and(|p| p.writing(i as u64)) { return false; }
+                    let reserve = if stores[i].seq.cap < plan.need { granule * active.len() as i64 } else { 0 };
+                    plan_lease_fit(&stores, i, plan.need + reserve, granule).is_some_and(|v| v.is_empty())
+                }).min_by_key(|&i| (stores[i].sealed, stores[i].seq.cap < plan.need, stores[i].used, i))
+            };
+            let mut best = owner;
+            let mut parent_hit = 0;
+            let mut transfer = None;
+            let mut resume = false;
+            if source.is_none() && policy.encoder {
+                if let Some((from, n, id)) = relay(plan.queue_idx) {
+                    debug_assert_eq!(owner, from);
+                    best = spare(false).unwrap_or(owner);
+                    transfer = Some((from, best, n, id));
+                } else {
+                    let prefix = ram(plan.queue_idx, owner);
+                    if prefix > 0 && pc.as_ref().and_then(|p| scan.lookup_for(plan.queue_idx, prompt, prefix, policy,
+                        |x, l, m, ok| p.lookup_where(x, l, m, ok))).is_none() {
+                        resume = true;
+                        if prompt.len() <= chunk_idle {
+                            if let Some(dst) = spare(true) {
+                                best = dst;
+                                parent_hit = prefix;
+                            }
+                        }
+                    }
+                }
+            }
+            // Resolve pixels only for the admitted request. Keep the very
+            // same bytes through the lease change and the encoder fallback.
+            let mut picture = missed.into_inner().filter(|(qi, _)| *qi == plan.queue_idx).map(|(_, p)| p);
+            let visual = if pictures && half && !strict && source.is_none() {
+                queue[plan.queue_idx].7.as_ref().and_then(|mm| {
+                    if picture.is_none() { picture = prompt_image::Picture::load(mm, prompt.len()); }
+                    bank.visual_parent(&stores, prompt, picture.as_ref()?)
+                })
+            } else { None };
+            // Private targets have their own zero-eviction fit. If the
+            // selected plan would evict the donor, grow the donor in place
+            // with its own victims. Never apply another slot's growth plan.
+            let mut evictions = if best == owner { plan.evictions } else { Vec::new() };
+            let visual = visual.filter(|&(_, _, from)| {
+                if best == from {
+                    if let Some(dst) = spare(true) { best = dst; evictions.clear(); }
+                }
+                prompt_image::protect(from, &mut best, &mut evictions,
+                    |s| plan_lease_fit(&stores, s, plan.need, granule))
+            });
+            let evictions = evictions.as_slice();
+            if !active.is_empty() && (transfer.is_some() || resume || visual.is_some()) && pc.is_some() {
+                let cache = pc.as_ref().unwrap();
+                if cache.writing(best as u64) || evictions.iter().any(|&i| cache.writing(i as u64)) { break; }
+                // A slower follower can still be writing this destination.
+                // Defer admission, not the decode step. No new writes can
+                // be queued between this vote and the lease change.
+                ctrl.send(&json!({"op":"prefix_writable","store":best,"evict":evictions}));
+                if !pcache_core::agree(true, m.dev) { break; }
+            }
             // KV: the store's lease grows to prompt + max_new; idle stores (LRU) give theirs back until it fits, else
             // the request waits for a running one to finish
-            execute_lease_plan(&m, &mut pc, &mut stores, &mut ctrl, best, plan.need, &plan.evictions);
-            let prompt = &queue[plan.queue_idx].1;
-            let h = &stores[best].history;
-            let mut hit = if !h.is_empty() && h.len() < prompt.len() && prompt.starts_with(h) { h.len() } else { 0 };
+            execute_lease_plan(&m, &mut pc, &mut stores, &mut ctrl, best, plan.need, evictions);
+            let mut hit = if source.is_some() { prompt.len() } else if parent_hit != 0 { parent_hit } else { bank.prefix(&stores[best], best, prompt, policy) };
             let mut src = if hit > 0 { "store" } else { "cold" };
             // a longer prefix on the NVMe prefix cache: begin an asynchronous restore into the store (all ranks; readers
             // stage chunks in the background while the serve loop keeps decoding other streams; one restore at a time)
             let mut restore: Option<(u64, pcache_core::Loading, usize, Instant)> = None;
-            if !active.iter().any(|a| a.restore.is_some()) {
-                if let Some((pid, len)) = pc.as_ref().and_then(|p| p.lookup(prompt, hit, pc_min, |_| false)) {
-                    let ids = prompt[..len].to_vec();
-                    ctrl.send(&json!({"op": "restore_begin", "store": best, "id": pid, "ids": ids}));
-                    let t_r = Instant::now();
-                    let ld = pc_restore_begin(&m, &mut pc, &mut stores, best, pid);
+            let mut shared = None;
+            if let Some((from, to, n, id)) = transfer {
+                control_ids.send(&mut ctrl, json!({"op": "handoff", "from": from, "store": to, "id": id}), &prompt[..n], 0, 0);
+                if handoff::install(&m, &mut pc, &mut stores, from, to, Some(id), &prompt[..n]) {
+                    hit = n;
+                    src = "encoder_handoff";
+                } else {
                     hit = 0;
-                    src = "restoring";
-                    restore = Some((pid, ld, len, t_r));
+                    src = "cold";
+                }
+            } else if source.is_none() && visual.is_none() && !active.iter().any(|a| a.restore.is_some()) {
+                let disk = pc.as_ref().and_then(|p| scan.lookup_for(plan.queue_idx, prompt, hit, policy, |x, l, m, ok| p.lookup_where(x, l, m, ok)));
+                let live = if share_active && pc.is_some() && queue[plan.queue_idx].7.is_none() {
+                    active_prefix::select(&active, &stores, policy, prompt, disk.map_or(hit.saturating_add(1), |(_, n)| n))
+                } else { None };
+                if let Some((idx, mark)) = live {
+                    let from = active[idx].store;
+                    let len = mark.1;
+                    assert!(stores[from].busy && from != best && !evictions.contains(&from));
+                    let cmd = json!({"op":"prefill_copy","from":from,"keep":0,"end":len,"to":[best]});
+                    ctrl.send(&cmd);
+                    prefill_share::apply(&m, &mut pc, &mut stores, &cmd, share);
+                    shared = Some(mark);
+                    active[idx].shared = shared;
+                    hit = len;
+                    src = "shared";
+                    eprintln!("[ds41-share-active] from={from} to={best} hit={len} disk={}", disk.map_or(0, |(_, p)| p));
+                } else if let Some((pid, len)) = disk {
+                    if let Some((idx, ready)) = recent.filter(|(_, r)| {
+                        restore_fork::eligible(tp.world, len, prompt.len())
+                            && r.matches((pid, len), &stores[r.store].history, prompt, queue[plan.queue_idx].7.is_some())
+                    }) {
+                        let from = ready.store;
+                        assert!(stores[from].busy && from != best && !evictions.contains(&from));
+                        let cmd = json!({"op":"restore_copy","from":from,"keep":0,"end":len,"to":[best]});
+                        ctrl.send(&cmd);
+                        prefill_share::apply(&m, &mut pc, &mut stores, &cmd, restore_mode);
+                        eprintln!("[ds41-restore-fork] from={from} to={best} hit={len} mode={restore_mode}");
+                        hit = len;
+                        src = "disk_fork";
+                        // Also track the producer for first-token ordering when
+                        // no extra prefill sharing was requested.
+                        shared = Some((ready.uid, len));
+                        active[idx].shared = shared;
+                    } else {
+                        control_ids.send(&mut ctrl, json!({"op": "restore_begin", "store": best, "id": pid}), &prompt[..len], 0, 0);
+                        let t_r = Instant::now();
+                        let ld = pc_restore_begin(&m, &mut pc, &mut stores, best, pid);
+                        hit = 0;
+                        src = "restoring";
+                        restore = Some((pid, ld, len, t_r));
+                    }
+                }
+            }
+            if policy.encoder && source.is_none() && hit > 0 && src == "store" {
+                control_ids.send(&mut ctrl, json!({"op": "resume_prompt", "from": owner, "store": best}), &prompt[..hit], 0, 0);
+                if bank.resume(&m, &mut pc, &mut stores, owner, best, &prompt[..hit], false) {
+                    src = "encoder_ram";
+                } else {
+                    hit = 0;
+                    src = "cold";
                 }
             }
             // fork point: the longest prefix this prompt shares with a cached prompt or a store's history and then leaves;
             // the prefill saves a checkpoint there, so the next prompt with that prefix restores it (GLM's fork checkpoint)
-            let fork_at = if restore.is_some() { usize::MAX } else { fork_point_at(&pc, &stores, prompt, hit, pc_min) };
-            let (id, prompt, max_new, stop_ids, temp, seed, tq, mm, conn) = queue.remove(plan.queue_idx).unwrap();
+            let fork_at = if (stable && (strict || !policy.encoder)) || restore.is_some() { usize::MAX } else { fork_point_at(&pc, &stores, prompt, hit, pc_min) };
+            let (id, prompt, max_new, stop_ids, temp, seed, tq, mm, conn, stop_text) = queue.remove(plan.queue_idx).unwrap();
             tick += 1;
-            vis_uid += 1;
+            vis_uid = vis_uid.checked_add(1).expect("admission id exhausted");
             let mm_uid = vis_uid;
+            let queue_ms = tq.elapsed().as_secs_f64() * 1e3;
+            let mut out = Vec::new();
+            let mut prefill_ms = 0.0;
+            let mut t_first = None;
+            if let Some(from) = source {
+                let t = Instant::now();
+                if from == best {
+                    ctrl.send(&json!({"op": "rewind", "store": best, "n": hit}));
+                    bank.rewind(&m, &mut pc, &mut stores, best, hit);
+                    src = "snapshot";
+                } else {
+                    ctrl.send(&json!({"op": "fork_prompt", "from": from, "store": best, "n": hit}));
+                    bank.fork(&m, &mut pc, &mut stores, from, best, hit);
+                    src = "fork";
+                }
+                out.push(sample(bank.logits(from), temp, seed, hit as i64));
+                t_first = Some(Instant::now());
+                prefill_ms = t.elapsed().as_secs_f64() * 1e3;
+            }
+            let picture = if pictures && hit == 0 && restore.is_none() {
+                if half && !strict { picture } else {
+                    picture.or_else(|| mm.as_ref().and_then(|st| prompt_image::Picture::load(st, prompt.len())))
+                }
+            } else { None };
+            if picture.is_some() {
+                if let Some((n, full, from)) = visual {
+                    let op = if full { "resume_prompt" } else { "handoff" };
+                    control_ids.send(&mut ctrl, json!({"op":op, "store":best, "from":from, "image":true}), &prompt[..n], 0, 0);
+                    let ok = if full {
+                        bank.resume(&m, &mut pc, &mut stores, from, best, &prompt[..n], true)
+                    } else {
+                        handoff::install(&m, &mut pc, &mut stores, from, best, None, &prompt[..n])
+                    };
+                    if ok { src = "image_ram"; hit = n; }
+                }
+            }
             stores[best].busy = true;
             stores[best].used = tick;
             if hit == 0 && restore.is_none() { stores[best].history.clear(); }
-            active.push(Active { id, store: best, done_prompt: hit, prompt, max_new, stop_ids, temp, seed, out: vec![], sent: 0, hit,
-                                 queue_ms: tq.elapsed().as_secs_f64() * 1e3, t_queue: tq, prefill_ms: 0.0, t_first: None, cancelled: false,
-                                 rounds: 0, drafted: 0, accepted: 0, pf_started: false, fork_at, src, mm, mm_uid, mm_sent: HashSet::new(), conn, restore, vis_gate: None });
+            active.push(Active { id, stop_text, store: best, done_prompt: hit, prompt, max_new, stop_ids, temp, seed, out, sent: 0, hit,
+                                 queue_ms, t_queue: tq, prefill_ms, t_first, cancelled: false,
+                                 rounds: 0, drafted: 0, accepted: 0, pf_started: false, fork_at, encoder: policy.encoder, shared, src, mm, picture, mm_uid, mm_sent: HashSet::new(), conn, restore, vis_gate: None });
             // local Vision (TP3 / DS41_VISION_RANK=0): launch the ViT for every image segment still past the reused
             // prefix now on a non-default CUDA stream; the prefill chunk that consumes the rows waits until the gate is
             // ready (decoding keeps running). A pending disk restore launches it after the restore completes (with the
@@ -2030,9 +2883,18 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             if vis_on && vis_rank == 0 && active[active.len() - 1].restore.is_none() {
                 let aidx = active.len() - 1;
                 let from = active[aidx].hit;
-                if let (Some(v), Some(st)) = (&vision, active[aidx].mm.as_mut()) {
+                let a = &mut active[aidx];
+                if let (Some(v), Some(st)) = (&vision, a.mm.as_mut()) {
                     let stream = unsafe { spark_side_stream_enter() };
-                    let ran = st.encode_from(from, |it, segs| v.encode_segments(it, segs));
+                    let ran = st.encode_from(from, |it, segs| {
+                        if let Some(pic) = &a.picture {
+                            assert_eq!(segs, &[0]);
+                            vec![v.span_from_bytes(it.height, it.width, pic.bytes())]
+                        } else {
+                            v.encode_segments(it, segs)
+                        }
+                    });
+                    if !ran && a.src != "image_ram" { a.picture = None; }
                     let gate = if ran {
                         let g = VisGate::new();
                         let rc = unsafe { cudaEventRecord(g.ev, stream) };
@@ -2053,20 +2915,10 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                     let t_vis = Instant::now();
                     let mut shipped = false;
                     for (ii, it) in st.items.iter().enumerate() {
-                        let fb = (it.height * it.width * 3) as usize;
-                        for (si, &(p, l, frame)) in it.segments.iter().enumerate() {
+                        for (si, &(p, l, _)) in it.segments.iter().enumerate() {
                             if p + l <= from { continue; }
                             if a.mm_sent.insert((ii, si)) {
-                                use std::io::{Seek, SeekFrom};
-                                let mut f = std::fs::File::open(&it.path).unwrap_or_else(|e| panic!("mm canvas {}: {e}", it.path.display()));
-                                let mut buf = vec![0u8; fb];
-                                f.seek(SeekFrom::Start(frame as u64 * fb as u64)).unwrap();
-                                f.read_exact(&mut buf).unwrap_or_else(|e| panic!("mm canvas {}: {e}", it.path.display()));
-                                ctrl.send_to(vis_rank, &json!({
-                                    "op": "vis_seg", "req": uid, "ii": ii, "si": si,
-                                    "h": it.height, "w": it.width, "bytes": buf.len()
-                                }), &buf);
-                                st.encoded_tokens += l;
+                                st.encoded_tokens += vis_tx.send_input(&mut ctrl, vis_rank, uid, it, ii, si, a.picture.as_ref());
                                 shipped = true;
                             }
                         }
@@ -2097,11 +2949,28 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                     ctrl.send(&json!({"op": "restore_finish", "store": store}));
                     let ok = pc_restore_finish(&m, &mut pc, &mut stores, store, ld, pid, &ids, t_r);
                     let o = restore_outcome(ok, len);
-                    let fork_at = fork_point_at(&pc, &stores, &active[idx].prompt, o.hit, pc_min);
+                    let fork_at = if stable && (strict || !active[idx].encoder) { usize::MAX } else { fork_point_at(&pc, &stores, &active[idx].prompt, o.hit, pc_min) };
                     active[idx].done_prompt = o.done_prompt;
                     active[idx].hit = o.hit;
                     active[idx].src = o.src;
                     active[idx].fork_at = fork_at;
+                    // A warm burst would otherwise queue one NVMe restore
+                    // per request. Give ordinary admission one chance to
+                    // copy this exact, agreed prefix into distinct leases.
+                    // Bound retries even if unrelated restores also finish.
+                    if restore_mode != 0 && ok && recent.is_none() && !kv_pressure
+                        && restore_fork::eligible(tp.world, len, active[idx].prompt.len())
+                        && !active[idx].cancelled && active[idx].mm.is_none()
+                        && !queue.is_empty() && stores.iter().any(|s| !s.busy)
+                    {
+                        let ready = restore_fork::Ready::new(active[idx].mm_uid, store, pid, len);
+                        if queue.iter().take(n_stores).any(|q| {
+                            restore_fork::eligible(tp.world, len, q.1.len()) && ready.may_match(&ids, &q.1, q.7.is_some())
+                        }) {
+                            fresh_restore = Some(ready);
+                            continue;
+                        }
+                    }
                     // a restored image prefix is not encoded again: launch only the segments past the restored prefix
                     if vis_on && vis_rank == 0 && !active[idx].cancelled && active[idx].mm.is_some() && active[idx].vis_gate.is_none() {
                         let from = active[idx].hit;
@@ -2125,20 +2994,10 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                             let t_vis = Instant::now();
                             let mut shipped = false;
                             for (ii, it) in st.items.iter().enumerate() {
-                                let fb = (it.height * it.width * 3) as usize;
-                                for (si, &(p, l, frame)) in it.segments.iter().enumerate() {
+                                for (si, &(p, l, _)) in it.segments.iter().enumerate() {
                                     if p + l <= from { continue; }
                                     if a.mm_sent.insert((ii, si)) {
-                                        use std::io::{Seek, SeekFrom};
-                                        let mut f = std::fs::File::open(&it.path).unwrap_or_else(|e| panic!("mm canvas {}: {e}", it.path.display()));
-                                        let mut buf = vec![0u8; fb];
-                                        f.seek(SeekFrom::Start(frame as u64 * fb as u64)).unwrap();
-                                        f.read_exact(&mut buf).unwrap_or_else(|e| panic!("mm canvas {}: {e}", it.path.display()));
-                                        ctrl.send_to(vis_rank, &json!({
-                                            "op": "vis_seg", "req": uid, "ii": ii, "si": si,
-                                            "h": it.height, "w": it.width, "bytes": buf.len()
-                                        }), &buf);
-                                        st.encoded_tokens += l;
+                                        st.encoded_tokens += vis_tx.send(&mut ctrl, vis_rank, uid, it, ii, si);
                                         shipped = true;
                                     }
                                 }
@@ -2211,7 +3070,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 stores[a.store].busy = false;
                 kv_preemptions += 1;
                 eprintln!("[ds41-serve] KV pool full: preempted prefilling request {} (store {}) back to queue (preemptions={kv_preemptions})", a.id, a.store);
-                queue.push_front((a.id, a.prompt, a.max_new, a.stop_ids, a.temp, a.seed, a.t_queue, a.mm, a.conn));
+                queue.push_front((a.id, a.prompt, a.max_new, a.stop_ids, a.temp, a.seed, a.t_queue, a.mm, a.conn, a.stop_text));
                 if !kv_pressure { kv_pressure_events += 1; }
                 kv_pressure = true;
                 continue;
@@ -2239,44 +3098,75 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
         }
         if !pre.is_empty() && pf_turn {
             turn = (turn + 1) % pre.len();
-            let a = &mut active[pre[turn]];
+            let lead = if restore_mode != 0 && pre.len() > 1 {
+                restore_fork::first_in_restore(&pre, |i| {
+                    let a = &active[i];
+                    let stamp = restore_fork::final_stamp(a.src, a.shared, a.done_prompt, a.prompt.len())?;
+                    Some((stamp, a.t_queue, a.mm_uid))
+                }).unwrap_or(pre[turn])
+            } else { pre[turn] };
             let t = Instant::now();
+            let cur_chunk = rules.chunk(decoding, chunk);
+            let (lead, followers) = if share != 0 && pre.len() > 1 {
+                prefill_share::plan(&active, &pre, lead, rules, pc.is_some(), cur_chunk)
+            } else { (lead, Vec::new()) };
+            let a = &mut active[lead];
             // prefix cache: the snapshot is taken after all but the last prompt token (an identical prompt later still
             // has one token to run for its logits); the chunk is cut there
-            let save_at = if pc.is_some() && a.prompt.len() >= pc_min { a.prompt.len() - 1 } else { usize::MAX };
+            let rules = rules.for_request(a.encoder);
+            let save_at = rules.save_at(a.prompt.len());
             // the chunk starting at prompt position d (the next one's too: its engram prefetch must ask for exactly its
             // rows, else layer 1 gathers them synchronously, a cold NVMe read for new text, +0.2-0.3 s at 32k)
-            let cur_chunk = if decoding { chunk } else { chunk_idle };
-            let chunk_at = |d: usize| {
-                let mut n = cur_chunk.min(a.prompt.len() - d);
-                for cut in [a.fork_at, save_at] { if d < cut && d + n > cut { n = cut - d; } }
-                n
-            };
+            let chunk_at = |d| rules.piece(d, a.prompt.len(), cur_chunk, a.fork_at, save_at);
             let n = chunk_at(a.done_prompt);
             // checkpoints every DS41_PCACHE_EVERY (512) prompt tokens, captured inside the chunk (no cut: the chunk keeps its
             // size), so a later prompt sharing a prefix restores the last one on its first repeat (each adds the fixed-size
             // state, ~10 MB; the rows are the shared segments). Encoder-only chunks only (the prompt's last chunk replays the
             // decoder and is saved at its end anyway).
             let every = env_i64("DS41_PCACHE_EVERY", if cur_chunk >= 8192 { 2048 } else { 512 }).max(0) as usize;
-            let ck: Vec<i64> = if pc.is_some() && every > 0 && a.prompt.len() >= pc_min && a.done_prompt + n < a.prompt.len() {
+            // A continuation from an image encoder tail is RAM-only. Keep
+            // the arithmetic cuts but never publish it as a cold disk entry.
+            let disk = pc.is_some() && prompt_image::disk_allowed(a.src);
+            let mid = if disk && a.done_prompt + n == save_at { rules.midpoint(&a.prompt) } else { None };
+            let resume = mid == Some(a.done_prompt);
+            // The first query may be followed by another question about the
+            // same image. Observe its last row inside the existing CED pass.
+            let image_end = a.picture.as_ref().filter(|_| half && !strict && a.done_prompt == 0)
+                .and_then(|pic| prompt_image::cut(pic.end(), n, m.c.window));
+            let mut ck: Vec<i64> = if stable && disk {
+                let end = a.done_prompt + n;
+                let mut points: Vec<_> = rules.capture(&a.prompt, a.done_prompt, end).into_iter()
+                    .chain(mid.filter(|&p| p > a.done_prompt).map(|p| p as i64))
+                    .chain(rules.observed_fork(a.done_prompt, end, a.fork_at)).collect();
+                points.sort_unstable();
+                points.dedup();
+                points
+            } else if !stable && disk && every > 0 && a.prompt.len() >= pc_min && a.done_prompt + n < a.prompt.len() {
                 ((a.done_prompt / every + 1) * every..a.done_prompt + n).step_by(every).filter(|&p| p >= pc_min).map(|p| p as i64).collect()
             } else { vec![] };
+            if let Some(end) = image_end { ck.push(end); ck.sort_unstable(); ck.dedup(); }
             let reset = a.done_prompt == 0;
-            let ids = a.prompt[a.done_prompt..a.done_prompt + n].to_vec();
+            let ids = &a.prompt[a.done_prompt..a.done_prompt + n];
+            let serial = if a.mm.is_none() { a.mm_uid } else { 0 };
             // the first chunk run for this request: its own engram rows load from NVMe in the background too (the
             // tables mostly miss the page cache; layer 14's rows were a synchronous 0.8 s for 4096 new tokens), so
             // they overlap the layers before; then the next chunk's rows load while this chunk runs (every rank)
             if !a.pf_started && ids.len() as i64 >= super::model::engram_async_min().min(256) {
                 a.pf_started = true;
-                let prev = &a.prompt[a.done_prompt.saturating_sub(3)..a.done_prompt];
-                ctrl.send(&json!({"op": "pf", "prev": prev, "next": &ids}));
-                m.engram_prefetch(prev, &ids);
+                let prev = engram_left(&a.prompt, a.done_prompt);
+                control_ids.send(&mut ctrl, json!({"op": "pf", "prev": prev, "resume": resume}), ids, serial, a.done_prompt);
+                m.engram_prefetch_step(prev, ids, resume);
             }
             let d1 = a.done_prompt + n;
             let nxt = &a.prompt[d1..if d1 < a.prompt.len() { d1 + chunk_at(d1) } else { d1 }];
-            if !nxt.is_empty() {
-                ctrl.send(&json!({"op": "pf", "prev": &ids[ids.len().saturating_sub(3)..], "next": nxt}));
-                m.engram_prefetch(&ids, nxt);
+            // A sub-threshold explicit read would produce no ticket on
+            // the workers (in particular the single prompt-end token).
+            if !nxt.is_empty() && m.hash.as_ref().is_some_and(|h| !super::engram::io::explicit()
+                || nxt.len().saturating_mul(h.cols()) >= super::engram::io::min_rows()) {
+                let prev = engram_left(&a.prompt, d1);
+                control_ids.send(&mut ctrl, json!({"op": "pf", "prev": prev}), nxt, serial, d1);
+                m.engram_prefetch(prev, nxt);
+                a.pf_started = true;
             }
             let (lo, hi) = (a.done_prompt, a.done_prompt + n);
             let (vis, remote_vis_meta) = if vis_rank == 0 {
@@ -2287,20 +3177,10 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 let mut slices: Vec<[u64; 5]> = Vec::new();
                 let mut drops: Vec<[u64; 2]> = Vec::new();
                 for (ii, it) in st.items.iter().enumerate() {
-                    let fb = (it.height * it.width * 3) as usize;
-                    for (si, &(p, l, frame)) in it.segments.iter().enumerate() {
+                    for (si, &(p, l, _)) in it.segments.iter().enumerate() {
                         if !(p < hi && p + l > lo) { continue; }
                         if a.mm_sent.insert((ii, si)) {
-                            use std::io::{Seek, SeekFrom};
-                            let mut f = std::fs::File::open(&it.path).unwrap_or_else(|e| panic!("mm canvas {}: {e}", it.path.display()));
-                            let mut buf = vec![0u8; fb];
-                            f.seek(SeekFrom::Start(frame as u64 * fb as u64)).unwrap();
-                            f.read_exact(&mut buf).unwrap_or_else(|e| panic!("mm canvas {}: {e}", it.path.display()));
-                            ctrl.send_to(vis_rank, &json!({
-                                "op": "vis_seg", "req": a.mm_uid, "ii": ii, "si": si,
-                                "h": it.height, "w": it.width, "bytes": buf.len()
-                            }), &buf);
-                            st.encoded_tokens += l;
+                            st.encoded_tokens += vis_tx.send(&mut ctrl, vis_rank, a.mm_uid, it, ii, si);
                         }
                         let (slo, shi) = (p.max(lo), (p + l).min(hi));
                         slices.push([ii as u64, si as u64, (slo - p) as u64, (shi - slo) as u64, (slo - lo) as u64]);
@@ -2320,17 +3200,32 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             } else {
                 (None, None)
             };
-            let lg = run(&mut ctrl, &mut pc, &mut stores, a.store, &ids, reset, a.done_prompt + n == a.prompt.len(), &ck, vis, remote_vis_meta);
+            let bridge = m.bridge.is_some() && n >= 4096 && !decoding && pre.len() == 1 && a.mm.is_none()
+                && super::model::ced_on() && a.done_prompt + n == save_at;
+            let lg = run(&mut ctrl, &mut control_ids, serial, a.done_prompt, &mut pc, &mut stores, a.store, ids, reset, a.done_prompt + n == a.prompt.len(), &ck, vis, remote_vis_meta, bridge, resume, rules, image_end);
             a.done_prompt += n;
-            if a.done_prompt == save_at || a.done_prompt == a.fork_at {
-                ctrl.send(&json!({"op": "save", "store": a.store}));
-                pc_save(&m, &mut pc, &mut stores, a.store);
+            if disk && rules.should_save(a.done_prompt, a.prompt.len(), a.fork_at) {
+                ctrl.send(&json!({"op": "save", "store": a.store, "encoder": rules.encoder}));
+                pc_save(&m, &mut pc, &mut stores, a.store, rules.endpoint());
             }
             if a.done_prompt == a.prompt.len() {
+                if bank.eligible(a.prompt.len(), a.mm.is_some() && a.picture.is_none()) {
+                    // Admission ages are leader-local. Send the slot in the
+                    // existing message, without another synchronization.
+                    let slot = bank.select(&stores, a.store);
+                    let keep = rules.encoder || (half && !strict && a.picture.is_some());
+                    ctrl.send(&json!({"op": "snapshot", "store": a.store, "n": a.done_prompt, "slot": slot, "encoder": keep}));
+                    bank.save(&m, &mut stores, a.store, a.done_prompt, slot, Some(&lg), keep);
+                    stores[a.store].sealed_picture = a.picture.take();
+                }
                 let pos = stores[a.store].seq.pos;
                 a.out.push(sample(&lg, a.temp, a.seed, pos));
                 a.t_first = Some(Instant::now());
             }
+            if share != 0 {
+                prefill_share::finish(&m, &mut pc, &mut stores, &mut ctrl, &mut active, lead, &followers, n, &lg, share);
+            }
+            let a = &mut active[lead];
             crate::rtorch::Cuda::synchronize(0);
             a.prefill_ms += t.elapsed().as_secs_f64() * 1e3;
             (last_pf_ms, dec_since_pf_ms) = (t.elapsed().as_secs_f64() * 1e3, 0.0);
@@ -2363,10 +3258,102 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             let t_round_wall = Instant::now();
             let t_round = spec_log_path.as_ref().map(|_| t_round_wall);
             let local = ctrl_local_on();
-            let t_lookup = t_round.map(|_| Instant::now());
-            let fastpath = try_lookup_fastpath(&mut stores, &sidx, &toks, &rooms, &temps, m.c.vocab, m.c.window as usize, m.expert_cache.is_some());
+            let mut pattern_draft = false;
+            let mut origins = [""; super::repeat::pack::STREAMS];
+            let stable = if super::repeat::enabled() {
+                super::repeat::budget(&temps, inv_rows().min(spec_max_rows()), m.c.window as usize, super::lookup::lookup_fast_max())
+            } else { None };
+            let mut horizon = None;
+            let mut partial = None;
+            let mut sized_copy = false;
+            let mut fastpath = if let Some(cap) = stable {
+                let limit = inv_rows().min(spec_max_rows());
+                let wider = if super::repeat::batch_on() {
+                    super::repeat::pack::cap(tp.world, dec.len(), limit, m.c.window as usize,
+                        super::lookup::lookup_fast_max(), warm_copy).filter(|&n| n > cap)
+                } else { None };
+                let mut all = stable_drafts(&mut stores, &active, &dec, &rooms, m.c.vocab,
+                    wider.unwrap_or(cap), stop_dec.as_ref(), patterns.as_ref(), &mut origins,
+                    &mut horizon, &mut partial);
+                if wider.is_some() {
+                    if let Some((ds, cs)) = all.as_mut() {
+                        let widths = super::repeat::pack::choose(tp.world, cs, &rooms, limit, spec_calib(0.), warm_copy);
+                        sized_copy = widths.is_some();
+                        super::repeat::pack::trim(ds, cs, &widths.unwrap_or([cap; 4]));
+                    } else if let Some((ds, cs)) = partial.as_mut() {
+                        super::repeat::pack::trim(ds, cs, &[cap; 4]);
+                    }
+                }
+                all
+            } else if let Some(pack) = keyed_proposal(
+                &mut stores, &active, &dec, &temps, &rooms, m.c.vocab,
+                m.c.window as usize, tp.world, warm_copy, stop_dec.as_ref(), patterns.as_ref(), &mut origins,
+            ) {
+                sized_copy = true;
+                static USED: std::sync::Once = std::sync::Once::new();
+                USED.call_once(|| eprintln!("[ds41-keyed] using sampled prompt proposal with target-position keys"));
+                Some(pack)
+            } else {
+                try_lookup_fastpath(&mut stores, &sidx, &toks, &rooms, &temps, m.c.vocab, m.c.window as usize, m.expert_cache.is_some())
+                .or_else(|| {
+                    let patterns = patterns.as_ref()?;
+                    let batch = sidx.len();
+                    if batch > patterns.batch || temps.iter().any(|&t| t != 0.0)
+                        || sidx.iter().any(|&st| stores[st].lookup_idx.fp_cooldown != 0)
+                        || !super::lookup::fastpath_on() || !super::lookup::prompt_lookup_on()
+                        || super::spec::rs_on() || super::spec::stats_on() || super::spec::ranks_on()
+                        || std::env::var_os("DS41_SPEC_MIN_P").is_some() {
+                        return None;
+                    }
+                    // Stay within the pre-warmed invariant shapes. Multi
+                    // attention groups whole sequences, each of at most 16
+                    // rows, to retain the short-query reduction for all.
+                    let stable = if batch == 1 && super::kern::inv_attn_split_on() { inv_rows() } else { 16 };
+                    let share = inv_rows().min(spec_max_rows()) / batch;
+                    let limit = stable.min(share).min(m.c.window as usize).saturating_sub(1)
+                        .min(super::lookup::lookup_fast_max());
+                    let mut ds = Vec::with_capacity(batch);
+                    let mut cs = Vec::with_capacity(batch);
+                    for (b, &(_, i)) in dec.iter().enumerate() {
+                        // All or nothing, including late joiners and small
+                        // remaining budgets. No change to MTP's batch shape.
+                        let (mut d, mut c) = patterns.draft(&active[i].out, limit.min(rooms[b]))?;
+                        if let (Some(table), Some(cursor)) = (&stop_dec, &active[i].stop_text) {
+                            let _ = cursor.bound(table, &mut d, &mut c);
+                        }
+                        ds.push(d);
+                        cs.push(c);
+                    }
+                    pattern_draft = true;
+                    Some((ds, cs))
+                })
+            };
             let is_fastpath = fastpath.is_some();
-            let lookup_fastpath_host_ms = t_lookup.map(|t| t.elapsed().as_secs_f64() * 1e3);
+            if stable.is_some() && sidx.len() == 1 {
+                if let Some((ds, cs)) = fastpath.as_mut() {
+                    let mode = super::repeat::rate_mode();
+                    // A stop recognized inside the unverified text is a
+                    // planning hint only. Never reduce the real room or
+                    // commit anything until the target accepts it.
+                    static HORIZON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let price_stop = mode == 3 && *HORIZON.get_or_init(||
+                        std::env::var("DS41_LOOKUP_HORIZON").as_deref() == Ok("1"));
+                    let left = if price_stop {
+                        horizon.map_or(rooms[0], |n: usize| n.saturating_sub(1).min(rooms[0]))
+                    } else { rooms[0] };
+                    let terminal = price_stop && horizon == Some(cs[0].len() + 1);
+                    if let Some(n) = super::repeat::width_to(tp.world, &cs[0], left, spec_calib(0.), mode, terminal) {
+                        ds[0].truncate(n);
+                        cs[0].truncate(n);
+                        sized_copy = true;
+                    }
+                }
+            }
+            let limit = if !is_fastpath && super::spec_tail::enabled() {
+                super::spec_tail::short_limit(&rooms, m.c.dspark_block as usize)
+            } else { None };
+            let lookup_ms = t_round_wall.elapsed().as_secs_f64() * 1e3;
+            let lookup_fastpath_host_ms = t_round.map(|_| lookup_ms);
             let cost_override = if super::tree::spec_phys().is_none() && spec_cost_online_on() && !(sidx.len() == 1 && spec_cost_b1().is_some()) {
                 Some(online_cost.current())
             } else {
@@ -2378,19 +3365,51 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             } else {
                 json!({"op": "sdraft", "stores": sidx, "toks": toks, "temps": temps, "seeds": seeds})
             };
+            if let Some(n) = limit {
+                msg["draft_limit"] = json!(n);
+            }
             if let Some((ref d, ref c)) = fastpath {
                 msg["fastpath"] = json!({"d": d, "c": c});
+                if sized_copy { msg["sized_copy"] = json!(true); }
+            }
+            if local {
+                // Non-local control sends complete trees later. Under local
+                // control the peers need just the proposed ids, no scores.
+                if let Some((offers, _)) = &partial { msg["offers"] = json!(offers); }
             }
             if let Some((cb, cs, cr)) = cost_override {
                 msg["cost"] = json!([cb, cs, cr]);
             }
             ctrl.send(&msg);
             let mut draft_timing = t_round.map(|_| SpecDraftTiming::default());
-            let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds, fastpath, draft_timing.as_mut());
+            let (mut drafts, mut confs, mut branches) = spec_draft_branches(&m, &mut stores, &sidx, &toks, &temps, &seeds, fastpath, limit, draft_timing.as_mut());
             let t_plan_wall = Instant::now();
-            let trees = plan_verify_trees(&mut stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps, m.c.vocab, m.c.window as usize, is_fastpath, cost_override);
-            let plan_host_ms_val = t_plan_wall.elapsed().as_secs_f64() * 1e3;
-            let plan_host_ms = t_round.map(|_| plan_host_ms_val);
+            let mut trees = plan_verify_trees(&mut stores, &sidx, &toks, &mut drafts, &mut confs, &mut branches, &rooms, &temps, m.c.vocab, m.c.window as usize, is_fastpath, cost_override, sized_copy);
+            let mixed = if let Some((ids, scores)) = partial {
+                let lanes = super::repeat::blend(&mut trees, &ids, &rooms, &temps, m.c.vocab,
+                                                  inv_rows().min(spec_max_rows()), m.c.window as usize);
+                for (i, mut c) in scores.into_iter().enumerate() {
+                    if lanes & (1 << i) != 0 {
+                        c.truncate(trees[i].len() - 1);
+                        confs[i] = c;
+                        branches[i] = None;
+                    }
+                }
+                lanes
+            } else { 0 };
+            let mut trimmed = 0usize;
+            if can_trim_terminal(&trees) {
+                for (t, &(_, i)) in trees.iter_mut().zip(&dec) {
+                    trimmed += super::spec_tail::trim(t, &eos, &active[i].stop_ids);
+                }
+            }
+            let grid_removed = warm_widths.fit(&mut trees, stores[sidx[0]].seq.pos as usize);
+            let tree_ms = t_plan_wall.elapsed().as_secs_f64() * 1e3;
+            // Keep separate, non-overlapping spans in the per-round trace.
+            // The public planning metric includes host-side proposal work
+            // before sdraft, without counting the exchange or GPU draft.
+            let plan_host_ms = t_round.map(|_| tree_ms);
+            let plan_host_ms_val = lookup_ms + tree_ms;
             if !local || ctrl_check_on() {
                 let rows: Vec<&Vec<i64>> = trees.iter().map(|t| &t.ids).collect();
                 let parents: Vec<&Vec<i32>> = trees.iter().map(|t| &t.parents).collect();
@@ -2470,7 +3489,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             let wall_ms = t_round_wall.elapsed().as_secs_f64() * 1e3;
             for b in 0..sidx.len() {
                 let st = &mut stores[sidx[b]];
-                if is_fastpath {
+                if is_fastpath || (mixed as usize) & (1usize << b) != 0 {
                     st.lookup_idx.observe_fastpath((keep[b] - 1).max(0) as usize, nr[b].saturating_sub(1), temps[b]);
                 } else {
                     st.lookup_idx.tick_non_fastpath();
@@ -2489,9 +3508,23 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 });
                 let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |x| x.as_millis() as u64);
                 for b in 0..dec.len() {
+                    let a = &active[dec[b].1];
+                    let delta = branches[b].as_ref()
+                        .filter(|br| br.raw_margin && !is_fastpath && a.temp == 0. && dec.len() == 1)
+                        .and_then(|br| root_sibling_delta(&trees[b], *br.alt_toks.first()?, m.c.vocab,
+                            keep[b] - 1, a.out.last().copied(), &eos, &a.stop_ids));
                     let _ = writeln!(f, "{}", json!({
+                        "root_sibling_delta": delta,
                         "t": temps[b], "conf": confs[b], "d": nr[b] - 1, "k": keep[b] - 1,
                         "b": dec.len(), "rows": nrows, "ms": round_ms, "ts": ts,
+                        "margin_raw": branches[b].as_ref().is_some_and(|br|br.raw_margin),
+                        "fork": !trees[b].is_chain(),
+                        "pattern_draft": pattern_draft || (is_fastpath && origins.get(b) == Some(&"series")),
+                        "sized_copy": sized_copy,
+                        "stable_source": if (is_fastpath && (stable.is_some() || sized_copy)) || (mixed as usize) & (1usize << b) != 0 { Some(origins[b]) } else { None },
+                        "partial_copy": (mixed as usize) & (1usize << b) != 0,
+                        "draft_limit": limit, "terminal_rows_removed": trimmed, "grid_rows_removed": grid_removed,
+                        "store": sidx[b], "round": active[dec[b].1].rounds,
                         "lookup_fastpath": draft.lookup_fastpath, "lookup_fastpath_host_ms": lookup_fastpath_host_ms,
                         "draft1_host_ms": draft.draft1_host_ms, "chain2_host_ms": draft.chain2_host_ms,
                         "chain2_batch": draft.chain2_batch, "plan_host_ms": plan_host_ms,
@@ -2521,8 +3554,16 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             // (only the tokens of this iteration: the ones already sent were checked when they arrived)
             if let Some(e) = a.out[a.sent..].iter().position(|t| eos.contains(t) || a.stop_ids.contains(t)) { a.out.truncate(a.sent + e + 1); finished = true; }
             if a.out.len() >= a.max_new { a.out.truncate(a.max_new); finished = true; }
+            if let (Some(table), Some(cursor)) = (&stop_dec, &mut a.stop_text) {
+                if let Some(used) = cursor.advance(table, &a.out[a.sent..]) {
+                    // Only shorten this reply. Store history must continue to
+                    // describe the real verified KV prefix on every rank.
+                    a.out.truncate(a.sent + used);
+                    finished = true;
+                }
+            }
             if a.out.len() > a.sent {
-                conns.send(a.conn, &json!({"id": a.id, "delta": &a.out[a.sent..]}));
+                conns.send(a.conn, &reply_delta(&a.id, &a.out, a.sent, a.hit));
                 a.sent = a.out.len();
             }
             if !finished { i += 1; continue; }
@@ -2558,6 +3599,150 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
 mod admission_tests {
     use super::*;
 
+    #[test]
+    fn sibling_diagnostic_matches_actual_greedy_tree_acceptance() {
+        use super::super::tree::{VerifyTree, accept_tree_path};
+        let chain = VerifyTree::chain(vec![0, 1, 2]);
+        let fork = VerifyTree { ids: vec![0, 1, 3], parents: vec![-1, 0, 0], depths: vec![0, 1, 1] };
+        for stops in [vec![], vec![1], vec![2], vec![3]] {
+            for root in 0..5 {
+                for child in 0..5 {
+                    let (a, emit) = accept_tree_path(&chain, &[root, child, 4], &stops);
+                    let (b, _) = accept_tree_path(&fork, &[root, child, 0], &stops);
+                    for (eos, end) in [(&stops[..], &[][..]), (&[][..], &stops[..])] {
+                        assert_eq!(root_sibling_delta(&chain, 3, 5, a.len() as i64 - 1,
+                            emit.last().copied(), eos, end), Some(b.len() as i8 - a.len() as i8));
+                    }
+                }
+            }
+        }
+        for id in [-1, 1, 5] {
+            assert_eq!(root_sibling_delta(&chain, id, 5, 0, Some(3), &[], &[]), None);
+        }
+        assert_eq!(root_sibling_delta(&fork, 3, 5, 0, Some(3), &[], &[]), None);
+    }
+
+    #[test]
+    fn prefix_hit_only_on_first_nonempty_reply() {
+        let id = json!("req");
+        let out = [7, 12, 42];
+        assert_eq!(reply_delta(&id, &out[..1], 0, 0), json!({"id": "req", "delta": [7]}));
+        assert_eq!(reply_delta(&id, &out[..2], 0, 482),
+                   json!({"id": "req", "delta": [7, 12], "prefix_hit_tokens": 482}));
+        assert_eq!(reply_delta(&id, &out, 2, 482), json!({"id": "req", "delta": [42]}));
+    }
+
+    fn fit_probe(sizes: &[usize]) -> Vec<super::super::tree::VerifyTree> {
+        sizes.iter().enumerate().map(|(stream, &n)| {
+            super::super::tree::VerifyTree::chain((0..n as i64).map(|i| 128 * stream as i64 + i).collect())
+        }).collect()
+    }
+
+    #[test]
+    fn unplanned_copy_and_seven_lane_shapes_keep_all_roots() {
+        let plan: HashSet<_> = (1..=32).chain((34..=48).step_by(2)).chain([64]).collect();
+        let grid = WarmWidths::new(&plan, true);
+        for (before, after) in [
+            (vec![16,16,16,6], vec![14,14,14,6]),
+            (vec![6,3,6,6,6,6,6], vec![6,3,6,6,6,6,5]),
+        ] {
+            let mut t = fit_probe(&before);
+            let orig = t.clone();
+            assert_eq!(grid.fit(&mut t, 0), before.iter().sum::<usize>() - after.iter().sum::<usize>());
+            assert_eq!(t, fit_probe(&after));
+            assert_eq!(grid.fit(&mut t, 1), 0);
+            for disabled in [WarmWidths::new(&plan, false),WarmWidths::new(&HashSet::new(), true)] {
+                let mut copy = orig.clone();
+                assert_eq!(disabled.fit(&mut copy, 0), 0);
+                assert_eq!(copy, orig);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_chain_grid_retains_only_valid_prefixes() {
+        for wide in [false,true] {
+            let mut plan: HashSet<_> = (1..=32).collect();
+            if wide {
+                plan.extend((34..=48).step_by(2));
+                plan.insert(64);
+            }
+            let grid = WarmWidths::new(&plan, true);
+            for n in 1usize..=65 {
+                let want = if n>64 { n } else { (1..=n).rfind(|v| plan.contains(v)).unwrap() };
+                for b in 1..=n.min(8) {
+                    let sizes: Vec<_> = (0..b).map(|i| n / b + usize::from(i < n % b)).collect();
+                    let old = fit_probe(&sizes);
+                    for seed in [0,9,usize::MAX] {
+                        let mut now = old.clone();
+                        assert_eq!(grid.fit(&mut now, seed), n - want);
+                        assert_eq!(now.iter().map(|t| t.len()).sum::<usize>(),want);
+                        for (a,c) in old.iter().zip(&now) {
+                            assert!(c.len() >= 1 && a.ids.starts_with(&c.ids));
+                            assert!(a.parents.starts_with(&c.parents) && a.depths.starts_with(&c.depths));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn branch_skipped_and_stop_never_restored() {
+        let plan: HashSet<_> = (1..=32).chain([48,64]).collect();
+        let grid = WarmWidths::new(&plan, true);
+        let mut t = fit_probe(&[16,16,16,16]);
+        assert_eq!(super::super::spec_tail::trim(&mut t[3],&[],&[128*3+6]),10);
+        assert_eq!(grid.fit(&mut t,3),6);
+        assert_eq!(t,fit_probe(&[14,14,14,6]));
+        let mut branch = fit_probe(&[21,14]);
+        branch[0].parents[20]=14;
+        branch[0].depths[20]=15;
+        let saved = branch.clone();
+        assert_eq!(grid.fit(&mut branch,7),0);
+        assert_eq!(branch,saved);
+        let mut last = fit_probe(&[1,15,17]);
+        assert_eq!(grid.fit(&mut last,2),1);
+        assert_eq!(last,fit_probe(&[1,15,16]));
+    }
+
+    #[test]
+    fn warm_copy_fills_only_missing_totals() {
+        let ready: HashSet<usize> = (1..=24).collect();
+        for limit in [0, 8, 9, 23, 24] {
+            assert!(missing_copy_totals(&ready, limit, false).is_empty());
+        }
+        assert_eq!(missing_copy_totals(&ready, 25, false), [25]);
+        assert_eq!(missing_copy_totals(&ready, 33, false), (25..=32).collect::<Vec<_>>());
+        let tp3 = (1..=32).chain((34..=48).step_by(2)).collect();
+        assert_eq!(missing_copy_totals(&tp3, 32, true), [64]);
+        assert!(missing_copy_totals(&tp3, 32, false).is_empty());
+    }
+
+    #[test]
+    fn reserve_ordinary_rows_separately_from_deferred_chains() {
+        // The startup graph for [1, 0]..[8, 0] belongs to deferred
+        // chains. Only the ordinary 9-row key can be reused by a batch.
+        let mut items: Vec<_> = (2..=32).map(|n| Warm::Rows(vec![n - 1, 1])).collect();
+        items.extend((2..=4).map(Warm::Draft));
+        items.push(Warm::Rows(vec![8, 8, 8, 8]));
+        assert_eq!(warm_reserve(&items, HashSet::from([9]), |_| true), 36);
+        assert_eq!(warm_reserve(&items, (1..=9).collect(), |_| false), 26);
+        items.push(Warm::Chain2(2));
+        assert_eq!(warm_reserve(&items, HashSet::from([9]), |b| b == 4), 35);
+        assert_eq!(warm_reserve(&[], HashSet::new(), |_| true), 0);
+    }
+
+
+    #[test]
+    fn wide_lookup_respects_stable_rows_and_window() {
+        for n in 1..=129 {
+            assert_eq!(eager_chain(n, 128, 0), (33..=128).contains(&n));
+            assert_eq!(eager_chain(n, 128, 32), (33..=128).contains(&n));
+            assert_eq!(eager_chain(n, 128, 64), (65..=128).contains(&n));
+        }
+    }
+
     fn fit_caps(caps: &'static [i64]) -> impl Fn(usize, i64) -> Option<Vec<usize>> {
         move |s, need| (need <= caps[s]).then(Vec::new)
     }
@@ -2583,7 +3768,7 @@ mod admission_tests {
         // Head is prose (qi=0, fresh wait=100ms < 2000ms), qi=1 is code (high affinity) -> admits qi=1.
         let p = pick_admission_ranked(
             &[100.0, 50.0], &[10, 10], 2000.0,
-            Some(&[(0, sim_prose), (0, sim_code)]),
+            Some(&[sim_prose, sim_code]), |_| false,
             |_| vec![0], |_, _| Some(vec![]),
         ).unwrap();
         assert_eq!(p.queue_idx, 1);
@@ -2591,7 +3776,7 @@ mod admission_tests {
         // Prefix hit (flag=1) always beats pure affinity (flag=0).
         let p_hit = pick_admission_ranked(
             &[100.0, 50.0], &[10, 10], 2000.0,
-            Some(&[(1, sim_prose), (0, sim_code)]),
+            Some(&[sim_prose, sim_code]), |i| i == 0,
             |_| vec![0], |_, _| Some(vec![]),
         ).unwrap();
         assert_eq!(p_hit.queue_idx, 0);
@@ -2599,10 +3784,33 @@ mod admission_tests {
         // Once head ages past aging_ms, strict FIFO wins (starvation-free).
         let p_aged = pick_admission_ranked(
             &[2500.0, 50.0], &[10, 10], 2000.0,
-            Some(&[(0, sim_prose), (0, sim_code)]),
+            Some(&[sim_prose, sim_code]), |_| false,
             |_| vec![0], |_, _| Some(vec![]),
         ).unwrap();
         assert_eq!(p_aged.queue_idx, 0);
+    }
+
+    #[test]
+    fn lazy_admission_matches_exhaustive_prefix_priority() {
+        // Enumerate every blocked/prefix pattern and multiple affinity ties.
+        for mask in 0..4096usize {
+            let fit = |i: usize| mask & (1 << i) != 0;
+            let hit = |i: usize| mask & (16 << i) != 0;
+            let a: [u32; 4] = std::array::from_fn(|i| ((mask >> (8 + i)) & 1) as u32);
+            let expected = (0..4).filter(|&i| fit(i))
+                .min_by_key(|&i| (!hit(i), std::cmp::Reverse(a[i]), i));
+            let got = pick_admission_ranked(
+                &[1.; 4], &[1; 4], 2., Some(&a), hit,
+                |i| vec![i], |i, _| fit(i).then(Vec::new),
+            );
+            assert_eq!(got.map(|p| p.queue_idx), expected);
+        }
+        let p = pick_admission_ranked(
+            &[1.; 3], &[1; 3], 2., Some(&[0, 2, 1]),
+            |i| { assert_eq!(i, 1); true },
+            |_| vec![0], |_, _| Some(vec![]),
+        );
+        assert_eq!(p.unwrap().queue_idx, 1);
     }
 
     #[test]

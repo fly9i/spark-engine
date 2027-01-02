@@ -1,8 +1,8 @@
 #pragma once
 #include "spark_env.cuh"
-// Routed EXL3 MoE experts shared by the Qwen3.8-Flash-Next and GLM-5.3-Flash engines: grouping by expert on the
+// Routed EXL3 MoE experts shared by the Qwen4 and GLM-5.3-Flash engines: grouping by expert on the
 // device (fixed grids, graph-capturable), grouped EXL3 products for gate/up and down, SwiGLU, and a per-row weighted
-// sum in slot order (deterministic). Everything model-specific is a compile-time config C (see QwenMoe / GlmMoe):
+// sum in slot order (deterministic). Everything model-specific is a compile-time config C (see Qwen4Moe / GlmMoe):
 //   E experts, TOPK routes per row, H hidden size, I expert intermediate size (local to the rank under TP),
 //   CBK EXL3 codebook (2 = mul1, 1 = mcg), XT input type, WT route weight type, IT route index type, act(g, u).
 //
@@ -22,20 +22,6 @@
 namespace moex {
 
 struct GemvCfgT { int tpw, pf, warps, s1, s2, ctas, apf, fused; };
-struct QwenMoe
-{
-    static constexpr int E = 512, TOPK = 10, H = 2560, I = 640, CBK = 2;
-    using XT = float; using WT = float; using IT = int;
-    __device__ __forceinline__ static float act(float a, float u) { return a / (1.0f + __expf(-a)) * u; }
-    static constexpr bool PERSIST = false, FINISH_COMBINE = false, PDL = false, APF = false, YD16 = false, HOLDERS = false, VARW = false;
-    // KU: the uniform trellis width the K-specialized instances take (kmask == 1 << KU); other masks: the mixed-K paths
-    static constexpr int KU = 4;
-    static constexpr bool WIDE_FINISH = false;   // (the gate-fold finish only)
-    static constexpr bool PREP_HAD = false;      // (M12) grouping + stage-1 transform in one decode launch
-    static constexpr const char* GEMV_ENV = "QWEN_MOE_GEMV";
-    static constexpr const char* GEMV_ENV_LEGACY = nullptr;
-    static GemvCfgT gemv_default(int S, int) { return {2, 4, 4, S, S, 0, 0, 0}; }
-};
 // GLM-5.3-Flash under TP2: 288 local experts, top-8, hidden 4096, expert intermediate 1024 per rank (2048 / 2), mcg
 // codebook; SwiGLU with the checkpoint's limit 10 (gate <= 10, -10 <= up <= 10), as in the reference expert path.
 struct GlmMoe
@@ -86,13 +72,15 @@ struct GlmMoe3 : GlmMoe
     }
 };
 
-// Qwen4-35B-A3B (M12): 256 experts, top-8, hidden 2048, expert intermediate 512, mul1 codebook, SwiGLU as Qwen3.8; the
+// Qwen4-35B-A3B (M12): 256 experts, top-8, hidden 2048, expert intermediate 512, mul1 codebook, SwiGLU; the
 // routed experts of the X6 checkpoints are uniformly 6 bit (KU = 6: the K-specialized instances, no per-item dispatch).
 // Decode: the persistent GEMVs (fused: stage 1, mid and stage 2 in one launch) and the finish + combine pass. The K slices
 // (s1, s2) are the same for every row count, so a row's value does not depend on how many rows a call has (verify chains,
 // batched sequences); tiles / warps / CTAs / prefetch depth do not change values. Tuning: QWEN4_MOE_GEMV (gemv_cfg).
-struct Qwen4Moe : QwenMoe
+struct Qwen4Moe
 {
+    using XT = float; using WT = float; using IT = int;
+    __device__ __forceinline__ static float act(float a, float u) { return a / (1.0f + __expf(-a)) * u; }
     static constexpr int E = 256, TOPK = 8, H = 2048, I = 512, CBK = 2, KU = 6;
     static constexpr bool PERSIST = true, FINISH_COMBINE = true, PDL = false, APF = false, YD16 = false, HOLDERS = false, VARW = false;
     // finish + combine: a block of 8 warps per (row, 128-block); grouping + stage-1 transform in one launch

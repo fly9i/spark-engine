@@ -7,6 +7,94 @@ use serde_json::Value;
 use std::path::Path;
 use crate::rtorch::{Kind, Tensor};
 
+pub(super) mod host;
+mod pages;
+mod scales;
+mod fixed;
+pub(super) mod spans;
+
+// ES09 commits to the local checkpoint inode and timestamps in the
+// header, and to the header in each page CRC. Verify those fields here
+// before comparing the common content digest with other ranks.
+pub(super) fn stage_index(
+    path: &Path, source: &Path, map: &Value,
+) -> std::io::Result<sha2::digest::Output<sha2::Sha256>> {
+    use pages::{Check, Source, PAGE};
+    use sha2::{Digest, Sha256};
+    use std::fs::File;
+    use std::io::{BufReader, Error, ErrorKind, Read};
+
+    let invalid = || Error::new(ErrorKind::InvalidData, "invalid 1214 Engram index");
+    let mut reader = BufReader::with_capacity(256 * 1024, File::open(path)?);
+    let mut buf = [0u8; PAGE];
+    reader.read_exact(&mut buf)?;
+    let word = |offset| u64::from_le_bytes(buf[offset..offset + 8].try_into().unwrap()) as usize;
+    let src = Source { layer: word(8), n: word(16), w0: word(24), s0: word(32) };
+    let layer = src.layer;
+    let name = |suffix: &str| map["weight_map"][format!("layers.{layer}.engram.embed.{suffix}")].as_str();
+    let file = name("scale").ok_or_else(invalid)?;
+    if name("weight") != Some(file) || path.file_name() != Some(scales::name(layer).as_ref()) {
+        return Err(invalid());
+    }
+    let original = File::open(source.join(file))?;
+    if scales::mapped_header(src, &original, true)? != buf
+        || reader.get_ref().metadata()?.len() != scales::bytes(src.n)
+    {
+        return Err(invalid());
+    }
+    let check = Check::new(&buf);
+    let mut digest = Sha256::new();
+    digest.update(&buf[..40]);
+    for page in 0..src.n.div_ceil(scales::COUNT) {
+        reader.read_exact(&mut buf)?;
+        if !scales::valid(check, page as u32, &buf) { return Err(invalid()); }
+        digest.update(&buf[..PAGE - 4]);
+    }
+    Ok(digest.finalize())
+}
+
+#[test]
+fn stage_index_preserves_content_across_local_generations() {
+    use pages::{Check, Source, PAGE};
+    use std::fs::{self, File};
+    let root = std::env::temp_dir().join(format!("ds41-stage-scale-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let slot = root.join(scales::name(1));
+    let info = serde_json::json!({"weight_map": {
+        "layers.1.engram.embed.weight": "table", "layers.1.engram.embed.scale": "table"
+    }});
+    let make = |name: &str| {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("table");
+        fs::write(&file, [120; 264]).unwrap();
+        let source = Source { layer: 1, n: 1, w0: 0, s0: 256 };
+        let header = scales::mapped_header(source, &File::open(file).unwrap(), true).unwrap();
+        let mut page = [0; PAGE];
+        assert_eq!(scales::encode(Check::new(&header), 0, &[120; 8], &mut page), 0);
+        (dir, [header, page].concat())
+    };
+    let (a, raw) = make("a");
+    let (b, mut other) = make("b");
+    assert_ne!(raw, other);
+    fs::write(&slot, &raw).unwrap();
+    let expected = stage_index(&slot, &a, &info).unwrap();
+    assert!(stage_index(&slot, &b, &info).is_err());
+    for pos in [0, 8, 16, 40, PAGE, PAGE * 2 - 8, PAGE * 2 - 1] {
+        let mut bad = raw.clone();
+        bad[pos] ^= 1;
+        fs::write(&slot, bad).unwrap();
+        assert!(stage_index(&slot, &a, &info).is_err());
+    }
+    fs::write(&slot, &other).unwrap();
+    assert_eq!(stage_index(&slot, &b, &info).unwrap(), expected);
+    let (header, page) = other.split_at_mut(PAGE);
+    scales::encode(Check::new((&*header).try_into().unwrap()), 0, &[119; 8], page);
+    fs::write(&slot, &other).unwrap();
+    assert_ne!(stage_index(&slot, &b, &info).unwrap(), expected);
+    fs::remove_dir_all(root).unwrap();
+}
+
 pub struct Hash {
     pub layer_ids: Vec<usize>,
     max_ngram: usize,
@@ -16,6 +104,7 @@ pub struct Hash {
     offsets: Vec<Vec<i64>>,         // [layer][col]
     multipliers: Vec<Vec<i64>>,     // [layer][shift]
     token_map: Vec<i64>,
+    fixed: Option<fixed::Fixed>,
     pub head_dim: i64,
 }
 
@@ -26,7 +115,8 @@ impl Hash {
     pub fn load(path: &Path) -> Hash {
         let v: Value = serde_json::from_reader(std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap();
         let ints = |x: &Value| x.as_array().unwrap().iter().map(|y| y.as_i64().unwrap()).collect::<Vec<_>>();
-        Hash {
+        let mut h = Hash {
+            fixed: None,
             layer_ids: ints(&v["layer_ids"]).into_iter().map(|x| x as usize).collect(),
             max_ngram: v["max_ngram_size"].as_u64().unwrap() as usize,
             n_heads: v["n_heads"].as_u64().unwrap() as usize,
@@ -36,7 +126,14 @@ impl Hash {
             multipliers: v["multipliers"].as_array().unwrap().iter().map(ints).collect(),
             token_map: ints(&v["token_map"]),
             head_dim: v["head_dim"].as_i64().unwrap(),
+        };
+        if let Ok(mode) = std::env::var("DS41_ENGRAM_FIXED") {
+            if matches!(mode.as_str(), "1" | "check") {
+                h.fixed = fixed::Fixed::new(&h, mode == "check");
+                eprintln!("[ds41-engram] fixed index mode={mode} active={}", h.fixed.is_some());
+            }
         }
+        h
     }
     pub fn cols(&self) -> usize { (self.max_ngram - 1) * self.n_heads }
     pub fn max_ngram(&self) -> usize { self.max_ngram }
@@ -53,12 +150,18 @@ impl Hash {
     /// `at`, appended to `out[layer]` (prefill: a chunk's hash ids without allocations per position).
     pub fn at_into(&self, hist: &[i64], out: &mut [Vec<i64>]) {
         let n = self.max_ngram;
-        let mut toks = vec![self.pad; n];
+        let mut buf = [self.pad; 4];
+        let mut heap;
+        let toks = if n <= buf.len() { &mut buf[..n] } else { heap = vec![self.pad; n]; &mut heap[..] };
         let mut blocked = false;
         for (shift, t) in toks.iter_mut().enumerate() {
             let src = if shift < hist.len() { hist[hist.len() - 1 - shift] } else { DEAD };
             blocked = blocked || shift >= hist.len() || src == DEAD;
             *t = if blocked { self.pad } else { src };
+        }
+        if let Some(f) = &self.fixed {
+            f.append(toks.try_into().expect("four-token index"), out);
+            if !f.check { return; }
         }
         for (li, out) in out.iter_mut().enumerate().take(self.layer_ids.len()) {
             let m = &self.multipliers[li];
@@ -67,6 +170,11 @@ impl Hash {
             for i in 1..n {
                 rolling ^= toks[i].wrapping_mul(m[i]);
                 for h in 0..self.n_heads { out.push(rolling.rem_euclid(self.primes[li][i - 1][h]) + self.offsets[li][c]); c += 1; }
+            }
+            if self.fixed.is_some() {
+                let b = out.len() - 2 * c;
+                assert_eq!(out[b..b+c], out[b+c..], "engram index mismatch at layer {li}");
+                out.truncate(b + c);
             }
         }
     }
@@ -120,13 +228,31 @@ fn stats(rows: usize, t: std::time::Instant) {
     if a.0 == 200 { eprintln!("[ds41-engram] {} gathers: mean {:.1} rows, {:.3} ms", a.0, a.1 as f64 / 200.0, a.2 / 200.0); *a = (0, 0, 0.0); }
 }
 
+/// Use the requested explicit backend on cold bulk misses, including probes
+/// which do not run the serving scheduler's look-ahead.
+fn bulk(n: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS41_ENGRAM_BULK").map_or_else(
+        |_| ["DS41_ENGRAM_PAGES", "DS41_ENGRAM_SCALES"].iter()
+            .any(|k| std::env::var_os(k).is_some_and(|s| !s.is_empty())), |v| v == "1"))
+        && io::explicit() && n >= io::min_rows()
+}
+
+fn local(ck: &Checkpoint, layer: usize, rows: &[i64], head_dim: i64) -> (Vec<u8>, Vec<u8>) {
+    if bulk(rows.len()) {
+        if let Some(t) = io::table(ck, layer) { return t.gather(rows, head_dim); }
+    }
+    let (w, s) = tables(ck, layer);
+    gather(w, s, rows, head_dim)
+}
+
 pub fn rows(ck: &Checkpoint, layer: usize, rows: &[i64], head_dim: i64) -> Tensor {
     // rows a background read already has (the next chunk's, read while this one ran); otherwise distributed compact
     // RAM cache (when active) or the mmap
     let (wbuf, sbuf) = match io::take(ck, layer, rows) {
-        Some(h) => h.join().expect("engram prefetch thread"),
+        Some(h) => h.join().expect("engram prefetch thread").expand(),
         None => super::engram_dist::gather(layer, rows, head_dim)
-            .unwrap_or_else(|| { let (w, s) = tables(ck, layer); gather(w, s, rows, head_dim) }),
+            .unwrap_or_else(|| local(ck, layer, rows, head_dim)),
     };
     upload(wbuf, sbuf, rows.len() as i64, head_dim, ck.dev)
 }
@@ -162,15 +288,17 @@ pub fn warm(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) {
     let _ = tx.try_send((keep, layer, w, s, rows, head_dim));
 }
 
-/// Handle for a background host gather (either a prefill prefetch `JoinHandle` or a zero-spawn persistent-worker reply).
+/// Handle for a background host gather (either a resident prefill queue ticket or a zero-spawn persistent-worker reply).
 pub enum AsyncGather {
-    Thread(std::thread::JoinHandle<(Vec<u8>, Vec<u8>)>),
-    Chan(std::sync::mpsc::Receiver<(Vec<u8>, Vec<u8>)>),
+    Prefetched(Vec<i64>, io::Gathered),
+    Chan(std::sync::mpsc::Receiver<(Vec<i64>, host::Rows)>),
 }
 impl AsyncGather {
-    pub fn join(self) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
+    /// Layer and byte count alone do not identify a gather. Carry the row
+    /// vector back from its worker without a copy, including on graph refresh.
+    pub(super) fn join(self) -> Result<(Vec<i64>, host::Rows), &'static str> {
         match self {
-            AsyncGather::Thread(h) => h.join().map_err(|_| "engram gather thread panicked"),
+            AsyncGather::Prefetched(ids, h) => h.join().map(|v| (ids, v)).map_err(|_| "engram gather thread panicked"),
             AsyncGather::Chan(rx) => rx.recv().map_err(|_| "engram worker channel closed"),
         }
     }
@@ -185,9 +313,9 @@ fn dec_uring_on() -> bool {
 /// The host gather of a later engram layer's rows started on a persistent background worker (zero OS thread spawns per
 /// decode step; the encoder/decoder layers before it run meanwhile); `upload` the result when the layer is reached.
 pub fn rows_async(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) -> AsyncGather {
-    if let Some(h) = io::take(ck, layer, &rows) { return AsyncGather::Thread(h); }
-    let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, Vec<u8>)>(1);
-    let uring_tbl = if dec_uring_on() && io::explicit() { io::table(ck, layer) } else { None };
+    if let Some(h) = io::take(ck, layer, &rows) { return AsyncGather::Prefetched(rows, h); }
+    let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<(Vec<i64>, host::Rows)>(1);
+    let uring_tbl = if bulk(rows.len()) || (dec_uring_on() && io::explicit()) { io::table(ck, layer) } else { None };
     let keep = ck.maps_keepalive();
     let (w, s) = tables(ck, layer);
     type Job = (
@@ -198,7 +326,7 @@ pub fn rows_async(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) 
         &'static [u8],
         Vec<i64>,
         i64,
-        std::sync::mpsc::SyncSender<(Vec<u8>, Vec<u8>)>,
+        std::sync::mpsc::SyncSender<(Vec<i64>, host::Rows)>,
     );
     static WORKERS: std::sync::OnceLock<Vec<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
     static RR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -207,11 +335,11 @@ pub fn rows_async(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) 
             let (tx, rx) = std::sync::mpsc::channel::<Job>();
             std::thread::Builder::new().name(format!("ds41-engram-w{idx}")).spawn(move || {
                 while let Ok((_keep, l, tbl, w, s, rows, hd, reply)) = rx.recv() {
-                    let out = super::engram_dist::gather(l, &rows, hd).unwrap_or_else(|| match tbl {
+                    let out = super::engram_dist::gather_host(l, &rows, hd, host::mode() == 2).unwrap_or_else(|| host::Rows::Flat(match tbl {
                         Some(t) => t.gather(&rows, hd),
                         None => gather(w, s, &rows, hd),
-                    });
-                    let _ = reply.send(out);
+                    }));
+                    let _ = reply.send((rows, out));
                 }
             }).expect("spawn ds41-engram worker");
             tx
@@ -224,22 +352,22 @@ pub fn rows_async(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) 
 
 /// `rows` as the act_quant operands of their BF16 values (E4M3 bytes [n, head_dim], UE8M0 bytes [n, head_dim / 32]).
 pub fn rows_q(ck: &Checkpoint, layer: usize, rows: &[i64], head_dim: i64) -> (Tensor, Tensor) {
-    let (wbuf, sbuf) = match io::take(ck, layer, rows) {
+    let host = match io::take(ck, layer, rows) {
         Some(h) => h.join().expect("engram prefetch thread"),
-        None => super::engram_dist::gather(layer, rows, head_dim)
-            .unwrap_or_else(|| { let (w, s) = tables(ck, layer); gather(w, s, rows, head_dim) }),
+        None => super::engram_dist::gather_host(layer, rows, head_dim, host::mode() == 2)
+            .unwrap_or_else(|| host::Rows::Flat(local(ck, layer, rows, head_dim))),
     };
-    upload_q(wbuf, sbuf, ck.dev)
+    host.upload(ck.dev)
 }
 
-/// The gathered bytes uploaded and requantized on the device (kern::requant_fp8): the bytes act_quant gives `upload`'s
-/// BF16 rows, with no FP32 / BF16 copy of them; the buffers go back to the pool.
-pub fn upload_q(wbuf: Vec<u8>, sbuf: Vec<u8>, dev: crate::rtorch::Device) -> (Tensor, Tensor) {
-    let dev_bytes = |b: &Vec<u8>| super::kern::staged_upload_big(b, dev);
-    let (wd, sd) = (dev_bytes(&wbuf), dev_bytes(&sbuf));
+/// Requantize into fixed CUDA Graph inputs. The staged slots have their own
+/// completion events and the pooled host vectors can be released immediately.
+pub fn upload_q_into(wbuf: Vec<u8>, sbuf: Vec<u8>, q: &Tensor, s: &Tensor) {
+    let wd = super::kern::staged_upload(&wbuf, q.device());
+    let sd = super::kern::staged_upload(&sbuf, q.device());
     give(wbuf);
     give(sbuf);
-    super::kern::requant_fp8(&wd, &sd)
+    super::kern::requant_fp8_into(&wd, &sd, q, s);
 }
 
 /// BF16 values of E4M3 bytes + E8M0 bytes per 32 ([.., K] and [.., K / 32]).
@@ -405,12 +533,14 @@ pub fn prefetch(ck: &Checkpoint, rows: Vec<(usize, Vec<i64>)>, head_dim: i64) {
 /// rows were read before or not). `pread`: the background reads through the page cache. `fadvise`: the next chunk's
 /// pages read ahead by the kernel into the page cache. `mmap`: the original path. All return the same bytes.
 pub mod io {
+    mod joined;
+    mod scale_read;
     use super::Checkpoint;
     use std::collections::HashMap;
     use std::fs::File;
     use std::os::unix::fs::{FileExt, OpenOptionsExt};
     use std::sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex, OnceLock};
-    use std::thread::JoinHandle;
+    mod fifo;
 
     const PAGE: usize = 4096;
     /// Pages per read at most.
@@ -439,7 +569,7 @@ pub mod io {
     }
 
     /// One engram layer's weight [rows, head_dim] FP8 and scale [rows, head_dim / 32] tables in their file.
-    pub struct Table { file: File, w0: usize, s0: usize }
+    pub struct Table { file: File, w0: usize, s0: usize, joined: Option<joined::Joined>, index: Option<scale_read::Index> }
 
     fn key(ck: &Checkpoint, layer: usize) -> (u64, usize) { (ck.id, layer) }
 
@@ -467,54 +597,92 @@ pub mod io {
         o.read(true);
         if mode() == Mode::Direct { o.custom_flags(super::super::load::O_DIRECT); }
         let file = o.open(wp).unwrap_or_else(|e| panic!("open {}: {e}", wp.display()));
-        let t = Arc::new(Table { file, w0, s0 });
+        let joined = joined::Joined::open(ck, layer, &file, w0, s0);
+        let index = if joined.is_none() { scale_read::Index::open(ck, layer, &file, w0, s0) } else { None };
+        let t = Arc::new(Table { file, w0, s0, joined, index });
         m.insert(key(ck, layer), t.clone());
         Some(t)
     }
 
-    type Gathered = JoinHandle<(Vec<u8>, Vec<u8>)>;
-    /// Background gathers by layer: (rows, handle), the newest last; a few per layer (this chunk's and the next).
-    fn pending() -> &'static Mutex<HashMap<(u64, usize), Vec<(Vec<i64>, Gathered)>>> {
-        static P: OnceLock<Mutex<HashMap<(u64, usize), Vec<(Vec<i64>, Gathered)>>>> = OnceLock::new();
+    pub type Gathered = fifo::Ticket<super::host::Rows>;
+
+    #[derive(Clone)]
+    struct Window {
+        data: Arc<Vec<i64>>,
+        span: std::ops::Range<usize>,
+    }
+    impl Window {
+        fn rows(&self) -> &[i64] { &self.data[self.span.clone()] }
+        fn same(&self, b: &Self) -> bool {
+            (Arc::ptr_eq(&self.data, &b.data) && self.span == b.span) || self.rows() == b.rows()
+        }
+        fn partial(&self) -> bool { self.span.len() < self.data.len() }
+    }
+
+    type Pending = HashMap<(u64, usize), Vec<(Window, Gathered)>>;
+    /// The newest tickets come last. A split shares the full ID vector.
+    fn pending() -> &'static Mutex<Pending> {
+        static P: OnceLock<Mutex<Pending>> = OnceLock::new();
         P.get_or_init(Default::default)
     }
-    /// A background gather's completion, for the one queued after it (`prefetch_rows`).
-    #[derive(Default)]
-    struct Done { m: Mutex<bool>, c: std::sync::Condvar }
-    impl Done {
-        fn wait(&self) { let mut d = self.m.lock().unwrap(); while !*d { d = self.c.wait(d).unwrap(); } }
-    }
-    /// Sets `Done` when dropped (also when the gather panics: the next one is not left waiting).
-    struct Signal(Arc<Done>);
-    impl Drop for Signal { fn drop(&mut self) { *self.0.m.lock().unwrap() = true; self.0.c.notify_all(); } }
-
     /// Starts reading `rows` of the layer in the background (explicit modes, prefill-sized gathers only). The
-    /// background gathers run one at a time in the order asked (each waits for the one before): a prompt's first chunk
+    /// background gathers run one at a time in the order asked (one resident FIFO): a prompt's first chunk
     /// asks for layer 1's rows, then layer 14's, then the next chunk's, and layer 1 is needed first (after layer 0,
     /// ~50 ms at 4096 tokens). The device's random reads scale with the queue depth up to ~256 (`threads`: ~1.15M 4 KiB
     /// reads/s on every node, 64 gave ~0.4M); two gathers at once split it, so layer 1's rows came at the time both
     /// were done (~80 ms each at 256 threads, a 60-90 ms stall in layer 1 of every 4k request), alone at ~56 ms.
     pub fn prefetch_rows(ck: &Checkpoint, layer: usize, rows: Vec<i64>, head_dim: i64) {
-        if !explicit() || rows.len() < min_rows() { return; }
+        prefetch_shared(ck, layer, Arc::new(rows), head_dim, false);
+    }
+
+    /// The worker, pending identity and SP consumer share one immutable vector.
+    /// A speculative entry is only reusable when all its table indices agree.
+    pub(crate) fn prefetch_shared(ck: &Checkpoint, layer: usize, rows: Arc<Vec<i64>>, head_dim: i64, ensure: bool) {
+        let n = rows.len();
+        prefetch_range(ck, layer, rows, 0..n, head_dim, ensure)
+    }
+
+    pub(crate) fn prefetch_range(ck: &Checkpoint, layer: usize, data: Arc<Vec<i64>>,
+                                span: std::ops::Range<usize>, head_dim: i64, ensure: bool) {
+        if !explicit() || span.len() < min_rows() { return; }
+        assert!(span.start <= span.end && span.end <= data.len());
+        let rows = Window { data, span };
         let Some(t) = table(ck, layer) else { return };
-        static LANE: Mutex<Option<Arc<Done>>> = Mutex::new(None);
-        let me = Arc::new(Done::default());
-        let prev = LANE.lock().unwrap().replace(me.clone());
-        let r = rows.clone();
-        let h = std::thread::spawn(move || {
-            let _s = Signal(me);
-            if let Some(p) = prev { p.wait(); }
-            super::super::engram_dist::gather(layer, &r, head_dim).unwrap_or_else(|| t.gather(&r, head_dim))
-        });
         let mut p = pending().lock().unwrap();
         let v = p.entry(key(ck, layer)).or_default();
+        if ensure && v.iter().any(|(r, _)| r.same(&rows)) { return; }
+        // Bound the saved request vector in addition to the number of tickets.
+        if rows.data.capacity() > (16 << 20) / std::mem::size_of::<i64>() { return; }
+        let r = rows.clone();
+        let Some(h) = fifo::submit(move || {
+            super::super::engram_dist::gather_host(layer, r.rows(), head_dim, super::host::mode() == 2)
+                .unwrap_or_else(|| t.gather_lookahead(r.rows(), head_dim))
+        }) else { return; };
         v.push((rows, h));
-        if v.len() > 3 { v.remove(0); }   // never asked for (an aborted request): its thread finishes, the result drops
+        // Up to two prefetched pieces, each with two partial tickets.
+        // A fourth ticket must share its backing vector with another.
+        while v.len() > 3 {
+            if v.len() == 4 && v.iter().all(|(a,_)| a.partial())
+                && v.windows(2).any(|w| Arc::ptr_eq(&w[0].0.data, &w[1].0.data)) { break; }
+            v.remove(0); // cancel if queued, release after use if running
+        }
+    }
+    #[test]
+    fn prefetch_identity_includes_the_selected_range() {
+        let data = Arc::new(vec![3, 4, 5, 6, 3, 4]);
+        let head = Window { data: data.clone(), span: 0..2 };
+        let tail = Window { data: data.clone(), span: 2..4 };
+        let equal = Window { data: data.clone(), span: 4..6 };
+        let other = Window { data: Arc::new(vec![3,4]), span: 0..2 };
+        assert!(!head.same(&tail));
+        assert!(head.same(&equal) && other.same(&head));
+        assert!(head.partial() && !other.partial());
+        assert_eq!(tail.rows(), &[5,6]);
     }
     /// The background gather of exactly these rows, if one was started.
     pub fn take(ck: &Checkpoint, layer: usize, rows: &[i64]) -> Option<Gathered> {
         let mut p = pending().lock().unwrap();
-        let hit = p.get_mut(&key(ck, layer)).and_then(|v| v.iter().position(|(r, _)| r.as_slice() == rows).map(|i| v.remove(i).1));
+        let hit = p.get_mut(&key(ck, layer)).and_then(|v| v.iter().position(|(r, _)| r.rows() == rows).map(|i| v.remove(i).1));
         if rows.len() >= min_rows() && std::env::var("DS41_ENGRAM_STATS").is_ok_and(|v| v == "1") {
             eprintln!("[ds41-engram] layer {layer} gather of {} rows: {}", rows.len(), if hit.is_some() { "prefetched" } else { "not prefetched" });
         }
@@ -636,9 +804,40 @@ pub mod io {
             (wbuf, sbuf)
         }
 
+        fn gather_lookahead(&self, rows: &[i64], head_dim: i64) -> super::host::Rows {
+            static MAP: OnceLock<u8> = OnceLock::new();
+            let mode = *MAP.get_or_init(|| match std::env::var("DS41_ENGRAM_LOCAL_MAP").as_deref() {
+                Ok("1") => 1,
+                Ok("check") => 2,
+                _ => 0,
+            });
+            if mode != 0 && head_dim == 256 && (4096..=524288).contains(&rows.len())
+                && uring_on() && super::host::mode() == 2 {
+                let t0 = std::time::Instant::now();
+                if let Some(v) = self.index.as_ref().and_then(|s| s.mapped(self, rows, mode==2)) {
+                    super::stats(rows.len(), t0);
+                    return v;
+                }
+            }
+            super::host::Rows::Flat(self.gather(rows, head_dim))
+        }
+
+        /// Fill only the missing, disjoint slots in an existing response.
+        /// Failure means that the caller must overwrite all requested slots.
+        pub(crate) fn scatter(&self, ids:&[u32], pos:&[usize], w:&mut[u8], s:&mut[u8]) -> bool {
+            uring_on() && self.index.as_ref().is_some_and(|idx| idx.scatter(&self.file, ids, pos, w, s))
+        }
+
         /// The rows' weight bytes [n * head_dim] and scale bytes [n * head_dim / 32], as `super::gather`.
         pub fn gather(&self, rows: &[i64], head_dim: i64) -> (Vec<u8>, Vec<u8>) {
             let t0 = std::time::Instant::now();
+            if head_dim == super::pages::W as i64 && uring_on() {
+                if let Some(pair) = self.joined.as_ref().and_then(|p| p.gather(rows))
+                    .or_else(|| self.index.as_ref().and_then(|idx| idx.gather(self, rows))) {
+                    super::stats(rows.len(), t0);
+                    return pair;
+                }
+            }
             let (items, runs) = self.plan(rows, head_dim);
             let (wb, sb) = (head_dim as usize, head_dim as usize / 32);
             if uring_on() && !runs.is_empty() {
@@ -705,7 +904,7 @@ pub mod io {
                 f.sync_all().unwrap();
             }
             let file = File::open(&path).unwrap();
-            let tbl = Table { file, w0, s0 };
+            let tbl = Table { file, w0, s0, joined: None, index: None };
             // Mix single-page random rows, contiguous >4-page run (0..64), duplicate rows, and last EOF row (255).
             let mut rows: Vec<i64> = (0..64).collect();
             rows.extend([255, 190, 128, 255, 7, 200, 190, 254, 129, 255]);
@@ -760,7 +959,7 @@ pub mod io {
                 .custom_flags(crate::ds41::load::O_DIRECT)
                 .open(&path)
                 .unwrap_or_else(|_| File::open(&path).unwrap());
-            let tbl = Table { file, w0, s0 };
+            let tbl = Table { file, w0, s0, joined: None, index: None };
             let mut rows: Vec<i64> = (0..48).collect();
             rows.extend([127, 64, 127, 3, 126]);
             let (items, runs) = tbl.plan(&rows, head_dim);

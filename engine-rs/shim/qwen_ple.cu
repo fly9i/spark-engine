@@ -1,11 +1,8 @@
-// PLE (hashed n-gram embedding injected into the 4-stream residual), decode / verify rows. Hidden D and head width RD per model
-// (template parameter M, qwen_dims.cuh: Qwen3.8 2560 / 160, Qwen4 2048 / 128); shapes below for Qwen3.8. The ring decoder is
-// the Qwen3.8 EXL3 n-gram codec; Qwen4's official table (FP8 rows x one global scale) is resident on the device and read
-// by fp8_gather_kernel (hash and row gather on the GPU).
-//   emb[r] = concat_h (codebook(ring states) * scale + head_bias[h])           16 heads x 160 (exl3 n-gram rings)
-//   key = GroupRMS(emb @ key_proj^T)*(1+nk) [4,2560];  value = emb @ value_proj^T [2560];  query = GroupRMS(X)*(1+nq)
-//   d_s = key_s . query_s / sqrt(2560);  gate_s = sigmoid(sign(d) sqrt(max(|d|, 1e-6)))
-//   gated_s = gate_s * value;  nrm = GroupRMS(gated)*(1+nc) [10240]
+// Qwen4 PLE. The GPU gathers resident FP8 n-grams or decodes rows
+// gathered on the host by the NVMe reader. Both use one global scale.
+//   key = GroupRMS(emb @ key_proj^T)*(1+nk) [4,2048];  value = emb @ value_proj^T [2048];  query = GroupRMS(X)*(1+nq)
+//   d_s = key_s . query_s / sqrt(2048);  gate_s = sigmoid(sign(d) sqrt(max(|d|, 1e-6)))
+//   gated_s = gate_s * value;  nrm = GroupRMS(gated)*(1+nc) [8192]
 //   X += gated + silu(w0 nrm[t-9] + w1 nrm[t-6] + w2 nrm[t-3] + w3 nrm[t])    (window: the 9 previous rows)
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -17,40 +14,6 @@ namespace qple {
 
 constexpr int H = 4, NH = 16, WIN = 9;   // per model: D = M::D, F = H * D, RD = M::PLE_RD
 
-__device__ __forceinline__ float mul1(uint32_t state)
-{
-    uint32_t x = state * 0x83DCD12Du;
-    uint32_t s = __dp4a(x, 0x01010101u, 0u);
-    half h = __ushort_as_half((unsigned short) (0x6400u + s));
-    return __half2float(__hfma(h, __ushort_as_half(0x1eee), __ushort_as_half(0xc931)));
-}
-
-// packed [R*16, words] int16 rings (row r, head h at r*16 + h); emb [R, 2560] fp32. One thread per element.
-template <class M>
-__global__ void decode_kernel(const uint16_t* __restrict__ packed, int words, int bits, const half* __restrict__ head_bias,
-                              float* __restrict__ emb, int R)
-{
-    constexpr int RD = M::PLE_RD;
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= R * NH * RD) return;
-    int rh = i / RD, e = i % RD, h = rh % NH;
-    const uint16_t* row = packed + (int64_t) rh * words;
-    float scale = __half2float(__ushort_as_half(row[0]));
-    const uint16_t* stream = row + 1;
-    int nw = words - 1;
-    uint32_t state = 0;
-    int nsym = (15 + bits) / bits;
-    for (int j = 0; j < nsym; ++j)
-    {
-        int pos = (e - j + RD) % RD;
-        int b = pos * bits;
-        uint32_t win = (uint32_t) stream[b >> 4] | ((uint32_t) stream[((b >> 4) + 1) % nw] << 16);
-        uint32_t sym = (win >> (b & 15)) & ((1u << bits) - 1);
-        state |= sym << (j * bits);
-    }
-    state &= 0xffffu;
-    emb[(int64_t) rh * RD + e] = mul1(state) * scale + __half2float(head_bias[h * RD + e]);
-}
 
 __device__ __forceinline__ float block_sum(float v, float* red)
 {
@@ -64,7 +27,7 @@ __device__ __forceinline__ float block_sum(float v, float* red)
     return s;
 }
 
-// grid (R, 4 streams), 256 threads. gated [R, 4, 2560], nrm [R, 10240] (chain buffer).
+// grid (R, 4 streams), 256 threads. gated [R, 4, 2048], nrm [R, 8192] (chain buffer).
 template <class M>
 __global__ __launch_bounds__(256) void gate_kernel(const float* __restrict__ X, const float* __restrict__ key,
                                                    const float* __restrict__ value, const float* __restrict__ nk1,
@@ -98,7 +61,7 @@ __device__ __forceinline__ float conv_w(half v) { return __half2float(v); }
 __device__ __forceinline__ float conv_w(__nv_bfloat16 v) { return __bfloat162float(v); }
 
 // X[r][c] += gated[r][c] + silu(conv) over history = window (9 rows, oldest first) ++ nrm rows (conv weight in the
-// checkpoint's dtype, M::PleConv: Qwen3.8 F16, Qwen4 BF16)
+// checkpoint's dtype, M::PleConv: BF16)
 template <class M>
 __global__ void conv_add_kernel(float* __restrict__ X, const float* __restrict__ gated, const float* __restrict__ nrm,
                                 const float* __restrict__ win, const typename M::PleConv* __restrict__ w, int R)
@@ -174,17 +137,7 @@ __global__ void commit_kernel(float* __restrict__ win, const float* __restrict__
 
 extern "C" {
 
-int qwen_ple_decode(const void* packed, int words, int bits, const void* head_bias, void* emb, int R, cudaStream_t st)
-{
-    return qwen_dispatch([&](auto m) {
-        using M = decltype(m);
-        int n = R * qple::NH * M::PLE_RD;
-        qple::decode_kernel<M><<<(n + 255) / 256, 256, 0, st>>>((const uint16_t*) packed, words, bits, (const half*) head_bias, (float*) emb, R);
-        return (int) cudaGetLastError();
-    });
-}
-
-// X [R,4,2560] fp32 updated in place; nrm [R,10240] scratch kept for the commit; gated [R,10240] scratch.
+// X [R,4,2048] fp32 updated in place; nrm [R,8192] scratch kept for the commit; gated [R,8192] scratch.
 int qwen_ple_apply(void* X, const void* key, const void* value, const void* nk1, const void* nq1, const void* nc1,
                    const void* conv_w, const void* win, void* gated, void* nrm, int R, cudaStream_t st)
 {

@@ -5,6 +5,8 @@ pub mod encoding;
 pub mod metrics;
 pub mod mm;
 pub mod server;
+mod stops;
+pub(super) mod stop_hint;
 
 pub fn serve_http(args: &[String]) {
     server::run_cli(args);
@@ -228,7 +230,7 @@ mod http_tests {
 
     #[test]
     fn dsml_leading_angle_bracket_never_leaks_across_stream_chunks() {
-        let p = Path::new("/data/llm/ds41f-1214/tokenizer.json");
+        let p = Path::new("/models/DeepSeek-V4.1-Flash-1214/tokenizer.json");
         if !p.exists() {
             return;
         }

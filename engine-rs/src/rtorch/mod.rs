@@ -5,6 +5,7 @@
 pub mod alloc;
 pub mod extra_ops;
 pub mod ops;
+pub(crate) mod layout;
 pub mod safetensors;
 pub mod tensor;
 

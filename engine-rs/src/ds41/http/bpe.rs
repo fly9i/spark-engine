@@ -936,6 +936,8 @@ impl BpeTokenizer {
         }
     }
 
+    pub(super) fn decoder_len(&self) -> usize { self.id_to_bytes.len() }
+
     pub fn decode_bytes(&self, id: i64, skip_special: bool) -> &[u8] {
         let u = id as usize;
         if u >= self.id_to_bytes.len() {
@@ -957,7 +959,7 @@ impl BpeTokenizer {
 }
 
 /// Incremental UTF-8 streaming decoder (never emits U+FFFD replacement chars on split multi-byte UTF-8).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct StreamDecoder {
     pending: Vec<u8>,
 }

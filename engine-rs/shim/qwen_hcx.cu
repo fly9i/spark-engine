@@ -195,7 +195,6 @@ extern "C" {
 int qwen_hcx_norm(void* X, const void* post, const void* y, const void* w1, const void* suh, const void* winj, void* n, void* xh,
                   void* injp, int R, cudaStream_t st)
 {
-    if (qdims::g_variant != qdims::Q4::VARIANT) return -1;
     qhcx::norm_kernel<<<R * qhcx::H, qhcx::NT, 0, st>>>((float*) X, (const float*) post, (const float*) y, (const float*) w1, (const half*) suh,
                                                    (const __nv_bfloat16*) winj, (float*) n, (half*) xh, (float*) injp);
     return (int) cudaGetLastError();
@@ -203,14 +202,12 @@ int qwen_hcx_norm(void* X, const void* post, const void* y, const void* w1, cons
 int qwen_hcx_mid(const void* part, int S, const void* svh, const void* suh2, const void* injp, void* xh2, void* post, int R, int inject,
                  cudaStream_t st)
 {
-    if (qdims::g_variant != qdims::Q4::VARIANT) return -1;
     qhcx::mid_kernel<<<R, qhcx::RK / 4, 0, st>>>((const float*) part, S, (const half*) svh, (const half*) suh2, (const float*) injp,
                                                  (half*) xh2, (float*) post, R, inject);
     return (int) cudaGetLastError();
 }
 int qwen_hcx_upmix(const void* part, int S, const void* svh, const void* n, void* mixed, int R, cudaStream_t st)
 {
-    if (qdims::g_variant != qdims::Q4::VARIANT) return -1;
     const int warps = R * (qhcx::D / 128);
     qhcx::upmix_kernel<<<(warps * 32 + 255) / 256, 256, 0, st>>>((const float*) part, S, (const half*) svh, (const float*) n,
                                                                  (float*) mixed, R);

@@ -1,8 +1,7 @@
 //! Where the draft head's frequent sub-vocabulary comes from (QWEN_DRAFT_VOCAB, default "65536"): a path, or a size N looked up
-//! next to the model: `<model>/draft_vocab_N.json`, `<model>/../draft_vocab_N.json` (Qwen3.8,
-//! where it always was), `<model>/../../derived/draft_vocab_N.json` (Qwen4: counted on Qwen4
-//! text). QWEN_DRAFT_VOCAB_DIR, else QWEN_ASSETS (the release's assets/qwen38 or assets/qwen4), overrides the search with one directory. The first existing file
-//! wins; none: the first candidate (Model::load then builds no draft head and the MTP uses the full output head).
+//! in the model directory, its parent, or the derived directory. QWEN_DRAFT_VOCAB_DIR
+//! (or QWEN_ASSETS, e.g. assets/qwen4) overrides the search path. A missing vocabulary
+//! falls back to the full output head.
 use std::path::Path;
 
 pub fn resolve(dir: &Path, v: &str) -> String {

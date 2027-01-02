@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! spark-engine: unified Rust + CUDA inference engine for DeepSeek-V4.1-Flash (TP3 / TP2)
-//! and Qwen3.8-Flash-Next / Qwen4-35B-A3B (single-GPU) on NVIDIA DGX Spark (GB10 / SM_121).
+//! and Qwen4-35B-A3B (single-GPU) on NVIDIA DGX Spark (GB10 / SM_121).
 #![allow(dead_code)]
 
 mod ablate;
@@ -21,8 +21,47 @@ mod tp;
 use std::path::Path;
 
 fn main() {
-    tp::set_fp32_accum(); // enforce FP32 accumulation on FP16/BF16 cuBLAS GEMMs
     let args: Vec<String> = std::env::args().collect();
+    if let Some(cmd) = args.get(1).filter(|c| c.starts_with("qwen-") && *c != "qwen-clamp-test") {
+        let needed = match cmd.as_str() {
+            "qwen-check" | "qwen-pcache-selftest" => 3,
+            "qwen-serve" | "qwen-gen" | "qwen-spec" | "qwen-batch" | "qwen-feed" => 4,
+            "qwen-refusal-dir" | "qwen-mm-tail" | "qwen-step" | "qwen-step-batch" => 6,
+            "qwen-vision-probe" => 8,
+            _ => {
+                eprintln!("unknown Qwen4 command {cmd}");
+                std::process::exit(2);
+            }
+        };
+        if args.len() < needed || (cmd == "qwen-check" && args.len() != needed) {
+            eprintln!("usage: spark-engine {cmd} <Qwen4 checkpoint> ...");
+            std::process::exit(2);
+        }
+        let dir = &args[2];
+        if matches!(cmd.as_str(), "qwen-check" | "qwen-serve") {
+            if let Err(err) = qwen::cfg::check_serving_precision() {
+                eprintln!("[qwen4] {err}");
+                std::process::exit(2);
+            }
+        }
+        if let Err(err) = qwen::cfg::init(Path::new(dir)) {
+            eprintln!("[qwen4] {dir}: {err}");
+            std::process::exit(2);
+        }
+        if cmd == "qwen-check" {
+            println!("[qwen4] {} configuration accepted", qwen::cfg::get().model_type);
+            return;
+        }
+    }
+    // Keep non-serving DS model runs on the service rounding policy.
+    // The isolated operator benchmark can still reproduce historical Lt results.
+    if matches!(args.get(1).map(String::as_str), Some(
+        "ds41-bench" | "ds41-golden" | "ds41-dspark-golden" | "ds41-prefill-kl"
+        | "ds41-spec" | "ds41-ckpt-test" | "ds41-refusal-dir" | "ds41-feed"
+    )) {
+        ds41::profile::require_woa_bf16();
+    }
+    tp::set_fp32_accum(); // enforce FP32 accumulation on FP16/BF16 cuBLAS GEMMs
     match args.get(1).map(String::as_str) {
         // ---- DeepSeek-V4.1-Flash (TP3 / TP2) ----
         Some("ds41-serve") => ds41::serve::serve(Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4])),
@@ -68,7 +107,7 @@ fn main() {
         Some("ds41-clamp-test") => ds41::probe::clamp_norm_test(),
         Some("ds41-feed") => ds41::probe::feed(Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4])),
 
-        // ---- Qwen3.8-Flash-Next / Qwen4-35B-A3B ----
+        // ---- Qwen4-35B-A3B ----
         Some("qwen-serve") => qwen::serve::serve(Path::new(&args[2]), Path::new(&args[3])),
         Some("qwen-vision-probe") => qwen::vision::probe(
             Path::new(&args[2]), &args[3],
@@ -110,7 +149,7 @@ fn main() {
         Some("tp-network-probe") => tp::network_probe(Path::new(&args[2])),
 
         _ => {
-            eprintln!("usage: spark-engine <ds41-serve|ds41-bench|ds41-golden|ds41-kernel-test|qwen-serve|qwen-gen|pcache-golden|...> ...");
+            eprintln!("usage: spark-engine <ds41-serve|ds41-bench|ds41-golden|ds41-kernel-test|qwen-check|qwen-serve|qwen-gen|pcache-golden|...> ...");
             std::process::exit(2);
         }
     }

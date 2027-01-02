@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-//! Persistent prefix cache for Qwen3.8-Flash-Next on the local NVMe (QWEN_PCACHE=1, serving only). Mirrors the GLM
+//! Persistent prefix cache for Qwen4 on the local NVMe (QWEN_PCACHE=1, serving only). Mirrors the GLM
 //! engine's prefix cache (src/pcache.rs) — same O_DIRECT pinned double-buffered writer, per-chunk checksums, JSON
 //! tensor-table header, streaming prefix hash, LRU byte-budget index, binary+model+numerics identity — but single
 //! node (no TP replication, no segments): one `.snap` file holds a whole prompt checkpoint (token ids + the flat
@@ -175,7 +175,7 @@ thread_local! { static PC: RefCell<Option<Pc>> = const { RefCell::new(None) }; }
 
 fn identity(binary: &str, model: &Path) -> String {
     let skip = ["QWEN_SERVE_", "QWEN_PCACHE", "QWEN_KV_TOKENS", "QWEN_MEMGUARD", "QWEN_ASSETS", "QWEN_REQLOG", "QWEN_TIMING",
-                "QWEN_KEEP_SHARD_CACHE", "QWEN_NGRAM_CACHE_MB", "QWEN_NGRAM_HOT", "QWEN_PLE_SERIAL", "QWEN_BATCH", "QWEN_TAIL", "QWEN_STATE_DUMP", "QWEN_DUMP"];
+                "QWEN_KEEP_SHARD_CACHE", "QWEN_BATCH", "QWEN_TAIL", "QWEN_STATE_DUMP", "QWEN_DUMP"];
     let mut env: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| (k.starts_with("QWEN_") && !skip.iter().any(|s| k.starts_with(s))) || k.starts_with("SPARK_ABLATE"))
         .collect();
@@ -196,7 +196,7 @@ fn mtime(p: &Path) -> u64 { std::fs::metadata(p).and_then(|m| m.modified()).ok()
 /// Serve startup (QWEN_PCACHE=1): scan the identity's directory, load the valid `.snap` index in LRU order, start the writer.
 pub(crate) fn init(model: &Path) {
     let t0 = Instant::now();
-    let root = PathBuf::from(std::env::var("QWEN_PCACHE_DIR").unwrap_or_else(|_| "/tmp/qwen38-prefix-cache".into()));
+    let root = PathBuf::from(std::env::var("QWEN_PCACHE_DIR").unwrap_or_else(|_| "/tmp/qwen4-prefix-cache".into()));
     let cap = env_u64("QWEN_PCACHE_GIB", 100) << 30; let min = env_u64("QWEN_PCACHE_MIN", 1024) as usize;
     let binary = std::fs::read(std::env::current_exe().unwrap()).map(|b| { use sha2::Digest; sha2::Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect::<String>() }).expect("prefix cache: read the engine binary");
     let identity = identity(&binary, model); let dir = root.join(short(&identity));

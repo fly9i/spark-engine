@@ -357,6 +357,23 @@ pub fn rsag_probe(out:&std::path::Path,rows:i64,dim:i64) {
     std::fs::write(out.join(format!("rsag-rank{}.json",tp.rank)),serde_json::to_string_pretty(&json!({"rank":tp.rank,"world":tp.world,"cases":cases})).unwrap()).unwrap();
 }
 
+// Check actual bytes (including the sign of zero). These probes use
+// contiguous tensors, so no data copy is needed to make a byte view.
+pub(crate) fn probe_equal(a: &Tensor, b: &Tensor) -> bool {
+    use crate::rtorch::Kind;
+    a.kind() == b.kind() && a.size() == b.size()
+        && a.view_dtype(Kind::Uint8).equal(&b.view_dtype(Kind::Uint8))
+}
+
+// A graph which reduces the same positive input in-place 64 or 100
+// times overflows within a few replays. Keep one independent row per
+// node and check the result after the timed region.
+pub(crate) fn check_probe_replays(x: &Tensor, passes: i32) {
+    let value = (world().world as f64).powi(passes);
+    let expected = Tensor::full(x.size(), value, (x.kind(), x.device()));
+    assert!(value.is_finite() && probe_equal(x, &expected), "allreduce replay count differs after {passes} passes");
+}
+
 /// TP3 P2 (docs/06-TP3.md §11): N-way lean RDMA allreduce (GLM53_RDMA_ARN_INIT=1, GLM53_RDMA_AR=1) against the
 /// rank-ordered FP32 sum x0+x1+... formed locally (every rank regenerates every rank's input from fixed seeds), eager and
 /// inside a replayed CUDA graph with changing inputs; then latency per size inside a graph (rows x `dim` FP32).
@@ -370,22 +387,25 @@ pub fn arn_probe(out:&std::path::Path,dim:i64) {
     let expected=|rows:i64,k:i64|{let mut acc=input(rows,0,k);for r in 1..tp.world{acc=&acc+input(rows,r,k);}acc};
     for rows in [1i64,2,3,5,8,16,32,51] {
         let x=input(rows,tp.rank,0);allreduce(&x);crate::rtorch::Cuda::synchronize(0);
-        assert!(x.equal(&expected(rows,0)),"rank-ordered sum differs rows={rows}");
+        assert!(probe_equal(&x, &expected(rows,0)),"rank-ordered sum differs rows={rows}");
         let g=input(rows,tp.rank,0);graph::begin().unwrap();allreduce(&g);graph::end().unwrap();
         for k in 1..4 {let _=g.shallow_clone().copy_(&input(rows,tp.rank,k));graph::replay().unwrap();crate::rtorch::Cuda::synchronize(0);
-            assert!(g.equal(&expected(rows,k)),"graph replay differs rows={rows} k={k}");}
+            assert!(probe_equal(&g, &expected(rows,k)),"graph replay differs rows={rows} k={k}");}
         graph::destroy();
     }
     eprintln!("[arn-probe] rank{}/{} rank-ordered sum bitwise (eager + graph replay) PASS",tp.rank,tp.world);
     for rows in [1i64,2,3,4,8,16,32] {
-        let x=Tensor::ones([rows,dim],(Kind::Float,dev));
-        let op=||{for _ in 0..64 {allreduce(&x);}};
+        let x = Tensor::ones([64, rows, dim], (Kind::Float, dev));
+        let inputs: Vec<_> = (0..64).map(|i| x.select(0, i)).collect();
+        let op = || { for t in &inputs { allreduce(t); } };
         op();crate::rtorch::Cuda::synchronize(0);graph::begin().unwrap();op();graph::end().unwrap();
         for _ in 0..3{graph::replay().unwrap();}crate::rtorch::Cuda::synchronize(0);
         let mut v=Vec::new();
         for _ in 0..9 {allreduce(&Tensor::zeros([1],(Kind::Float,dev)));crate::rtorch::Cuda::synchronize(0);
             let t=std::time::Instant::now();graph::replay().unwrap();crate::rtorch::Cuda::synchronize(0);v.push(t.elapsed().as_secs_f64()*1e6/64.);}
-        graph::destroy();v.sort_by(|a,b|a.partial_cmp(b).unwrap());
+        graph::destroy();
+        check_probe_replays(&x, 1 + 3 + 9);
+        v.sort_by(|a,b|a.partial_cmp(b).unwrap());
         cases.push(json!({"rows":rows,"bytes":rows*dim*4,"us_median":v[4],"us_min":v[0]}));
         eprintln!("[arn-probe] rank{} rows={rows} {} KiB: {:.1} us (min {:.1})",tp.rank,rows*dim*4/1024,v[4],v[0]);
     }

@@ -1,45 +1,13 @@
-//! Model configuration of the Qwen engine, from the checkpoint's config.json. Qwen3.8-Flash-Next (`qwen4_exp`) and
-//! Qwen4-35B-A3B (`qwen4_moe`) are one architecture at two sizes (transformers' qwen4_moe inherits everything from
-//! qwen4_exp), so the forward in model.rs is shared and takes its sizes from here.
-//!
-//! Three things are decided at load:
-//! - `arch`: which instantiation of the CUDA kernels runs (shim/qwen_dims.cuh, `qwen_set_variant`). The kernels keep their
-//!   sizes as compile-time constants, so a config must match one instantiation exactly (`KERNEL_DIMS`); anything else is
-//!   rejected here with the mismatching field, not by a shape assertion deep in the forward.
-//! - `linear`: the format of the projections (GDN / QSA / shared expert / lm_head / MTP fc): EXL3 trellis (Qwen3.8) or plain
-//!   BF16 (Qwen4's FP8 checkpoint keeps every non-expert weight in BF16) -> model::Linear.
-//! - `experts`: the routed experts' format: EXL3 (moe_exl3.cuh) or FP8 with 128 x 128 F32 block scales -> model::Experts.
-//!
-//! The config is process-wide (one model per engine process): `load` sets it once, `get` reads it.
+//! Qwen4-35B-A3B. Validate the checkpoint before CUDA or any weight mappings.
+//! The FP8 checkpoint can also contain trellis overrides on individual layers.
+//! Per-tensor selection lives in model.rs. CUDA sizes follow shim/qwen_dims.cuh.
 use serde_json::Value;
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// Kernel instantiation (the `VARIANT` of shim/qwen_dims.cuh).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Arch { Qwen38 = 0, Qwen4 = 1 }
-
-/// Projection weight format (model::Linear).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LinearFormat { Exl3, Bf16 }
-
-/// Routed-expert weight format (model::Experts).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExpertFormat { Exl3, Fp8B128 }
-
-/// Sizes the CUDA kernels are compiled for, per instantiation (mirror of shim/qwen_dims.cuh).
-struct KernelDims { arch: Arch, hidden: i64, hc_rank: i64, gdn_v_heads: i64, qsa_heads: i64, experts: i64, topk: i64, ple_head_dim: i64 }
-const KERNEL_DIMS: [KernelDims; 2] = [
-    KernelDims { arch: Arch::Qwen38, hidden: 2560, hc_rank: 320, gdn_v_heads: 48, qsa_heads: 24, experts: 512, topk: 10, ple_head_dim: 160 },
-    KernelDims { arch: Arch::Qwen4, hidden: 2048, hc_rank: 256, gdn_v_heads: 32, qsa_heads: 16, experts: 256, topk: 8, ple_head_dim: 128 },
-];
-
 #[derive(Clone, Debug)]
 pub struct QwenCfg {
     pub model_type: String,
-    pub arch: Arch,
-    pub linear: LinearFormat,
-    pub experts_fmt: ExpertFormat,
     /// hidden size (one HC stream)
     pub hidden: i64,
     /// HC mix low rank
@@ -67,7 +35,7 @@ pub struct QwenCfg {
     pub vision_out: Option<i64>,
 }
 
-/// Sizes both models share; the kernels keep them as plain constants.
+/// Qwen4 dimensions shared by the Rust and CUDA implementations.
 pub const HC_STREAMS: i64 = 4;
 pub const GDN_QK_HEADS: i64 = 16;
 pub const GDN_HEAD: i64 = 128;
@@ -78,35 +46,49 @@ pub const QSA_HEAD: i64 = 256;
 pub const PLE_WIN: i64 = 9;
 
 impl QwenCfg {
-    /// GDN conv channels q | k | v (Qwen3.8 10240)
+    /// GDN conv channels q | k | v
     pub fn gdn_conv_dim(&self) -> i64 { (2 * GDN_QK_HEADS + self.gdn_v_heads) * GDN_HEAD }
-    /// GDN output / z width (Qwen3.8 6144)
+    /// GDN output / z width
     pub fn gdn_out(&self) -> i64 { self.gdn_v_heads * GDN_HEAD }
-    /// GDN a | b width (Qwen3.8 96)
+    /// GDN a | b width
     pub fn gdn_ab(&self) -> i64 { 2 * self.gdn_v_heads }
-    /// QSA attention output width (Qwen3.8 6144)
+    /// QSA attention output width
     pub fn qsa_out(&self) -> i64 { self.qsa_heads * QSA_HEAD }
-
-    pub fn from_dir(dir: &Path) -> Result<Self, String> {
-        let p = dir.join("config.json");
-        let f = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        let v: Value = serde_json::from_slice(&f).map_err(|e| format!("{}: {e}", p.display()))?;
-        Self::from_json(&v)
-    }
 
     pub fn from_json(cfg: &Value) -> Result<Self, String> {
         let model_type = cfg["model_type"].as_str().unwrap_or("").to_string();
-        if !matches!(model_type.as_str(), "qwen4_exp" | "qwen4_moe") {
-            return Err(format!("model_type {model_type:?}: the Qwen engine takes qwen4_exp (Qwen3.8-Flash-Next) or qwen4_moe (Qwen4)"));
+        if model_type != "qwen4_moe" {
+            return Err(format!("unsupported model_type {model_type:?}, expected qwen4_moe"));
         }
         let t = &cfg["text_config"];
+        if let Some(kind) = t.get("model_type") {
+            if kind != "qwen4_moe_text" {
+                return Err(format!("unsupported text_config.model_type {kind}"));
+            }
+        }
+        let q = &cfg["quantization_config"];
+        if q["quant_method"] != "fp8" || q["activation_scheme"] != "dynamic"
+            || q["weight_block_size"] != serde_json::json!([128, 128]) {
+            return Err("Qwen4 requires FP8 with dynamic scaling and 128 x 128 weight blocks".into());
+        }
         let int = |k: &str| t[k].as_i64().ok_or_else(|| format!("text_config.{k} missing"));
         let flt = |k: &str| t[k].as_f64().ok_or_else(|| format!("text_config.{k} missing"));
         let want = |k: &str, v: i64| -> Result<(), String> {
             let got = int(k)?;
             if got == v { Ok(()) } else { Err(format!("text_config.{k} = {got}: the kernels support {v} only")) }
         };
-        // fixed by the kernels for both models
+        // Keep the single compiled layout and the routed expert geometry in sync.
+        want("hidden_size", 2048)?;
+        want("num_hidden_layers", 40)?;
+        want("vocab_size", 248320)?;
+        want("eos_token_id", 248044)?;
+        want("shared_expert_intermediate_size", 512)?;
+        want("hc_lowrank", 256)?;
+        want("linear_num_value_heads", 32)?;
+        want("num_attention_heads", 16)?;
+        want("num_experts", 256)?;
+        want("num_experts_per_tok", 8)?;
+        want("moe_intermediate_size", 512)?;
         want("hc_count", HC_STREAMS)?;
         want("linear_num_key_heads", GDN_QK_HEADS)?;
         want("linear_key_head_dim", GDN_HEAD)?;
@@ -126,102 +108,171 @@ impl QwenCfg {
         if (flt("partial_rotary_factor")? - 0.25).abs() > 1e-9 { return Err("text_config.partial_rotary_factor: the kernels rotate 64 of 256 dims only".into()); }
         let theta = t["rope_parameters"]["rope_theta"].as_f64().or_else(|| t["rope_theta"].as_f64()).unwrap_or(0.0);
         if theta != 1e7 { return Err(format!("rope_theta {theta}: the kernels use 1e7")); }
-        let layer_types: Vec<String> = t["layer_types"].as_array().ok_or("text_config.layer_types missing")?
-            .iter().map(|v| v.as_str().unwrap_or("").to_string()).collect();
+        let layer_types = t["layer_types"].as_array().ok_or("text_config.layer_types missing")?;
         let layers = int("num_hidden_layers")? as usize;
         if layer_types.len() != layers { return Err(format!("{} layer_types for {layers} layers", layer_types.len())); }
-        let gdn_layer: Vec<bool> = layer_types.iter().map(|s| match s.as_str() {
-            "linear_attention" => Ok(true), "full_attention" => Ok(false), o => Err(format!("layer type {o:?}")) }).collect::<Result<_, _>>()?;
+        let mut gdn_layer = Vec::with_capacity(layers);
+        for (i, kind) in layer_types.iter().enumerate() {
+            let gdn = (i + 1) % 4 != 0;
+            let expected = if gdn { "linear_attention" } else { "full_attention" };
+            if kind != expected { return Err(format!("layer_types[{i}] = {kind}, expected {expected}")); }
+            gdn_layer.push(gdn);
+        }
         let (hidden, hc_rank) = (int("hidden_size")?, int("hc_lowrank")?);
         let ple_embed = int("ple_embed_dim")?;
         let ple_heads = (int("ngram_size")? - 1) * int("heads_per_ngram")?;
         if ple_embed != hidden || ple_embed % ple_heads != 0 { return Err(format!("ple_embed_dim {ple_embed} (hidden {hidden}, {ple_heads} heads)")); }
-        let ple_layers: Vec<i64> = t["ple_layer_ids"].as_array().ok_or("text_config.ple_layer_ids missing")?
-            .iter().map(|v| v.as_i64().map(|i| i - 1).ok_or("ple_layer_ids")).collect::<Result<_, _>>()?;
+        if t["ple_layer_ids"] != serde_json::json!([2]) {
+            return Err("expected 1-based ple_layer_ids [2]".into());
+        }
+        let ple_layers = vec![1];
         let vision_out = cfg.get("vision_config").and_then(|v| v["out_hidden_size"].as_i64());
         if let Some(o) = vision_out { if o != hidden { return Err(format!("vision_config.out_hidden_size {o} != hidden_size {hidden}")); } }
-        let mut c = QwenCfg {
-            model_type, arch: Arch::Qwen38, linear: LinearFormat::Exl3, experts_fmt: ExpertFormat::Exl3,
+        Ok(QwenCfg {
+            model_type,
             hidden, hc_rank, layers, gdn_layer, gdn_v_heads: int("linear_num_value_heads")?, qsa_heads: int("num_attention_heads")?,
             experts: int("num_experts")?, topk: int("num_experts_per_tok")?, moe_inter: int("moe_intermediate_size")?,
             shared_inter: int("shared_expert_intermediate_size")?, ple_layers, ple_heads, ple_heads_per_ngram: int("heads_per_ngram")?,
             ple_head_dim: ple_embed / ple_heads, vocab: int("vocab_size")?, eos: int("eos_token_id")?,
             native_ctx: int("max_position_embeddings")?, vision_out,
-        };
-        c.arch = c.kernel_arch()?;
-        (c.linear, c.experts_fmt) = Self::formats(cfg)?;
-        Ok(c)
+        })
     }
+}
 
-    /// The kernel instantiation whose sizes this config has.
-    fn kernel_arch(&self) -> Result<Arch, String> {
-        let have = [self.hidden, self.hc_rank, self.gdn_v_heads, self.qsa_heads, self.experts, self.topk, self.ple_head_dim];
-        for k in &KERNEL_DIMS {
-            if have == [k.hidden, k.hc_rank, k.gdn_v_heads, k.qsa_heads, k.experts, k.topk, k.ple_head_dim] { return Ok(k.arch); }
-        }
-        Err(format!("{}: no kernel instantiation for hidden {} / hc_lowrank {} / linear_num_value_heads {} / num_attention_heads {} / \
-                     num_experts {} top-{} / PLE head width {} (shim/qwen_dims.cuh has Qwen3.8 2560/320/48/24/512/10/160 and \
-                     Qwen4 2048/256/32/16/256/8/128)", self.model_type, self.hidden, self.hc_rank, self.gdn_v_heads, self.qsa_heads,
-                    self.experts, self.topk, self.ple_head_dim))
-    }
+struct CheckpointConfig {
+    dir: std::path::PathBuf,
+    raw: Value,
+    model: QwenCfg,
+}
 
-    /// (projection format, routed-expert format) from quantization_config.
-    fn formats(cfg: &Value) -> Result<(LinearFormat, ExpertFormat), String> {
-        let q = &cfg["quantization_config"];
-        match q["quant_method"].as_str() {
-            Some("exl3") => Ok((LinearFormat::Exl3, ExpertFormat::Exl3)),
-            Some("fp8") => {
-                let blk: Vec<i64> = q["weight_block_size"].as_array().map(|a| a.iter().filter_map(|v| v.as_i64()).collect()).unwrap_or_default();
-                if blk != [128, 128] || q["activation_scheme"].as_str() != Some("dynamic") {
-                    return Err(format!("fp8 quantization with weight_block_size {blk:?} / activation_scheme {}: only 128 x 128 blocks, dynamic",
-                                       q["activation_scheme"]));
-                }
-                // the official FP8 checkpoint: routed experts (and the n-gram table) FP8, every other weight BF16
-                Ok((LinearFormat::Bf16, ExpertFormat::Fp8B128))
+static CFG: OnceLock<CheckpointConfig> = OnceLock::new();
+
+// Enforce the same policy in the preflight (before stopping another model)
+// and in the native server. Offline precision probes run in a separate process.
+const SERVING_VALUES: &[(&str, &[&str])] = &[
+    ("QWEN_BF16_TERMS", &["3"]),
+    ("QWEN_BF16_LO8", &["0"]),
+    ("QWEN_FP8_ACT", &["a16"]),
+    ("QWEN_Q8_DENSE", &["0"]),
+    ("QWEN4_HEAD", &["coarse", "exact"]),
+    ("QWEN_KV", &["f16", "bf16", "f32"]),
+    ("QWEN_KV_FAKE", &[]),
+    ("QWEN4_FP8_MOE_COMBINE", &["0"]),
+    ("QWEN_VIS_TERMS", &["3"]),
+    ("QWEN_VIS_ATT", &["f32x", "f32"]),
+    ("QWEN4_EXL3_PF16", &["0"]),
+];
+
+pub fn check_serving_precision() -> Result<(), String> {
+    for &(key, values) in SERVING_VALUES {
+        if let Some(v) = std::env::var_os(key) {
+            if !values.iter().any(|&s| v == s) {
+                return Err(format!("unsupported {key} setting for Qwen4 serving"));
             }
-            Some(m) => Err(format!("quant_method {m:?}: the Qwen engine takes exl3 or fp8 (128 x 128 blocks)")),
-            None => Err("unquantized checkpoint: no BF16 routed-expert backend (use the FP8 checkpoint)".into()),
         }
     }
-
-    /// Parts of this config's forward that have no implementation yet (empty: the model runs). Qwen4's BF16 projections,
-    /// FP8 experts and FP8 n-gram table run (M2b), its official BF16 vision tower too (M6, vision.rs).
-    pub fn unimplemented(&self, vision: bool) -> Vec<&'static str> {
-        let mut v = vec![];
-        if vision && self.vision_out.is_none() { v.push("vision tower (config.json has no vision_config)"); }
-        v
+    if let Some(v) = std::env::var_os("QWEN4_ATTN_TERMS") {
+        let half = std::env::var("QWEN_KV").map_or(true, |kv| kv == "f16");
+        if !(v == "scalar" || v == "33" || (half && v == "22")) {
+            return Err("unsupported QWEN4_ATTN_TERMS setting for Qwen4 serving".into());
+        }
     }
+    Ok(())
 }
 
-static CFG: OnceLock<QwenCfg> = OnceLock::new();
-
-/// Read and validate the config of the checkpoint in `dir`, make it the process's model config and select the kernels'
-/// instantiation. Panics with the reason on an unsupported config (a second, different model in the same process too).
-pub fn load(dir: &Path) -> &'static QwenCfg {
-    let c = QwenCfg::from_dir(dir).unwrap_or_else(|e| panic!("[qwen] {}: {e}", dir.display()));
-    let got = CFG.get_or_init(|| c.clone());
-    assert!(got.model_type == c.model_type && got.arch == c.arch && got.hidden == c.hidden && got.layers == c.layers,
-            "[qwen] one model per process: {} loaded, {} requested", got.model_type, c.model_type);
-    super::ffi::set_variant(got.arch as i32);
-    got
+/// One process owns one checkpoint. Probes and the loader use the same validated bytes.
+pub fn init(dir: &Path) -> Result<(), String> {
+    if std::env::var_os("QWEN_HC_V1").is_some() {
+        return Err("QWEN_HC_V1 is incompatible with Qwen4".into());
+    }
+    let p = dir.join("config.json");
+    let read = || {
+        let raw = crate::rtorch::layout::json(&std::fs::read(&p)?)?;
+        Ok::<_, std::io::Error>(raw)
+    };
+    let raw = read().map_err(|e| format!("{}: {e}", p.display()))?;
+    let model = QwenCfg::from_json(&raw)?;
+    CFG.set(CheckpointConfig { dir: dir.to_owned(), raw, model })
+        .map_err(|_| "model already initialized".to_owned())
 }
 
-/// The loaded model's config (after `load`).
-pub fn get() -> &'static QwenCfg { CFG.get().expect("[qwen] model config not loaded (qwen::cfg::load)") }
+pub fn raw(dir: &Path) -> &'static Value {
+    let c = CFG.get().expect("Qwen4 config not loaded");
+    assert_eq!(dir, c.dir, "cannot use one model's config with another checkpoint");
+    &c.raw
+}
 
-/// Hidden size of the loaded model.
-#[inline] pub fn d() -> i64 { get().hidden }
+#[inline]
+pub fn get() -> &'static QwenCfg {
+    &CFG.get().expect("Qwen4 config not loaded").model
+}
+
+#[inline]
+pub fn d() -> i64 { get().hidden }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn fixture() -> Value {
+        let kinds = ["linear_attention", "linear_attention", "linear_attention", "full_attention"].repeat(10);
+        json!({
+            "model_type": "qwen4_moe",
+            "quantization_config": {
+                "quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [128, 128]
+            },
+            "vision_config": {"out_hidden_size": 2048},
+            "text_config": {
+                "model_type": "qwen4_moe_text", "hidden_size": 2048, "hc_count": 4, "hc_lowrank": 256,
+                "linear_num_key_heads": 16, "linear_num_value_heads": 32, "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4, "num_key_value_heads": 2,
+                "num_attention_heads": 16, "head_dim": 256, "indexer_n_heads": 4, "indexer_head_dim": 128,
+                "indexer_kv_heads": 1, "indexer_budget": 2048, "indexer_compress_ratio": 4,
+                "ngram_size": 3, "heads_per_ngram": 8, "ple_conv_kernel_size": 4, "ple_embed_dim": 2048,
+                "ple_layer_ids": [2], "full_attention_interval": 4, "partial_rotary_factor": 0.25, "rope_theta": 1e7,
+                "layer_types": kinds,
+                "num_hidden_layers": 40, "num_experts": 256, "num_experts_per_tok": 8, "moe_intermediate_size": 512,
+                "shared_expert_intermediate_size": 512, "vocab_size": 248320, "eos_token_id": 248044,
+                "max_position_embeddings": 1048576
+            }
+        })
+    }
+
     #[test]
-    fn qwen38_and_qwen4_configs() {
-        for (dir, arch, lin) in [("models/Qwen3.8-Flash-Next-exl3", Arch::Qwen38, LinearFormat::Exl3),
-                                 ("models/Qwen4-35B-A3B-FP8", Arch::Qwen4, LinearFormat::Bf16)] {
-            if !Path::new(dir).exists() { continue; }
-            let c = QwenCfg::from_dir(Path::new(dir)).unwrap();
-            assert_eq!((c.arch, c.linear), (arch, lin));
+    fn accepts_qwen4_and_per_layer_overrides() {
+        let mut v = fixture();
+        let c = QwenCfg::from_json(&v).unwrap();
+        assert_eq!((c.gdn_conv_dim(), c.gdn_out(), c.qsa_out(), c.ple_head_dim), (8192, 4096, 4096, 128));
+        v["spark_experts"] = json!("X6");
+        assert_eq!(QwenCfg::from_json(&v).unwrap().topk, 8);
+    }
+
+    #[test]
+    fn rejects_unsupported_architecture_before_reading_weights() {
+        for (path, value) in [
+            ("/model_type", json!("qwen4_exp")),
+            ("/text_config/model_type", json!("unknown")),
+            ("/text_config/ple_layer_ids", json!([0, 2])),
+            ("/text_config/ple_layer_ids", json!([-9223372036854775808i64])),
+            ("/text_config/layer_types/3", json!("linear_attention")),
+            ("/text_config/vocab_size", json!(0)),
+            ("/text_config/num_hidden_layers", json!(-1)),
+            ("/text_config/hidden_size", json!(2560)),
+            ("/text_config/hc_lowrank", json!(320)),
+            ("/text_config/linear_num_value_heads", json!(48)),
+            ("/text_config/num_attention_heads", json!(24)),
+            ("/text_config/num_experts", json!(512)),
+            ("/text_config/num_experts_per_tok", json!(10)),
+            ("/text_config/moe_intermediate_size", json!(640)),
+            ("/vision_config/out_hidden_size", json!(2560)),
+            ("/quantization_config/quant_method", json!("exl3")),
+            ("/quantization_config/weight_block_size", json!([128, null, 128])),
+            ("/quantization_config/activation_scheme", json!("fixed")),
+        ] {
+            let mut v = fixture();
+            *v.pointer_mut(path).unwrap() = value;
+            assert!(QwenCfg::from_json(&v).is_err(), "unexpectedly accepted {path}");
         }
     }
 }
