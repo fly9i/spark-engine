@@ -1045,6 +1045,14 @@ impl Fp8W {
         (m > 64 && moe_mx_on() && k % 64 == 0)
             .then(|| self.full_mx(xq, Some(xs), false))
     }
+    /// True iff `mm_bf16_q` will accept pre-quantized MXFP8 input `[m, k]` directly without falling back to BF16.
+    pub fn mm_bf16_q_ok(&self, m: i64, k: i64) -> bool {
+        if !gemv_on() || m < 1 { return false; }
+        if let Some(q4) = &self.fp4 {
+            return k == q4.k && (q4.k & 127) == 0 && (q4.n & 7) == 0;
+        }
+        mx_gemv_ok(m, k, self.n()) || (m > 64 && moe_mx_on() && k % 64 == 0)
+    }
     /// `mm_f32_q` rounded to BF16 in the GEMM's epilogue (bitwise bf16(mm_f32_q)): no FP32 rows written and read back.
     pub fn mm_bf16_q(&self, xq: &Tensor, xs: &Tensor) -> Option<Tensor> {
         self.mm_bf16_q_to(xq, xs, None)

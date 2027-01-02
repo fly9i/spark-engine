@@ -358,10 +358,19 @@ impl Model {
             Some(m) => m.mm(hidden),
             None => w.rows(b0(rank) * 32, (b0(rank + 1) - b0(rank)) * 32).mm(hidden),
         };           // [n, my rows] BF16
-        let pad = Tensor::zeros([n, bmax * 32], (Kind::BFloat16, self.dev));
-        let _ = pad.narrow(1, 0, mine.size()[1]).copy_(&mine);
+        let pad = if mine.size()[1] == bmax * 32 {
+            mine.contiguous()
+        } else {
+            let pad = Tensor::zeros([n, bmax * 32], (Kind::BFloat16, self.dev));
+            let _ = pad.narrow(1, 0, mine.size()[1]).copy_(&mine);
+            pad
+        };
         let all = super::model::sp_ag_pub(&pad, world * n).view([world, n, bmax * 32]);
-        Tensor::cat(&(0..world).map(|r| all.select(0, r).narrow(1, 0, (b0(r + 1) - b0(r)) * 32)).collect::<Vec<_>>(), 1)
+        if blocks % world == 0 && n == 1 {
+            all.view([1, w.n()])
+        } else {
+            Tensor::cat(&(0..world).map(|r| all.select(0, r).narrow(1, 0, (b0(r + 1) - b0(r)) * 32)).collect::<Vec<_>>(), 1)
+        }
     }
     /// The DSpark stages' window KV for main positions [pos0, pos0 + n) from their target hidden rows [n, 3 dim].
     pub fn mtp_seed(&self, seq: &mut Seq, hidden: &Tensor, pos0: i64) {
@@ -371,18 +380,23 @@ impl Model {
         let keep = n.min(c.window);
         let (hidden, pos0) = (hidden.narrow(0, n - keep, keep), pos0 + n - keep);
         let mp = self.mtp_main_proj(&mt.main_proj, &hidden);
-        let (main_x, main_q8) = if super::model::decode_norm_q8_on() && keep <= 32 {
-            match super::kern::rms_norm_cl_q8(&mp, &mt.main_norm, c.norm_eps, None, keep, true) {
-                Some((Some(y), q, s)) => (y, Some((q, s))),
-                _ => (rmsn(&mp, &mt.main_norm, c.norm_eps), None),
+        let q8_direct = super::model::decode_norm_q8_on()
+            && keep <= super::kern::wide_rows().min(64)
+            && mt.wkv_all.as_ref().is_some_and(|w| w.mm_bf16_q_ok(keep, mp.size()[1]));
+        let (main_x, kv_all) = if q8_direct {
+            match super::kern::rms_norm_cl_q8(&mp, &mt.main_norm, c.norm_eps, None, keep, false) {
+                Some((_, q, s)) => (None, mt.wkv_all.as_ref().and_then(|w| w.mm_bf16_q(&q, &s))),
+                None => {
+                    let y = rmsn(&mp, &mt.main_norm, c.norm_eps);
+                    let kv = mt.wkv_all.as_ref().map(|w| w.mm(&y));
+                    (Some(y), kv)
+                }
             }
         } else {
-            (rmsn(&mp, &mt.main_norm, c.norm_eps), None)
+            let y = rmsn(&mp, &mt.main_norm, c.norm_eps);
+            let kv = mt.wkv_all.as_ref().map(|w| w.mm(&y));
+            (Some(y), kv)
         };
-        let kv_all = mt.wkv_all.as_ref().map(|w| match &main_q8 {
-            Some((q, s)) => w.mm_bf16_q(q, s).unwrap_or_else(|| w.mm(&main_x)),
-            None => w.mm(&main_x),
-        });
         if let Some(all) = &kv_all {
             if super::model::decode_norm_q8_on() && mt.layers.iter().all(|l| l.attn.wkv.n() == c.head_dim) {
                 let ws: Vec<&Tensor> = mt.layers.iter().map(|l| &l.attn.kv_norm).collect();
@@ -400,7 +414,7 @@ impl Model {
             let a = &layer.attn;
             let proj = match &kv_all {
                 Some(all) => { let d = a.wkv.n(); let s = all.narrow(1, off_col, d); off_col += d; s }
-                None => a.wkv.mm(&main_x),
+                None => a.wkv.mm(main_x.as_ref().unwrap()),
             };
             let kv = if super::model::decode_norm_q8_on() {
                 super::kern::rmsn_rope_act_quant_strided(&proj, &a.kv_norm, c.norm_eps, &pos, a.rope.freqs(), c.rope_dim, false)
@@ -452,25 +466,30 @@ impl Model {
         let hid_cat = Tensor::cat(&slices, 0);
         let pos = super::kern::upload_i64(&posv, self.dev);
         let mp = self.mtp_main_proj(&mt.main_proj, &hid_cat);
-        let (main_x, main_q8) = if super::model::decode_norm_q8_on() && tot <= 32 {
-            match super::kern::rms_norm_cl_q8(&mp, &mt.main_norm, c.norm_eps, None, tot, true) {
-                Some((Some(y), q, sc)) => (y, Some((q, sc))),
-                _ => (rmsn(&mp, &mt.main_norm, c.norm_eps), None),
+        let q8_direct = super::model::decode_norm_q8_on()
+            && tot <= super::kern::wide_rows().min(64)
+            && mt.wkv_all.as_ref().is_some_and(|w| w.mm_bf16_q_ok(tot, mp.size()[1]));
+        let (main_x, kv_all) = if q8_direct {
+            match super::kern::rms_norm_cl_q8(&mp, &mt.main_norm, c.norm_eps, None, tot, false) {
+                Some((_, q, sc)) => (None, mt.wkv_all.as_ref().and_then(|w| w.mm_bf16_q(&q, &sc))),
+                None => {
+                    let y = rmsn(&mp, &mt.main_norm, c.norm_eps);
+                    let kv = mt.wkv_all.as_ref().map(|w| w.mm(&y));
+                    (Some(y), kv)
+                }
             }
         } else {
-            (rmsn(&mp, &mt.main_norm, c.norm_eps), None)
+            let y = rmsn(&mp, &mt.main_norm, c.norm_eps);
+            let kv = mt.wkv_all.as_ref().map(|w| w.mm(&y));
+            (Some(y), kv)
         };
         let slot_all = pos.remainder(c.window);
-        let kv_all = mt.wkv_all.as_ref().map(|w| match &main_q8 {
-            Some((q, sc)) => w.mm_bf16_q(q, sc).unwrap_or_else(|| w.mm(&main_x)),
-            None => w.mm(&main_x),
-        });
         let mut off_col = 0i64;
         for (i, layer) in mt.layers.iter().enumerate() {
             let a = &layer.attn;
             let proj = match &kv_all {
                 Some(all) => { let d = a.wkv.n(); let s = all.narrow(1, off_col, d); off_col += d; s }
-                None => a.wkv.mm(&main_x),
+                None => a.wkv.mm(main_x.as_ref().unwrap()),
             };
             let kv = if super::model::decode_norm_q8_on() {
                 super::kern::rmsn_rope_act_quant_strided(&proj, &a.kv_norm, c.norm_eps, &pos, a.rope.freqs(), c.rope_dim, false)
@@ -1406,10 +1425,25 @@ impl Model {
                 let (x, x_q8) = super::model::site_z_q8_opt(&layer.attn_norm, &x_pre, c.norm_eps);
                 let (_qr, q, kv) = self.attn_in_with_q8(layer, &x, x_q8.as_ref(), &pos);
                 assert!(super::kern::hc_jobs_done(), "mHC mix jobs left after chain2 MTP attn_in");
-                let o = Tensor::empty_like(&q);
                 let desc_i = unsafe { (desc_dev.data_ptr() as *const u8).add(i * slot) }.cast();
-                assert!(super::kern::mtp_window_attn_causal_dev(&q, &kv, desc_i, &layer.attn.sink, &o, bsz as i64, blk2 as i64, c.window, scale, ws.as_ref(), prefix), "mtp_window_attn_causal_dev");
-                let y = self.attn_out(layer, &o, &pos);
+                static MTP_RAQ_C2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let use_mtp_raq = *MTP_RAQ_C2.get_or_init(|| std::env::var("DS41_MTP_RAQ_Q8").map_or(true, |v| v != "0"));
+                let y = if use_mtp_raq && self.woa_direct_q8_ok(r) {
+                    let h_heads = q.size()[1];
+                    let oq = Tensor::empty([r, h_heads * c.head_dim], (Kind::Uint8, dev));
+                    let os = Tensor::empty([r, h_heads * c.head_dim / 32], (Kind::Uint8, dev));
+                    if super::kern::mtp_window_attn_causal_raq_q8_dev(&q, &kv, desc_i, &pos, &layer.attn.sink, layer.attn.rope.freqs(), &oq, &os, bsz as i64, blk2 as i64, c.window, scale, ws.as_ref(), prefix) {
+                        self.attn_out_from_q8(layer, &oq, &os)
+                    } else {
+                        let o = Tensor::empty_like(&q);
+                        assert!(super::kern::mtp_window_attn_causal_dev(&q, &kv, desc_i, &layer.attn.sink, &o, bsz as i64, blk2 as i64, c.window, scale, ws.as_ref(), prefix), "mtp_window_attn_causal_dev");
+                        self.attn_out(layer, &o, &pos)
+                    }
+                } else {
+                    let o = Tensor::empty_like(&q);
+                    assert!(super::kern::mtp_window_attn_causal_dev(&q, &kv, desc_i, &layer.attn.sink, &o, bsz as i64, blk2 as i64, c.window, scale, ws.as_ref(), prefix), "mtp_window_attn_causal_dev");
+                    self.attn_out(layer, &o, &pos)
+                };
                 let (h2, h2_pre) = Self::hc_post_pre(&y, &h, &a_post, &a_comb, &a_pre);
                 let (f_pre, f_post, f_comb) = self.hc_mixes_jobs(&h2, &layer.hc.ffn_fn, &layer.hc.ffn_scale, &layer.hc.ffn_base);
                 let (x2, x2_q8) = super::model::site_z_q8_opt(&layer.ffn_norm, &h2_pre, c.norm_eps);
