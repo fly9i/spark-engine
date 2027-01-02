@@ -1905,6 +1905,7 @@ extern "C" {
                                           ws: *mut std::ffi::c_void, prefix: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_h2d(dst: *mut std::ffi::c_void, src: *const std::ffi::c_void, n: usize, st: *mut std::ffi::c_void) -> i32;
     fn ds41_event_new() -> *mut std::ffi::c_void;
+    fn ds41_readback_event() -> *mut std::ffi::c_void;
     fn ds41_event_record(e: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
     fn ds41_event_sync(e: *mut std::ffi::c_void) -> i32;
     fn ds41_event_free(e: *mut std::ffi::c_void) -> i32;
@@ -2353,6 +2354,39 @@ impl HostBuf {
     pub fn bytes(&self) -> &mut [u8] { unsafe { std::slice::from_raw_parts_mut(self.p, self.n) } }
 }
 impl Drop for HostBuf { fn drop(&mut self) { unsafe { ds41_host_free(self.p.cast()); } } }
+
+// Only synchronous, small post-graph packets on the serving thread. A pinned
+// destination lets the copy queue behind the model instead of spinning in
+// the driver on the preceding work. One blocking fence covers both.
+thread_local! {
+    static READBACK: std::cell::RefCell<Option<(HostBuf, Event)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn init_readback() {
+    let buf = HostBuf::new(4096);
+    let e = unsafe { ds41_readback_event() };
+    assert!(!e.is_null(), "cudaEventCreateWithFlags for result readback");
+    READBACK.with(|slot| *slot.borrow_mut() = Some((buf, Event(e))));
+}
+
+pub(super) fn read_packet(t: &Tensor) -> Vec<f32> {
+    let n = t.numel() as usize;
+    if n > 0 && t.kind() == Kind::Float && t.is_contiguous() && t.device() == crate::rtorch::Device::Cuda(0) {
+        let packet = READBACK.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let (buf, done) = slot.as_mut()?;
+            if n > buf.len() / 4 { return None; }
+            d2h(&mut buf.as_mut()[..n * 4], t.data_ptr());
+            done.record();
+            done.sync();
+            Some(buf.as_mut()[..n * 4].chunks_exact(4)
+                .map(|v| f32::from_ne_bytes(v.try_into().unwrap())).collect())
+        });
+        if let Some(v) = packet { return v; }
+    }
+    Vec::<f32>::try_from(t.to_device(crate::rtorch::Device::Cpu).view(-1)).unwrap()
+}
+
 const STAGED_SLOTS: usize = 16;
 thread_local! {
     /// staged_upload's pinned slots, used in turn, each with the event of its last copy.
@@ -6801,6 +6835,22 @@ mod pf_l1_tests {
             let (hq, hs) = swiglu_quant_fp8(&gu, 10.0);
             fp8_gemm_mx_q_into(&hq, &hs, &w2, &s2, &y1);
             assert!(bits(&y0, &y1), "sh_q8 mismatch m={m} inter={inter}");
+        }
+    }
+
+    #[test]
+    fn packet_readback_preserves_bits_and_boundaries() {
+        if !crate::rtorch::Cuda::is_available() { return; }
+        let _g = crate::rtorch::no_grad_guard();
+        let dev = Device::Cuda(0);
+        let words = [0, 0x80000000, 0x3f800001, 0x7fc00005, 0xff800000, 0x00000001];
+        for (i, n) in [6, 1, 192, 198, 384, 1024, 1025, 6].into_iter().enumerate() {
+            let raw: Vec<u32> = (0..n).map(|j| words[(j + i) % words.len()]).collect();
+            let src: Vec<f32> = raw.iter().copied().map(f32::from_bits).collect();
+            let t = Tensor::from_slice(&src).to_device(dev);
+            if i == 1 { init_readback(); }
+            let got: Vec<u32> = read_packet(&t).into_iter().map(f32::to_bits).collect();
+            assert_eq!(got, raw);
         }
     }
 

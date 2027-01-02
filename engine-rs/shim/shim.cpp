@@ -63,6 +63,12 @@ extern "C" int rs_is_capturing() {
     return st == cudaStreamCaptureStatusNone ? 0 : 1;
 }
 
+extern "C" void* ds41_readback_event() {
+    cudaEvent_t e = nullptr;
+    return cudaEventCreateWithFlags(&e, cudaEventBlockingSync | cudaEventDisableTiming) == cudaSuccess
+        ? e : nullptr;
+}
+
 extern "C" int rs_stream_sync() {
     return cudaStreamSynchronize(cur_stream()) == cudaSuccess ? 0 : 1;
 }

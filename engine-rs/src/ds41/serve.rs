@@ -1204,6 +1204,19 @@ pub(super) fn sample(lg: &Tensor, temp: f32, seed: u64, pos: i64) -> i64 {
     (l + noise).argmax(-1, false).int64_value(&[0])
 }
 
+// Scope the proxy sleep hint to the serving thread's blocking receive.
+// Clear it before executing any command, including on EOF or unwind.
+fn wait_for_input<T>(receive: impl FnOnce() -> T) -> T {
+    extern "C" { fn ds41_arn_input_wait(waiting: i32); }
+    struct Wake;
+    impl Drop for Wake {
+        fn drop(&mut self) { unsafe { ds41_arn_input_wait(0) }; }
+    }
+    unsafe { ds41_arn_input_wait(1) };
+    let _wake = Wake;
+    receive()
+}
+
 /// Control channel: rank 0 -> every other rank, one JSON line per step.
 enum Ctrl { Lead(Vec<TcpStream>), Follow(BufReader<TcpStream>), Solo }
 impl Ctrl {
@@ -1700,6 +1713,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     let _g = crate::rtorch::no_grad_guard();
     let tp = crate::tp::init_from_env();
     crate::tp::set_tf32(false);
+    if tp.world == 3 { super::kern::init_readback(); }
     let dev = Device::Cuda(0);
     let t0 = Instant::now();
     // image input: DeepSeek-ViT (~1.2 GiB + warm-up working set). Hosted on `vis_rank` (rank 1 by default in TP2
@@ -2177,7 +2191,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
         let mut prev_op = String::new();
         loop {
             let t_wait = Instant::now();
-            let v = ctrl.recv();
+            let v = wait_for_input(|| ctrl.recv());
             let (waited, t_op) = (t_wait.elapsed().as_secs_f64() * 1e3, Instant::now());
             let op = v["op"].as_str().unwrap_or("").to_string();
             match v["op"].as_str() {
@@ -2537,7 +2551,7 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                     Err(_) => { ctrl.send(&json!({"op": "quit"})); return }
                 }
             } else if active.is_empty() && queue.is_empty() {
-                match rx.recv() { Ok(l) => l, Err(_) => { ctrl.send(&json!({"op": "quit"})); return } }
+                match wait_for_input(|| rx.recv()) { Ok(l) => l, Err(_) => { ctrl.send(&json!({"op": "quit"})); return } }
             } else { match rx.try_recv() { Ok(l) => l, Err(mpsc::TryRecvError::Empty) => break, Err(_) => { ctrl.send(&json!({"op": "quit"})); return } } };
             let Some(line) = line else {
                 // a client closed: its queued requests go, its running ones are cancelled (stores released at retirement)

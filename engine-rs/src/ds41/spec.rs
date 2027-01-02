@@ -284,7 +284,7 @@ impl Model {
             if pkts.is_empty() { return; }
             let flat: Vec<Tensor> = pkts.iter().map(|(_, p)| p.view([-1])).collect();
             let joined = if flat.len() == 1 { flat[0].shallow_clone() } else { Tensor::cat(&flat, 0) };
-            let host: Vec<f32> = Vec::<f32>::try_from(joined.to_device(Device::Cpu)).unwrap();
+            let host = super::kern::read_packet(&joined);
             let mut off = 0usize;
             for &(n, _) in pkts.iter() {
                 for row in 0..n {
@@ -349,7 +349,7 @@ impl Model {
         let buf = Tensor::zeros([world, b, 2], (Kind::Float, self.dev));
         let _ = buf.get(self.sp.rank as i64).copy_(&Tensor::stack(&[v, (i + self.sp.v0).to_kind(Kind::Float)], 1));
         if world > 1 { crate::tp::allreduce(&buf); }
-        let host: Vec<f32> = Vec::<f32>::try_from(buf.to_device(Device::Cpu).view(-1)).unwrap();
+        let host = super::kern::read_packet(&buf);
         (0..b as usize).map(|r| {
             let mut best = (host[r * 2], host[r * 2 + 1] as i64);
             for k in 1..world as usize {
@@ -849,7 +849,7 @@ impl Model {
             mk.g.replay();
             match &mk.qloc { Some(ql) => self.keep_draft_q(ql, temps), None => *self.draft_q.borrow_mut() = None }
             let stride = mk.out.size()[2] as usize;
-            let host: Vec<f32> = Vec::<f32>::try_from(mk.out.to_device(Device::Cpu).view(-1)).unwrap();
+            let host = super::kern::read_packet(&mk.out);
             (stride, host)
         };
         let old = (mode == 2 && use_margin).then(|| run(false));
@@ -1534,7 +1534,7 @@ impl Model {
         super::kern::upload_into(&mk.temps, &tv);
         super::kern::upload_into(&mk.keys, &kv);
         mk.g.replay();
-        let host: Vec<f32> = Vec::<f32>::try_from(mk.out.to_device(Device::Cpu).view(-1)).unwrap();
+        let host = super::kern::read_packet(&mk.out);
         let mut drafts = vec![Vec::with_capacity(steps); bsz];
         let mut confs = vec![Vec::with_capacity(steps); bsz];
         for j in 0..steps {

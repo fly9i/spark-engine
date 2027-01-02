@@ -32,6 +32,10 @@
 #include <net/if.h>
 #include <dirent.h>
 #include <unistd.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <climits>
+#include <cerrno>
 #include <atomic>
 #include <thread>
 #include <chrono>
@@ -784,6 +788,26 @@ void post_write(Link& L,const void* local,size_t bytes,uint64_t remote,bool sign
   if(ibv_post_send(L.qp,&wr,&bad)){fprintf(stderr,"[rdma_arn] post_send failed\n");std::abort();}
 }
 
+// The serving thread alone opens/closes an input wait. Proxies may sleep
+// only after the existing backoff and with no outstanding CQ completions.
+// 0 = active, 1 = waiting for input, 2 = one or more proxies may be parked.
+alignas(64) int input_wait = 0;
+
+void park_proxy(){
+  int expected=1;
+  if(!__atomic_compare_exchange_n(&input_wait,&expected,2,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)
+     && expected!=2)return;
+  // The kernel checks the word again before parking. Bound the wait even
+  // if GPU work from an earlier frame arrives while the CPU awaits input.
+  const timespec timeout{0,10000000};
+  if(syscall(SYS_futex,&input_wait,FUTEX_WAIT_PRIVATE,2,&timeout,nullptr,0)<0
+     && errno!=ETIMEDOUT && errno!=EAGAIN && errno!=EINTR){
+    // A sandbox may disallow futex. Retain the ordinary polling backoff.
+    const timespec pause{0,100000};
+    nanosleep(&pause,nullptr);
+  }
+}
+
 void proxy_loop(int j){
   Peer& P=g_peers[j];unsigned long long s=1;
   const uint64_t recv_dst=P.addr+offsetof(Host,recv)+(uint64_t)g_rank*NSLOT*SLOT_BYTES;
@@ -799,14 +823,24 @@ void proxy_loop(int j){
   };
   // idle back-off (GLM53_RDMA_ARN_IDLE_US, default 5000; 0: always spin): with no call for that long (no request
   // being served) the loop polls every ~100 us instead of spinning a core; while serving, calls come far more often
-  // and it never sleeps (the first call after an idle spell waits at most one sleep)
+  // and it never sleeps. Longer sleeps below require a host wake on input.
   static const long long idle_us=[]{const char* e=spark_env("SPARK_RDMA_ARN_IDLE_US","GLM53_RDMA_ARN_IDLE_US");return e?std::atoll(e):5000ll;}();
   auto last=std::chrono::steady_clock::now();unsigned spins=0;bool idle=false;
   while(!g_stop.load(std::memory_order_relaxed)){
     const int slot=(int)(s%NSLOT);
     if(g_host->ready_seq[slot]!=s){
       for(int l=0;l<P.nlink;++l)if(out[l])reap(l,false);
-      if(idle){timespec ts{0,100000};nanosleep(&ts,nullptr);continue;}
+      if(idle){
+        // Keep short gaps and in-flight transfers on the original path.
+        // A metrics-only wake should not re-arm the 5 ms busy period.
+        if(!out[0]&&!out[1]&&__atomic_load_n(&input_wait,__ATOMIC_ACQUIRE)
+           && std::chrono::steady_clock::now()-last>std::chrono::milliseconds(50)){
+          park_proxy();
+        }else{
+          timespec ts{0,100000};nanosleep(&ts,nullptr);
+        }
+        continue;
+      }
       if(idle_us>0&&++spins>=4096){
         spins=0;
         idle=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-last).count()>idle_us;
@@ -847,6 +881,14 @@ void proxy_loop(int j){
 bool kv_put(KvSet set,const std::string& k,const void* v,size_t n){return set(k.c_str(),v,n)==0;}
 bool kv_take(KvGet get,const std::string& k,void* v,size_t n){return get(k.c_str(),v,n)==0;}
 } // namespace
+
+extern "C" void ds41_arn_input_wait(int waiting){
+  if(waiting){
+    __atomic_store_n(&input_wait,1,__ATOMIC_RELEASE);
+  }else if(__atomic_exchange_n(&input_wait,0,__ATOMIC_ACQ_REL)==2){
+    syscall(SYS_futex,&input_wait,FUTEX_WAKE_PRIVATE,INT_MAX,nullptr,nullptr,0);
+  }
+}
 
 // rank/world from the process group; kv_set/kv_get wrap its TCPStore (blocking get). 0 on success.
 extern "C" int glm53_rdma_arn_init(int rank,int world,KvSet kv_set,KvGet kv_get){
