@@ -94,6 +94,7 @@ extern "C" {
     #[allow(clippy::too_many_arguments)]
     fn ds41_markov_step_fin(packet: *const f32, world: i32, b: i32, emb: *const std::ffi::c_void, conf_m: *const f32, rank_dim: i32,
                             cf_x: *const f32, blk: i32, j: i32, next_out: *mut i64, out_j: *mut f32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_compress_r2_rmsn(items: *const CompR2Item, n_items: i32, w: *const std::ffi::c_void, y: *mut std::ffi::c_void, eps: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_moe_mx_combine_rows(ws: *mut std::ffi::c_void, r: i32, i: i32, topk: i32, e: i32, add: *const f32, y: *mut f32, r0: i32, nr: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_moe_mx_col_passes(r: i32, topk: i32, e: i32) -> i32;
     fn ds41_moe_mx_fill_capable(r: i32) -> i32;
@@ -1687,7 +1688,7 @@ pub fn sparse_attn_into_raq(q: &Tensor, pools: [Option<&Tensor>; 3], window: Opt
         _ => Tensor::empty([t, h, d], (Kind::BFloat16, q.device())),
     };
     let wsb = attn_single_ws(t, h, k);
-    let ws = (wsb > 0).then(|| Tensor::empty([wsb], (Kind::Uint8, q.device())));
+    let ws = (wsb > 0).then(|| eager_attn_ws(wsb, q.device()));
     let rc = if let Some(fr) = freqs.as_ref() {
         unsafe { ds41_sparse_attn_raq(q.data_ptr(), ptr(0), rows(0), ptr(1), rows(1), ptr(2), i32::from(c_packed), w as i32, window.map_or(0, |x| x.1), lo,
             pos.as_ref().map_or(std::ptr::null(), |x| x.data_ptr() as *const i64), idx.data_ptr() as *const i64, sink.data_ptr() as *const f32,
@@ -1701,6 +1702,25 @@ pub fn sparse_attn_into_raq(q: &Tensor, pools: [Option<&Tensor>; 3], window: Opt
     if rc == 2 { return None; }
     assert_eq!(rc, 0, "ds41_sparse_attn");
     Some(out)
+}
+
+/// Reusable thread-local scratch workspace for eager `sparse_attn*` calls (non-capturing only, bounded at 24 MiB;
+/// graphs allocate fresh private buffers in `GRAPH_POOL` so captured pointers stay immutable).
+fn eager_attn_ws(wsb: i64, dev: crate::rtorch::Device) -> Tensor {
+    if wsb > (24 << 20) || crate::tp::graph::capturing() {
+        return Tensor::empty([wsb], (Kind::Uint8, dev));
+    }
+    thread_local! {
+        static ATTN_WS: std::cell::RefCell<Option<Tensor>> = const { std::cell::RefCell::new(None) };
+    }
+    ATTN_WS.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        let reuse = opt.as_ref().is_some_and(|t| t.device() == dev && t.numel() as i64 >= wsb);
+        if !reuse {
+            *opt = Some(Tensor::empty([wsb], (Kind::Uint8, dev)));
+        }
+        opt.as_ref().unwrap().shallow_clone()
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1754,7 +1774,7 @@ fn sparse_attn_q8_impl(q: &Tensor, pools: [Option<&Tensor>; 3], window: Option<(
         (t + 127) * 1024 + t * 256
     } else { 0 };
     let wsb = attn_single_ws(t, h, k).max(span_bytes);
-    let ws = (wsb > 0).then(|| Tensor::empty([wsb], (Kind::Uint8, q.device())));
+    let ws = (wsb > 0).then(|| eager_attn_ws(wsb, q.device()));
     let wp = ws.as_ref().map_or(std::ptr::null_mut(), |x| x.data_ptr());
     let launch = |q: &Tensor, raw: bool| unsafe {
         ds41_sparse_attn_raq_q8_ws_q(q.data_ptr(), ptr(0), rows(0), ptr(1), rows(1), ptr(2), i32::from(c_packed), w as i32, window.map_or(0, |x| x.1), lo,
@@ -1803,7 +1823,7 @@ pub fn sparse_attn_multi_raq(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&Tens
     let sink = sink.to_kind(Kind::Float).contiguous();
     let freqs = freqs.map(|f| f.to_kind(Kind::Float).contiguous());
     let wsb = unsafe { ds41_sparse_attn_ws_bytes(t as i32, h as i32) } as i64;
-    let ws = Tensor::empty([wsb], (Kind::Uint8, q.device()));
+    let ws = eager_attn_ws(wsb, q.device());
     let rc = if let Some(fr) = freqs.as_ref() {
         unsafe { ds41_sparse_attn_multi_raq(q.data_ptr(), desc.as_ptr(), desc.len() as i32, w as i32, pos.data_ptr() as *const i64, sink.data_ptr() as *const f32,
             fr.data_ptr() as *const f32, out.data_ptr(), h as i32, scale as f32, ws.data_ptr(), rs_current_stream()) }
@@ -1840,7 +1860,7 @@ pub fn sparse_attn_multi_tree_raq(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<
     let sink = sink.to_kind(Kind::Float).contiguous();
     let freqs = freqs.map(|f| f.to_kind(Kind::Float).contiguous());
     let wsb = unsafe { ds41_sparse_attn_ws_bytes(t as i32, h as i32) } as i64;
-    let ws = Tensor::empty([wsb], (Kind::Uint8, q.device()));
+    let ws = eager_attn_ws(wsb, q.device());
     let rc = if let Some(fr) = freqs.as_ref() {
         unsafe { ds41_sparse_attn_multi_raq(q.data_ptr(), desc.as_ptr(), desc.len() as i32, w as i32, pos.data_ptr() as *const i64, sink.data_ptr() as *const f32,
             fr.data_ptr() as *const f32, out.data_ptr(), h as i32, scale as f32, ws.data_ptr(), rs_current_stream()) }
@@ -2097,7 +2117,7 @@ pub fn sparse_attn_multi_raq_q8(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&T
     let sink = sink.to_kind(Kind::Float).contiguous();
     let freqs = freqs.to_kind(Kind::Float).contiguous();
     let wsb = unsafe { ds41_sparse_attn_ws_bytes(t as i32, h as i32) } as i64;
-    let ws = Tensor::empty([wsb], (Kind::Uint8, q.device()));
+    let ws = eager_attn_ws(wsb, q.device());
     let rc = unsafe {
         ds41_sparse_attn_multi_raq_q8(q.data_ptr(), desc.as_ptr(), desc.len() as i32, w as i32, pos.data_ptr() as *const i64, sink.data_ptr() as *const f32,
             freqs.data_ptr() as *const f32, oq.data_ptr(), os.data_ptr(), h as i32, scale as f32, ws.data_ptr(), rs_current_stream())
@@ -2116,7 +2136,7 @@ pub fn sparse_attn_multi_tree_raq_q8(q: &Tensor, seqs: &[(&Tensor, &Tensor, Opti
     let sink = sink.to_kind(Kind::Float).contiguous();
     let freqs = freqs.to_kind(Kind::Float).contiguous();
     let wsb = unsafe { ds41_sparse_attn_ws_bytes(t as i32, h as i32) } as i64;
-    let ws = Tensor::empty([wsb], (Kind::Uint8, q.device()));
+    let ws = eager_attn_ws(wsb, q.device());
     let rc = unsafe {
         ds41_sparse_attn_multi_raq_q8(q.data_ptr(), desc.as_ptr(), desc.len() as i32, w as i32, pos.data_ptr() as *const i64, sink.data_ptr() as *const f32,
             freqs.data_ptr() as *const f32, oq.data_ptr(), os.data_ptr(), h as i32, scale as f32, ws.data_ptr(), rs_current_stream())
@@ -2190,6 +2210,116 @@ pub fn win_commit_rows(rings: *const std::ffi::c_void, kv: &Tensor, pos: &Tensor
     assert!(kv.is_contiguous() && kv.kind() == Kind::BFloat16 && pos.is_contiguous());
     assert_eq!(unsafe { ds41_win_commit_rows(rings, kv.data_ptr(), pos.data_ptr() as *const i64, t as i32, w as i32, d as i32, rs_current_stream()) }, 0, "ds41_win_commit_rows");
 }
+/// Batched `win_commit` across multiple sequences in ONE launch via a thread-local pinned+device ring buffer.
+pub fn win_commit_batch(ring_ptrs: &[u64], kv: &Tensor, pos: &Tensor, w: i64) {
+    let t = ring_ptrs.len();
+    if t == 0 { return; }
+    let bytes = t * 8;
+    thread_local! {
+        static WIN_PTR_RING: std::cell::RefCell<(usize, Vec<(HostBuf, Tensor, Event)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+    }
+    WIN_PTR_RING.with(|cell| {
+        let mut r = cell.borrow_mut();
+        let idx = r.0;
+        r.0 = (idx + 1) % 64;
+        let cap = bytes.max(512);
+        while r.1.len() <= idx {
+            r.1.push((HostBuf::new(cap), Tensor::empty([cap as i64], (Kind::Uint8, kv.device())), Event::new()));
+        }
+        let (hbuf, dbuf, ev) = &mut r.1[idx];
+        ev.sync();
+        if hbuf.len() < bytes || dbuf.device() != kv.device() {
+            let nc = bytes.max(512).next_power_of_two();
+            *hbuf = HostBuf::new(nc);
+            *dbuf = Tensor::empty([nc as i64], (Kind::Uint8, kv.device()));
+        }
+        let src = unsafe { std::slice::from_raw_parts(ring_ptrs.as_ptr() as *const u8, bytes) };
+        hbuf.as_mut()[..bytes].copy_from_slice(src);
+        h2d(dbuf.data_ptr(), &hbuf.bytes()[..bytes]);
+        win_commit_rows(dbuf.data_ptr(), kv, pos, w);
+        ev.record();
+    });
+}
+
+thread_local! {
+    static WIN_TBL_RING: std::cell::RefCell<(usize, Vec<(HostBuf, Tensor, Event)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+/// Pre-uploaded `[n_layers * total]` window-ring pointer table for a whole eager-middle forward pass: replaces
+/// 40 per-layer host Vec allocs + H2Ds + events with ONE async H2D before the layer loop; dropping the guard
+/// records the slot's fence event after all `win_commit_rows` launches complete.
+pub struct WinCommitTable {
+    dev_base: *const u8,
+    slot_idx: usize,
+}
+impl WinCommitTable {
+    pub fn upload(flat_ptrs: &[u64], dev: crate::rtorch::Device) -> WinCommitTable {
+        let bytes = flat_ptrs.len() * 8;
+        let (dev_base, slot_idx) = WIN_TBL_RING.with(|cell| {
+            let mut r = cell.borrow_mut();
+            let idx = r.0;
+            r.0 = (idx + 1) % 16;
+            let cap = bytes.max(4096);
+            while r.1.len() <= idx {
+                r.1.push((HostBuf::new(cap), Tensor::empty([cap as i64], (Kind::Uint8, dev)), Event::new()));
+            }
+            let (hbuf, dbuf, ev) = &mut r.1[idx];
+            ev.sync();
+            if hbuf.len() < bytes || dbuf.device() != dev {
+                let nc = bytes.max(4096).next_power_of_two();
+                *hbuf = HostBuf::new(nc);
+                *dbuf = Tensor::empty([nc as i64], (Kind::Uint8, dev));
+            }
+            if bytes > 0 {
+                let src = unsafe { std::slice::from_raw_parts(flat_ptrs.as_ptr() as *const u8, bytes) };
+                hbuf.as_mut()[..bytes].copy_from_slice(src);
+                h2d(dbuf.data_ptr(), &hbuf.bytes()[..bytes]);
+            }
+            (dbuf.data_ptr() as *const u8, idx)
+        });
+        WinCommitTable { dev_base, slot_idx }
+    }
+    #[inline]
+    pub fn layer_ptr(&self, layer_idx: usize, total: usize) -> *const std::ffi::c_void {
+        unsafe { self.dev_base.add(layer_idx * total * 8).cast() }
+    }
+}
+impl Drop for WinCommitTable {
+    fn drop(&mut self) {
+        WIN_TBL_RING.with(|cell| {
+            let r = cell.borrow();
+            if let Some((_, _, ev)) = r.1.get(self.slot_idx) {
+                ev.record();
+            }
+        });
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CompR2Item {
+    pub kv0: *const f32,
+    pub sc0: *const f32,
+    pub kv1: *const f32,
+    pub sc1: *const f32,
+    pub ks_dst: *mut f32,
+    pub ss_dst: *mut f32,
+    pub kv_rem: *const f32,
+    pub sc_rem: *const f32,
+    pub ks_bak: *mut f32,
+    pub ss_bak: *mut f32,
+    pub out_row: i32,
+    pub _pad: i32,
+}
+
+/// Fused ratio=2 KV-compressor softmax + weighted sum + BF16 cast + RMSNorm (`head_dim = 512`) + race-free cstate update.
+pub fn compress_r2_rmsn(items: &[CompR2Item], w: &Tensor, eps: f64, out_rows: i64, dev: crate::rtorch::Device) -> Tensor {
+    let y = Tensor::empty([out_rows, 512], (Kind::BFloat16, dev));
+    if items.is_empty() { return y; }
+    debug_assert!(w.is_contiguous() && w.kind() == Kind::BFloat16 && w.numel() == 512);
+    let y_ptr = if out_rows > 0 { y.data_ptr() } else { std::ptr::null_mut() };
+    assert_eq!(unsafe { ds41_compress_r2_rmsn(items.as_ptr(), items.len() as i32, w.data_ptr(), y_ptr, eps as f32, rs_current_stream()) }, 0, "ds41_compress_r2_rmsn");
+    y
+}
 /// The current CUDA stream (raw handle).
 pub fn current_stream() -> *mut std::ffi::c_void { unsafe { rs_current_stream() } }
 /// A CUDA event (fences a decode graph's descriptor staging buffers).
@@ -2223,11 +2353,12 @@ impl HostBuf {
     pub fn bytes(&self) -> &mut [u8] { unsafe { std::slice::from_raw_parts_mut(self.p, self.n) } }
 }
 impl Drop for HostBuf { fn drop(&mut self) { unsafe { ds41_host_free(self.p.cast()); } } }
+const STAGED_SLOTS: usize = 16;
 thread_local! {
     /// staged_upload's pinned slots, used in turn, each with the event of its last copy.
     static STAGED: std::cell::RefCell<(usize, Vec<(HostBuf, Event)>)> = std::cell::RefCell::new((0, Vec::new()));
 }
-/// Small host bytes -> a new device Uint8 tensor without blocking the host: copied into the next of 8 pinned slots
+/// Small host bytes -> a new device Uint8 tensor without blocking the host: copied into the next of 16 pinned slots
 /// (waiting only for that slot's previous copy), then uploaded on the current stream. A blocking copy from pageable
 /// memory waits for all queued work first.
 pub fn staged_upload(src: &[u8], dev: crate::rtorch::Device) -> Tensor {
@@ -2236,7 +2367,7 @@ pub fn staged_upload(src: &[u8], dev: crate::rtorch::Device) -> Tensor {
     STAGED.with(|s| {
         let mut s = s.borrow_mut();
         let i = s.0;
-        s.0 = (i + 1) % 8;
+        s.0 = (i + 1) % STAGED_SLOTS;
         while s.1.len() <= i { s.1.push((HostBuf::new(1 << 16), Event::new())); }
         let (buf, ev) = &mut s.1[i];
         ev.sync();
@@ -2284,7 +2415,7 @@ pub fn staged_upload_pair_into(dst: &Tensor, a: &[u8], b: &[u8]) {
     STAGED.with(|s| {
         let mut s = s.borrow_mut();
         let i = s.0;
-        s.0 = (i + 1) % 8;
+        s.0 = (i + 1) % STAGED_SLOTS;
         while s.1.len() <= i { s.1.push((HostBuf::new(1 << 16), Event::new())); }
         let (buf, ev) = &mut s.1[i];
         ev.sync();
@@ -2301,7 +2432,7 @@ pub fn staged_upload_pair_into(dst: &Tensor, a: &[u8], b: &[u8]) {
 /// the blocking copy). Decode / verify / draft rounds upload their token ids and positions this way.
 pub fn upload_i64(v: &[i64], dev: crate::rtorch::Device) -> Tensor {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("DS41_STAGED_SMALL").map_or(true, |v| v != "0")) || crate::tp::graph::capturing() || v.len() * 8 > (1 << 20) {
+    if !*ON.get_or_init(|| std::env::var("DS41_STAGED_SMALL").map_or(true, |v| v != "0")) || !dev.is_cuda() || crate::tp::graph::capturing() || v.len() * 8 > (1 << 20) {
         return Tensor::from_slice(v).to_device(dev);
     }
     let b = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) };
@@ -2313,7 +2444,7 @@ pub fn upload_into<T: crate::rtorch::kind::Element>(dst: &Tensor, v: &[T]) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let bytes = std::mem::size_of_val(v);
     assert!(dst.is_contiguous() && dst.numel() == v.len() && dst.kind().elt_size_in_bytes() == std::mem::size_of::<T>(), "upload_into");
-    if !*ON.get_or_init(|| std::env::var("DS41_STAGED_SMALL").map_or(true, |v| v != "0")) || crate::tp::graph::capturing() || bytes > (1 << 20) {
+    if !*ON.get_or_init(|| std::env::var("DS41_STAGED_SMALL").map_or(true, |v| v != "0")) || !dst.device().is_cuda() || crate::tp::graph::capturing() || bytes > (1 << 20) {
         let _ = dst.shallow_clone().copy_(&Tensor::from_slice(v));
         return;
     }
@@ -2321,7 +2452,7 @@ pub fn upload_into<T: crate::rtorch::kind::Element>(dst: &Tensor, v: &[T]) {
     STAGED.with(|s| {
         let mut s = s.borrow_mut();
         let i = s.0;
-        s.0 = (i + 1) % 8;
+        s.0 = (i + 1) % STAGED_SLOTS;
         while s.1.len() <= i { s.1.push((HostBuf::new(1 << 16), Event::new())); }
         let (buf, ev) = &mut s.1[i];
         ev.sync();
@@ -6797,5 +6928,196 @@ mod pf_l1_tests {
         let (aq, as_) = act_quant_fp8(&bf16_ref);
         assert!(bits(&rq.view([32, 24 * 256]), &aq), "requant_fp8 q mismatch vs act_quant_fp8(upload)");
         assert!(bits(&rs.view([32, 24 * 8]), &as_), "requant_fp8 s mismatch vs act_quant_fp8(upload)");
+    }
+
+    #[test]
+    fn compress_r2_win_commit_table_and_eager_ws_0ulp() {
+        let _g = crate::rtorch::no_grad_guard();
+        let dev = Device::Cuda(0);
+        crate::rtorch::manual_seed(43);
+        let bits = |a: &Tensor, b: &Tensor| a.contiguous().view_dtype(Kind::Uint8).equal(&b.contiguous().view_dtype(Kind::Uint8));
+
+        // 1. Single & batched compress_r2_rmsn across all (pre, t) edge cases + >32 items multi-chunk launch
+        let w = Tensor::randn([512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let eps = 1e-6f64;
+        let cases: &[(i64, i64)] = &[
+            (0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (0, 6), (0, 7),
+            (1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (1, 7),
+            (0, 5), (1, 6), (0, 6), (1, 5),
+        ];
+        let mut projs = Vec::new();
+        let mut ks_ref = Vec::new();
+        let mut ss_ref = Vec::new();
+        let mut ks_got = Vec::new();
+        let mut ss_got = Vec::new();
+        let mut ks_orig = Vec::new();
+        let mut ss_orig = Vec::new();
+        let mut ref_lats = Vec::new();
+        let mut items = Vec::new();
+        let mut bak_cnt = 0i64;
+        for &(pre, t) in cases {
+            let ng = (pre + t) / 2;
+            let rem = pre + t - ng * 2;
+            if pre == 1 && rem == 1 { bak_cnt += 1; }
+        }
+        let bak_buf = Tensor::empty([bak_cnt, 2, 512], (Kind::Float, dev));
+        let mut bak_slots: Vec<Option<i64>> = Vec::new();
+        let mut bak_i = 0i64;
+        let mut tot_ng = 0i64;
+        for (ci, &(pre, t)) in cases.iter().enumerate() {
+            let proj = Tensor::randn([t, 1024], (Kind::Float, dev));
+            let k0 = Tensor::randn([2, 512], (Kind::Float, dev));
+            let s0 = Tensor::randn([2, 512], (Kind::Float, dev));
+            ks_orig.push(k0.copy());
+            ss_orig.push(s0.copy());
+            ks_ref.push(k0.copy());
+            ss_ref.push(s0.copy());
+            ks_got.push(k0.copy());
+            ss_got.push(s0.copy());
+
+            let (kv, sc) = (proj.narrow(1, 0, 512), proj.narrow(1, 512, 512));
+            let kv_all = Tensor::cat(&[ks_ref[ci].narrow(0, 0, pre), kv], 0);
+            let sc_all = Tensor::cat(&[ss_ref[ci].narrow(0, 0, pre), sc], 0);
+            let ng = (pre + t) / 2;
+            let rem = pre + t - ng * 2;
+            if rem > 0 {
+                let _ = ks_ref[ci].narrow(0, 0, rem).copy_(&kv_all.narrow(0, ng * 2, rem));
+                let _ = ss_ref[ci].narrow(0, 0, rem).copy_(&sc_all.narrow(0, ng * 2, rem));
+            }
+            if ng > 0 {
+                let kvg = kv_all.narrow(0, 0, ng * 2).view([ng, 2, 512]);
+                let scg = sc_all.narrow(0, 0, ng * 2).view([ng, 2, 512]).softmax(1, Kind::Float);
+                let lat = (kvg * scg).sum_dim_intlist([1].as_slice(), false, Kind::Float);
+                ref_lats.push(rms_norm(&lat.to_kind(Kind::BFloat16), &w, eps));
+            }
+
+            let p_base = proj.data_ptr() as *const f32;
+            let ks_p = ks_got[ci].data_ptr() as *mut f32;
+            let ss_p = ss_got[ci].data_ptr() as *mut f32;
+            let (ks_bak, ss_bak) = if pre == 1 && rem == 1 {
+                let idx = bak_i;
+                bak_i += 1;
+                bak_slots.push(Some(idx));
+                (bak_buf.get(idx).narrow(0, 0, 1).data_ptr() as *mut f32, bak_buf.get(idx).narrow(0, 1, 1).data_ptr() as *mut f32)
+            } else {
+                bak_slots.push(None);
+                (std::ptr::null_mut(), std::ptr::null_mut())
+            };
+            let rem_kv = unsafe { p_base.add(((t - 1) * 1024) as usize) };
+            let rem_sc = unsafe { p_base.add(((t - 1) * 1024 + 512) as usize) };
+            if ng == 0 {
+                if rem == 1 {
+                    items.push(CompR2Item {
+                        kv0: std::ptr::null(), sc0: std::ptr::null(), kv1: std::ptr::null(), sc1: std::ptr::null(),
+                        ks_dst: ks_p, ss_dst: ss_p, kv_rem: rem_kv, sc_rem: rem_sc,
+                        ks_bak: std::ptr::null_mut(), ss_bak: std::ptr::null_mut(), out_row: -1, _pad: 0,
+                    });
+                }
+            } else {
+                for g in 0..ng {
+                    let (kv0, sc0, kv1, sc1) = if pre == 1 && g == 0 {
+                        (ks_p as *const f32, ss_p as *const f32, p_base, unsafe { p_base.add(512) })
+                    } else {
+                        let r0 = (2 * g - pre) as usize;
+                        let r1 = r0 + 1;
+                        unsafe {
+                            (p_base.add(r0 * 1024), p_base.add(r0 * 1024 + 512),
+                             p_base.add(r1 * 1024), p_base.add(r1 * 1024 + 512))
+                        }
+                    };
+                    let do_rem = g == 0 && rem == 1;
+                    items.push(CompR2Item {
+                        kv0, sc0, kv1, sc1,
+                        ks_dst: if do_rem { ks_p } else { std::ptr::null_mut() },
+                        ss_dst: if do_rem { ss_p } else { std::ptr::null_mut() },
+                        kv_rem: if do_rem { rem_kv } else { std::ptr::null() },
+                        sc_rem: if do_rem { rem_sc } else { std::ptr::null() },
+                        ks_bak: if do_rem { ks_bak } else { std::ptr::null_mut() },
+                        ss_bak: if do_rem { ss_bak } else { std::ptr::null_mut() },
+                        out_row: (tot_ng + g) as i32, _pad: 0,
+                    });
+                }
+                tot_ng += ng;
+            }
+            projs.push(proj);
+        }
+        assert!(items.len() > 32, "expected >32 items to exercise multi-chunk launch");
+        let got_all = compress_r2_rmsn(&items, &w, eps, tot_ng, dev);
+        let ref_all = Tensor::cat(&ref_lats, 0);
+        assert!(bits(&got_all, &ref_all), "compress_r2_rmsn latent 0-ULP mismatch");
+        for (ci, &(pre, t)) in cases.iter().enumerate() {
+            assert!(bits(&ks_got[ci].narrow(0, 0, 1), &ks_ref[ci].narrow(0, 0, 1)), "cstate ks[0] mismatch case {ci} (pre={pre}, t={t})");
+            assert!(bits(&ss_got[ci].narrow(0, 0, 1), &ss_ref[ci].narrow(0, 0, 1)), "cstate ss[0] mismatch case {ci} (pre={pre}, t={t})");
+            if let Some(idx) = bak_slots[ci] {
+                assert!(bits(&bak_buf.get(idx).narrow(0, 0, 1), &ks_orig[ci].narrow(0, 0, 1)), "ks_bak mismatch case {ci}");
+                assert!(bits(&bak_buf.get(idx).narrow(0, 1, 1), &ss_orig[ci].narrow(0, 0, 1)), "ss_bak mismatch case {ci}");
+            }
+        }
+        // Tail-only (out_rows == 0)
+        let proj1 = Tensor::randn([1, 1024], (Kind::Float, dev));
+        let ks1 = Tensor::zeros([2, 512], (Kind::Float, dev));
+        let ss1 = Tensor::zeros([2, 512], (Kind::Float, dev));
+        let p1 = proj1.data_ptr() as *const f32;
+        let tail_item = [CompR2Item {
+            kv0: std::ptr::null(), sc0: std::ptr::null(), kv1: std::ptr::null(), sc1: std::ptr::null(),
+            ks_dst: ks1.data_ptr() as *mut f32, ss_dst: ss1.data_ptr() as *mut f32,
+            kv_rem: p1, sc_rem: unsafe { p1.add(512) },
+            ks_bak: std::ptr::null_mut(), ss_bak: std::ptr::null_mut(), out_row: -1, _pad: 0,
+        }];
+        let empty_y = compress_r2_rmsn(&tail_item, &w, eps, 0, dev);
+        assert_eq!(empty_y.size(), [0, 512]);
+        assert!(bits(&ks1.narrow(0, 0, 1), &proj1.narrow(1, 0, 512)));
+        assert!(bits(&ss1.narrow(0, 0, 1), &proj1.narrow(1, 512, 512)));
+
+        // 2. WinCommitTable across 4 layers x 8 seqs (total = 24) 0-ULP vs per-seq win_commit
+        let (nl, nseq, w_c) = (4usize, 8usize, 64i64);
+        let key = [1usize, 3, 5, 2, 4, 1, 6, 2];
+        let total: i64 = key.iter().sum::<usize>() as i64;
+        let rings_tbl: Vec<Vec<Tensor>> = (0..nl).map(|_| (0..nseq).map(|_| Tensor::zeros([w_c, 512], (Kind::BFloat16, dev))).collect()).collect();
+        let rings_ref: Vec<Vec<Tensor>> = (0..nl).map(|_| (0..nseq).map(|_| Tensor::zeros([w_c, 512], (Kind::BFloat16, dev))).collect()).collect();
+        let mut flat_ptrs = Vec::with_capacity(nl * total as usize);
+        for l in 0..nl {
+            for b in 0..nseq {
+                let p = rings_tbl[l][b].data_ptr() as u64;
+                for _ in 0..key[b] { flat_ptrs.push(p); }
+            }
+        }
+        let pos_v: Vec<i64> = (0..nseq).flat_map(|b| (100 + b as i64 * 17)..(100 + b as i64 * 17 + key[b] as i64)).collect();
+        let pos_t = upload_i64(&pos_v, dev);
+        let kvs: Vec<Tensor> = (0..nl).map(|_| Tensor::randn([total, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16)).collect();
+        {
+            let wt = WinCommitTable::upload(&flat_ptrs, dev);
+            for l in 0..nl {
+                win_commit_rows(wt.layer_ptr(l, total as usize), &kvs[l], &pos_t, w_c);
+            }
+        }
+        for l in 0..nl {
+            let mut off = 0i64;
+            for b in 0..nseq {
+                let k = key[b] as i64;
+                win_commit(&rings_ref[l][b], &kvs[l].narrow(0, off, k), &pos_t.narrow(0, off, k));
+                assert!(bits(&rings_tbl[l][b], &rings_ref[l][b]), "WinCommitTable 0-ULP mismatch layer={l} seq={b}");
+                off += k;
+            }
+        }
+
+        // 3. eager_attn_ws reuse across growing & shrinking (T, H)
+        let ring = Tensor::randn([128, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let ckv = fp4_pack(&Tensor::randn([256, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16), 16, true, CKV_PACKED_BYTES);
+        let freqs = Tensor::randn([32], (Kind::Float, dev));
+        let scale = (512.0f64).powf(-0.5);
+        for &(t, h) in &[(1i64, 16i64), (24, 24), (6, 24), (16, 16), (1, 24)] {
+            let q = Tensor::randn([t, h, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+            let kv = Tensor::randn([t, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+            let pos = Tensor::arange_start(300, 300 + t, (Kind::Int64, dev));
+            let idx = Tensor::randint(256, [t, 128], (Kind::Int64, dev)) + (128 + t);
+            let sink = Tensor::randn([h], (Kind::Float, dev));
+            let oq = Tensor::empty([t, h * 512], (Kind::Uint8, dev));
+            let os = Tensor::empty([t, h * 16], (Kind::Uint8, dev));
+            assert!(sparse_attn_into_raq_q8(&q, [Some(&ring), Some(&kv), Some(&ckv)], Some((128, 300, &pos)), 0, &idx, &sink, scale, &oq, &os, &pos, &freqs));
+            let o_bf = sparse_attn_into(&q, [Some(&ring), Some(&kv), Some(&ckv)], Some((128, 300, &pos)), 0, &idx, &sink, scale, None).unwrap();
+            let (rq, rs) = rope_act_quant_q8(&o_bf, &pos, &freqs, 64, true);
+            assert!(bits(&oq, &rq) && bits(&os, &rs), "eager_attn_ws reuse 0-ULP mismatch T={t} H={h}");
+        }
     }
 }

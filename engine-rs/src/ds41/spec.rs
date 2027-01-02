@@ -276,7 +276,29 @@ impl Model {
         let rank = self.sp.rank as i64;
         let mut ws_ref = self.head_ws.borrow_mut();
         let ws = ws_ref.get_or_insert_with(|| super::kern::HeadCoarseWs::new(c6, world, self.dev));
+        static STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let want_stats = *STATS.get_or_init(|| std::env::var("DS41_VERIFY_HEAD_STATS").as_deref() == Ok("1"));
         let mut out = Vec::with_capacity(r);
+        let mut deferred_pkts: Vec<(usize, Tensor)> = Vec::new();
+        let flush_deferred = |pkts: &mut Vec<(usize, Tensor)>, out: &mut Vec<i64>| {
+            if pkts.is_empty() { return; }
+            let flat: Vec<Tensor> = pkts.iter().map(|(_, p)| p.view([-1])).collect();
+            let joined = if flat.len() == 1 { flat[0].shallow_clone() } else { Tensor::cat(&flat, 0) };
+            let host: Vec<f32> = Vec::<f32>::try_from(joined.to_device(Device::Cpu)).unwrap();
+            let mut off = 0usize;
+            for &(n, _) in pkts.iter() {
+                for row in 0..n {
+                    let mut best = (host[off + row * 2], host[off + row * 2 + 1] as i64);
+                    for k in 1..world as usize {
+                        let (val, id) = (host[off + (k * n + row) * 2], host[off + (k * n + row) * 2 + 1] as i64);
+                        if (val.is_nan() && !best.0.is_nan()) || (!best.0.is_nan() && val > best.0) { best = (val, id); }
+                    }
+                    out.push(best.1);
+                }
+                off += (world as usize) * n * 2;
+            }
+            pkts.clear();
+        };
         for a in (0..r).step_by(32) {
             let n = 32.min(r - a);
             let xc = x.narrow(0, a as i64, n as i64);
@@ -286,21 +308,12 @@ impl Model {
                 super::kern::c12_head_coarse_argmax(&xc, &self.head, c6, ws, self.sp.v0, &temps[a..a + n], &keys[a..a + n], world, rank)
             };
             let Some(pkt) = pkt_opt else {
+                flush_deferred(&mut deferred_pkts, &mut out);
                 out.extend(self.sample_rows(&self.logits_local(&xc), &temps[a..a + n], &keys[a..a + n]));
                 continue;
             };
             if world > 1 { crate::tp::allreduce(&pkt); }
-            let host: Vec<f32> = Vec::<f32>::try_from(pkt.to_device(Device::Cpu).view(-1)).unwrap();
-            for row in 0..n {
-                let mut best = (host[row * 2], host[row * 2 + 1] as i64);
-                for k in 1..world as usize {
-                    let (val, id) = (host[(k * n + row) * 2], host[(k * n + row) * 2 + 1] as i64);
-                    if (val.is_nan() && !best.0.is_nan()) || (!best.0.is_nan() && val > best.0) { best = (val, id); }
-                }
-                out.push(best.1);
-            }
-            static STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *STATS.get_or_init(|| std::env::var("DS41_VERIFY_HEAD_STATS").as_deref() == Ok("1")) && rank == 0 {
+            if want_stats && rank == 0 {
                 let cnts: Vec<i32> = Vec::<i32>::try_from(ws.cnt.narrow(0, 0, n as i64).to_device(Device::Cpu)).unwrap();
                 let ovf: i32 = ws.overflow.int64_value(&[0]) as i32;
                 static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -309,7 +322,13 @@ impl Model {
                     eprintln!("[ds41-head-c6] call {c} m={n} cand={cnts:?} ovf={} mask={:#010x}", u8::from(ovf != 0), ovf as u32);
                 }
             }
+            if r > 32 {
+                deferred_pkts.push((n, pkt.copy()));
+            } else {
+                deferred_pkts.push((n, pkt));
+            }
         }
+        flush_deferred(&mut deferred_pkts, &mut out);
         if super::kern::verify_head_check() {
             let exact = self.sample_rows(&self.logits_local(x), temps, keys);
             assert_eq!(out, exact, "DS41_VERIFY_HEAD_CHECK: coarse verify head diverged from exact C12 head!");
@@ -483,7 +502,20 @@ impl Model {
             let kv = mt.wkv_all.as_ref().map(|w| w.mm(&y));
             (Some(y), kv)
         };
-        let slot_all = pos.remainder(c.window);
+        let can_batch_commit = super::model::ops_fused_pub()
+            && keeps.iter().all(|&k| k <= c.window)
+            && seqs.iter().all(|s| s.mtp_win.iter().all(|w| w.is_contiguous()));
+        let win_tbl = can_batch_commit.then(|| {
+            let mut flat = Vec::with_capacity(mt.layers.len() * tot as usize);
+            for i in 0..mt.layers.len() {
+                for (s, &keep) in seqs.iter().zip(&keeps) {
+                    let p = s.mtp_win[i].data_ptr() as u64;
+                    for _ in 0..keep { flat.push(p); }
+                }
+            }
+            super::kern::WinCommitTable::upload(&flat, self.dev)
+        });
+        let slot_all = (!can_batch_commit).then(|| pos.remainder(c.window));
         let mut off_col = 0i64;
         for (i, layer) in mt.layers.iter().enumerate() {
             let a = &layer.attn;
@@ -497,11 +529,16 @@ impl Model {
             } else {
                 super::kern::act_quant(&rot(&rmsn(&proj, &a.kv_norm, c.norm_eps), &a.rope, &pos, c.rope_dim, false))
             };
-            let mut off = 0i64;
-            for (s, &keep) in seqs.iter_mut().zip(&keeps) {
-                if keep > 0 {
-                    let _ = s.mtp_win[i].index_copy_(0, &slot_all.narrow(0, off, keep), &kv.narrow(0, off, keep));
-                    off += keep;
+            if let Some(wt) = &win_tbl {
+                super::kern::win_commit_rows(wt.layer_ptr(i, tot as usize), &kv, &pos, c.window);
+            } else {
+                let sa = slot_all.as_ref().unwrap();
+                let mut off = 0i64;
+                for (s, &keep) in seqs.iter_mut().zip(&keeps) {
+                    if keep > 0 {
+                        let _ = s.mtp_win[i].index_copy_(0, &sa.narrow(0, off, keep), &kv.narrow(0, off, keep));
+                        off += keep;
+                    }
                 }
             }
         }
@@ -1546,10 +1583,19 @@ impl Model {
             let ratio = self.c.compress[src];
             let rem = new_pos % ratio;
             if rem == 0 { continue; }
-            let (kv_all, sc_all, base) = seq.comp_log.get(&src).expect("no compressor log");
+            let (kv_all, sc_all, base, bak) = seq.comp_log.get(&src).expect("no compressor log");
             let off = new_pos - rem - base;
-            let _ = ks.narrow(0, 0, rem).copy_(&kv_all.narrow(0, off, rem));
-            let _ = ss.narrow(0, 0, rem).copy_(&sc_all.narrow(0, off, rem));
+            if off >= 0 {
+                let _ = ks.narrow(0, 0, rem).copy_(&kv_all.narrow(0, off, rem));
+                let _ = ss.narrow(0, 0, rem).copy_(&sc_all.narrow(0, off, rem));
+            } else {
+                // ratio == 2, keep == 0 at odd start: restore pre-chunk open slot 0 if overwritten.
+                debug_assert_eq!(rem, 1);
+                if let Some((bk, bs)) = bak {
+                    let _ = ks.narrow(0, 0, 1).copy_(bk);
+                    let _ = ss.narrow(0, 0, 1).copy_(bs);
+                }
+            }
         }
         seq.hist.truncate(new_pos as usize);
         seq.pos = new_pos;

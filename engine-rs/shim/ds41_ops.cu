@@ -2725,3 +2725,139 @@ extern "C" int ds41_first_query_map(const void* qa, const void* index, const voi
        (const int*)flags,(int64_t*)ord,(int64_t*)source,(int*)count,m,padded,real,live);
   return (int)cudaGetLastError();
 }
+
+// Fused ratio=2 KV-compressor softmax + weighted sum + BF16 cast + RMSNorm (n = 512, 1 warp/group) + race-free
+// in-warp cstate update (with optional pre-overwrite backup for keep==0 rollback). Bitwise identical (0-ULP) to
+// rtorch softmax(1, Float) -> kv*sc -> sum(1) -> bf16 -> ds41_rms_norm (rms_norm_vec_kernel, 32 threads for n=512).
+static constexpr int COMP_R2_MAX = 32;
+struct CompR2Item {
+  const float* kv0;    // nullptr => tail-only cstate write (no latent output)
+  const float* sc0;
+  const float* kv1;
+  const float* sc1;
+  float* ks_dst;       // nullptr => no cstate update
+  float* ss_dst;
+  const float* kv_rem; // valid iff ks_dst != nullptr
+  const float* sc_rem;
+  float* ks_bak;       // optional: save old kv0/sc0 before overwriting ks_dst (pre==1 && rem==1)
+  float* ss_bak;
+  int out_row;         // row index in y [out_rows, 512], valid iff kv0 != nullptr
+  int _pad;
+};
+struct CompR2Desc {
+  CompR2Item items[COMP_R2_MAX];
+};
+
+__global__ __launch_bounds__(32) void compress_r2_rmsn_kernel(
+    const __grid_constant__ CompR2Desc desc,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ y,
+    float eps) {
+  pdl_entry();
+  const CompR2Item item = desc.items[blockIdx.x];
+  const int lane = threadIdx.x;
+  if (!item.kv0) {
+    if (item.ks_dst) {
+#pragma unroll
+      for (int u = 0; u < 2; ++u) {
+        const int f4 = (lane + u * 32) * 2;
+        reinterpret_cast<float4*>(item.ks_dst)[f4]     = reinterpret_cast<const float4*>(item.kv_rem)[f4];
+        reinterpret_cast<float4*>(item.ks_dst)[f4 + 1] = reinterpret_cast<const float4*>(item.kv_rem)[f4 + 1];
+        reinterpret_cast<float4*>(item.ss_dst)[f4]     = reinterpret_cast<const float4*>(item.sc_rem)[f4];
+        reinterpret_cast<float4*>(item.ss_dst)[f4 + 1] = reinterpret_cast<const float4*>(item.sc_rem)[f4 + 1];
+      }
+    }
+    return;
+  }
+  uint4 v[2];
+  float s = 0.f;
+#pragma unroll
+  for (int u = 0; u < 2; ++u) {
+    const int i = lane + u * 32;
+    const int f4 = i * 2;
+    const float4 k0a = reinterpret_cast<const float4*>(item.kv0)[f4];
+    const float4 k0b = reinterpret_cast<const float4*>(item.kv0)[f4 + 1];
+    const float4 s0a = reinterpret_cast<const float4*>(item.sc0)[f4];
+    const float4 s0b = reinterpret_cast<const float4*>(item.sc0)[f4 + 1];
+    const float4 k1a = reinterpret_cast<const float4*>(item.kv1)[f4];
+    const float4 k1b = reinterpret_cast<const float4*>(item.kv1)[f4 + 1];
+    const float4 s1a = reinterpret_cast<const float4*>(item.sc1)[f4];
+    const float4 s1b = reinterpret_cast<const float4*>(item.sc1)[f4 + 1];
+    if (item.ks_bak) {
+      reinterpret_cast<float4*>(item.ks_bak)[f4]     = k0a;
+      reinterpret_cast<float4*>(item.ks_bak)[f4 + 1] = k0b;
+      reinterpret_cast<float4*>(item.ss_bak)[f4]     = s0a;
+      reinterpret_cast<float4*>(item.ss_bak)[f4 + 1] = s0b;
+    }
+    const float k0v[8] = {k0a.x, k0a.y, k0a.z, k0a.w, k0b.x, k0b.y, k0b.z, k0b.w};
+    const float s0v[8] = {s0a.x, s0a.y, s0a.z, s0a.w, s0b.x, s0b.y, s0b.z, s0b.w};
+    const float k1v[8] = {k1a.x, k1a.y, k1a.z, k1a.w, k1b.x, k1b.y, k1b.z, k1b.w};
+    const float s1v[8] = {s1a.x, s1a.y, s1a.z, s1a.w, s1b.x, s1b.y, s1b.z, s1b.w};
+    uint4 bv;
+    __nv_bfloat16* be = reinterpret_cast<__nv_bfloat16*>(&bv);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float mx = -INFINITY;
+      if (s0v[j] > mx) mx = s0v[j];
+      if (s1v[j] > mx) mx = s1v[j];
+      const float e0 = expf(s0v[j] - mx);
+      const float e1 = expf(s1v[j] - mx);
+      float sm = 0.f;
+      sm += e0;
+      sm += e1;
+      const float w0 = e0 / sm;
+      const float w1 = e1 / sm;
+      float acc = 0.f;
+      acc += k0v[j] * w0;
+      acc += k1v[j] * w1;
+      const __nv_bfloat16 b = __float2bfloat16_rn(acc);
+      be[j] = b;
+      const float f = __bfloat162float(b);
+      s += f * f;
+    }
+    v[u] = bv;
+  }
+  if (item.ks_dst) {
+    __syncwarp();
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int f4 = (lane + u * 32) * 2;
+      reinterpret_cast<float4*>(item.ks_dst)[f4]     = reinterpret_cast<const float4*>(item.kv_rem)[f4];
+      reinterpret_cast<float4*>(item.ks_dst)[f4 + 1] = reinterpret_cast<const float4*>(item.kv_rem)[f4 + 1];
+      reinterpret_cast<float4*>(item.ss_dst)[f4]     = reinterpret_cast<const float4*>(item.sc_rem)[f4];
+      reinterpret_cast<float4*>(item.ss_dst)[f4 + 1] = reinterpret_cast<const float4*>(item.sc_rem)[f4 + 1];
+    }
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  const float r = __shfl_sync(0xffffffffu, rsqrtf(s / 512.f + eps), 0);
+  uint4* yr = reinterpret_cast<uint4*>(y + (long long)item.out_row * 512);
+#pragma unroll
+  for (int u = 0; u < 2; ++u) {
+    const int i = lane + u * 32;
+    const uint4 wv = reinterpret_cast<const uint4*>(w)[i];
+    const __nv_bfloat16* e = reinterpret_cast<const __nv_bfloat16*>(&v[u]);
+    const __nv_bfloat16* we = reinterpret_cast<const __nv_bfloat16*>(&wv);
+    uint4 o;
+    __nv_bfloat16* oe = reinterpret_cast<__nv_bfloat16*>(&o);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float z = __fmul_rn(__bfloat162float(we[j]), __fmul_rn(__bfloat162float(e[j]), r));
+      oe[j] = __float2bfloat16(z);
+    }
+    yr[i] = o;
+  }
+}
+
+extern "C" int ds41_compress_r2_rmsn(const CompR2Item* items, int n_items, const void* w, void* y, float eps, cudaStream_t st) {
+  if (n_items < 1) return 0;
+  for (int off = 0; off < n_items; off += COMP_R2_MAX) {
+    const int cnt = (n_items - off) < COMP_R2_MAX ? (n_items - off) : COMP_R2_MAX;
+    CompR2Desc desc{};
+    for (int i = 0; i < cnt; ++i) desc.items[i] = items[off + i];
+    pdl_launch(compress_r2_rmsn_kernel, dim3(cnt), dim3(32), 0, st, desc, (const __nv_bfloat16*)w, (__nv_bfloat16*)y, eps);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return (int)err;
+  }
+  return 0;
+}
