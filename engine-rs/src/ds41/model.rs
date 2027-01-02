@@ -2952,21 +2952,32 @@ impl Model {
         // one by one on this thread (service ABBA: some runs -15..-25%), so the default stays the background gather.
         static EA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let eng_async = *EA.get_or_init(|| std::env::var("DS41_ENGRAM_ASYNC").map_or(true, |v| v != "0"));
-        if let (Some(hs), true) = (&self.hash, engram_jit_on() && total <= 32 && eng_async) {
-            for (li, &l) in engram_layers.iter().enumerate() {
-                let all: Vec<i64> = hashes.iter().flat_map(|h| h[li].iter().copied()).collect();
-                let hd = engram::rows_async(&self.tables, l, all, hs.head_dim);
-                ENGRAM_PENDING.with(|p| p.borrow_mut().insert(l, hd));
+        let eng_async_max = super::kern::inv_rows().max(32);
+        // Staged L1 -> L14 async dispatch: launch ONLY L1 before Layer 0 so L14 never head-of-line blocks L1 on
+        // the single per-peer TCP worker; L14 dispatches immediately after L1 uploads (overlapping L1..L13).
+        let eng_started = std::cell::Cell::new(0usize);
+        let start_engram_async = |li: usize| {
+            if li < eng_started.get() { return; }
+            eng_started.set(li + 1);
+            if let (Some(hs), true) = (&self.hash, engram_jit_on() && total <= eng_async_max && eng_async) {
+                if let Some(&l) = engram_layers.get(li) {
+                    let all: Vec<i64> = hashes.iter().flat_map(|h| h[li].iter().copied()).collect();
+                    let hd = engram::rows_async(&self.tables, l, all, hs.head_dim);
+                    ENGRAM_PENDING.with(|p| p.borrow_mut().insert(l, hd));
+                }
             }
-        }
+        };
+        start_engram_async(0);
         let rows_now = |li: usize, l: usize| -> ERows {
             let all: Vec<i64> = hashes.iter().flat_map(|h| h[li].iter().copied()).collect();
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if total <= 32 && gemv_on() && moe_mx_on() && Self::rdma_arn_on() && self.sp.world > 1 && !parity()
+            let out = if total <= super::kern::wide_rows().min(60) && gemv_on() && moe_mx_on() && Self::rdma_arn_on() && self.sp.world > 1 && !parity()
                 && *ON.get_or_init(|| std::env::var("DS41_DECODE_ENGRAM_Q").map_or(true, |v| v != "0")
                     && std::env::var("DS41_ENGRAM_AG").map_or(true, |v| v != "0")) {
                 self.engram_rows_q(l, &all, total)
-            } else { ERows::Bf16(self.engram_rows(l, &all, total)) }
+            } else { ERows::Bf16(self.engram_rows(l, &all, total)) };
+            start_engram_async(li + 1);
+            out
         };
         let posv: Vec<i64> = starts.iter().zip(&key).flat_map(|(&s, &n)| s..s + n as i64).collect();
         let pos_now = super::kern::upload_i64(&posv, dev);
@@ -3103,7 +3114,10 @@ impl Model {
             let jit = engram_jit_on();
             let upload = |l: usize, rows: &mut HashMap<usize, ERows>| {
                 if let Some(li) = engram_layers.iter().position(|x| *x == l) {
-                    if let Some(r) = rows.get_mut(&l) { prof("engram", || r.refresh(l, |ids| hashes.iter().flat_map(|h| h[li].iter()).eq(ids), || rows_now(li, l))); }
+                    if let Some(r) = rows.get_mut(&l) {
+                        prof("engram", || r.refresh(l, |ids| hashes.iter().flat_map(|h| h[li].iter()).eq(ids), || rows_now(li, l)));
+                        start_engram_async(li + 1);
+                    }
                 }
             };
             if !jit { for &l in &engram_layers { upload(l, &mut g.rows); } }
@@ -3288,9 +3302,9 @@ impl Model {
             begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
             for (i, layer) in self.layers.iter().enumerate() {
                 let l = layer.id;
-                // the first segment ends before an engram layer: its rows' upload (waiting for their gather) then
-                // overlaps the layers before it on the GPU
-                if engram_jit_on() && engram_layers.contains(&l) && segs.is_empty() && i > 0 {
+                // End the open segment right before every Engram layer (L1 and L14) when non-empty, so each
+                // Engram upload waits right before its layer (overlapping L0 for L1, and full L1..L13 for L14).
+                if engram_jit_on() && engram_layers.contains(&l) && i > 0 && (segs.is_empty() || !seg_layers.last().unwrap().is_empty()) {
                     close(&mut segs, seg_layers.last().unwrap(), host, &mid, seqs);
                     eager.push(None);
                     seg_layers.push(Vec::new());
@@ -3899,21 +3913,30 @@ impl Model {
         let engram_layers: Vec<usize> = self.hash.as_ref().map_or(vec![], |h| h.layer_ids.iter().copied().filter(|l| self.layers.iter().any(|x| x.id == *l)).collect());
         static EA_TREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let eng_async = *EA_TREE.get_or_init(|| std::env::var("DS41_ENGRAM_ASYNC").map_or(true, |v| v != "0"));
-        if let (Some(hs), true) = (&self.hash, engram_jit_on() && total <= 32 && eng_async) {
-            for (li, &l) in engram_layers.iter().enumerate() {
-                let all: Vec<i64> = hashes.iter().flat_map(|h| h[li].iter().copied()).collect();
-                let hd = engram::rows_async(&self.tables, l, all, hs.head_dim);
-                ENGRAM_PENDING.with(|p| p.borrow_mut().insert(l, hd));
+        let eng_async_max = super::kern::inv_rows().max(32);
+        let eng_started = std::cell::Cell::new(0usize);
+        let start_engram_async = |li: usize| {
+            if li < eng_started.get() { return; }
+            eng_started.set(li + 1);
+            if let (Some(hs), true) = (&self.hash, engram_jit_on() && total <= eng_async_max && eng_async) {
+                if let Some(&l) = engram_layers.get(li) {
+                    let all: Vec<i64> = hashes.iter().flat_map(|h| h[li].iter().copied()).collect();
+                    let hd = engram::rows_async(&self.tables, l, all, hs.head_dim);
+                    ENGRAM_PENDING.with(|p| p.borrow_mut().insert(l, hd));
+                }
             }
-        }
+        };
+        start_engram_async(0);
         let rows_now = |li: usize, l: usize| -> ERows {
             let all: Vec<i64> = hashes.iter().flat_map(|h| h[li].iter().copied()).collect();
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if total <= 32 && gemv_on() && moe_mx_on() && Self::rdma_arn_on() && self.sp.world > 1 && !parity()
+            let out = if total <= super::kern::wide_rows().min(60) && gemv_on() && moe_mx_on() && Self::rdma_arn_on() && self.sp.world > 1 && !parity()
                 && *ON.get_or_init(|| std::env::var("DS41_DECODE_ENGRAM_Q").map_or(true, |v| v != "0")
                     && std::env::var("DS41_ENGRAM_AG").map_or(true, |v| v != "0")) {
                 self.engram_rows_q(l, &all, total)
-            } else { ERows::Bf16(self.engram_rows(l, &all, total)) }
+            } else { ERows::Bf16(self.engram_rows(l, &all, total)) };
+            start_engram_async(li + 1);
+            out
         };
         let posv: Vec<i64> = starts.iter().zip(trees).flat_map(|(&st, t)| t.depths.iter().map(move |&d| st + d as i64)).collect();
         let pos_now = super::kern::upload_i64(&posv, dev);
@@ -3987,7 +4010,10 @@ impl Model {
                 let jit = engram_jit_on();
                 let upload = |l: usize, rows: &mut HashMap<usize, ERows>| {
                     if let Some(li) = engram_layers.iter().position(|x| *x == l) {
-                        if let Some(r) = rows.get_mut(&l) { prof("engram", || r.refresh(l, |ids| hashes.iter().flat_map(|h| h[li].iter()).eq(ids), || rows_now(li, l))); }
+                        if let Some(r) = rows.get_mut(&l) {
+                            prof("engram", || r.refresh(l, |ids| hashes.iter().flat_map(|h| h[li].iter()).eq(ids), || rows_now(li, l)));
+                            start_engram_async(li + 1);
+                        }
                     }
                 };
                 if !jit { for &l in &engram_layers { upload(l, &mut g.rows); } }

@@ -363,8 +363,12 @@ pub fn rows_q(ck: &Checkpoint, layer: usize, rows: &[i64], head_dim: i64) -> (Te
 /// Requantize into fixed CUDA Graph inputs. The staged slots have their own
 /// completion events and the pooled host vectors can be released immediately.
 pub fn upload_q_into(wbuf: Vec<u8>, sbuf: Vec<u8>, q: &Tensor, s: &Tensor) {
-    let wd = super::kern::staged_upload(&wbuf, q.device());
-    let sd = super::kern::staged_upload(&sbuf, q.device());
+    let dev = q.device();
+    let (wd, sd) = if wbuf.len() + sbuf.len() + 16 <= (1 << 20) && dev.is_cuda() && !crate::tp::graph::capturing() {
+        super::kern::staged_upload_pair(&wbuf, &sbuf, dev)
+    } else {
+        (super::kern::staged_upload(&wbuf, dev), super::kern::staged_upload(&sbuf, dev))
+    };
     give(wbuf);
     give(sbuf);
     super::kern::requant_fp8_into(&wd, &sd, q, s);
@@ -380,14 +384,16 @@ pub fn dequant(q: &Tensor, s: &Tensor) -> Tensor {
 /// Rows as BF16 [n, head_dim] on `dev` from the gathered FP8 bytes and E8M0 scales; the buffers go back to the pool.
 pub fn upload(wbuf: Vec<u8>, sbuf: Vec<u8>, n: i64, head_dim: i64, dev: crate::rtorch::Device) -> Tensor {
     // large (prefill): straight from the buffers, a blocking copy from pageable memory, so the buffers are free again
-    // when it returns. Small (decode): staged in pinned memory and copied without blocking -- a blocking copy waits for
-    // everything queued before it (the layers before the engram layer, ~6 ms of a verify step), and the GPU then waits
-    // for the host to queue the rest (kern::staged_upload: reused pinned slots, each rewritten after its copy ran)
-    let dev_bytes = |b: &Vec<u8>| {
-        if b.len() <= 1 << 20 { return super::kern::staged_upload(b, dev); }
-        unsafe { Tensor::from_blob(b.as_ptr(), &[b.len() as i64], &[], Kind::Uint8, crate::rtorch::Device::Cpu) }.to_device(dev)
+    // when it returns. Small (decode): pack (wbuf, sbuf) into ONE pinned staged slot and ONE async h2d.
+    let (wd, sd) = if wbuf.len() + sbuf.len() + 16 <= (1 << 20) && dev.is_cuda() && !crate::tp::graph::capturing() {
+        super::kern::staged_upload_pair(&wbuf, &sbuf, dev)
+    } else {
+        let dev_bytes = |b: &Vec<u8>| {
+            if b.len() <= 1 << 20 && dev.is_cuda() { return super::kern::staged_upload(b, dev); }
+            unsafe { Tensor::from_blob(b.as_ptr(), &[b.len() as i64], &[], Kind::Uint8, crate::rtorch::Device::Cpu) }.to_device(dev)
+        };
+        (dev_bytes(&wbuf), dev_bytes(&sbuf))
     };
-    let (wd, sd) = (dev_bytes(&wbuf), dev_bytes(&sbuf));
     give(wbuf);
     give(sbuf);
     let wt = wd.view_dtype(Kind::Float8e4m3fn).to_kind(Kind::Float).view([n, head_dim / 32, 32]);

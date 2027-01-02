@@ -1268,7 +1268,7 @@ pub fn init(
         return false;
     }
     let hot_budget = if world > 1 && budget_bytes >= (256 << 20) {
-        (64 << 20).min(budget_bytes / 8)
+        (128 << 20).min(budget_bytes / 8)
     } else {
         0
     };
@@ -1405,15 +1405,19 @@ pub(super) fn gather_host(layer: usize, rows: &[i64], head_dim: i64, packed: boo
     let t0 = Instant::now();
     let n = rows.len();
 
-    // 0. Fast zero-RPC decode/verify path (`n <= 1024`):
-    //    Check local `hot_decode` (all-owner 64 MiB replica) -> local-owner `slab` -> `mincore`-guarded zero-fault
-    //    local OS page-cache read. Only genuinely cold rows trigger 200G QSFP peer RPC (and promote into `hot_decode`).
-    if n <= 1024 {
+    // 0. Fast zero-RPC decode/verify path (`n <= 2048`, covers up to 85 rows x 24 cols at B=8):
+    //    - `owner == rank`: probe multi-GiB `dc.slab` directly (never duplicates into `hot_decode`).
+    //    - `owner != rank`: probe dedicated remote-only `hot_decode` (128 MiB -> ~493K hot remote rows).
+    //    - Skips pointless `mincore()` syscalls when `DS41_ENGRAM_IO=direct` (`io_table.is_some()`), avoiding
+    //      `mmap_read_lock` contention and OS page-cache pinning across workers.
+    if n <= 2048 {
         let mut wbuf = engram::buf(n * WB);
         let mut sbuf = engram::buf(n * SB);
         if n == 0 { return Some(Rows::Flat((wbuf, sbuf))); }
         let backing = &dc.layers[li as usize];
         let (wm, sm) = (backing.w_mmap, backing.s_mmap);
+        let world = dc.world;
+        let use_mincore = backing.io_table.is_none();
         let mut miss_pos: Vec<usize> = Vec::new();
         let mut hot_hits = 0u64;
         let mut mc_hits = 0u64;
@@ -1421,39 +1425,35 @@ pub(super) fn gather_host(layer: usize, rows: &[i64], head_dim: i64, packed: boo
             let ru = r as u32;
             let wo = &mut wbuf[i * WB..(i + 1) * WB];
             let so = &mut sbuf[i * SB..(i + 1) * SB];
-            if let Some(ref hd) = dc.hot_decode {
+            let own = owner_of(li, ru, world);
+            if own == dc.rank {
+                if dc.slab.get_and_touch(li, ru, wo, so) {
+                    hot_hits += 1;
+                    continue;
+                }
+                if use_mincore {
+                    let ru_sz = ru as usize;
+                    let w_off = ru_sz * WB;
+                    let s_off = ru_sz * SB;
+                    if w_off + WB <= wm.len()
+                        && s_off + SB <= sm.len()
+                        && pages_resident_local(unsafe { wm.as_ptr().add(w_off) }, WB)
+                        && pages_resident_local(unsafe { sm.as_ptr().add(s_off) }, SB)
+                    {
+                        let ws = &wm[w_off..w_off + WB];
+                        let ss = &sm[s_off..s_off + SB];
+                        wo.copy_from_slice(ws);
+                        so.copy_from_slice(ss);
+                        dc.slab.put(li, ru, ws, ss);
+                        mc_hits += 1;
+                        continue;
+                    }
+                }
+            } else if let Some(ref hd) = dc.hot_decode {
                 if hd.get_and_touch(li, ru, wo, so) {
                     hot_hits += 1;
                     continue;
                 }
-            }
-            if owner_of(li, ru, dc.world) == dc.rank && dc.slab.get_and_touch(li, ru, wo, so) {
-                if let Some(ref hd) = dc.hot_decode {
-                    hd.put(li, ru, wo, so);
-                }
-                hot_hits += 1;
-                continue;
-            }
-            let ru_sz = ru as usize;
-            let w_off = ru_sz * WB;
-            let s_off = ru_sz * SB;
-            if w_off + WB <= wm.len()
-                && s_off + SB <= sm.len()
-                && pages_resident_local(unsafe { wm.as_ptr().add(w_off) }, WB)
-                && pages_resident_local(unsafe { sm.as_ptr().add(s_off) }, SB)
-            {
-                let ws = &wm[w_off..w_off + WB];
-                let ss = &sm[s_off..s_off + SB];
-                wo.copy_from_slice(ws);
-                so.copy_from_slice(ss);
-                if let Some(ref hd) = dc.hot_decode {
-                    hd.put(li, ru, ws, ss);
-                }
-                if owner_of(li, ru, dc.world) == dc.rank {
-                    dc.slab.put(li, ru, ws, ss);
-                }
-                mc_hits += 1;
-                continue;
             }
             miss_pos.push(i);
         }
@@ -1463,10 +1463,11 @@ pub(super) fn gather_host(layer: usize, rows: &[i64], head_dim: i64, packed: boo
         if mc_hits > 0 {
             dc.stats.mincore_hits.fetch_add(mc_hits, Ordering::Relaxed);
         }
+        static STATS_ON: OnceLock<bool> = OnceLock::new();
+        let stats_on = *STATS_ON.get_or_init(|| std::env::var("DS41_ENGRAM_STATS").is_ok_and(|v| v == "1"));
         if miss_pos.is_empty() {
             dc.stats.zero_rpc_calls.fetch_add(1, Ordering::Relaxed);
-            static STATS_ON: OnceLock<bool> = OnceLock::new();
-            if *STATS_ON.get_or_init(|| std::env::var("DS41_ENGRAM_STATS").is_ok_and(|v| v == "1")) {
+            if stats_on {
                 let c = dc.stats.calls.fetch_add(1, Ordering::Relaxed) + 1;
                 if c % 200 == 0 {
                     let ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -1482,7 +1483,6 @@ pub(super) fn gather_host(layer: usize, rows: &[i64], head_dim: i64, packed: boo
             }
             return Some(Rows::Flat((wbuf, sbuf)));
         }
-        let world = dc.world;
         let mut by_owner: Vec<Vec<u32>> = (0..world).map(|_| Vec::new()).collect();
         let mut remap: Vec<(usize, u32)> = Vec::with_capacity(miss_pos.len());
         let mut seen: HashMap<u32, u32> = HashMap::with_capacity(miss_pos.len());
@@ -1499,6 +1499,7 @@ pub(super) fn gather_host(layer: usize, rows: &[i64], head_dim: i64, packed: boo
         let shard_res = fetch_shards_parallel(dc, li, &by_owner, false);
         if let Some(ref hd) = dc.hot_decode {
             for own in 0..world {
+                if own == dc.rank { continue; }
                 let ids = &by_owner[own];
                 if ids.is_empty() { continue; }
                 let (ref sw, ref ss) = shard_res[own];
@@ -1513,6 +1514,21 @@ pub(super) fn gather_host(layer: usize, rows: &[i64], head_dim: i64, packed: boo
             let (ref sw, ref ss) = shard_res[own];
             wbuf[pos * WB..(pos + 1) * WB].copy_from_slice(&sw[u * WB..(u + 1) * WB]);
             sbuf[pos * SB..(pos + 1) * SB].copy_from_slice(&ss[u * SB..(u + 1) * SB]);
+        }
+        if stats_on {
+            let c = dc.stats.calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if c % 200 == 0 {
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                eprintln!(
+                    "[ds41-engram-dist] r{} L{layer} gather {n} rows (miss={}): {ms:.3} ms | zero_rpc={} | hot={} | mincore={} | remote={}",
+                    dc.rank,
+                    miss_pos.len(),
+                    dc.stats.zero_rpc_calls.load(Ordering::Relaxed),
+                    dc.stats.hot_decode_hits.load(Ordering::Relaxed),
+                    dc.stats.mincore_hits.load(Ordering::Relaxed),
+                    dc.stats.remote_rows.load(Ordering::Relaxed),
+                );
+            }
         }
         return Some(Rows::Flat((wbuf, sbuf)));
     }
