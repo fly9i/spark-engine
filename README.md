@@ -15,6 +15,8 @@ Everything on the hot path is the project's own code — custom Rust tensor & CU
 
 ---
 
+[**v0.5.1 release notes**](docs/release-notes.md) · Lower idle CPU use and about one fewer CPU core per node during TP3 decode.
+
 ## DeepSeek-V4.1-Flash-1214 Benchmarks (v0.5.0 — Pure Rust + CUDA 13.5)
 
 > All numbers below are measured live end-to-end over HTTP on **DeepSeek-V4.1-Flash-1214** with **100% mathematically lossless** serving (`DS41_PF_LT_WOA=0` official BF16 rounding preserved, `DS41_BATCH_INVARIANT=1`, `DS41_GLOBAL_LOOKUP=0`, default GB10 GPU clocks, zero clock locking, `deferred warm-up` complete). Cold prefill runs with zero prefix-cache hits (32,748 actual tokens for 32K). Reference 32K/decode runs used the full 1214 profile (all pure-code switches are enabled automatically via `engine-rs/profiles/ds41-1214*.env`; optional local ES09 Engram scale indices can be built from your checkpoint with `examples/ds41_pack_engram.rs`).
@@ -115,7 +117,7 @@ Requirements: NVIDIA DGX Spark (GB10) with DGX OS / Ubuntu 24.04, NVIDIA driver 
 ```bash
 # 1. Install the release archive (same path on every node for multi-node models)
 sudo mkdir -p /opt/spark-engine && cd /opt/spark-engine
-curl -L https://github.com/fly9i/spark-engine/releases/latest/download/spark-engine-v0.5.0-linux-aarch64-cu135-sm121.tar.gz \
+curl -fL https://github.com/fly9i/spark-engine/releases/download/v0.5.1/spark-engine-v0.5.1-linux-aarch64-cu135-sm121.tar.gz \
   | sudo tar xz --strip-components=1
 
 # 2. Optional lightweight Python venv (NO PyTorch — only for Qwen4 front-end, model download, or Engram hash export)
@@ -133,7 +135,7 @@ curl http://localhost:8888/v1/chat/completions -H 'Content-Type: application/jso
   -d '{"messages":[{"role":"user","content":"Hello!"}],"max_tokens":200}'
 ```
 
-Versioned release archives (e.g. `spark-engine-v0.5.0-linux-aarch64-cu135-sm121.tar.gz`) are published on the [Releases page](https://github.com/fly9i/spark-engine/releases).
+Versioned release archives (e.g. `spark-engine-v0.5.1-linux-aarch64-cu135-sm121.tar.gz`) are published on the [Releases page](https://github.com/fly9i/spark-engine/releases).
 
 ## Build from Source
 
@@ -239,7 +241,7 @@ GB10 shares unified CPU/GPU memory with no swap by default. Keep other GPU/memor
 | [docs/ds41.md](docs/ds41.md) | DeepSeek-V4.1-Flash (TP3 & TP2): architecture, network, sharding, defaults, settings, performance |
 | [docs/ds41-1214.md](docs/ds41-1214.md) | DeepSeek-V4.1-Flash-1214 download, sharding, upgrade, and verification guide |
 | [docs/benchmarks.md](docs/benchmarks.md) | Benchmark scripts, protocols, and full per-model reference numbers |
-| [docs/release-notes.md](docs/release-notes.md) | Complete version history and release notes (`v0.5.0` and earlier) |
+| [docs/release-notes.md](docs/release-notes.md) | Complete version history and release notes (`v0.5.1` and earlier) |
 | [docs/deploy.md](docs/deploy.md) | Hardware, installation, model download, 2/3-node setup, troubleshooting |
 | [docs/qwen4.md](docs/qwen4.md) | Qwen4-35B-A3B on one node: `E6AH-X6` / `E4AH-X6` recipes, NVMe PLE, benchmarks |
 | [docs/build.md](docs/build.md) | Building from source, dependencies, GitHub Actions CI |

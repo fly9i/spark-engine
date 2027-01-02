@@ -1,3 +1,36 @@
+# spark-engine v0.5.1
+
+This patch reduces CPU use during idle periods and DeepSeek-V4.1-Flash-1214 decoding on DGX Spark. It keeps the existing model weights, serving profiles and RDMA thread affinity.
+
+## CPU use on three Sparks
+
+- Idle RDMA workers can sleep after 50 ms without traffic when the server is waiting for input and the transfer queue is clear. A new request wakes them. During active transfers the two workers still poll on Cortex-A725 cores 14 and 13 by default.
+- TP3 reuses a 4 KiB pinned buffer and a blocking CUDA event for small result packets. The serving thread can sleep while the GPU finishes. Larger packets use the existing readback path.
+
+In a four-run A/B/B/A comparison of the previous and updated deployments, single-stream decode used **3.00 → 2.02 CPU cores per node**. Idle engine CPU use fell from **3.10% to 0.10%** of one core. These are whole-engine observations on three GB10 nodes.
+
+| HTTP workload | Before | After |
+| --- | ---: | ---: |
+| Five prose prompts, single stream | 72.77 tok/s | 72.34 tok/s |
+| Four prose streams, aggregate | 121.39 tok/s | 122.08 tok/s |
+| Cold 32K prompt, time to first token | 2.311 s | 2.307 s |
+
+Four-stream time to first token varied with prefix hits. The isolated runs averaged 178 ms before and 277 ms after. A separate serving-endpoint check averaged 276 ms before and 268 ms after.
+
+## Other DeepSeek changes
+
+Selected updates from #31, #32, #33, #34 and #35 improve how the engine handles prefix restores, MXFP4 indexing, speculative attention, distributed Engram reads and batched compression. Prefix restore readiness now travels over the host control channel. The engine also tries to raise its soft file descriptor limit up to 65,536 within the system hard limit.
+
+## Verification and upgrade
+
+Both candidate runs matched all 33 reference output checks, including cold prompts, concurrency, seeded sampling and prefix reuse. The 56,277-token aging check and image reuse checks passed. TP2 passed startup preflight. The performance figures above are for TP3.
+
+Install the same Linux AArch64 archive on each node. Check the download with the adjacent `.sha256` file. The binary identity is part of the on-disk prefix cache key, so existing cache entries will be cold after the upgrade.
+
+[Full changes since v0.5.0](https://github.com/fly9i/spark-engine/compare/v0.5.0...v0.5.1)
+
+---
+
 # spark-engine v0.5.0
 
 Pure-Rust + CUDA 13.5 single-binary release for NVIDIA DGX Spark (GB10, `sm_121` / `sm_121a`) with zero PyTorch / LibTorch / Python runtime dependencies for DeepSeek-V4.1-Flash.

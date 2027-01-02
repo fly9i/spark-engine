@@ -15,6 +15,8 @@
 
 ---
 
+[**v0.5.1 发布说明**](docs/release-notes.md) · 降低空闲 CPU 占用，TP3 解码时每台节点节省约一个 CPU 核。
+
 ## DeepSeek-V4.1-Flash-1214 权威速度表（v0.5.0 — 纯 Rust + CUDA 13.5）
 
 > 下表全部数据均在 **DeepSeek-V4.1-Flash-1214** 线上 HTTP 服务以**100% 数学无损配置**（强制保留官方 `WO_A` BF16 舍入 `DS41_PF_LT_WOA=0`、`DS41_BATCH_INVARIANT=1`、`DS41_GLOBAL_LOOKUP=0`、GB10 默认时钟不锁频、`deferred warm-up` 完成后）实测。冷预填零前缀命中（32K 实际输入 32,748 token）。开源脚本 `engine-rs/profiles/ds41-1214*.env` 默认启用全部纯代码无损优化；参考 32K 数据另包含可选的本地 ES09 Engram 尺度索引（可用 `examples/ds41_pack_engram.rs` 从官方检查点构建）及可选加载期筛选/预取表。
@@ -115,7 +117,7 @@
 ```bash
 # 1. 下载发布包（多节点模型需放在每台节点的相同路径）
 sudo mkdir -p /opt/spark-engine && cd /opt/spark-engine
-curl -L https://github.com/fly9i/spark-engine/releases/latest/download/spark-engine-v0.5.0-linux-aarch64-cu135-sm121.tar.gz \
+curl -fL https://github.com/fly9i/spark-engine/releases/download/v0.5.1/spark-engine-v0.5.1-linux-aarch64-cu135-sm121.tar.gz \
   | sudo tar xz --strip-components=1
 
 # 2. 可选轻量 Python 环境（无需 PyTorch —— 仅用于 Qwen4 前端、下载模型或导出 Engram 哈希）
@@ -133,7 +135,7 @@ curl http://localhost:8888/v1/chat/completions -H 'Content-Type: application/jso
   -d '{"messages":[{"role":"user","content":"你好！"}],"max_tokens":200}'
 ```
 
-带版本号的发布归档（例如 `spark-engine-v0.5.0-linux-aarch64-cu135-sm121.tar.gz`）位于 [Releases 页面](https://github.com/fly9i/spark-engine/releases)。
+带版本号的发布归档（例如 `spark-engine-v0.5.1-linux-aarch64-cu135-sm121.tar.gz`）位于 [Releases 页面](https://github.com/fly9i/spark-engine/releases)。
 
 ## 从源码构建
 
@@ -239,7 +241,7 @@ GB10 的 CPU 与 GPU 共用统一内存且默认无 swap。请勿在推理节点
 | [docs/ds41.zh-CN.md](docs/ds41.zh-CN.md) | DeepSeek-V4.1-Flash（TP3 与 TP2）：架构、网络、分片、默认值、开关与性能 |
 | [docs/ds41-1214.zh-CN.md](docs/ds41-1214.zh-CN.md) | DeepSeek-V4.1-Flash-1214 下载、分片、升级与验证指南 |
 | [docs/benchmarks.zh-CN.md](docs/benchmarks.zh-CN.md) | 基准测试脚本、方法说明与全模型参考数据 |
-| [docs/release-notes.md](docs/release-notes.md) | 完整版本历史与各版本发布说明（`v0.5.0` 及更早版本） |
+| [docs/release-notes.md](docs/release-notes.md) | 完整版本历史与各版本发布说明（`v0.5.1` 及更早版本） |
 | [docs/deploy.zh-CN.md](docs/deploy.zh-CN.md) | 硬件、安装、模型下载、双机与三机配置、故障排查 |
 | [docs/qwen4.zh-CN.md](docs/qwen4.zh-CN.md) | 单节点 Qwen4-35B-A3B：`E6AH-X6` / `E4AH-X6` 配方、NVMe PLE 与实测 |
 | [docs/build.zh-CN.md](docs/build.zh-CN.md) | 从源码构建、依赖与 GitHub Actions CI |
